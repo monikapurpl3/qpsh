@@ -237,10 +237,6 @@ fn fallbacks(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// The interpreter search for a shebang name (`python3`, `perl`, ...).
-pub fn find_interpreter(sh: &Shell, name: &str) -> Option<PathBuf> {
-    find_in_path(sh, name).or_else(|| fallbacks(name).iter().find_map(|f| find_in_path(sh, f)))
-}
 
 fn applet_disabled(sh: &Shell, name: &str) -> bool {
     match sh.var("QPSH_NATIVE").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) {

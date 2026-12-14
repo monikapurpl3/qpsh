@@ -1976,11 +1976,9 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
                                 c.kill();
                             }
                         }
-                        super::exec::JobKind::Thread(_) => {
+                        super::exec::JobKind::Thread(_, flag) => {
                             if !check_only {
-                                drop(jobs);
-                                sh.error(format!("kill: {a}: in-process job cannot be killed (it will finish on its own)"));
-                                st = 1;
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
                         }
                     }
@@ -2003,11 +2001,19 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         // Our own job table first.
         if let Some(idx) = find_job(a) {
             let jobs = global().jobs.lock().unwrap();
-            if let super::exec::JobKind::Proc(c) = &jobs[idx].kind {
-                if !check_only {
-                    c.kill();
+            match &jobs[idx].kind {
+                super::exec::JobKind::Proc(c) => {
+                    if !check_only {
+                        c.kill();
+                    }
+                    continue;
                 }
-                continue;
+                super::exec::JobKind::Thread(_, flag) => {
+                    if !check_only {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    continue;
+                }
             }
         }
         const PROCESS_TERMINATE: u32 = 1;
@@ -2019,7 +2025,7 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
             continue;
         }
         if !check_only {
-            unsafe { TerminateProcess(h, 1) };
+            unsafe { TerminateProcess(h, 143) };
         }
         unsafe { CloseHandle(h) };
     }

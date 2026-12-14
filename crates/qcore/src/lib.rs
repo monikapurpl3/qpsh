@@ -19,9 +19,31 @@ pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 /// poll [`interrupted`] and bail out with status 130.
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Per-thread cancellation (a `kill`ed in-process background job).
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ctrl-C, or this thread's job was killed.
 #[inline]
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::Relaxed)
+    INTERRUPTED.load(Ordering::Relaxed) || cancelled()
+}
+
+/// This thread's job was killed.
+#[inline]
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+
+/// The current thread's cancel flag; hand it to threads spawned on its
+/// behalf with [`set_cancel_flag`].
+pub fn cancel_flag() -> Option<std::sync::Arc<AtomicBool>> {
+    CANCEL.with(|c| c.borrow().clone())
+}
+
+pub fn set_cancel_flag(f: Option<std::sync::Arc<AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = f);
 }
 
 /// A child process (or in-process job) whose stdout we read.

@@ -93,10 +93,6 @@ impl Parser {
         }
     }
 
-    pub fn with_aliases(mut self, a: Option<Arc<HashMap<String, String>>>) -> Parser {
-        self.aliases = a.filter(|m| !m.is_empty());
-        self
-    }
 
     pub fn set_aliases(&mut self, a: Option<Arc<HashMap<String, String>>>) {
         self.aliases = a.filter(|m| !m.is_empty());

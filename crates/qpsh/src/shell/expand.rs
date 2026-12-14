@@ -720,7 +720,9 @@ impl Shell {
             }
         };
         let mut sub = self.subshell();
+        let cf = qcore::cancel_flag();
         std::thread::spawn(move || {
+            qcore::set_cancel_flag(cf);
             if !crate::sys::connect_named_pipe(crate::sys::raw(&pipe)) {
                 return;
             }

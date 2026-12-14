@@ -155,7 +155,6 @@ struct P<'a, E: ArithEnv> {
 /// An lvalue or rvalue.
 #[derive(Clone)]
 enum V {
-    Num(i64),
     Var(String, Option<i64>),
 }
 
@@ -163,15 +162,11 @@ impl<'a, E: ArithEnv> P<'a, E> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
-    fn is_op(&self, op: &str) -> bool {
-        matches!(self.peek(), Some(Tok::Op(o)) if *o == op)
-    }
     fn err<T>(&self, msg: &str) -> Result<T, String> {
         Err(format!("{}: {msg}", self.src.trim()))
     }
     fn val(&mut self, v: &V, live: bool) -> Result<i64, String> {
         match v {
-            V::Num(n) => Ok(*n),
             V::Var(name, idx) => {
                 if !live {
                     return Ok(0);
@@ -203,7 +198,6 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 }
                 Ok(n)
             }
-            V::Num(_) => self.err("attempted assignment to non-variable"),
         }
     }
 

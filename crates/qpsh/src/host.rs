@@ -150,7 +150,9 @@ impl qcore::Host for AppletHost<'_> {
         let mut s = self.sub();
         s.fds.set(1, Some(Fd::from_handle(w)));
         let cmd = cmd.to_string();
+        let cf = qcore::cancel_flag();
         let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
+            qcore::set_cancel_flag(cf);
             let st = run_cmd(&mut s, &cmd);
             drop(s);
             flush_pending_io();
@@ -164,7 +166,9 @@ impl qcore::Host for AppletHost<'_> {
         let mut s = self.sub();
         s.fds.set(0, Some(Fd::from_handle(r)));
         let cmd = cmd.to_string();
+        let cf = qcore::cancel_flag();
         let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
+            qcore::set_cancel_flag(cf);
             let st = run_cmd(&mut s, &cmd);
             drop(s);
             flush_pending_io();

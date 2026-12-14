@@ -538,7 +538,7 @@ impl Child {
     }
 
     pub fn kill(&self) {
-        unsafe { TerminateProcess(raw(&self.handle), 1) };
+        unsafe { TerminateProcess(raw(&self.handle), 143) };
     }
 }
 

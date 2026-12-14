@@ -97,7 +97,8 @@ impl Default for Opts {
 
 pub enum JobKind {
     Proc(Arc<sys::Child>),
-    Thread(Option<std::thread::JoinHandle<i32>>),
+    /// In-process job and its cancel flag (set by `kill`).
+    Thread(Option<std::thread::JoinHandle<i32>>, Arc<std::sync::atomic::AtomicBool>),
 }
 
 pub struct Job {
@@ -121,7 +122,7 @@ impl Job {
                     self.status = Some(sys::map_exit_code(code).0);
                 }
             }
-            JobKind::Thread(h) => {
+            JobKind::Thread(h, _) => {
                 if h.as_ref().is_some_and(|h| h.is_finished()) {
                     let st = h.take().unwrap().join().unwrap_or(1);
                     self.status = Some(st);
@@ -138,7 +139,7 @@ impl Job {
         }
         let st = match &mut self.kind {
             JobKind::Proc(c) => sys::map_exit_code(c.wait()).0,
-            JobKind::Thread(h) => h.take().map(|h| h.join().unwrap_or(1)).unwrap_or(1),
+            JobKind::Thread(h, _) => h.take().map(|h| h.join().unwrap_or(1)).unwrap_or(1),
         };
         self.status = Some(st);
         st
@@ -635,6 +636,9 @@ impl Shell {
     // ------------------------------------------------------------ running
 
     pub fn check_interrupt(&mut self) -> Result<(), Ctl> {
+        if qcore::cancelled() {
+            return Err(Ctl::Exit(143));
+        }
         if qcore::interrupted() {
             if let Some(t) = self.traps.get("INT").cloned() {
                 qcore::INTERRUPTED.store(false, Ordering::SeqCst);
@@ -1120,6 +1124,8 @@ impl Shell {
             None => {}
         }
         let path = qcore::resolve(&self.cwd, target);
+        // Pipes and devices (process substitution) can't be created or truncated.
+        let (truncate, create) = if target.starts_with("//./") || target.starts_with("\\\\.\\") { (false, false) } else { (truncate, create) };
         let mut oo = std::fs::OpenOptions::new();
         oo.read(read);
         if append {
@@ -1281,9 +1287,11 @@ impl Shell {
             sub.fds.set(1, Some(wfd));
             sub.suppress_errexit = 0;
             let cmd = cmd.clone();
+            let cf = qcore::cancel_flag();
             let h = std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn(move || {
+                    qcore::set_cancel_flag(cf);
                     let st = match sub.run(&cmd) {
                         Ok(s) => s,
                         Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
@@ -1360,15 +1368,20 @@ impl Shell {
             }
         }
         let node = node.clone();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag2 = flag.clone();
         let h = std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(move || {
+                qcore::set_cancel_flag(Some(flag2.clone()));
                 let st = match sub.run(&node) {
                     Ok(s) => s,
                     Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
                     Err(Ctl::Interrupt) => 130,
                     Err(_) => sub.status,
                 };
+                // Killed: like SIGTERM.
+                let st = if flag2.load(Ordering::Relaxed) { 143 } else { st };
                 sub.status = st;
                 sub.run_exit_trap();
                 drop(sub);
@@ -1377,7 +1390,7 @@ impl Shell {
             })
             .expect("thread spawn");
         let pid = 0x4000_0000 + global().counter.fetch_add(1, Ordering::Relaxed) as u32;
-        self.add_job(pid, cmdtext, JobKind::Thread(Some(h)));
+        self.add_job(pid, cmdtext, JobKind::Thread(Some(h), flag));
         self.last_bg = Some(pid);
         0
     }
@@ -1777,7 +1790,18 @@ impl Shell {
     }
 
     pub fn wait_child(&mut self, child: &sys::Child, name: &str) -> i32 {
-        let code = child.wait();
+        let code = match qcore::cancel_flag() {
+            None => child.wait(),
+            // In a background job: poll so `kill` can stop the child.
+            Some(f) => loop {
+                if let Some(c) = child.wait_timeout(50) {
+                    break c;
+                }
+                if f.load(Ordering::Relaxed) {
+                    child.kill();
+                }
+            },
+        };
         let (st, msg) = sys::map_exit_code(code);
         if let Some(m) = msg {
             self.error(format!("{name}: {m} (exit code 0x{code:08X})"));

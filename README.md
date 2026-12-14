@@ -42,9 +42,33 @@ heavy parallel builds (`make -j32`) are fragile. qpsh takes the other route:
 | 300k-iteration arithmetic loop         | 0.83 s | 1.59 s     |
 | 300 native process spawns              | 4.8 s  | 14.0 s     |
 
+make, against MSYS2's GNU make 4.4.1:
+
+| workload                                              | qpsh make | MSYS2 make |
+|-------------------------------------------------------|-----------|------------|
+| CMake "Unix Makefiles" project, 48 C files, `-j32`    | 1.30 s    | 4.70 s     |
+| same, no-op rebuild                                   | 0.70 s    | 1.20 s     |
+| same, one file touched                                | 0.73 s    | 1.86 s     |
+| recursive make, 4 sub-makes × 40 jobs of 0.2 s, `-j32`| 1.15 s    | 6.51 s     |
+| 5000-target makefile, no-op                           | 0.27 s    | 1.08 s     |
+
+The jobserver kept the recursive build at exactly 32 concurrent jobs.
+File times are read a directory at a time (`FindFirstFileExW`), the way
+ninja does, instead of one stat per file.
+
 grep, sed and awk are multi-GB/s or several times faster than their MSYS
 counterparts on large inputs. See `crates/qtext` and `crates/qawk` for
 numbers.
+
+## Tests
+
+```powershell
+cargo test --workspace                    # unit tests of every crate
+cargo test -p qpsh --test make            # 75 make cases recorded from GNU make 4.4.1
+```
+
+Re-record the make cases from GNU make (MSYS2) with
+`QMAKE_BLESS=C:/msys64/usr/bin/bash.exe cargo test -p qpsh --test make`.
 
 ## Installing
 

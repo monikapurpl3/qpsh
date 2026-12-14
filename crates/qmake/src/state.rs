@@ -160,7 +160,7 @@ pub struct Make {
     pub fatal: Option<String>,
     /// Current makefile position for messages.
     pub pos: (Arc<str>, usize),
-    pub mtimes: std::sync::Mutex<HashMap<String, Option<i128>>>,
+    pub mtimes: std::sync::Mutex<MtimeCache>,
     pub restarts: u32,
     pub clock_skew: std::sync::atomic::AtomicBool,
 }
@@ -212,16 +212,18 @@ impl Make {
     /// Windows a target `foo` is also satisfied by `foo.exe`.
     pub fn mtime(&self, name: &str) -> Option<i128> {
         let k = Make::file_key(name);
-        if let Some(v) = self.mtimes.lock().unwrap().get(&k) {
+        let mut cache = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = cache.files.get(&k) {
             return *v;
         }
         let p = self.resolve_path(name);
-        let mut t = file_mtime(&p);
+        let mut t = cache.stat(&p);
         if t.is_none() && !name.ends_with('/') && p.extension().is_none() {
             let mut q = p.clone().into_os_string();
             q.push(".exe");
-            t = file_mtime(std::path::Path::new(&q));
+            t = cache.stat(std::path::Path::new(&q));
         }
+        drop(cache);
         if let Some(tm) = t {
             let now = file_now();
             if tm > now + 1_000_000_000 {
@@ -237,12 +239,17 @@ impl Make {
         if self.opts.new_files.iter().any(|f| Make::key(f) == Make::key(name)) {
             t = Some(i128::MAX - 1);
         }
-        self.mtimes.lock().unwrap().insert(k, t);
+        self.mtimes.lock().unwrap_or_else(|e| e.into_inner()).files.insert(k, t);
         t
     }
 
     pub fn forget_mtime(&self, name: &str) {
-        self.mtimes.lock().unwrap().remove(&Make::file_key(name));
+        let p = self.resolve_path(name);
+        let mut c = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        c.files.remove(&Make::file_key(name));
+        let pk = path_key(&p);
+        c.stale.insert(format!("{pk}.exe"));
+        c.stale.insert(pk);
     }
 
     pub fn exists(&self, name: &str) -> bool {
@@ -303,7 +310,129 @@ fn fmt_g2(x: f64) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
+/// File times, filled a directory at a time: one FindFirstFileExW pass
+/// replaces thousands of handle-opening stat calls.
+#[derive(Default)]
+pub struct MtimeCache {
+    pub files: HashMap<String, Option<i128>>,
+    /// Lowercased directory -> lowercased entry name -> mtime (REPARSE:
+    /// stat individually).
+    dirs: HashMap<String, HashMap<String, i128>>,
+    /// Lookups per directory not yet enumerated.
+    misses: HashMap<String, u32>,
+    /// Files changed since their directory was read.
+    stale: HashSet<String>,
+}
+
+const REPARSE: i128 = i128::MIN;
+
+fn path_key(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+impl MtimeCache {
+    pub fn stat(&mut self, p: &std::path::Path) -> Option<i128> {
+        let key = path_key(p);
+        if self.stale.contains(&key) {
+            return file_mtime(p);
+        }
+        let Some(slash) = key.rfind('/') else { return file_mtime(p) };
+        let (dk, base) = (&key[..slash], &key[slash + 1..]);
+        if base.is_empty() || dk.is_empty() || dk.ends_with(':') && slash + 1 == key.len() {
+            return file_mtime(p);
+        }
+        if !self.dirs.contains_key(dk) {
+            // Small lookups don't pay for reading a big directory.
+            let n = self.misses.entry(dk.to_string()).or_insert(0);
+            *n += 1;
+            if *n < 3 {
+                return file_mtime(p);
+            }
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let entries = read_dir_times(&dir);
+            self.dirs.insert(dk.to_string(), entries);
+        }
+        match self.dirs.get(dk).and_then(|m| m.get(base)) {
+            Some(&REPARSE) => file_mtime(p),
+            Some(&t) => Some(t),
+            None => None,
+        }
+    }
+}
+
+#[repr(C)]
+struct FindData {
+    attrs: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    size_high: u32,
+    size_low: u32,
+    reserved0: u32,
+    reserved1: u32,
+    name: [u16; 260],
+    alt_name: [u16; 14],
+}
+
+#[repr(C)]
+struct AttrData {
+    attrs: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    size_high: u32,
+    size_low: u32,
+}
+
+unsafe extern "system" {
+    fn FindFirstFileExW(name: *const u16, level: i32, data: *mut FindData, op: i32, filter: *mut core::ffi::c_void, flags: u32) -> isize;
+    fn FindNextFileW(h: isize, data: *mut FindData) -> i32;
+    fn FindClose(h: isize) -> i32;
+    fn GetFileAttributesExW(name: *const u16, level: i32, data: *mut AttrData) -> i32;
+}
+
+const ATTR_REPARSE: u32 = 0x400;
+
+fn filetime_ns(ft: [u32; 2]) -> i128 {
+    let t = ((ft[1] as i128) << 32) | ft[0] as i128;
+    (t - 116_444_736_000_000_000) * 100
+}
+
+fn wide(p: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn read_dir_times(dir: &std::path::Path) -> HashMap<String, i128> {
+    let mut out = HashMap::new();
+    let pat = wide(&dir.join("*"));
+    let mut d: FindData = unsafe { std::mem::zeroed() };
+    // FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH
+    let h = unsafe { FindFirstFileExW(pat.as_ptr(), 1, &mut d, 0, std::ptr::null_mut(), 2) };
+    if h == -1 {
+        return out;
+    }
+    loop {
+        let len = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
+        let name = String::from_utf16_lossy(&d.name[..len]);
+        if name != "." && name != ".." {
+            let t = if d.attrs & ATTR_REPARSE != 0 { REPARSE } else { filetime_ns(d.written) };
+            out.insert(name.to_lowercase(), t);
+        }
+        if unsafe { FindNextFileW(h, &mut d) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(h) };
+    out
+}
+
 pub fn file_mtime(p: &std::path::Path) -> Option<i128> {
+    let w = wide(p);
+    let mut a: AttrData = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileAttributesExW(w.as_ptr(), 0, &mut a) } != 0 && a.attrs & ATTR_REPARSE == 0 {
+        return Some(filetime_ns(a.written));
+    }
     let m = std::fs::metadata(p).ok()?;
     let t = m.modified().ok()?;
     Some(match t.duration_since(std::time::UNIX_EPOCH) {
