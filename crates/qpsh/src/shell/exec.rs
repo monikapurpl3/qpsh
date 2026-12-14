@@ -1713,7 +1713,24 @@ impl Shell {
 
     /// Run an external file (native program or script) and wait.
     pub fn run_external(&mut self, path: &Path, argv: &[String]) -> i32 {
-        if crate::envimport::auto_import(self, &argv[0], Some(path)) {
+        let mut imported = crate::envimport::auto_import(self, &argv[0], Some(path));
+        // Compiler wrappers (`ccache cl`, `sccache cl`, FFmpeg's `mscl cl.exe`)
+        // start the toolchain themselves: give them its environment too.
+        if !imported {
+            if let Some(a) = argv.get(1) {
+                let b = a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase();
+                let b = b.strip_suffix(".exe").unwrap_or(&b);
+                let tool = match b {
+                    "cl" | "link" | "lib" | "clang-cl" | "lld-link" | "ml64" | "rc" => Some("cl"),
+                    "icx" | "icpx" | "ifx" | "icx-cl" => Some(b),
+                    _ => None,
+                };
+                if let Some(t) = tool {
+                    imported = crate::envimport::auto_import(self, t, None);
+                }
+            }
+        }
+        if imported {
             lookup::clear_cache();
         }
         match lookup::classify_file(path) {
