@@ -1,0 +1,4571 @@
+//! Dependency graph, implicit rules, the out-of-date decision and the
+//! parallel scheduler.
+
+use crate::jobserver::{self, JobServer};
+use crate::state::*;
+use crate::{MakeHost, RunRequest};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum St {
+    Visiting,
+    Planned,
+    Done,
+}
+
+struct Node {
+    name: String,
+    key: String,
+    file: String,
+    deps: Vec<usize>,
+    oo: Vec<usize>,
+    dep_names: Vec<String>,
+    oo_names: Vec<String>,
+    recipe: Option<Recipe>,
+    /// Extra rules of a double-colon target: (deps, names, recipe).
+    dcolon: Vec<(Vec<usize>, Vec<String>, Option<Recipe>)>,
+    stem: String,
+    scope: Vec<Arc<VarTable>>,
+    phony: bool,
+    state: St,
+    pending: usize,
+    parents: Vec<usize>,
+    rebuilt: bool,
+    failed: bool,
+    ran: bool,
+    order: usize,
+    needed: bool,
+    /// The target was found as a plain file with no rule.
+    leaf: bool,
+    /// Made by an implicit-rule chain and not mentioned in the makefile
+    /// (or listed in .INTERMEDIATE / .SECONDARY).
+    intermediate: bool,
+    /// Intermediate that did not need to be made (yet).
+    skipped: bool,
+    /// Intermediate that a parent needs: make it.
+    forced: bool,
+    /// For a skipped intermediate: newest prerequisite time.
+    vmtime: Option<i128>,
+    /// One rule of a double-colon target (its own node, run in order).
+    dc_rule: bool,
+    /// A double-colon target whose rules are `dc_rule` sub-nodes.
+    dc_parent: bool,
+}
+
+struct Implicit {
+    deps: Vec<String>,
+    oo: Vec<String>,
+    recipe: Option<Recipe>,
+    stem: String,
+    pattern: String,
+}
+
+pub struct Graph {
+    nodes: Vec<Node>,
+    index: HashMap<String, usize>,
+    pub errors: Vec<String>,
+    /// Keys of every prerequisite named in an explicit rule.
+    mentioned: Option<std::collections::HashSet<String>>,
+    /// Planning makefiles: goals never use match-anything rules.
+    pub makefile_goals: bool,
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new(), mentioned: None, makefile_goals: false }
+    }
+}
+
+struct Line {
+    text: String,
+    silent: bool,
+    ignore: bool,
+    force: bool,
+    lineno: usize,
+}
+
+struct Job {
+    lines: Vec<Line>,
+    cwd: std::path::PathBuf,
+    env: Arc<Vec<(String, String)>>,
+    shell: String,
+    flags: String,
+    sync: bool,
+    dry: bool,
+    oneshell: bool,
+    target: String,
+    file: Arc<str>,
+    progress: String,
+    prefix: String,
+}
+
+struct JobResult {
+    status: i32,
+    failed_line: usize,
+    command: String,
+    output: Vec<u8>,
+}
+
+enum Ev {
+    Done(usize, JobResult),
+    Token,
+}
+
+fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
+    let mut out: Vec<u8> = Vec::new();
+    let emit = |host: &dyn MakeHost, out: &mut Vec<u8>, s: &[u8], sync: bool| {
+        if sync {
+            out.extend_from_slice(s);
+        } else {
+            host.write_out(s);
+        }
+    };
+    let scripts: Vec<(String, bool, bool, bool, usize)> = if job.oneshell && !job.lines.is_empty() {
+        let first = &job.lines[0];
+        let text = job.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        vec![(text, first.silent, first.ignore, first.force || job.lines.iter().any(|l| l.force), first.lineno)]
+    } else {
+        job.lines.iter().map(|l| (l.text.clone(), l.silent, l.ignore, l.force, l.lineno)).collect()
+    };
+    for (text, silent, ignore, force, lineno) in scripts {
+        if qcore::interrupted() {
+            return JobResult { status: 130, failed_line: lineno, command: text, output: out };
+        }
+        if !silent || job.dry {
+            let mut s = String::with_capacity(text.len() + job.progress.len() + 1);
+            s.push_str(&job.progress);
+            s.push_str(&text);
+            s.push('\n');
+            emit(host, &mut out, s.as_bytes(), job.sync);
+        }
+        if job.dry && !force {
+            continue;
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut cap = Vec::new();
+        let st = host.run(RunRequest {
+            script: &text,
+            cwd: &job.cwd,
+            env: &job.env,
+            shell: &job.shell,
+            shellflags: &job.flags,
+            capture: if job.sync { Some(&mut cap) } else { None },
+        });
+        out.extend_from_slice(&cap);
+        if st != 0 {
+            if ignore {
+                let m = format!("{}: [{}: {}] Error {} (ignored)\n", job.prefix, loc(&job.file, lineno), job.target, st);
+                emit(host, &mut out, m.as_bytes(), job.sync);
+                continue;
+            }
+            return JobResult { status: st, failed_line: lineno, command: text, output: out };
+        }
+    }
+    JobResult { status: 0, failed_line: 0, command: String::new(), output: out }
+}
+
+/// First word of a command line, for "not found" hints.
+fn command_word(cmd: &str) -> String {
+    let mut t = cmd.trim_start();
+    // Skip VAR=value prefixes.
+    loop {
+        let w = t.split_whitespace().next().unwrap_or("");
+        if let Some(eq) = w.find('=') {
+            if eq > 0 && w[..eq].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                t = t[w.len()..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    t.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']).to_string()
+}
+
+const FAMILIES: &[(&str, &[&str])] = &[
+    ("CC", &["clang", "gcc", "cc", "icx", "cl", "clang-cl", "tcc"]),
+    ("CXX", &["clang++", "g++", "c++", "icpx", "icx", "cl", "clang-cl"]),
+    ("FC", &["gfortran", "ifx", "ifort", "flang", "flang-new"]),
+    ("AR", &["ar", "llvm-ar", "lib"]),
+    ("LD", &["ld", "ld.lld", "lld-link", "link"]),
+    ("RANLIB", &["ranlib", "llvm-ranlib"]),
+    ("PYTHON", &["python3", "python", "py"]),
+    ("PKG_CONFIG", &["pkg-config", "pkgconf"]),
+    ("AS", &["as", "nasm", "yasm", "ml64", "llvm-as"]),
+    ("STRIP", &["strip", "llvm-strip"]),
+    ("OBJCOPY", &["objcopy", "llvm-objcopy"]),
+    ("WINDRES", &["windres", "llvm-windres", "llvm-rc", "rc"]),
+];
+
+/// Locate a program on the recipe PATH.
+pub fn which(env: &[(String, String)], name: &str) -> Option<String> {
+    let path = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.as_str()).unwrap_or("");
+    let exts = [".exe", ".cmd", ".bat", ".com", ""];
+    for d in path.split(';').filter(|d| !d.is_empty()) {
+        for e in exts {
+            let p = std::path::Path::new(d).join(format!("{name}{e}"));
+            if p.is_file() {
+                return Some(qcore::display_path(&p));
+            }
+        }
+    }
+    None
+}
+
+impl Make {
+    // ------------------------------------------------------------ planning
+
+    fn scope_for(&self, name: &str, key: &str, parent: &[Arc<VarTable>]) -> Vec<Arc<VarTable>> {
+        let mut s = Vec::new();
+        if let Some(t) = self.target_vars.get(key) {
+            s.push(t.clone());
+        }
+        // Pattern-specific: shortest stem first (more specific).
+        let mut pv: Vec<(usize, &Arc<VarTable>)> = self.pattern_vars.iter().filter_map(|(p, t)| pattern_match(p, name).map(|st| (st.len(), t))).collect();
+        pv.sort_by_key(|(l, _)| *l);
+        s.extend(pv.into_iter().map(|(_, t)| t.clone()));
+        s.extend(parent.iter().cloned());
+        s
+    }
+
+    fn all_pattern_rules(&self) -> Vec<PatternRule> {
+        // Rules without a recipe only cancel rules with the same targets
+        // and prerequisites.
+        let cancels: Vec<&PatternRule> = self.pattern_rules.iter().filter(|r| r.recipe.is_none()).collect();
+        let cancelled = |r: &PatternRule| cancels.iter().any(|c| c.targets == r.targets && c.deps == r.deps);
+        let mut v: Vec<PatternRule> = self.pattern_rules.iter().filter(|r| r.recipe.is_some()).cloned().collect();
+        let known = |s: &str| self.vars.get(".SUFFIXES").map(|v| words(&v.value).any(|x| x == s)).unwrap_or(false);
+        for (s1, s2, r) in self.suffix_rules.iter().rev() {
+            if !known(s1) || (!s2.is_empty() && !known(s2)) {
+                continue;
+            }
+            let (t, d) = if s2.is_empty() { ("%".to_string(), format!("%{s1}")) } else { (format!("%{s2}"), format!("%{s1}")) };
+            v.push(PatternRule { targets: vec![t], deps: vec![d], order_only: Vec::new(), recipe: r.clone(), terminal: false });
+        }
+        if !self.opts.no_builtin_rules {
+            v.extend(self.builtin_rules.iter().filter(|r| !cancelled(r)).cloned());
+        }
+        v
+    }
+
+    fn ought_to_exist(&self, name: &str) -> bool {
+        let k = Make::key(name);
+        self.targets.contains_key(&k) || self.exists(name) || self.vpath_find(name).is_some()
+    }
+
+    fn find_implicit(&self, rules: &[PatternRule], name: &str, depth: u32) -> Option<Implicit> {
+        if depth > 4 {
+            return None;
+        }
+        let (dir, base) = match name.rfind('/') {
+            Some(i) => (&name[..=i], &name[i + 1..]),
+            None => ("", name),
+        };
+        // (stem len, rule idx, stem, dir-prefixed?)
+        let mut cands: Vec<(usize, usize, String, bool)> = Vec::new();
+        for (ri, r) in rules.iter().enumerate() {
+            for tp in &r.targets {
+                if tp == "%" && depth > 0 {
+                    continue;
+                }
+                let has_slash = tp.contains('/');
+                let subject = if has_slash { name } else { base };
+                if let Some(stem) = pattern_match(tp, subject) {
+                    if stem.is_empty() {
+                        continue;
+                    }
+                    if r.recipe.is_none() && r.deps.is_empty() {
+                        continue;
+                    }
+                    cands.push((stem.len(), ri, stem.to_string(), !has_slash));
+                }
+            }
+        }
+        cands.sort_by_key(|c| (c.0, c.1));
+        let deps_of = |r: &PatternRule, stem: &str, pre: bool| -> (Vec<String>, Vec<String>) {
+            let f = |d: &String| -> String {
+                let s = subst_percent(d, stem);
+                if pre && find_percent(d).is_some() && !dir.is_empty() && !s.contains('/') { format!("{dir}{s}") } else if pre && find_percent(d).is_some() && !dir.is_empty() { format!("{dir}{s}") } else { s }
+            };
+            (r.deps.iter().map(f).collect(), r.order_only.iter().map(f).collect())
+        };
+        for pass in 0..2 {
+            for (_, ri, stem, pre) in &cands {
+                let r = &rules[*ri];
+                let (deps, oo) = deps_of(r, stem, *pre);
+                let ok = deps.iter().all(|d| {
+                    if self.ought_to_exist(d) {
+                        return true;
+                    }
+                    pass == 1 && !r.terminal && self.find_implicit(rules, d, depth + 1).is_some()
+                });
+                if ok {
+                    let full_stem = if *pre { format!("{dir}{stem}") } else { stem.clone() };
+                    return Some(Implicit { deps, oo, recipe: r.recipe.clone(), stem: full_stem, pattern: r.targets[0].clone() });
+                }
+            }
+        }
+        None
+    }
+
+    fn new_node(&self, g: &mut Graph, name: &str, key: String) -> usize {
+        let id = g.nodes.len();
+        g.nodes.push(Node {
+            name: name.to_string(),
+            key: key.clone(),
+            file: name.to_string(),
+            deps: Vec::new(),
+            oo: Vec::new(),
+            dep_names: Vec::new(),
+            oo_names: Vec::new(),
+            recipe: None,
+            dcolon: Vec::new(),
+            stem: String::new(),
+            scope: Vec::new(),
+            phony: self.phony.contains(&key),
+            state: St::Visiting,
+            pending: 0,
+            parents: Vec::new(),
+            rebuilt: false,
+            failed: false,
+            ran: false,
+            order: 0,
+            needed: false,
+            leaf: false,
+            intermediate: self.intermediate.contains(&key) || self.secondary.contains(&key),
+            skipped: false,
+            forced: false,
+            vmtime: None,
+            dc_rule: false,
+            dc_parent: false,
+        });
+        g.index.insert(key, id);
+        id
+    }
+
+    /// Build the graph for `name`. `chain` is the path from the goal, for
+    /// error messages. Returns None if the target has no rule and no file
+    /// (error recorded) or is part of a cycle.
+    fn plan(&self, g: &mut Graph, rules: &[PatternRule], name: &str, parent: Option<usize>, chain: &mut Vec<String>, soft: bool) -> Option<usize> {
+        let key = Make::key(name);
+        if let Some(&id) = g.index.get(&key) {
+            if g.nodes[id].state == St::Visiting {
+                let p = parent.map(|p| g.nodes[p].name.clone()).unwrap_or_default();
+                self.err(&format!("Circular {p} <- {name} dependency dropped."));
+                return None;
+            }
+            if let Some(p) = parent {
+                g.nodes[id].parents.push(p);
+            }
+            return Some(id);
+        }
+        let id = self.new_node(g, name, key.clone());
+        if let Some(p) = parent {
+            g.nodes[id].parents.push(p);
+        }
+        let parent_scope = parent.map(|p| g.nodes[p].scope.clone()).unwrap_or_default();
+        g.nodes[id].scope = self.scope_for(name, &key, &parent_scope);
+        let phony = g.nodes[id].phony;
+        let target = self.targets.get(&key);
+        let mut deps: Vec<String> = Vec::new();
+        let mut oo: Vec<String> = Vec::new();
+        let mut recipe: Option<Recipe> = None;
+        let mut stem = String::new();
+        let mut dcolon_rules: Vec<(Vec<String>, Option<Recipe>)> = Vec::new();
+        // How many leading entries of `deps` an implicit rule supplied.
+        let mut n_imp = 0usize;
+        match target {
+            Some(t) if t.double_colon && t.rules.len() > 1 => {
+                // Each rule becomes its own node, made in order.
+                for r in &t.rules {
+                    dcolon_rules.push((r.deps.clone(), r.recipe.clone()));
+                }
+                g.nodes[id].dc_parent = true;
+            }
+            Some(t) if t.double_colon => {
+                for (i, r) in t.rules.iter().enumerate() {
+                    if i == 0 {
+                        deps = r.deps.clone();
+                        oo = r.order_only.clone();
+                        recipe = r.recipe.clone();
+                    } else {
+                        dcolon_rules.push((r.deps.clone(), r.recipe.clone()));
+                    }
+                }
+            }
+            Some(t) => {
+                let r = &t.rules[0];
+                deps = r.deps.clone();
+                oo = r.order_only.clone();
+                recipe = r.recipe.clone();
+                stem = r.stem.clone().unwrap_or_default();
+                if recipe.is_none() && !phony {
+                    if let Some(imp) = self.find_implicit(rules, name, 0) {
+                        n_imp = imp.deps.len();
+                        let mut d = imp.deps;
+                        d.extend(deps);
+                        deps = d;
+                        oo.extend(imp.oo);
+                        recipe = imp.recipe;
+                        stem = imp.stem;
+                        let _ = imp.pattern;
+                    } else if !self.exists(name) {
+                        if let Some(def) = self.targets.get(".DEFAULT").and_then(|t| t.rules[0].recipe.clone()) {
+                            recipe = Some(def);
+                        }
+                    }
+                }
+            }
+            None => {
+                // Makefiles are never remade through match-anything rules.
+                let start = if parent.is_none() && g.makefile_goals { 1 } else { 0 };
+                let imp = if phony { None } else { self.find_implicit(rules, name, start) };
+                match imp {
+                    Some(imp) => {
+                        n_imp = imp.deps.len();
+                        deps = imp.deps;
+                        oo = imp.oo;
+                        recipe = imp.recipe;
+                        stem = imp.stem;
+                    }
+                    None => {
+                        if self.exists(name) {
+                            g.nodes[id].leaf = true;
+                        } else if let Some(found) = self.vpath_find(name) {
+                            g.nodes[id].leaf = true;
+                            g.nodes[id].file = found;
+                        } else if let Some(def) = self.targets.get(".DEFAULT").and_then(|t| t.rules[0].recipe.clone()) {
+                            recipe = Some(def);
+                        } else if !phony {
+                            if !soft {
+                                let msg = match chain.last() {
+                                    Some(p) => {
+                                        let mut m = format!("*** No rule to make target '{name}', needed by '{p}'.");
+                                        if chain.len() > 1 && self.hints_on() {
+                                            m.push_str(&format!("\n{}:   dependency chain: {} -> {name}", self.prefix(), chain.join(" -> ")));
+                                        }
+                                        m.push_str(&self.missing_hint(name));
+                                        m
+                                    }
+                                    None => format!("*** No rule to make target '{name}'.{}", self.missing_hint(name)),
+                                };
+                                g.errors.push(msg);
+                            }
+                            g.nodes[id].failed = !soft;
+                            g.nodes[id].state = St::Planned;
+                            return if soft { Some(id) } else { None };
+                        }
+                    }
+                }
+            }
+        }
+        g.nodes[id].recipe = recipe;
+        g.nodes[id].stem = stem;
+        chain.push(name.to_string());
+        let mut resolve_deps = |g: &mut Graph, list: &[String], n_imp: usize, id: usize| -> (Vec<usize>, Vec<String>) {
+            let mut ids = Vec::new();
+            let mut names = Vec::new();
+            for (i, d) in list.iter().enumerate() {
+                if d.is_empty() {
+                    continue;
+                }
+                match self.plan(g, rules, d, Some(id), chain, false) {
+                    Some(did) => {
+                        if i < n_imp {
+                            let dn = &g.nodes[did];
+                            let mentioned = g.mentioned.as_ref().is_some_and(|m| m.contains(&dn.key));
+                            if !mentioned && !dn.leaf && !dn.phony && dn.recipe.is_some() && !self.targets.contains_key(&dn.key) && self.mtime(&dn.file).is_none() {
+                                g.nodes[did].intermediate = true;
+                            }
+                        }
+                        ids.push(did);
+                        names.push(g.nodes[did].file.clone());
+                    }
+                    None => {
+                        if let Some(&did) = g.index.get(&Make::key(d)) {
+                            // Failed (no rule): still a dependency, so the parent fails.
+                            if g.nodes[did].failed {
+                                ids.push(did);
+                            }
+                        }
+                        names.push(d.clone());
+                    }
+                }
+            }
+            (ids, names)
+        };
+        let (mut dids, mut dnames) = resolve_deps(g, &deps, n_imp, id);
+        let (oids, onames) = resolve_deps(g, &oo, 0, id);
+        let mut dc = Vec::new();
+        if g.nodes[id].dc_parent {
+            let mut prev: Option<usize> = None;
+            for (i, (d, r)) in dcolon_rules.into_iter().enumerate() {
+                let sid = self.new_node(g, name, format!("{key}\u{1}{i}"));
+                let (file, scope) = (g.nodes[id].file.clone(), g.nodes[id].scope.clone());
+                let sn = &mut g.nodes[sid];
+                sn.file = file;
+                sn.scope = scope;
+                sn.phony = phony;
+                sn.dc_rule = true;
+                sn.recipe = r;
+                sn.parents.push(id);
+                let (ids, names) = resolve_deps(g, &d, 0, sid);
+                let sn = &mut g.nodes[sid];
+                sn.deps = ids;
+                sn.dep_names = names;
+                if let Some(p) = prev {
+                    sn.oo = vec![p];
+                }
+                sn.state = St::Planned;
+                prev = Some(sid);
+                dids.push(sid);
+                dnames.push(name.to_string());
+            }
+        } else {
+            for (d, r) in dcolon_rules {
+                let (ids, names) = resolve_deps(g, &d, 0, id);
+                dc.push((ids, names, r));
+            }
+        }
+        chain.pop();
+        let n = &mut g.nodes[id];
+        n.deps = dids;
+        n.dep_names = dnames;
+        n.oo = oids;
+        n.oo_names = onames;
+        n.dcolon = dc;
+        n.state = St::Planned;
+        Some(id)
+    }
+
+    /// Hint for a missing source file: similar names nearby.
+    fn missing_hint(&self, name: &str) -> String {
+        if !self.hints_on() {
+            return String::new();
+        }
+        let p = self.resolve_path(name);
+        let Some(dir) = p.parent() else { return String::new() };
+        let base = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !dir.is_dir() {
+            return format!("\n{}:   (directory '{}' does not exist)", self.prefix(), qcore::display_path(dir));
+        }
+        let stem = base.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(base.clone());
+        let mut similar: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let l = n.to_ascii_lowercase();
+                if l == base || (l.starts_with(&stem) && l.len() <= stem.len() + 6 && !stem.is_empty()) {
+                    similar.push(n);
+                }
+            }
+        }
+        similar.sort();
+        similar.truncate(5);
+        if similar.is_empty() { String::new() } else { format!("\n{}:   similar files: {}", self.prefix(), similar.join(", ")) }
+    }
+
+    // ------------------------------------------------------------ deciding
+
+    fn dep_newer(&self, g: &Graph, d: usize, t: Option<i128>) -> bool {
+        let dn = &g.nodes[d];
+        if dn.phony {
+            return true;
+        }
+        let dm = self.mtime(&dn.file);
+        match (dm, t) {
+            (None, _) => dn.rebuilt || dn.ran,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => a > b,
+        }
+    }
+
+    /// Does `id` need its recipe run? Returns (needed, newer deps).
+    fn out_of_date(&self, g: &Graph, id: usize, deps: &[usize]) -> (bool, Vec<String>) {
+        let n = &g.nodes[id];
+        let t = if n.phony { None } else { self.mtime(&n.file) };
+        let mut newer = Vec::new();
+        for &d in deps {
+            if self.dep_newer(g, d, t) {
+                newer.push(g.nodes[d].file.clone());
+            }
+        }
+        let need = n.phony || t.is_none() || !newer.is_empty() || self.opts.always_make;
+        if self.opts.always_make && newer.is_empty() {
+            newer = deps.iter().map(|&d| g.nodes[d].file.clone()).collect();
+        }
+        (need, newer)
+    }
+
+    /// Estimate how many recipes will run (for progress), bottom-up.
+    fn estimate(&self, g: &Graph, order: &[usize]) -> usize {
+        let mut will: Vec<bool> = vec![false; g.nodes.len()];
+        let mut count = 0;
+        for &id in order {
+            let n = &g.nodes[id];
+            if n.leaf || n.failed {
+                continue;
+            }
+            let t = if n.phony { None } else { self.mtime(&n.file) };
+            let mut need = n.phony || t.is_none() || self.opts.always_make;
+            if !need {
+                for &d in &n.deps {
+                    if will[d] || g.nodes[d].phony {
+                        need = true;
+                        break;
+                    }
+                    if let (Some(a), Some(b)) = (self.mtime(&g.nodes[d].file), t) {
+                        if a > b {
+                            need = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            will[id] = need;
+            if need && n.recipe.is_some() {
+                count += 1;
+            }
+            count += n.dcolon.iter().filter(|(_, _, r)| r.is_some()).count() * (need as usize);
+        }
+        count
+    }
+
+    // ------------------------------------------------------------ recipes
+
+    fn recipe_lines(&mut self, g: &Graph, id: usize, recipe: &Recipe, deps: &[usize], dep_names: &[String], newer: Vec<String>) -> Vec<Line> {
+        let n = &g.nodes[id];
+        let _ = deps;
+        let auto = Auto {
+            target: n.name.clone(),
+            deps: dep_names.to_vec(),
+            newer,
+            order_only: n.oo_names.clone(),
+            stem: if n.stem.is_empty() { infer_stem(&n.name, &self.suffixes()) } else { n.stem.clone() },
+        };
+        self.auto = Some(Arc::new(auto));
+        self.scope = n.scope.clone();
+        let silent_all = self.opts.silent || self.all_silent || self.silent_targets.contains(&n.key);
+        let ignore_all = self.opts.ignore_errors || self.all_ignore || self.ignore_targets.contains(&n.key);
+        let mut out = Vec::new();
+        for (i, raw) in recipe.lines.iter().enumerate() {
+            let is_sub = raw.contains("$(MAKE)") || raw.contains("${MAKE}");
+            let text = self.expand(raw);
+            // A line may expand to several (canned recipes with newlines).
+            for piece in split_recipe_lines(&text) {
+                let mut s = piece.as_str();
+                let (mut silent, mut ignore, mut force) = (silent_all, ignore_all, is_sub);
+                loop {
+                    let t = s.trim_start_matches([' ', '\t']);
+                    match t.chars().next() {
+                        Some('@') => silent = true,
+                        Some('-') => ignore = true,
+                        Some('+') => force = true,
+                        _ => {
+                            s = t;
+                            break;
+                        }
+                    }
+                    s = &t[1..];
+                }
+                if s.trim().is_empty() {
+                    continue;
+                }
+                out.push(Line { text: s.to_string(), silent, ignore, force, lineno: recipe.line + i });
+            }
+        }
+        self.auto = None;
+        self.scope.clear();
+        out
+    }
+
+    fn suffixes(&self) -> Vec<String> {
+        self.vars.get(".SUFFIXES").map(|v| words(&v.value).map(|s| s.to_string()).collect()).unwrap_or_default()
+    }
+
+    /// Environment for recipes: process env + exported variables.
+    pub fn recipe_env(&mut self) -> Vec<(String, String)> {
+        let mut map: Vec<(String, String)> = Vec::with_capacity(self.env.len() + 8);
+        let mut idx: HashMap<String, usize> = HashMap::new();
+        for (k, v) in &self.env {
+            let ku = k.to_ascii_uppercase();
+            match idx.get(&ku) {
+                Some(&i) => map[i] = (k.clone(), v.clone()),
+                None => {
+                    idx.insert(ku, map.len());
+                    map.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        let names: Vec<(String, Option<bool>, Origin)> = self.vars.iter().map(|(k, v)| (k.clone(), v.export, v.origin)).collect();
+        let scoped: Vec<(String, Option<bool>)> = self.scope.iter().flat_map(|t| t.iter().map(|(k, v)| (k.clone(), v.export))).collect();
+        let set = |map: &mut Vec<(String, String)>, idx: &mut HashMap<String, usize>, k: &str, v: String| {
+            let ku = k.to_ascii_uppercase();
+            match idx.get(&ku) {
+                Some(&i) => map[i] = (k.to_string(), v),
+                None => {
+                    idx.insert(ku, map.len());
+                    map.push((k.to_string(), v));
+                }
+            }
+        };
+        for (k, exp, origin) in names.iter().map(|(k, e, o)| (k.as_str(), *e, *o)).chain(scoped.iter().map(|(k, e)| (k.as_str(), *e, Origin::File))) {
+            if !valid_env_name(k) || matches!(k, "MAKEFLAGS" | "MAKELEVEL" | "MFLAGS" | "SHELL" | "MAKEFILE_LIST" | ".SHELLFLAGS") {
+                continue;
+            }
+            let export = match exp {
+                Some(e) => e,
+                None => self.export_all || matches!(origin, Origin::Environment | Origin::EnvOverride | Origin::CommandLine),
+            };
+            if export {
+                let v = self.var(k);
+                set(&mut map, &mut idx, k, v);
+            } else if exp == Some(false) {
+                if let Some(i) = idx.remove(&k.to_ascii_uppercase()) {
+                    map[i].0.clear();
+                }
+            }
+        }
+        map.retain(|(k, _)| !k.is_empty());
+        let mf = self.makeflags();
+        set(&mut map, &mut idx, "MAKEFLAGS", mf.clone());
+        set(&mut map, &mut idx, "MFLAGS", mf.split(" -- ").next().unwrap_or("").to_string());
+        set(&mut map, &mut idx, "MAKELEVEL", (self.level + 1).to_string());
+        map
+    }
+
+    pub fn makeflags(&self) -> String {
+        let mut letters = String::new();
+        if self.opts.keep_going {
+            letters.push('k');
+        }
+        if self.opts.dry_run {
+            letters.push('n');
+        }
+        if self.opts.silent {
+            letters.push('s');
+        }
+        if self.opts.ignore_errors {
+            letters.push('i');
+        }
+        if self.opts.always_make {
+            letters.push('B');
+        }
+        if self.opts.env_override {
+            letters.push('e');
+        }
+        if self.opts.no_builtin_rules {
+            letters.push('r');
+        }
+        if self.opts.question {
+            letters.push('q');
+        }
+        if self.opts.touch {
+            letters.push('t');
+        }
+        let mut s = String::new();
+        if !letters.is_empty() {
+            s.push_str(&letters);
+        }
+        if self.opts.jobs > 1 {
+            s.push_str(&format!(" -j{}", self.opts.jobs));
+        }
+        if let Some(js) = self.vars.get("\u{1}jobserver") {
+            s.push_str(&format!(" --jobserver-auth={}", js.value));
+        }
+        if self.opts.output_sync {
+            s.push_str(" -Otarget");
+        }
+        if self.opts.print_dir == Some(false) {
+            s.push_str(" --no-print-directory");
+        }
+        let mut overrides: Vec<String> = self
+            .vars
+            .iter()
+            .filter(|(_, v)| v.origin == Origin::CommandLine)
+            .map(|(k, v)| format!("{}={}", k, v.value.replace('\\', "\\\\").replace(' ', "\\ ")))
+            .collect();
+        overrides.sort();
+        if !overrides.is_empty() {
+            s.push_str(" -- ");
+            s.push_str(&overrides.join(" "));
+        }
+        s.trim_start().to_string()
+    }
+
+    // ------------------------------------------------------------ running
+
+    pub fn plan_goals(&self, g: &mut Graph, goals: &[String], soft: bool) -> Vec<Option<usize>> {
+        if g.mentioned.is_none() {
+            let mut s = std::collections::HashSet::new();
+            for t in self.targets.values() {
+                for r in &t.rules {
+                    for d in r.deps.iter().chain(r.order_only.iter()) {
+                        s.insert(Make::key(d));
+                    }
+                }
+            }
+            g.mentioned = Some(s);
+        }
+        let rules = self.all_pattern_rules();
+        let mut out = Vec::new();
+        for goal in goals {
+            let mut chain = Vec::new();
+            out.push(self.plan(g, &rules, goal, None, &mut chain, soft));
+        }
+        out
+    }
+
+    /// Run the graph for `goals`. Returns (status, whether any recipe ran
+    /// for the goal nodes themselves).
+    pub fn execute(&mut self, g: &mut Graph, goals: &[usize], quiet_goals: bool, js: Option<Arc<JobServer>>) -> (i32, bool) {
+        // Post-order numbering and the needed set.
+        let mut order: Vec<usize> = Vec::new();
+        let mut seen = vec![false; g.nodes.len()];
+        fn dfs(g: &Graph, id: usize, seen: &mut Vec<bool>, order: &mut Vec<usize>) {
+            if seen[id] {
+                return;
+            }
+            seen[id] = true;
+            let n = &g.nodes[id];
+            let mut kids: Vec<usize> = n.deps.clone();
+            kids.extend(n.oo.iter().copied());
+            for (d, _, _) in &n.dcolon {
+                kids.extend(d.iter().copied());
+            }
+            for k in kids {
+                dfs(g, k, seen, order);
+            }
+            order.push(id);
+        }
+        for &gid in goals {
+            dfs(g, gid, &mut seen, &mut order);
+        }
+        for (i, &id) in order.iter().enumerate() {
+            g.nodes[id].order = i;
+            g.nodes[id].needed = true;
+        }
+        let mut ready: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for &id in &order {
+            let n = &g.nodes[id];
+            if n.state == St::Done {
+                continue;
+            }
+            let mut kids: Vec<usize> = n.deps.clone();
+            kids.extend(n.oo.iter().copied());
+            for (d, _, _) in &n.dcolon {
+                kids.extend(d.iter().copied());
+            }
+            kids.sort_unstable();
+            kids.dedup();
+            let pending = kids.iter().filter(|&&k| g.nodes[k].state != St::Done).count();
+            g.nodes[id].pending = pending;
+            if pending == 0 {
+                ready.insert((g.nodes[id].order, id));
+            }
+        }
+        // Parents lists may contain duplicates or non-needed nodes; rebuild.
+        for id in 0..g.nodes.len() {
+            g.nodes[id].parents.clear();
+        }
+        for &id in &order {
+            let mut kids: Vec<usize> = g.nodes[id].deps.clone();
+            kids.extend(g.nodes[id].oo.iter().copied());
+            for (d, _, _) in g.nodes[id].dcolon.clone() {
+                kids.extend(d);
+            }
+            kids.sort_unstable();
+            kids.dedup();
+            for k in kids {
+                g.nodes[k].parents.push(id);
+            }
+        }
+
+        let progress = self.progress_on() && !quiet_goals;
+        let mut total = if progress { self.estimate(g, &order) } else { 0 };
+        let mut started = 0usize;
+        let t0 = Instant::now();
+        let limit = if self.not_parallel { 1 } else { self.opts.jobs.max(1) };
+        let (tx, rx) = mpsc::channel::<Ev>();
+        let mut running = 0usize;
+        let mut held = 0usize;
+        let mut token_req: Option<Arc<AtomicBool>> = None;
+        let mut stop = false;
+        let mut status = 0;
+        let mut any_goal_ran = false;
+        let mut failed_targets: Vec<String> = Vec::new();
+        let mut max_par = 0usize;
+        let mut interrupted = false;
+        let sync = self.opts.output_sync;
+        let shell = self.var("SHELL");
+        let flags = {
+            let f = self.var(".SHELLFLAGS");
+            if f.is_empty() { "-c".to_string() } else { f }
+        };
+        let env_global = Arc::new(self.recipe_env());
+        let prefix = self.prefix();
+        let color = progress;
+        let mut taskbar_last = u32::MAX;
+
+        loop {
+            if qcore::interrupted() && !interrupted {
+                interrupted = true;
+                stop = true;
+            }
+            // Dispatch.
+            while !stop {
+                let Some(&(o, id)) = ready.iter().next() else { break };
+                // Failed prerequisites: propagate.
+                let dep_failed = g.nodes[id].deps.iter().chain(g.nodes[id].oo.iter()).any(|&d| g.nodes[d].failed);
+                if dep_failed || g.nodes[id].failed {
+                    ready.remove(&(o, id));
+                    g.nodes[id].failed = true;
+                    if goals.contains(&id) && self.opts.keep_going {
+                        self.err(&format!("Target '{}' not remade because of errors.", g.nodes[id].name));
+                    }
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                if g.nodes[id].leaf {
+                    ready.remove(&(o, id));
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                // A missing intermediate whose prerequisites are older than
+                // every target needing it is not made; it is made later if a
+                // parent has to be rebuilt anyway.
+                if self.can_skip_intermediate(g, id) {
+                    ready.remove(&(o, id));
+                    g.nodes[id].vmtime = self.virtual_mtime(g, id);
+                    g.nodes[id].skipped = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                // Pick the rules to run (double-colon: every out-of-date one).
+                let mut work: Vec<(Recipe, Vec<usize>, Vec<String>, Vec<String>)> = Vec::new();
+                {
+                    let n = &g.nodes[id];
+                    let mut rules: Vec<(Vec<usize>, Vec<String>, Option<Recipe>)> = vec![(n.deps.clone(), n.dep_names.clone(), n.recipe.clone())];
+                    rules.extend(n.dcolon.iter().cloned());
+                    let dcolon = n.dc_rule || !n.dcolon.is_empty() || self.targets.get(&n.key).is_some_and(|t| t.double_colon);
+                    for (deps, names, r) in rules {
+                        let (need, newer) = self.out_of_date(g, id, &deps);
+                        let need = need || (dcolon && deps.is_empty() && r.is_some());
+                        if !need {
+                            continue;
+                        }
+                        match r {
+                            Some(r) => {
+                                work.push((r, deps, names, newer));
+                                if !dcolon {
+                                    break;
+                                }
+                            }
+                            None => {
+                                // No recipe but out of date: counts as updated
+                                // if the file does not exist (FORCE idiom) or
+                                // a prerequisite changed.
+                                g.nodes[id].rebuilt = true;
+                            }
+                        }
+                    }
+                }
+                if work.is_empty() {
+                    ready.remove(&(o, id));
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                if !self.opts.question && !self.opts.touch && self.materialize(g, id, &mut ready) {
+                    // Waits for the intermediates it needs.
+                    continue;
+                }
+                if self.opts.question {
+                    status = 1;
+                    ready.remove(&(o, id));
+                    g.nodes[id].rebuilt = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                // Job slot.
+                if running > 0 {
+                    let ok = if self.not_parallel {
+                        false
+                    } else {
+                        match &js {
+                        Some(j) => {
+                            if held + 1 > running {
+                                true
+                            } else if running < limit.max(64) && j.try_acquire() {
+                                held += 1;
+                                true
+                            } else {
+                                if token_req.is_none() {
+                                    let c = Arc::new(AtomicBool::new(false));
+                                    let tx2 = tx.clone();
+                                    jobserver::acquire_async(j.clone(), c.clone(), move || {
+                                        let _ = tx2.send(Ev::Token);
+                                    });
+                                    token_req = Some(c);
+                                }
+                                false
+                            }
+                        }
+                        None => running < limit,
+                        }
+                    };
+                    if !ok {
+                        break;
+                    }
+                }
+                ready.remove(&(o, id));
+                if self.opts.touch {
+                    let n = &g.nodes[id];
+                    if !n.phony {
+                        if !self.opts.silent {
+                            self.host.write_out(format!("touch {}\n", n.file).as_bytes());
+                        }
+                        touch(&self.resolve_path(&n.file));
+                        self.forget_mtime(&n.file);
+                    }
+                    g.nodes[id].rebuilt = true;
+                    g.nodes[id].ran = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                let recipe_file = work[0].0.file.clone();
+                let mut lines = Vec::new();
+                for (recipe, deps, names, newer) in work {
+                    lines.extend(self.recipe_lines(g, id, &recipe, &deps, &names, newer));
+                }
+                if lines.is_empty() {
+                    // Empty recipe: the target counts as updated, nothing runs.
+                    g.nodes[id].rebuilt = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                let env = if g.nodes[id].scope.is_empty() {
+                    env_global.clone()
+                } else {
+                    self.scope = g.nodes[id].scope.clone();
+                    let e = Arc::new(self.recipe_env());
+                    self.scope.clear();
+                    e
+                };
+                started += 1;
+                if started > total {
+                    total = started;
+                }
+                let prog = if progress && lines.iter().any(|l| !l.silent) {
+                    let w = total.to_string().len();
+                    if color {
+                        format!("\x1b[1;34m[{started:>w$}/{total}]\x1b[0m ")
+                    } else {
+                        format!("[{started:>w$}/{total}] ")
+                    }
+                } else {
+                    String::new()
+                };
+                if progress && self.level == 0 && total > 0 {
+                    let pct = ((started.saturating_sub(1)) * 100 / total.max(1)) as u32;
+                    if pct != taskbar_last {
+                        taskbar_last = pct;
+                        self.host.write_err(format!("\x1b]9;4;1;{pct}\x07").as_bytes());
+                    }
+                }
+                let job = Job {
+                    lines,
+                    cwd: self.cwd.clone(),
+                    env,
+                    shell: shell.clone(),
+                    flags: flags.clone(),
+                    sync,
+                    dry: self.opts.dry_run,
+                    oneshell: self.oneshell,
+                    target: g.nodes[id].name.clone(),
+                    file: recipe_file,
+                    progress: prog,
+                    prefix: prefix.clone(),
+                };
+                g.nodes[id].ran = true;
+                if goals.contains(&id) {
+                    any_goal_ran = true;
+                }
+                running += 1;
+                max_par = max_par.max(running);
+                let host = self.host.clone();
+                let tx2 = tx.clone();
+                let spawn = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+                    let r = run_job(&*host, job);
+                    let _ = tx2.send(Ev::Done(id, r));
+                });
+                if spawn.is_err() {
+                    running -= 1;
+                    g.nodes[id].failed = true;
+                    status = 2;
+                    self.complete(g, id, &mut ready);
+                }
+            }
+            // Give back tokens we do not need.
+            if let Some(j) = &js {
+                while held > running.saturating_sub(1) {
+                    j.release();
+                    held -= 1;
+                }
+            }
+            if running == 0 {
+                if ready.is_empty() || stop {
+                    break;
+                }
+                continue;
+            }
+            match rx.recv() {
+                Ok(Ev::Token) => {
+                    token_req = None;
+                    held += 1;
+                }
+                Ok(Ev::Done(id, r)) => {
+                    running -= 1;
+                    if !r.output.is_empty() {
+                        self.host.write_out(&r.output);
+                    }
+                    let n = &g.nodes[id];
+                    self.forget_mtime(&n.file);
+                    if r.status == 0 {
+                        g.nodes[id].rebuilt = true;
+                    } else {
+                        let is_int = r.status == 130 || qcore::interrupted();
+                        let n = &g.nodes[id];
+                        if is_int {
+                            interrupted = true;
+                            let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
+                            self.host.write_err(format!("{prefix}: *** [{}: {}] Interrupt\n", loc(&file, r.failed_line), n.name).as_bytes());
+                        } else {
+                            let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
+                            self.host.write_err(format!("{prefix}: *** [{}: {}] Error {}\n", loc(&file, r.failed_line), n.name, r.status).as_bytes());
+                            if r.status == 127 {
+                                let hint = self.tool_hint(&command_word(&r.command), &env_global);
+                                if !hint.is_empty() {
+                                    self.host.write_err(hint.as_bytes());
+                                }
+                            }
+                        }
+                        // Delete a half-written target.
+                        let precious = self.is_precious(&n.key) || n.phony;
+                        if (is_int || self.delete_on_error) && !precious && !self.opts.dry_run {
+                            let p = self.resolve_path(&n.file);
+                            if p.is_file() {
+                                self.host.write_err(format!("{prefix}: *** Deleting file '{}'\n", n.file).as_bytes());
+                                let _ = std::fs::remove_file(&p);
+                                self.forget_mtime(&n.file);
+                            }
+                        }
+                        failed_targets.push(n.name.clone());
+                        g.nodes[id].failed = true;
+                        status = if is_int { 130 } else { 2 };
+                        if !self.opts.keep_going || is_int {
+                            if running > 0 && !stop {
+                                self.err("*** Waiting for unfinished jobs....");
+                            }
+                            stop = true;
+                        }
+                    }
+                    self.complete(g, id, &mut ready);
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(c) = token_req {
+            c.store(true, Ordering::SeqCst);
+        }
+        if let Some(j) = &js {
+            while held > 0 {
+                j.release();
+                held -= 1;
+            }
+        }
+        // Remove intermediate files this run created.
+        if !self.opts.dry_run && !self.opts.question && !self.opts.touch && !self.all_secondary {
+            let mut del = Vec::new();
+            for n in &g.nodes {
+                if n.intermediate && n.ran && n.rebuilt && !n.phony && !self.secondary.contains(&n.key) && !self.is_precious(&n.key) {
+                    let p = self.resolve_path(&n.file);
+                    if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                        self.forget_mtime(&n.file);
+                        del.push(n.file.clone());
+                    }
+                }
+            }
+            if !del.is_empty() && !self.opts.silent {
+                self.host.write_out(format!("rm {}\n", del.join(" ")).as_bytes());
+            }
+        }
+        if progress && self.level == 0 && total > 0 {
+            self.host.write_err(b"\x1b]9;4;0;0\x07");
+        }
+        if progress && started > 0 && self.level == 0 {
+            let secs = t0.elapsed().as_secs_f64();
+            let jobs = if max_par > 1 { format!(", up to {max_par} parallel jobs") } else { String::new() };
+            let msg = if failed_targets.is_empty() {
+                format!("\x1b[2m{prefix}: {started} recipe{} run in {secs:.2}s{jobs}\x1b[0m\n", if started == 1 { "" } else { "s" })
+            } else {
+                let mut f = failed_targets.clone();
+                let more = if f.len() > 5 { format!(" (+{} more)", f.len() - 5) } else { String::new() };
+                f.truncate(5);
+                format!("\x1b[1;31m{prefix}: {} failed: {}{more}\x1b[0m \x1b[2m({started} recipes run in {secs:.2}s)\x1b[0m\n", if failed_targets.len() == 1 { "target" } else { "targets" }, f.join(", "))
+            };
+            self.host.write_err(msg.as_bytes());
+        }
+        if interrupted {
+            status = 130;
+        }
+        (status, any_goal_ran)
+    }
+
+    fn is_precious(&self, key: &str) -> bool {
+        self.precious.contains(key) || self.precious.iter().any(|p| find_percent(p).is_some() && pattern_match(p, key).is_some())
+    }
+
+    fn hints_on(&self) -> bool {
+        !self.env.iter().any(|(k, v)| k == "QMAKE_HINTS" && v == "0")
+    }
+
+    /// Newest prerequisite time of an intermediate (None if unknown).
+    fn virtual_mtime(&self, g: &Graph, id: usize) -> Option<i128> {
+        let n = &g.nodes[id];
+        if n.deps.is_empty() {
+            return None;
+        }
+        let mut v = i128::MIN;
+        for &d in &n.deps {
+            let dn = &g.nodes[d];
+            let t = if dn.skipped { dn.vmtime } else { self.mtime(&dn.file) };
+            v = v.max(t?);
+        }
+        Some(v)
+    }
+
+    fn can_skip_intermediate(&self, g: &Graph, id: usize) -> bool {
+        let n = &g.nodes[id];
+        if !n.intermediate || n.forced || n.phony || n.parents.is_empty() || n.recipe.is_none() || self.opts.always_make {
+            return false;
+        }
+        if self.mtime(&n.file).is_some() {
+            return false;
+        }
+        if n.deps.iter().chain(n.oo.iter()).any(|&d| g.nodes[d].rebuilt || g.nodes[d].ran || g.nodes[d].phony) {
+            return false;
+        }
+        let Some(v) = self.virtual_mtime(g, id) else { return false };
+        n.parents.iter().all(|&p| {
+            let pn = &g.nodes[p];
+            !pn.needed || (!pn.phony && self.mtime(&pn.file).is_some_and(|pm| pm >= v))
+        })
+    }
+
+    /// Re-queue skipped intermediates that `id` needs. Returns true if
+    /// `id` now waits for them.
+    fn materialize(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
+        let n = &g.nodes[id];
+        let mut kids: Vec<usize> = n.deps.clone();
+        kids.extend(n.oo.iter().copied());
+        for (d, _, _) in &n.dcolon {
+            kids.extend(d.iter().copied());
+        }
+        kids.sort_unstable();
+        kids.dedup();
+        let mut any = false;
+        for k in kids {
+            if !g.nodes[k].skipped {
+                continue;
+            }
+            any = true;
+            g.nodes[k].skipped = false;
+            g.nodes[k].forced = true;
+            g.nodes[k].state = St::Planned;
+            for p in g.nodes[k].parents.clone() {
+                let pn = &mut g.nodes[p];
+                if pn.state == St::Done || !pn.needed {
+                    continue;
+                }
+                if pn.pending == 0 {
+                    ready.remove(&(pn.order, p));
+                }
+                pn.pending += 1;
+            }
+            ready.insert((g.nodes[k].order, k));
+        }
+        any
+    }
+
+    /// `.SECONDEXPANSION`: expand prerequisites of explicit rules again,
+    /// with `$@` and `$*` set.
+    pub fn second_expand(&mut self) {
+        if !self.second_expansion {
+            return;
+        }
+        for k in self.target_order.clone() {
+            let Some(t) = self.targets.get(&k) else { continue };
+            if !t.rules.iter().any(|r| r.deps.iter().chain(r.order_only.iter()).any(|d| d.contains('$'))) {
+                continue;
+            }
+            let mut rules = t.rules.clone();
+            for r in rules.iter_mut() {
+                let plain: Vec<String> = r.deps.iter().filter(|d| !d.contains('$')).cloned().collect();
+                self.auto = Some(Arc::new(Auto { target: k.clone(), deps: plain, newer: Vec::new(), order_only: Vec::new(), stem: r.stem.clone().unwrap_or_default() }));
+                self.scope = self.scope_for(&k, &k, &[]);
+                for list in [&mut r.deps, &mut r.order_only] {
+                    let mut out = Vec::with_capacity(list.len());
+                    for d in list.iter() {
+                        if d.contains('$') {
+                            let e = self.expand(d);
+                            out.extend(words(&e).map(|s| s.to_string()));
+                        } else {
+                            out.push(d.clone());
+                        }
+                    }
+                    *list = out;
+                }
+                self.auto = None;
+                self.scope.clear();
+            }
+            if let Some(t) = self.targets.get_mut(&k) {
+                t.rules = rules;
+            }
+        }
+    }
+
+    fn complete(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) {
+        g.nodes[id].state = St::Done;
+        let parents = g.nodes[id].parents.clone();
+        for p in parents {
+            let pn = &mut g.nodes[p];
+            if pn.state == St::Done || !pn.needed {
+                continue;
+            }
+            pn.pending = pn.pending.saturating_sub(1);
+            if pn.pending == 0 {
+                ready.insert((pn.order, p));
+            }
+        }
+    }
+
+    fn progress_on(&self) -> bool {
+        match self.vars.get("\u{1}progress").map(|v| v.value.as_str()) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => false,
+        }
+    }
+
+    /// Explain a "command not found" and name installed alternatives.
+    fn tool_hint(&self, cmd: &str, env: &[(String, String)]) -> String {
+        if !self.hints_on() || cmd.is_empty() || cmd.contains(['/', '\\']) && std::path::Path::new(cmd).is_absolute() {
+            return String::new();
+        }
+        let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+        let base = base.strip_suffix(".exe").unwrap_or(base);
+        let p = self.prefix();
+        for (var, fam) in FAMILIES {
+            if fam.contains(&base) {
+                let alts: Vec<&str> = fam.iter().copied().filter(|a| *a != base && which(env, a).is_some()).collect();
+                if alts.is_empty() {
+                    return format!("{p}: hint: '{base}' is not installed (or not on PATH), and no alternative for {var} was found.\n");
+                }
+                return format!(
+                    "{p}: hint: '{base}' is not installed (or not on PATH). Installed alternatives: {}.\n{p}: hint: try `make {var}={}` or set {var} in the environment.\n",
+                    alts.join(", "),
+                    alts[0]
+                );
+            }
+        }
+        if matches!(base, "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "dumpbin" | "ml64") {
+            return format!("{p}: hint: '{base}' is an MSVC tool; run `vsenv` first (qpsh does this automatically for recipes).\n");
+        }
+        if matches!(base, "icx" | "icpx" | "ifx" | "ifort") {
+            return format!("{p}: hint: '{base}' is an Intel oneAPI tool; run `oneapi` first.\n");
+        }
+        if base == "perl" {
+            let git_perl = std::path::Path::new(r"C:\Program Files\Git\usr\bin\perl.exe");
+            if git_perl.is_file() {
+                return format!("{p}: hint: perl is not on PATH, but Git ships one: C:/Program Files/Git/usr/bin/perl.exe\n");
+            }
+        }
+        format!("{p}: hint: '{base}' was not found on PATH.\n")
+    }
+}
+
+/// `file:line` for messages; built-in rules have no line.
+fn loc(file: &str, line: usize) -> String {
+    if file.starts_with('<') { file.to_string() } else { format!("{file}:{line}") }
+}
+
+fn valid_env_name(k: &str) -> bool {
+    let mut it = k.bytes();
+    matches!(it.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_') && it.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// `$*` for explicit rules: the target minus a known suffix.
+fn infer_stem(name: &str, suffixes: &[String]) -> String {
+    for s in suffixes {
+        if let Some(b) = name.strip_suffix(s.as_str()) {
+            return b.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Split an expanded recipe line at newlines that are not escaped by a
+/// backslash (canned recipes from `define`).
+fn split_recipe_lines(s: &str) -> Vec<String> {
+    if !s.contains('\n') {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for l in s.split('\n') {
+        cur.push_str(l);
+        if cur.ends_with('\\') && cur.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1 {
+            cur.push('\n');
+            continue;
+        }
+        out.push(std::mem::take(&mut cur));
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.into_iter().filter(|l| !l.trim().is_empty() || false).collect()
+}
+
+fn touch(p: &std::path::Path) {
+    let now = std::time::SystemTime::now();
+    match std::fs::OpenOptions::new().write(true).open(p) {
+        Ok(f) => {
+            let _ = f.set_modified(now);
+        }
+        Err(_) => {
+            let _ = std::fs::File::create(p);
+        }
+    }
+}
+
+impl Graph {
+    pub fn has_recipe(&self, id: usize) -> bool {
+        let n = &self.nodes[id];
+        if n.dc_parent {
+            return n.deps.iter().any(|&d| self.nodes[d].dc_rule && self.nodes[d].recipe.is_some());
+        }
+        n.recipe.is_some() || n.dcolon.iter().any(|(_, _, r)| r.is_some())
+    }
+
+    pub fn has_recipe_or_deps(&self, id: usize) -> bool {
+        let n = &self.nodes[id];
+        self.has_recipe(id) || !n.deps.is_empty()
+    }
+
+    pub fn is_leaf(&self, id: usize) -> bool {
+        self.nodes[id].leaf
+    }
+
+    /// Did any recipe run in this node's subtree?
+    pub fn subtree_ran(&self, id: usize) -> bool {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            let n = &self.nodes[i];
+            if n.ran {
+                return true;
+            }
+            stack.extend(n.deps.iter().copied());
+            stack.extend(n.oo.iter().copied());
+            for (d, _, _) in &n.dcolon {
+                stack.extend(d.iter().copied());
+            }
+        }
+        false
+    }
+}
+//! Variable references and built-in functions.
+
+use crate::state::*;
+use std::sync::Arc;
+
+const FUNCS: &[&str] = &[
+    "subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word", "wordlist", "words", "firstword",
+    "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join", "wildcard", "realpath", "abspath",
+    "if", "or", "and", "intcmp", "foreach", "let", "call", "value", "eval", "origin", "flavor", "shell", "error", "warning",
+    "info", "file",
+];
+
+/// Find the index of the closing delimiter matching an opening one at
+/// `start` (which is just after the opener). Counts only the same type.
+pub fn find_close(b: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 1;
+    let mut i = start;
+    while i < b.len() {
+        if b[i] == open {
+            depth += 1;
+        } else if b[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split function arguments at top-level commas (at most `max` pieces).
+pub fn split_args(s: &str, max: usize) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth_p = 0i32;
+    let mut depth_b = 0i32;
+    let mut start = 0;
+    for i in 0..b.len() {
+        match b[i] {
+            b'(' => depth_p += 1,
+            b')' => depth_p -= 1,
+            b'{' => depth_b += 1,
+            b'}' => depth_b -= 1,
+            b',' if depth_p == 0 && depth_b == 0 && out.len() + 1 < max => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn dir_of(w: &str) -> String {
+    match w.rfind(['/', '\\']) {
+        Some(i) => w[..=i].to_string(),
+        None => "./".to_string(),
+    }
+}
+
+fn notdir_of(w: &str) -> &str {
+    match w.rfind(['/', '\\']) {
+        Some(i) => &w[i + 1..],
+        None => w,
+    }
+}
+
+fn suffix_of(w: &str) -> Option<&str> {
+    let nd = notdir_of(w);
+    nd.rfind('.').map(|i| &nd[i..])
+}
+
+fn basename_of(w: &str) -> &str {
+    let nd_start = w.len() - notdir_of(w).len();
+    match w[nd_start..].rfind('.') {
+        Some(i) => &w[..nd_start + i],
+        None => w,
+    }
+}
+
+fn join_words<'a>(it: impl Iterator<Item = &'a str>) -> String {
+    let mut s = String::new();
+    for w in it {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(w);
+    }
+    s
+}
+
+/// `$(patsubst)` on one word.
+pub fn patsubst_word(pat: &str, rep: &str, w: &str) -> String {
+    match find_percent(pat) {
+        None => {
+            if w == pat {
+                rep.to_string()
+            } else {
+                w.to_string()
+            }
+        }
+        Some(_) => match pattern_match(pat, w) {
+            Some(stem) => {
+                if find_percent(rep).is_some() {
+                    subst_percent(rep, stem)
+                } else {
+                    rep.to_string()
+                }
+            }
+            None => w.to_string(),
+        },
+    }
+}
+
+impl Make {
+    pub fn expand(&mut self, s: &str) -> String {
+        if !s.contains('$') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len() + 16);
+        self.expand_into(s, &mut out);
+        out
+    }
+
+    pub fn expand_into(&mut self, s: &str, out: &mut String) {
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let Some(off) = b[i..].iter().position(|&c| c == b'$') else {
+                out.push_str(&s[i..]);
+                return;
+            };
+            out.push_str(&s[i..i + off]);
+            i += off + 1;
+            if i >= b.len() {
+                return;
+            }
+            match b[i] {
+                b'$' => {
+                    out.push('$');
+                    i += 1;
+                }
+                b'(' | b'{' => {
+                    let (open, close) = if b[i] == b'(' { (b'(', b')') } else { (b'{', b'}') };
+                    match find_close(b, i + 1, open, close) {
+                        Some(j) => {
+                            let content = &s[i + 1..j];
+                            self.expand_ref(content, out);
+                            i = j + 1;
+                        }
+                        None => {
+                            if self.fatal.is_none() {
+                                self.fatal = Some(format!("{}: *** unterminated variable reference.  Stop.", self.here()));
+                            }
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    let c = s[i..].chars().next().unwrap();
+                    let mut buf = [0u8; 4];
+                    let name: &str = c.encode_utf8(&mut buf);
+                    let name = name.to_string();
+                    self.var_value_into(&name, out);
+                    i += c.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn expand_ref(&mut self, content: &str, out: &mut String) {
+        // Function call?
+        let fname_end = content.find([' ', '\t']).unwrap_or(content.len());
+        let fname = &content[..fname_end];
+        if fname_end < content.len() && FUNCS.contains(&fname) {
+            let args = content[fname_end..].trim_start_matches([' ', '\t']);
+            self.call_func(fname, args, out);
+            return;
+        }
+        // Substitution reference $(var:a=b) — find a top-level ':'.
+        let b = content.as_bytes();
+        let mut depth = 0i32;
+        let mut colon = None;
+        for (i, &c) in b.iter().enumerate() {
+            match c {
+                b'(' | b'{' => depth += 1,
+                b')' | b'}' => depth -= 1,
+                b':' if depth == 0 => {
+                    colon = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ci) = colon {
+            let rest = &content[ci + 1..];
+            if let Some(eq) = rest.find('=') {
+                let name = self.expand(&content[..ci]);
+                let from = self.expand(&rest[..eq]);
+                let to = self.expand(&rest[eq + 1..]);
+                let mut val = String::new();
+                self.var_value_into(&name, &mut val);
+                let (pat, rep) = if find_percent(&from).is_some() {
+                    (from, to)
+                } else {
+                    (format!("%{from}"), format!("%{to}"))
+                };
+                out.push_str(&join_words(words(&val).map(|w| patsubst_word(&pat, &rep, w)).collect::<Vec<_>>().iter().map(|s| s.as_str())));
+                return;
+            }
+        }
+        let name = if content.contains('$') { self.expand(content) } else { content.to_string() };
+        self.var_value_into(&name, out);
+    }
+
+    /// Look up a variable: locals, automatics, target scope, globals.
+    /// Returns (raw value pieces, recursive) — appends are resolved.
+    pub fn lookup(&self, name: &str) -> Option<(String, bool)> {
+        for (k, v) in self.locals.iter().rev() {
+            if k == name {
+                return Some((v.clone(), false));
+            }
+        }
+        if let Some(a) = &self.auto {
+            if let Some(v) = auto_var(a, name) {
+                return Some((v, false));
+            }
+        }
+        // Target-specific scopes, innermost first; `+=` appends to outer.
+        let mut appends: Vec<(&str, bool)> = Vec::new();
+        let mut base: Option<(String, bool)> = None;
+        for t in &self.scope {
+            if let Some(d) = t.get(name) {
+                if d.append {
+                    appends.push((&d.value, d.recursive));
+                    continue;
+                }
+                if d.cond {
+                    // ?= : only if nothing further out defines it.
+                    let outer = self.scope.iter().skip_while(|x| !Arc::ptr_eq(x, t)).skip(1).any(|x| x.get(name).is_some()) || self.vars.contains_key(name);
+                    if outer {
+                        continue;
+                    }
+                }
+                base = Some((d.value.clone(), d.recursive));
+                break;
+            }
+        }
+        if base.is_none() {
+            if let Some(d) = self.vars.get(name) {
+                // A command-line value beats target-specific assignments
+                // that are not `override`.
+                base = Some((d.value.clone(), d.recursive));
+            }
+        }
+        if appends.is_empty() {
+            return base;
+        }
+        let (mut v, rec) = base.unwrap_or_default();
+        let mut recursive = rec;
+        for (a, r) in appends.iter().rev() {
+            if !v.is_empty() {
+                v.push(' ');
+            }
+            v.push_str(a);
+            recursive |= *r;
+        }
+        Some((v, recursive))
+    }
+
+    pub fn var_value_into(&mut self, name: &str, out: &mut String) {
+        let Some((v, recursive)) = self.lookup(name) else {
+            if self.opts.warn_undefined {
+                self.err(&format!("{}: warning: undefined variable '{name}'", self.here()));
+            }
+            return;
+        };
+        if !recursive || !v.contains('$') {
+            out.push_str(&v);
+            return;
+        }
+        if self.expanding.iter().any(|e| e == name) {
+            if self.fatal.is_none() {
+                self.fatal = Some(format!("{}: *** Recursive variable '{name}' references itself (eventually).  Stop.", self.here()));
+            }
+            return;
+        }
+        self.expanding.push(name.to_string());
+        self.expand_into(&v, out);
+        self.expanding.pop();
+    }
+
+    pub fn var(&mut self, name: &str) -> String {
+        let mut s = String::new();
+        self.var_value_into(name, &mut s);
+        s
+    }
+
+    fn call_func(&mut self, f: &str, args: &str, out: &mut String) {
+        self.depth += 1;
+        if self.depth > 2000 {
+            self.fatal.get_or_insert_with(|| "*** function nesting too deep.  Stop.".into());
+            self.depth -= 1;
+            return;
+        }
+        self.call_func_inner(f, args, out);
+        self.depth -= 1;
+    }
+
+    fn call_func_inner(&mut self, f: &str, args: &str, out: &mut String) {
+        match f {
+            "subst" => {
+                let a = split_args(args, 3);
+                if a.len() < 3 {
+                    return self.bad_args(f);
+                }
+                let from = self.expand(a[0]);
+                let to = self.expand(a[1]);
+                let text = self.expand(a[2]);
+                if from.is_empty() {
+                    out.push_str(&text);
+                    out.push_str(&to);
+                } else {
+                    out.push_str(&text.replace(&from, &to));
+                }
+            }
+            "patsubst" => {
+                let a = split_args(args, 3);
+                if a.len() < 3 {
+                    return self.bad_args(f);
+                }
+                let pat = self.expand(a[0]);
+                let rep = self.expand(a[1]);
+                let text = self.expand(a[2]);
+                let r: Vec<String> = words(&text).map(|w| patsubst_word(&pat, &rep, w)).collect();
+                out.push_str(&r.join(" "));
+            }
+            "strip" => {
+                let t = self.expand(args);
+                out.push_str(&join_words(words(&t)));
+            }
+            "findstring" => {
+                let a = split_args(args, 2);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let find = self.expand(a[0]);
+                let inp = self.expand(a[1]);
+                if inp.contains(&find) {
+                    out.push_str(&find);
+                }
+            }
+            "filter" | "filter-out" => {
+                let a = split_args(args, 2);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let pats = self.expand(a[0]);
+                let text = self.expand(a[1]);
+                let pats: Vec<&str> = words(&pats).collect();
+                let keep = f == "filter";
+                out.push_str(&join_words(words(&text).filter(|w| pats.iter().any(|p| pattern_match(p, w).is_some()) == keep)));
+            }
+            "sort" => {
+                let t = self.expand(args);
+                let mut v: Vec<&str> = words(&t).collect();
+                v.sort_unstable();
+                v.dedup();
+                out.push_str(&v.join(" "));
+            }
+            "word" => {
+                let a = split_args(args, 2);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let n = self.expand(a[0]);
+                let text = self.expand(a[1]);
+                match n.trim().parse::<usize>() {
+                    Ok(0) => self.fatal_at("first argument to 'word' function must be greater than 0"),
+                    Ok(n) => {
+                        if let Some(w) = words(&text).nth(n - 1) {
+                            out.push_str(w);
+                        }
+                    }
+                    Err(_) => self.fatal_at(&format!("non-numeric first argument to 'word' function: '{}'", n.trim())),
+                }
+            }
+            "wordlist" => {
+                let a = split_args(args, 3);
+                if a.len() < 3 {
+                    return self.bad_args(f);
+                }
+                let s = self.expand(a[0]).trim().parse::<usize>().unwrap_or(1).max(1);
+                let e = self.expand(a[1]).trim().parse::<usize>().unwrap_or(0);
+                let text = self.expand(a[2]);
+                if e >= s {
+                    out.push_str(&join_words(words(&text).skip(s - 1).take(e + 1 - s)));
+                }
+            }
+            "words" => {
+                let t = self.expand(args);
+                out.push_str(&words(&t).count().to_string());
+            }
+            "firstword" => {
+                let t = self.expand(args);
+                if let Some(w) = words(&t).next() {
+                    out.push_str(w);
+                }
+            }
+            "lastword" => {
+                let t = self.expand(args);
+                if let Some(w) = words(&t).last() {
+                    out.push_str(w);
+                }
+            }
+            "dir" => {
+                let t = self.expand(args);
+                let v: Vec<String> = words(&t).map(dir_of).collect();
+                out.push_str(&v.join(" "));
+            }
+            "notdir" => {
+                let t = self.expand(args);
+                out.push_str(&join_words(words(&t).map(notdir_of)));
+            }
+            "suffix" => {
+                let t = self.expand(args);
+                out.push_str(&join_words(words(&t).filter_map(suffix_of)));
+            }
+            "basename" => {
+                let t = self.expand(args);
+                out.push_str(&join_words(words(&t).map(basename_of)));
+            }
+            "addsuffix" | "addprefix" => {
+                let a = split_args(args, 2);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let x = self.expand(a[0]);
+                let text = self.expand(a[1]);
+                let v: Vec<String> = words(&text).map(|w| if f == "addsuffix" { format!("{w}{x}") } else { format!("{x}{w}") }).collect();
+                out.push_str(&v.join(" "));
+            }
+            "join" => {
+                let a = split_args(args, 2);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let x = self.expand(a[0]);
+                let y = self.expand(a[1]);
+                let xv: Vec<&str> = words(&x).collect();
+                let yv: Vec<&str> = words(&y).collect();
+                let n = xv.len().max(yv.len());
+                let v: Vec<String> = (0..n).map(|i| format!("{}{}", xv.get(i).unwrap_or(&""), yv.get(i).unwrap_or(&""))).collect();
+                out.push_str(&v.join(" "));
+            }
+            "wildcard" => {
+                let t = self.expand(args);
+                let mut res: Vec<String> = Vec::new();
+                for p in words(&t) {
+                    res.extend(self.glob(p));
+                }
+                out.push_str(&res.join(" "));
+            }
+            "realpath" | "abspath" => {
+                let t = self.expand(args);
+                let mut res = Vec::new();
+                for w in words(&t) {
+                    let p = self.resolve_path(w);
+                    if f == "realpath" {
+                        match std::fs::canonicalize(&p) {
+                            Ok(c) => res.push(qcore::display_path(&c)),
+                            Err(_) => continue,
+                        }
+                    } else {
+                        res.push(qcore::normalize(&qcore::display_path(&p)));
+                    }
+                }
+                out.push_str(&res.join(" "));
+            }
+            "if" => {
+                let a = split_args(args, 3);
+                let c = self.expand(a[0].trim());
+                if !c.trim().is_empty() {
+                    if let Some(t) = a.get(1) {
+                        self.expand_into(t, out);
+                    }
+                } else if let Some(e) = a.get(2) {
+                    self.expand_into(e, out);
+                }
+            }
+            "or" => {
+                for a in split_args(args, usize::MAX) {
+                    let v = self.expand(a.trim());
+                    if !v.is_empty() {
+                        out.push_str(&v);
+                        return;
+                    }
+                }
+            }
+            "and" => {
+                let mut last = String::new();
+                for a in split_args(args, usize::MAX) {
+                    last = self.expand(a.trim());
+                    if last.is_empty() {
+                        return;
+                    }
+                }
+                out.push_str(&last);
+            }
+            "intcmp" => {
+                let a = split_args(args, 5);
+                if a.len() < 2 {
+                    return self.bad_args(f);
+                }
+                let x: i128 = self.expand(a[0]).trim().parse().unwrap_or(0);
+                let y: i128 = self.expand(a[1]).trim().parse().unwrap_or(0);
+                if a.len() == 2 {
+                    if x == y {
+                        out.push_str(&x.to_string());
+                    }
+                    return;
+                }
+                // lt-part, eq-part (default empty), gt-part (default eq-part).
+                let pick = match x.cmp(&y) {
+                    std::cmp::Ordering::Less => a.get(2).copied(),
+                    std::cmp::Ordering::Equal => a.get(3).copied(),
+                    std::cmp::Ordering::Greater => a.get(4).or(a.get(3)).copied(),
+                };
+                if let Some(p) = pick {
+                    self.expand_into(p, out);
+                }
+            }
+            "foreach" => {
+                let a = split_args(args, 3);
+                if a.len() < 3 {
+                    return self.bad_args(f);
+                }
+                let var = self.expand(a[0].trim());
+                let list = self.expand(a[1]);
+                let mut first = true;
+                for w in words(&list) {
+                    self.locals.push((var.clone(), w.to_string()));
+                    if !first {
+                        out.push(' ');
+                    }
+                    self.expand_into(a[2], out);
+                    first = false;
+                    self.locals.pop();
+                }
+            }
+            "let" => {
+                let a = split_args(args, 3);
+                if a.len() < 3 {
+                    return self.bad_args(f);
+                }
+                let names = self.expand(a[0]);
+                let list = self.expand(a[1]);
+                let names: Vec<&str> = words(&names).collect();
+                let vals: Vec<&str> = words(&list).collect();
+                let n = self.locals.len();
+                for (i, nm) in names.iter().enumerate() {
+                    let v = if i + 1 == names.len() { vals.get(i..).map(|r| r.join(" ")).unwrap_or_default() } else { vals.get(i).map(|s| s.to_string()).unwrap_or_default() };
+                    self.locals.push((nm.to_string(), v));
+                }
+                self.expand_into(a[2], out);
+                self.locals.truncate(n);
+            }
+            "call" => {
+                let a = split_args(args, usize::MAX);
+                let name = self.expand(a[0].trim());
+                let vals: Vec<String> = a[1..].iter().map(|x| self.expand(x)).collect();
+                let n = self.locals.len();
+                self.locals.push(("0".into(), name.clone()));
+                for (i, v) in vals.iter().enumerate() {
+                    self.locals.push(((i + 1).to_string(), v.clone()));
+                }
+                // Hide outer $(N) beyond our arguments.
+                for i in vals.len() + 1..10 {
+                    self.locals.push((i.to_string(), String::new()));
+                }
+                if FUNCS.contains(&name.as_str()) {
+                    let joined = vals.join(",");
+                    self.call_func(&name, &joined, out);
+                } else if let Some((body, recursive)) = self.lookup(&name) {
+                    if recursive {
+                        if self.expanding.iter().filter(|e| **e == name).count() > 200 {
+                            self.fatal_at(&format!("Recursive variable '{name}' references itself (eventually)"));
+                        } else {
+                            self.expanding.push(String::new());
+                            self.expand_into(&body, out);
+                            self.expanding.pop();
+                        }
+                    } else {
+                        out.push_str(&body);
+                    }
+                }
+                self.locals.truncate(n);
+            }
+            "value" => {
+                let name = self.expand(args.trim());
+                if let Some((v, _)) = self.lookup(&name) {
+                    out.push_str(&v);
+                }
+            }
+            "eval" => {
+                let text = self.expand(args);
+                let pos = self.pos.clone();
+                if let Err(e) = self.parse_text(&text, pos.0.clone(), pos.1) {
+                    self.fatal.get_or_insert(e.0);
+                }
+                self.pos = pos;
+            }
+            "origin" => {
+                let name = self.expand(args.trim());
+                let o = if self.locals.iter().any(|(k, _)| *k == name) {
+                    "automatic"
+                } else if self.auto.is_some() && auto_var(self.auto.as_ref().unwrap(), &name).is_some() {
+                    "automatic"
+                } else if let Some(d) = self.vars.get(&name) {
+                    d.origin.name()
+                } else {
+                    "undefined"
+                };
+                out.push_str(o);
+            }
+            "flavor" => {
+                let name = self.expand(args.trim());
+                out.push_str(match self.lookup(&name) {
+                    None => "undefined",
+                    Some((_, true)) => "recursive",
+                    Some((_, false)) => "simple",
+                });
+            }
+            "shell" => {
+                let cmd = self.expand(args);
+                let (o, st) = self.run_shell(&cmd);
+                self.vars.insert(".SHELLSTATUS".into(), VarDef::new(st.to_string(), false, Origin::Automatic));
+                out.push_str(&o);
+            }
+            "error" => {
+                let m = self.expand(args);
+                let here = self.here();
+                self.fatal.get_or_insert_with(|| format!("{here}: *** {m}.  Stop."));
+            }
+            "warning" => {
+                let m = self.expand(args);
+                self.host.write_err(format!("{}: {m}\n", self.here()).as_bytes());
+            }
+            "info" => {
+                let m = self.expand(args);
+                self.host.write_out(format!("{m}\n").as_bytes());
+            }
+            "file" => {
+                let a = split_args(args, 2);
+                let spec = self.expand(a[0]);
+                let spec = spec.trim();
+                let text = a.get(1).map(|t| self.expand(t));
+                let (mode, name) = if let Some(n) = spec.strip_prefix(">>") {
+                    (">>", n.trim())
+                } else if let Some(n) = spec.strip_prefix('>') {
+                    (">", n.trim())
+                } else if let Some(n) = spec.strip_prefix('<') {
+                    ("<", n.trim())
+                } else {
+                    ("?", spec)
+                };
+                let p = self.resolve_path(name);
+                match mode {
+                    "<" => {
+                        if let Ok(s) = std::fs::read_to_string(&p) {
+                            out.push_str(s.strip_suffix('\n').unwrap_or(&s));
+                        }
+                    }
+                    ">" | ">>" => {
+                        use std::io::Write;
+                        let r = std::fs::OpenOptions::new().create(true).write(true).append(mode == ">>").truncate(mode == ">").open(&p).and_then(|mut fh| {
+                            if let Some(t) = &text {
+                                fh.write_all(t.as_bytes())?;
+                                if !t.ends_with('\n') {
+                                    fh.write_all(b"\n")?;
+                                }
+                            }
+                            Ok(())
+                        });
+                        if let Err(e) = r {
+                            self.fatal_at(&format!("open: {name}: {}", qcore::strerror(&e)));
+                        }
+                        self.forget_mtime(name);
+                    }
+                    _ => self.fatal_at(&format!("file: invalid file operation: {spec}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bad_args(&mut self, f: &str) {
+        self.fatal_at(&format!("insufficient number of arguments to function '{f}'"));
+    }
+
+    pub fn fatal_at(&mut self, m: &str) {
+        if self.fatal.is_none() {
+            self.fatal = Some(format!("{}: *** {m}.  Stop.", self.here()));
+        }
+    }
+
+    pub fn glob(&self, pat: &str) -> Vec<String> {
+        if !qcore::has_glob_meta(pat) {
+            return if self.exists(pat) { vec![pat.to_string()] } else { Vec::new() };
+        }
+        let mut v = qcore::glob(&self.cwd, pat);
+        v.sort();
+        v
+    }
+
+    /// Run a command for `$(shell)` / `!=`: newlines become spaces.
+    pub fn run_shell(&mut self, cmd: &str) -> (String, i32) {
+        let shell = self.var("SHELL");
+        let flags = self.var(".SHELLFLAGS");
+        let env = self.recipe_env();
+        let (o, st) = self.host.capture(cmd, &self.cwd, &env, &shell, if flags.is_empty() { "-c" } else { &flags });
+        let mut s = String::from_utf8_lossy(&o).into_owned();
+        while s.ends_with('\n') {
+            s.pop();
+        }
+        (s.replace('\n', " "), st)
+    }
+}
+
+pub fn auto_var(a: &Auto, name: &str) -> Option<String> {
+    let (base, mode) = match name.len() {
+        1 => (name, ' '),
+        2 if name.ends_with('D') || name.ends_with('F') => (&name[..1], name.as_bytes()[1] as char),
+        _ => return None,
+    };
+    let list: Vec<String> = match base {
+        "@" => vec![a.target.clone()],
+        "<" => a.deps.first().cloned().into_iter().collect(),
+        "^" => {
+            let mut seen = std::collections::HashSet::new();
+            a.deps.iter().filter(|d| seen.insert(d.as_str())).cloned().collect()
+        }
+        "+" => a.deps.clone(),
+        "?" => a.newer.clone(),
+        "|" => a.order_only.clone(),
+        "*" => vec![a.stem.clone()],
+        "%" => vec![],
+        _ => return None,
+    };
+    let f = |w: &String| -> String {
+        match mode {
+            'D' => {
+                let d = dir_of(w);
+                if d == "./" { ".".into() } else { d.trim_end_matches(['/', '\\']).to_string() }
+            }
+            'F' => notdir_of(w).to_string(),
+            _ => w.clone(),
+        }
+    };
+    Some(list.iter().map(f).collect::<Vec<_>>().join(" "))
+}
+//! GNU make jobserver on Windows: a named semaphore whose name travels in
+//! MAKEFLAGS as `--jobserver-auth=NAME`. Interoperates with GNU make for
+//! Windows (mingw32-make) and other tools that speak the protocol.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+type HANDLE = *mut c_void;
+
+unsafe extern "system" {
+    fn CreateSemaphoreW(attrs: *mut c_void, initial: i32, max: i32, name: *const u16) -> HANDLE;
+    fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
+    fn ReleaseSemaphore(h: HANDLE, count: i32, prev: *mut i32) -> i32;
+    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    fn CloseHandle(h: HANDLE) -> i32;
+    fn GetCurrentProcessId() -> u32;
+}
+
+const SEMAPHORE_ALL_ACCESS: u32 = 0x1F0003;
+const WAIT_OBJECT_0: u32 = 0;
+
+pub struct JobServer {
+    h: HANDLE,
+    pub name: String,
+}
+
+unsafe impl Send for JobServer {}
+unsafe impl Sync for JobServer {}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl JobServer {
+    /// New jobserver holding `tokens` tokens (jobs - 1).
+    pub fn create(tokens: usize) -> Option<JobServer> {
+        let pid = unsafe { GetCurrentProcessId() };
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("gmake_semaphore_{pid}_{n}");
+        let t = tokens.min(4096) as i32;
+        let h = unsafe { CreateSemaphoreW(std::ptr::null_mut(), t, t.max(1), wide(&name).as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        Some(JobServer { h, name })
+    }
+
+    pub fn open(name: &str) -> Option<JobServer> {
+        let h = unsafe { OpenSemaphoreW(SEMAPHORE_ALL_ACCESS, 0, wide(name).as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        Some(JobServer { h, name: name.to_string() })
+    }
+
+    pub fn try_acquire(&self) -> bool {
+        unsafe { WaitForSingleObject(self.h, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Wait up to `ms` for a token.
+    pub fn acquire_timeout(&self, ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.h, ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn release(&self) {
+        unsafe {
+            ReleaseSemaphore(self.h, 1, std::ptr::null_mut());
+        }
+    }
+}
+
+impl Drop for JobServer {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.h);
+        }
+    }
+}
+
+/// Acquire a token in the background; `cancel` aborts (releasing a token
+/// that arrives after cancellation).
+pub fn acquire_async(js: Arc<JobServer>, cancel: Arc<AtomicBool>, done: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        loop {
+            if cancel.load(Ordering::SeqCst) || qcore::interrupted() {
+                return;
+            }
+            if js.acquire_timeout(100) {
+                if cancel.load(Ordering::SeqCst) {
+                    js.release();
+                    return;
+                }
+                done();
+                return;
+            }
+        }
+    });
+}
+//! qmake — GNU-make-compatible build tool, native on Windows.
+//!
+//! The embedding shell supplies a [`MakeHost`] that runs recipe lines
+//! (in-process for POSIX shells) and captures `$(shell ...)` output.
+//!
+//! Beyond GNU make: `[n/total]` progress counters and a summary on a
+//! terminal, Windows Terminal taskbar progress, hints for missing tools,
+//! and the dependency chain for missing prerequisites.
+
+mod build;
+mod expand;
+mod jobserver;
+mod parse;
+mod state;
+
+use state::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// One recipe invocation.
+pub struct RunRequest<'a> {
+    /// Recipe text after make expansion (possibly several lines joined by
+    /// backslash-newline, as make passes it to the shell).
+    pub script: &'a str,
+    pub cwd: &'a Path,
+    /// Full environment for the recipe.
+    pub env: &'a [(String, String)],
+    /// Value of `$(SHELL)`.
+    pub shell: &'a str,
+    /// Value of `$(.SHELLFLAGS)`, e.g. `-c` or `-ec`.
+    pub shellflags: &'a str,
+    /// When set, stdout and stderr go here instead of the terminal
+    /// (output synchronisation, `-O`).
+    pub capture: Option<&'a mut Vec<u8>>,
+}
+
+pub trait MakeHost: Send + Sync {
+    /// Run a recipe; returns its exit status.
+    fn run(&self, req: RunRequest<'_>) -> i32;
+    /// Run a command for `$(shell ...)`; returns (stdout, status).
+    fn capture(&self, cmd: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str) -> (Vec<u8>, i32);
+    /// Write to make's stdout / stderr (thread-safe, unbuffered).
+    fn write_out(&self, data: &[u8]);
+    fn write_err(&self, data: &[u8]);
+}
+
+/// Embedder-provided defaults.
+#[derive(Clone, Debug, Default)]
+pub struct MakeConfig {
+    /// Default variable values (origin "default"), e.g. `CC=clang`.
+    pub default_vars: Vec<(String, String)>,
+}
+
+pub type Applet = fn(&[String], &mut qcore::Ctx) -> i32;
+
+const VERSION: &str = "4.4.1";
+
+const DEFAULT_VARS: &[(&str, &str)] = &[
+    ("AR", "ar"),
+    ("ARFLAGS", "rv"),
+    ("AS", "as"),
+    ("CC", "cc"),
+    ("CXX", "c++"),
+    ("CPP", "$(CC) -E"),
+    ("FC", "f77"),
+    ("F77", "$(FC)"),
+    ("RM", "rm -f"),
+    ("LEX", "lex"),
+    ("YACC", "yacc"),
+    ("MAKEINFO", "makeinfo"),
+    ("TEX", "tex"),
+    ("COMPILE.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.cpp", "$(COMPILE.cc)"),
+    ("COMPILE.C", "$(COMPILE.cc)"),
+    ("COMPILE.s", "$(AS) $(ASFLAGS) $(TARGET_MACH)"),
+    ("COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.f", "$(FC) $(FFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.cpp", "$(LINK.cc)"),
+    ("LINK.C", "$(LINK.cc)"),
+    ("LINK.o", "$(CC) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.f", "$(FC) $(FFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.s", "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
+    ("LINK.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
+    ("OUTPUT_OPTION", "-o $@"),
+    ("PREPROCESS.S", "$(CC) -E $(CPPFLAGS)"),
+];
+
+const BUILTIN_RULES: &[(&str, &str, &str)] = &[
+    ("%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cxx", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.s", "$(COMPILE.s) -o $@ $<"),
+    ("%.o", "%.S", "$(COMPILE.S) -o $@ $<"),
+    ("%.o", "%.f", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.F", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.f90", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.F90", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    ("%.exe", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.f", "$(LINK.f) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.s", "$(LINK.s) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.S", "$(LINK.S) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.sh", "cat $< >$@ \n chmod a+x $@"),
+];
+
+struct Cli {
+    makefiles: Vec<String>,
+    dirs: Vec<String>,
+    jobs: Option<usize>,
+    jobserver_auth: Option<String>,
+    goals: Vec<String>,
+    assigns: Vec<String>,
+    evals: Vec<String>,
+    progress: Option<bool>,
+    version: bool,
+    help: bool,
+}
+
+fn help_text(prog: &str) -> String {
+    format!(
+        "Usage: {prog} [options] [target] ...\n\
+Options:\n\
+  -B, --always-make           Unconditionally make all targets.\n\
+  -C DIR, --directory=DIR     Change to DIR before doing anything.\n\
+  -e, --environment-overrides Environment variables override makefiles.\n\
+  -E STRING, --eval=STRING    Evaluate STRING as a makefile statement.\n\
+  -f FILE, --file=FILE        Read FILE as a makefile.\n\
+  -i, --ignore-errors         Ignore errors from recipes.\n\
+  -j [N], --jobs[=N]          Allow N jobs at once; all CPUs with no arg.\n\
+  -k, --keep-going            Keep going when some targets can't be made.\n\
+  -n, --just-print, --dry-run Don't actually run any recipe; just print them.\n\
+  -o FILE, --old-file=FILE    Consider FILE to be very old.\n\
+  -O[TYPE], --output-sync[=TYPE]  Synchronize output of parallel jobs.\n\
+  -p, --print-data-base       Print make's internal database.\n\
+  -q, --question              Run no recipe; exit status says if up to date.\n\
+  -r, --no-builtin-rules      Disable the built-in implicit rules.\n\
+  -s, --silent, --quiet       Don't echo recipes.\n\
+  -t, --touch                 Touch targets instead of remaking them.\n\
+  -v, --version               Print the version number of make and exit.\n\
+  -w, --print-directory       Print the current directory.\n\
+  --no-print-directory        Turn off -w.\n\
+  -W FILE, --what-if=FILE     Consider FILE to be infinitely new.\n\
+  --warn-undefined-variables  Warn when an undefined variable is referenced.\n\
+  --progress / --no-progress  [n/total] counters and summary (default: on a terminal;\n\
+                              QMAKE_PROGRESS=0/1 in the environment also works).\n\
+\n\
+qmake: GNU Make {VERSION} compatible, native Windows build (qpsh).\n"
+    )
+}
+
+fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<Cli, String> {
+    let mut cli = Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false };
+    let mut i = 0;
+    let mut only_assigns = false;
+    let need = |i: &mut usize, opt: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i).cloned().ok_or_else(|| format!("option requires an argument -- '{opt}'"))
+    };
+    while i < args.len() {
+        let a = args[i].clone();
+        if only_assigns || (!a.starts_with('-') || a == "-") {
+            if a.contains('=') && !a.starts_with('=') {
+                cli.assigns.push(a);
+            } else if !from_makeflags {
+                cli.goals.push(a);
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            only_assigns = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let take = |i: &mut usize| -> Result<String, String> {
+                match &val {
+                    Some(v) => Ok(v.clone()),
+                    None => need(i, name),
+                }
+            };
+            match name {
+                "file" | "makefile" => cli.makefiles.push(take(&mut i)?),
+                "directory" => cli.dirs.push(take(&mut i)?),
+                "jobs" => cli.jobs = Some(val.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0)),
+                "jobserver-auth" | "jobserver-fds" => cli.jobserver_auth = val.clone(),
+                "keep-going" => opts.keep_going = true,
+                "no-keep-going" | "stop" => opts.keep_going = false,
+                "just-print" | "dry-run" | "recon" => opts.dry_run = true,
+                "silent" | "quiet" => opts.silent = true,
+                "no-silent" => opts.silent = false,
+                "ignore-errors" => opts.ignore_errors = true,
+                "always-make" => opts.always_make = true,
+                "question" => opts.question = true,
+                "touch" => opts.touch = true,
+                "environment-overrides" => opts.env_override = true,
+                "no-builtin-rules" => opts.no_builtin_rules = true,
+                "no-builtin-variables" => {
+                    opts.no_builtin_vars = true;
+                    opts.no_builtin_rules = true;
+                }
+                "print-directory" => opts.print_dir = Some(true),
+                "no-print-directory" => opts.print_dir = Some(false),
+                "output-sync" => opts.output_sync = val.as_deref() != Some("none"),
+                "old-file" | "assume-old" => opts.old_files.push(take(&mut i)?),
+                "what-if" | "new-file" | "assume-new" => opts.new_files.push(take(&mut i)?),
+                "print-data-base" => opts.print_db = true,
+                "trace" => opts.trace = true,
+                "debug" => opts.debug = true,
+                "check-symlink-times" => opts.check_symlinks = true,
+                "warn-undefined-variables" => opts.warn_undefined = true,
+                "eval" => cli.evals.push(take(&mut i)?),
+                "include-dir" => {
+                    take(&mut i)?;
+                }
+                "load-average" | "max-load" | "shuffle" | "no-shuffle" => {}
+                "version" => cli.version = true,
+                "help" => cli.help = true,
+                "progress" => cli.progress = Some(true),
+                "no-progress" => cli.progress = Some(false),
+                _ => {
+                    if !from_makeflags {
+                        return Err(format!("unrecognized option '--{name}'"));
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Short options, possibly bundled: -ks, -j8, -fFILE.
+        let chars: Vec<char> = a[1..].chars().collect();
+        let mut k = 0;
+        while k < chars.len() {
+            let c = chars[k];
+            let rest: String = chars[k + 1..].iter().collect();
+            let arg = |i: &mut usize| -> Result<String, String> { if !rest.is_empty() { Ok(rest.clone()) } else { need(i, &c.to_string()) } };
+            match c {
+                'f' => {
+                    cli.makefiles.push(arg(&mut i)?);
+                    break;
+                }
+                'C' => {
+                    cli.dirs.push(arg(&mut i)?);
+                    break;
+                }
+                'o' => {
+                    opts.old_files.push(arg(&mut i)?);
+                    break;
+                }
+                'W' => {
+                    opts.new_files.push(arg(&mut i)?);
+                    break;
+                }
+                'I' => {
+                    arg(&mut i)?;
+                    break;
+                }
+                'E' => {
+                    cli.evals.push(arg(&mut i)?);
+                    break;
+                }
+                'j' => {
+                    if !rest.is_empty() {
+                        cli.jobs = Some(rest.parse().unwrap_or(0));
+                    } else if let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                        cli.jobs = Some(n);
+                        i += 1;
+                    } else {
+                        cli.jobs = Some(0);
+                    }
+                    break;
+                }
+                'l' => {
+                    if rest.is_empty() && args.get(i + 1).is_some_and(|s| s.parse::<f64>().is_ok()) {
+                        i += 1;
+                    }
+                    break;
+                }
+                'O' => {
+                    opts.output_sync = rest != "none";
+                    break;
+                }
+                'k' => opts.keep_going = true,
+                'S' => opts.keep_going = false,
+                'n' => opts.dry_run = true,
+                's' => opts.silent = true,
+                'i' => opts.ignore_errors = true,
+                'B' => opts.always_make = true,
+                'q' => opts.question = true,
+                't' => opts.touch = true,
+                'e' => opts.env_override = true,
+                'r' => opts.no_builtin_rules = true,
+                'R' => {
+                    opts.no_builtin_vars = true;
+                    opts.no_builtin_rules = true;
+                }
+                'w' => opts.print_dir = Some(true),
+                'p' => opts.print_db = true,
+                'd' => opts.debug = true,
+                'L' => opts.check_symlinks = true,
+                'v' => cli.version = true,
+                'h' => cli.help = true,
+                'b' | 'm' => {}
+                _ => {
+                    if !from_makeflags {
+                        return Err(format!("invalid option -- '{c}'"));
+                    }
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    Ok(cli)
+}
+
+/// Split MAKEFLAGS into words, honouring `\ ` escapes.
+fn split_makeflags(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            ' ' | '\t' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    // First word of single letters without a dash (GNU style).
+    if let Some(f) = out.first_mut() {
+        if !f.starts_with('-') && !f.contains('=') {
+            f.insert(0, '-');
+        }
+    }
+    out
+}
+
+fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, opts: Opts, level: u32, progname: &str) -> Make {
+    Make {
+        vars: VarTable::new(),
+        target_vars: Default::default(),
+        pattern_vars: Vec::new(),
+        targets: Default::default(),
+        target_order: Vec::new(),
+        pattern_rules: Vec::new(),
+        builtin_rules: Vec::new(),
+        suffix_rules: Vec::new(),
+        vpaths: Vec::new(),
+        default_goal: None,
+        cwd,
+        env,
+        host,
+        opts,
+        level,
+        progname: progname.to_string(),
+        makefiles: Vec::new(),
+        missing_includes: Vec::new(),
+        phony: Default::default(),
+        precious: Default::default(),
+        intermediate: Default::default(),
+        secondary: Default::default(),
+        silent_targets: Default::default(),
+        ignore_targets: Default::default(),
+        all_silent: false,
+        all_ignore: false,
+        all_secondary: false,
+        not_parallel: false,
+        oneshell: false,
+        export_all: false,
+        delete_on_error: false,
+        second_expansion: false,
+        posix: false,
+        auto: None,
+        scope: Vec::new(),
+        locals: Vec::new(),
+        expanding: Vec::new(),
+        depth: 0,
+        fatal: None,
+        pos: (Arc::from("<command-line>"), 0),
+        mtimes: Default::default(),
+        restarts: 0,
+        clock_skew: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
+fn builtin_rules() -> Vec<PatternRule> {
+    let file: Arc<str> = Arc::from("<builtin>");
+    BUILTIN_RULES
+        .iter()
+        .map(|(t, d, r)| PatternRule {
+            targets: vec![t.to_string()],
+            deps: vec![d.to_string()],
+            order_only: Vec::new(),
+            recipe: Some(Recipe { lines: r.split('\n').map(|l| l.trim().to_string()).collect(), file: file.clone(), line: 0 }),
+            terminal: false,
+        })
+        .collect()
+}
+
+struct Env<'a> {
+    cli: &'a Cli,
+    mf: &'a Cli,
+    opts: Opts,
+    js: Option<Arc<jobserver::JobServer>>,
+    env: &'a [(String, String)],
+    cwd: PathBuf,
+    host: Arc<dyn MakeHost>,
+    cfg: &'a MakeConfig,
+    level: u32,
+    prog: &'a str,
+    make_cmd: &'a str,
+    progress: bool,
+}
+
+/// Entry point: `args[0]` is the program name.
+pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg: &MakeConfig) -> i32 {
+    let prog = args.first().map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches(".exe").to_string()).unwrap_or_else(|| "make".into());
+    let make_cmd = args.first().cloned().unwrap_or_else(|| "make".into());
+    let env: Vec<(String, String)> = ctx.env.to_vec();
+    let getenv = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let level: u32 = getenv("MAKELEVEL").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let pfx = if level > 0 { format!("{prog}[{level}]") } else { prog.clone() };
+    let say_err = |m: &str| host.write_err(format!("{pfx}: {m}\n").as_bytes());
+
+    // MAKEFLAGS from a parent make first, then our own arguments.
+    let mut opts = Opts { jobs: 1, ..Default::default() };
+    let mf_words = getenv("MAKEFLAGS").map(|s| split_makeflags(&s)).unwrap_or_default();
+    let mf = match parse_cli(&mf_words, &mut opts, true) {
+        Ok(c) => c,
+        Err(_) => Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false },
+    };
+    let cli = match parse_cli(&args[1.min(args.len())..], &mut opts, false) {
+        Ok(c) => c,
+        Err(e) => {
+            say_err(&e);
+            host.write_err(help_text(&prog).as_bytes());
+            return 2;
+        }
+    };
+    if cli.help {
+        host.write_out(help_text(&prog).as_bytes());
+        return 0;
+    }
+    if cli.version {
+        host.write_out(format!("GNU Make {VERSION} (qmake, native Windows build)\nBuilt for x86_64-pc-windows-msvc\nLicense: EUPL-1.2\n").as_bytes());
+        return 0;
+    }
+    let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // Jobs: explicit -j wins; else inherit the parent's jobserver.
+    let mut js: Option<Arc<jobserver::JobServer>> = None;
+    match cli.jobs {
+        Some(n) => {
+            opts.jobs = if n == 0 { ncpu } else { n };
+            if mf.jobserver_auth.is_some() && level > 0 && opts.jobs > 1 {
+                say_err(&format!("warning: -j{} forced in submake: resetting jobserver mode.", opts.jobs));
+            }
+        }
+        None => {
+            if let Some(auth) = &mf.jobserver_auth {
+                js = jobserver::JobServer::open(auth).map(Arc::new);
+                if js.is_none() {
+                    say_err("warning: jobserver unavailable: using -j1.  Add '+' to parent make rule.");
+                    opts.jobs = 1;
+                } else {
+                    opts.jobs = mf.jobs.filter(|&n| n > 0).unwrap_or(2);
+                }
+            } else {
+                opts.jobs = mf.jobs.map(|n| if n == 0 { ncpu } else { n }).unwrap_or(1);
+            }
+        }
+    }
+    if js.is_none() && opts.jobs > 1 {
+        js = jobserver::JobServer::create(opts.jobs - 1).map(Arc::new);
+    }
+
+    // Working directory.
+    let mut cwd = ctx.cwd.to_path_buf();
+    for d in &cli.dirs {
+        cwd = qcore::resolve(&cwd, d);
+    }
+    if !cwd.is_dir() {
+        say_err(&format!("*** {}: No such file or directory.  Stop.", qcore::display_path(&cwd)));
+        return 2;
+    }
+    let cwd = PathBuf::from(qcore::normalize(&qcore::display_path(&cwd)));
+    let print_dir = opts.print_dir.unwrap_or(!opts.silent && (level > 0 || !cli.dirs.is_empty()));
+    let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
+
+    let dir_msg = |what: &str| host.write_out(format!("{pfx}: {what} directory '{}'\n", qcore::display_path(&cwd)).as_bytes());
+    if print_dir {
+        dir_msg("Entering");
+    }
+    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: host.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress };
+    let st = run(&e);
+    if print_dir {
+        dir_msg("Leaving");
+    }
+    st
+}
+
+fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
+    let opts = &e.opts;
+    let mut m = new_make(e.host.clone(), e.cwd.clone(), e.env.to_vec(), opts.clone(), e.level, e.prog);
+    m.restarts = restarts;
+    if !opts.no_builtin_vars {
+        for (k, v) in DEFAULT_VARS {
+            m.vars.insert(k.to_string(), VarDef::new(v.to_string(), true, Origin::Default));
+        }
+        for (k, v) in &e.cfg.default_vars {
+            m.vars.insert(k.clone(), VarDef::new(v.clone(), true, Origin::Default));
+        }
+        m.builtin_rules = builtin_rules();
+    }
+    let simple = |m: &mut Make, k: &str, v: String, o: Origin| {
+        m.vars.insert(k.to_string(), VarDef::new(v, false, o));
+    };
+    simple(&mut m, ".SUFFIXES", if opts.no_builtin_rules { String::new() } else { parse::DEFAULT_SUFFIXES.to_string() }, Origin::Default);
+    for (k, v) in e.env {
+        if k.is_empty() || matches!(k.as_str(), "SHELL" | "MAKEFLAGS" | "MFLAGS" | "MAKELEVEL" | "MAKEOVERRIDES") {
+            continue;
+        }
+        m.vars.insert(k.clone(), VarDef::new(v.clone(), true, if opts.env_override { Origin::EnvOverride } else { Origin::Environment }));
+    }
+    simple(&mut m, "SHELL", "/bin/sh".into(), Origin::Default);
+    simple(&mut m, ".SHELLFLAGS", "-c".into(), Origin::Default);
+    simple(&mut m, "MAKE", e.make_cmd.to_string(), Origin::Default);
+    simple(&mut m, "MAKE_COMMAND", e.make_cmd.to_string(), Origin::Default);
+    simple(&mut m, "MAKE_VERSION", VERSION.into(), Origin::Default);
+    simple(&mut m, "MAKE_HOST", "x86_64-pc-windows-msvc".into(), Origin::Default);
+    simple(&mut m, "MAKELEVEL", e.level.to_string(), Origin::Environment);
+    simple(&mut m, "CURDIR", qcore::display_path(&e.cwd), Origin::File);
+    simple(&mut m, "MAKECMDGOALS", e.cli.goals.join(" "), Origin::Default);
+    simple(&mut m, "MAKE_RESTARTS", if restarts > 0 { restarts.to_string() } else { String::new() }, Origin::Default);
+    simple(&mut m, ".FEATURES", "target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export".into(), Origin::Default);
+    simple(&mut m, ".RECIPEPREFIX", String::new(), Origin::Default);
+    simple(&mut m, "MAKEFILE_LIST", String::new(), Origin::File);
+    if let Some(j) = &e.js {
+        simple(&mut m, "\u{1}jobserver", j.name.clone(), Origin::Automatic);
+    }
+    simple(&mut m, "\u{1}progress", if e.progress { "1".into() } else { "0".into() }, Origin::Automatic);
+    for a in e.mf.assigns.iter().chain(e.cli.assigns.iter()) {
+        if let Some((name, op, value)) = parse::find_assign(a) {
+            let name = name.trim().to_string();
+            m.vars.remove(&name);
+            m.assign(&name, op, value, Origin::CommandLine);
+        }
+    }
+    let mflags = m.makeflags();
+    simple(&mut m, "MAKEFLAGS", mflags.clone(), Origin::File);
+    simple(&mut m, "MFLAGS", mflags.split(" -- ").next().unwrap_or("").to_string(), Origin::File);
+    for (i, ev) in e.cli.evals.iter().enumerate() {
+        if let Err(err) = m.parse_text(ev, Arc::from("--eval"), i + 1) {
+            m.err(&err.0);
+            return Err(2);
+        }
+    }
+    if let Some(list) = e.env.iter().find(|(k, _)| k == "MAKEFILES").map(|(_, v)| v.clone()) {
+        for f in list.split_whitespace() {
+            let dg = m.default_goal.clone();
+            let _ = m.read_makefile(f);
+            m.default_goal = dg;
+        }
+    }
+    let mut found_any = false;
+    if e.cli.makefiles.is_empty() {
+        // The file system ignores case: use the name as it is on disk.
+        let on_disk: Vec<String> = std::fs::read_dir(&e.cwd)
+            .map(|rd| rd.flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let pick = ["GNUmakefile", "makefile", "Makefile"]
+            .iter()
+            .find_map(|n| on_disk.iter().find(|d| d == n))
+            .or_else(|| ["GNUmakefile", "makefile", "Makefile"].iter().find_map(|n| on_disk.iter().find(|d| d.eq_ignore_ascii_case(n))))
+            .cloned();
+        for n in pick.iter().map(|s| s.as_str()) {
+            match m.read_makefile(n) {
+                Ok(true) => {
+                    found_any = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    m.err(&err.0);
+                    return Err(2);
+                }
+            }
+        }
+    } else {
+        for f in &e.cli.makefiles {
+            match m.read_makefile(f) {
+                Ok(true) => found_any = true,
+                Ok(false) => m.missing_includes.push((f.clone(), Arc::from("<command-line>"), 1)),
+                Err(err) => {
+                    m.err(&err.0);
+                    return Err(2);
+                }
+            }
+        }
+    }
+    if let Some(f) = m.fatal.take() {
+        m.err(&f);
+        return Err(2);
+    }
+    m.second_expand();
+    Ok((m, found_any))
+}
+
+/// Try to remake the makefiles. Returns Ok(true) if any was remade (restart).
+fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>) -> Result<bool, i32> {
+    let mut names: Vec<String> = m.makefiles.clone();
+    names.extend(m.missing_includes.iter().map(|(n, _, _)| n.clone()));
+    names.dedup();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut g = build::Graph::new();
+    g.makefile_goals = true;
+    let ids = m.plan_goals(&mut g, &names, true);
+    let goal_ids: Vec<usize> = ids
+        .into_iter()
+        .zip(names.iter())
+        .filter_map(|(id, n)| {
+            let k = Make::key(n);
+            if m.phony.contains(&k) {
+                return None;
+            }
+            // Double-colon rules without prerequisites would loop forever.
+            if m.targets.get(&k).is_some_and(|t| t.double_colon && t.rules.iter().all(|r| r.deps.is_empty())) {
+                return None;
+            }
+            id.filter(|&i| g.has_recipe_or_deps(i))
+        })
+        .collect();
+    if goal_ids.is_empty() {
+        return Ok(false);
+    }
+    let (q, t) = (m.opts.question, m.opts.touch);
+    m.opts.question = false;
+    m.opts.touch = false;
+    let (st, ran) = m.execute(&mut g, &goal_ids, true, js.clone());
+    m.opts.question = q;
+    m.opts.touch = t;
+    if st == 130 {
+        return Err(130);
+    }
+    Ok(ran && st == 0 && !m.opts.dry_run)
+}
+
+fn run(e: &Env) -> i32 {
+    let mut restarts = 0;
+    loop {
+        let (mut m, found_any) = match setup(e, restarts) {
+            Ok(x) => x,
+            Err(st) => return st,
+        };
+        if restarts < 10 {
+            match remake_makefiles(&mut m, &e.js) {
+                Ok(true) => {
+                    restarts += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(st) => return st,
+            }
+        }
+        // Required includes that still do not exist.
+        for (n, file, line) in m.missing_includes.clone() {
+            if line > 0 && !m.exists(&n) {
+                m.err(&format!("{file}:{line}: {n}: No such file or directory"));
+                let mut g = build::Graph::new();
+                m.plan_goals(&mut g, std::slice::from_ref(&n), false);
+                match g.errors.first() {
+                    Some(err) => report(&m, err, true),
+                    None => m.err(&format!("*** No rule to make target '{n}'.  Stop.")),
+                }
+                return 2;
+            }
+        }
+        if e.opts.print_db {
+            print_db(&m);
+        }
+        let goals: Vec<String> = if !e.cli.goals.is_empty() {
+            e.cli.goals.clone()
+        } else {
+            let dg = m.vars.get(".DEFAULT_GOAL").map(|v| v.value.trim().to_string()).filter(|s| !s.is_empty());
+            match dg.or_else(|| m.default_goal.clone()) {
+                Some(g) => vec![g],
+                None => {
+                    if found_any {
+                        m.err("*** No targets.  Stop.");
+                    } else {
+                        m.err("*** No targets specified and no makefile found.  Stop.");
+                    }
+                    return 2;
+                }
+            }
+        };
+        let mut g = build::Graph::new();
+        let ids = m.plan_goals(&mut g, &goals, false);
+        if !g.errors.is_empty() {
+            for err in &g.errors {
+                report(&m, err, !e.opts.keep_going);
+            }
+            if !e.opts.keep_going {
+                return 2;
+            }
+        }
+        let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();
+        let (st, _) = m.execute(&mut g, &goal_ids, false, e.js.clone());
+        if st == 0 && !e.opts.question {
+            for (gname, id) in goals.iter().zip(ids.iter()) {
+                let Some(id) = id else { continue };
+                if g.subtree_ran(*id) {
+                    continue;
+                }
+                if g.has_recipe(*id) || g.is_leaf(*id) {
+                    m.msg(&format!("'{gname}' is up to date."));
+                } else {
+                    m.msg(&format!("Nothing to be done for '{gname}'."));
+                }
+            }
+        }
+        if m.clock_skew.load(std::sync::atomic::Ordering::Relaxed) {
+            m.err("warning:  Clock skew detected.  Your build may be incomplete.");
+        }
+        if !g.errors.is_empty() && st == 0 {
+            return 2;
+        }
+        return st;
+    }
+}
+
+/// Print a planning error: GNU's line (plus "  Stop."), then qmake's
+/// extra hint lines.
+fn report(m: &Make, err: &str, stop: bool) {
+    let (first, rest) = match err.split_once('\n') {
+        Some((a, b)) => (a, Some(b)),
+        None => (err, None),
+    };
+    m.err(&format!("{first}{}", if stop { "  Stop." } else { "" }));
+    if let Some(r) = rest {
+        m.host.write_err(format!("{r}\n").as_bytes());
+    }
+}
+
+fn print_db(m: &Make) {
+    let mut s = String::from("# Make data base (qmake)\n\n# Variables\n\n");
+    let mut keys: Vec<&String> = m.vars.keys().filter(|k| !k.starts_with('\u{1}')).collect();
+    keys.sort();
+    for k in keys {
+        let v = &m.vars[k];
+        s.push_str(&format!("# {}\n{k} {} {}\n", v.origin.name(), if v.recursive { "=" } else { ":=" }, v.value));
+    }
+    s.push_str("\n# Files\n\n");
+    for k in &m.target_order {
+        let t = &m.targets[k];
+        for r in &t.rules {
+            s.push_str(&format!("{k}:{} {}{}\n", if t.double_colon { ":" } else { "" }, r.deps.join(" "), if r.order_only.is_empty() { String::new() } else { format!(" | {}", r.order_only.join(" ")) }));
+            if let Some(rc) = &r.recipe {
+                for l in &rc.lines {
+                    s.push_str(&format!("\t{l}\n"));
+                }
+            }
+        }
+        s.push('\n');
+    }
+    m.host.write_out(s.as_bytes());
+}
+//! Makefile reader.
+
+use crate::state::*;
+use std::sync::Arc;
+
+pub const DEFAULT_SUFFIXES: &str = ".out .a .ln .o .c .cc .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el .obj .exe .lo .la .cxx .f90 .F90 .rc .res";
+
+enum Ctx {
+    None,
+    /// Explicit targets (keys) receiving recipe lines; rule index per
+    /// target; line of the rule.
+    /// (key, rule index, first dep added by this line, count), rule line.
+    Targets(Vec<(String, usize, usize, usize)>, usize),
+    Pattern(usize),
+    Suffix(usize),
+    /// Special target or inactive rule: swallow recipe lines.
+    Ignore,
+}
+
+struct Cond {
+    active: bool,
+    taken: bool,
+    outer: bool,
+}
+
+fn odd_backslashes(s: &str) -> bool {
+    s.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1
+}
+
+/// Strip a `#` comment (not escaped with `\`). `\#` becomes `#`.
+fn strip_comment(s: &str) -> String {
+    if !s.contains('#') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'#' {
+            out.push('#');
+            i += 2;
+            continue;
+        }
+        if b[i] == b'#' {
+            break;
+        }
+        let c = s[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Find an assignment operator at top level before any rule colon.
+/// Returns (name, op, value).
+pub fn find_assign(line: &str) -> Option<(&str, &'static str, &str)> {
+    let b = line.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            _ if depth > 0 => {}
+            b'=' => return Some((line[..i].trim_end(), "=", &line[i + 1..])),
+            b':' => {
+                // Drive letter in a path (C:/x) is not a rule colon.
+                if is_drive_colon(b, i) {
+                    i += 1;
+                    continue;
+                }
+                for op in [":::=", "::=", ":="] {
+                    if line[i..].starts_with(op) {
+                        return Some((line[..i].trim_end(), op, &line[i + op.len()..]));
+                    }
+                }
+                return None;
+            }
+            b'+' | b'?' | b'!' if b.get(i + 1) == Some(&b'=') => {
+                let op = match b[i] {
+                    b'+' => "+=",
+                    b'?' => "?=",
+                    _ => "!=",
+                };
+                return Some((line[..i].trim_end(), op, &line[i + 2..]));
+            }
+            b';' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn is_drive_colon(b: &[u8], i: usize) -> bool {
+    i >= 1
+        && b[i - 1].is_ascii_alphabetic()
+        && (i == 1 || matches!(b[i - 2], b' ' | b'\t' | b'(' | b','))
+        && matches!(b.get(i + 1), Some(b'/') | Some(b'\\'))
+}
+
+/// Index of the first top-level rule colon.
+fn find_colon(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        match b[i] {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            b':' if depth == 0 && !is_drive_colon(b, i) => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top(line: &str, ch: u8) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        match b[i] {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            c if c == ch && depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Make {
+    pub fn can_set(&self, name: &str, origin: Origin) -> bool {
+        match self.vars.get(name) {
+            None => true,
+            Some(old) => !matches!(
+                (old.origin, origin),
+                (Origin::CommandLine, Origin::File | Origin::Environment | Origin::Default)
+                    | (Origin::Override, Origin::File | Origin::Environment | Origin::Default)
+                    | (Origin::EnvOverride, Origin::File | Origin::Default)
+                    | (Origin::Environment, Origin::Default)
+            ) && !(old.origin == Origin::Environment && origin == Origin::File && self.opts.env_override),
+        }
+    }
+
+    pub fn assign(&mut self, name: &str, op: &str, value: &str, origin: Origin) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if !self.can_set(name, origin) {
+            return;
+        }
+        let value = value.trim_start_matches([' ', '\t']);
+        let (val, recursive) = match op {
+            "=" => (value.to_string(), true),
+            ":=" | "::=" | ":::=" => (self.expand(value), false),
+            "?=" => {
+                if self.vars.contains_key(name) {
+                    return;
+                }
+                (value.to_string(), true)
+            }
+            "+=" => match self.vars.get(name) {
+                Some(old) => {
+                    let (ov, orec) = (old.value.clone(), old.recursive);
+                    let add = if orec { value.to_string() } else { self.expand(value) };
+                    let v = if ov.is_empty() { add } else if add.is_empty() { ov } else { format!("{ov} {add}") };
+                    (v, orec)
+                }
+                None => (value.to_string(), true),
+            },
+            "!=" => {
+                let cmd = self.expand(value);
+                let (o, st) = self.run_shell(&cmd);
+                self.vars.insert(".SHELLSTATUS".into(), VarDef::new(st.to_string(), false, Origin::Automatic));
+                (o, true)
+            }
+            _ => return,
+        };
+        let export = self.vars.get(name).and_then(|v| v.export);
+        let origin = if origin == Origin::File && self.vars.get(name).is_some_and(|v| v.origin == Origin::Environment) && self.opts.env_override {
+            return;
+        } else {
+            origin
+        };
+        let mut d = VarDef::new(val, recursive, origin);
+        d.export = export;
+        self.vars.insert(name.to_string(), d);
+        match name {
+            ".DEFAULT_GOAL" => {}
+            "VPATH" => {}
+            _ => {}
+        }
+    }
+
+    /// Read a makefile. Returns false if it does not exist.
+    pub fn read_makefile(&mut self, name: &str) -> MResult<bool> {
+        let p = self.resolve_path(name);
+        let data = match std::fs::read(&p) {
+            Ok(d) => d,
+            Err(_) => return Ok(false),
+        };
+        let text = String::from_utf8_lossy(&data).into_owned();
+        self.makefiles.push(name.to_string());
+        let list = self.makefiles.join(" ");
+        self.vars.insert("MAKEFILE_LIST".into(), VarDef::new(format!(" {list}"), false, Origin::File));
+        let file: Arc<str> = Arc::from(name);
+        let saved = self.pos.clone();
+        let r = self.parse_text(&text, file, 1);
+        self.pos = saved;
+        r.map(|_| true)
+    }
+
+    fn recipe_prefix(&self) -> char {
+        self.vars.get(".RECIPEPREFIX").and_then(|v| v.value.chars().next()).unwrap_or('\t')
+    }
+
+    pub fn parse_text(&mut self, text: &str, file: Arc<str>, line0: usize) -> MResult<()> {
+        let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+        let mut conds: Vec<Cond> = Vec::new();
+        let mut ctx = Ctx::None;
+        let mut i = 0;
+        while i < lines.len() {
+            let lineno = line0 + i;
+            let raw = lines[i];
+            i += 1;
+            self.pos = (file.clone(), lineno);
+            if let Some(f) = self.fatal.take() {
+                return Err(MakeError(f));
+            }
+            let active = conds.iter().all(|c| c.active);
+            let prefix = self.recipe_prefix();
+            if raw.starts_with(prefix) && !matches!(ctx, Ctx::None) {
+                let mut text = raw[prefix.len_utf8()..].to_string();
+                while odd_backslashes(&text) && i < lines.len() {
+                    text.push('\n');
+                    let next = lines[i];
+                    i += 1;
+                    text.push_str(next.strip_prefix(prefix).unwrap_or(next));
+                }
+                if active {
+                    self.add_recipe_line(&ctx, text, &file, lineno);
+                }
+                continue;
+            }
+            // Logical line.
+            let mut line = raw.to_string();
+            while odd_backslashes(&line) && i < lines.len() {
+                line.pop();
+                let t = line.trim_end().len();
+                line.truncate(t);
+                line.push(' ');
+                line.push_str(lines[i].trim_start());
+                i += 1;
+            }
+            let line = strip_comment(&line);
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            // Conditionals are processed even in inactive regions.
+            let (kw, rest) = match t.find([' ', '\t', '(']) {
+                Some(p) => (&t[..p], t[p..].trim_start()),
+                None => (t, ""),
+            };
+            let not_assign = !rest.starts_with('=') && !rest.starts_with(":=") && !rest.starts_with("+=") && !rest.starts_with("?=");
+            match kw {
+                "ifeq" | "ifneq" | "ifdef" | "ifndef" if not_assign => {
+                    let outer = active;
+                    let val = if outer { self.eval_cond(kw, rest)? } else { false };
+                    conds.push(Cond { active: outer && val, taken: val, outer });
+                    continue;
+                }
+                "else" if not_assign => {
+                    let Some(c) = conds.last_mut() else {
+                        return Err(MakeError(format!("{}:{lineno}: *** extraneous 'else'.  Stop.", file)));
+                    };
+                    let outer = c.outer;
+                    let taken = c.taken;
+                    if rest.is_empty() {
+                        let c = conds.last_mut().unwrap();
+                        c.active = outer && !taken;
+                        c.taken = true;
+                    } else {
+                        let (k2, r2) = match rest.find([' ', '\t', '(']) {
+                            Some(p) => (&rest[..p], rest[p..].trim_start()),
+                            None => (rest, ""),
+                        };
+                        let val = if outer && !taken { self.eval_cond(k2, r2)? } else { false };
+                        let c = conds.last_mut().unwrap();
+                        c.active = outer && !taken && val;
+                        c.taken = taken || val;
+                    }
+                    continue;
+                }
+                "endif" if not_assign => {
+                    if conds.pop().is_none() {
+                        return Err(MakeError(format!("{}:{lineno}: *** extraneous 'endif'.  Stop.", file)));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if !active {
+                // Skip define bodies in inactive regions too.
+                if kw == "define" || (matches!(kw, "override" | "export") && rest.starts_with("define")) {
+                    let mut depth = 1;
+                    while i < lines.len() && depth > 0 {
+                        let l = lines[i].trim();
+                        i += 1;
+                        if l == "endef" || l.starts_with("endef ") {
+                            depth -= 1;
+                        } else if l.starts_with("define ") || l == "define" {
+                            depth += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            ctx = Ctx::None;
+            // define
+            let (mods, after_mods) = take_modifiers(t);
+            let (kw2, rest2) = match after_mods.find([' ', '\t']) {
+                Some(p) => (&after_mods[..p], after_mods[p..].trim_start()),
+                None => (after_mods, ""),
+            };
+            if kw2 == "define" && !rest2.starts_with('=') {
+                let mut spec = rest2.trim().to_string();
+                let mut op = "=";
+                for o in [":::=", "::=", ":=", "+=", "?=", "!=", "="] {
+                    if let Some(s) = spec.strip_suffix(o) {
+                        op = o;
+                        spec = s.trim().to_string();
+                        break;
+                    }
+                }
+                let name = self.expand(&spec);
+                let mut body: Vec<&str> = Vec::new();
+                let mut depth = 1;
+                let mut closed = false;
+                while i < lines.len() {
+                    let l = lines[i];
+                    i += 1;
+                    let tl = l.trim();
+                    if tl == "endef" || tl.starts_with("endef ") || tl.starts_with("endef\t") {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    } else if tl.starts_with("define ") || tl == "define" {
+                        depth += 1;
+                    }
+                    body.push(l);
+                }
+                if !closed {
+                    return Err(MakeError(format!("{}:{lineno}: *** missing 'endef', unterminated 'define'.  Stop.", file)));
+                }
+                let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+                let value = body.join("\n");
+                if op == "=" {
+                    if self.can_set(&name, origin) {
+                        self.vars.insert(name.clone(), VarDef::new(value, true, origin));
+                    }
+                } else {
+                    self.assign(&name, op, &value, origin);
+                }
+                if mods.contains(&"export") {
+                    if let Some(v) = self.vars.get_mut(&name) {
+                        v.export = Some(true);
+                    }
+                }
+                continue;
+            }
+            match kw2 {
+                "include" | "-include" | "sinclude" if find_assign(after_mods).is_none() => {
+                    let names = self.expand(rest2);
+                    let optional = kw2 != "include";
+                    for w in words(&names).map(|s| s.to_string()).collect::<Vec<_>>() {
+                        let list = if qcore::has_glob_meta(&w) { self.glob(&w) } else { vec![w.clone()] };
+                        for n in list {
+                            if !self.read_makefile(&n)? {
+                                self.missing_includes.push((n.clone(), file.clone(), if optional { 0 } else { lineno }));
+                            }
+                        }
+                    }
+                    self.pos = (file.clone(), lineno);
+                    continue;
+                }
+                "vpath" if find_assign(after_mods).is_none() => {
+                    let r = self.expand(rest2);
+                    let mut it = r.split_whitespace();
+                    match it.next() {
+                        None => self.vpaths.clear(),
+                        Some(pat) => {
+                            let dirs: Vec<String> = it.flat_map(|d| split_path_list(d)).collect();
+                            if dirs.is_empty() {
+                                self.vpaths.retain(|(p, _)| p != pat);
+                            } else {
+                                self.vpaths.push((pat.to_string(), dirs));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "undefine" => {
+                    let n = self.expand(rest2.trim());
+                    let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+                    if self.can_set(&n, origin) {
+                        self.vars.remove(&n);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            // export / unexport without assignment.
+            if (mods == ["export"] || mods == ["unexport"]) && find_assign(after_mods).is_none() && find_colon(after_mods).is_none() {
+                let exp = mods[0] == "export";
+                if after_mods.is_empty() {
+                    self.export_all = exp;
+                } else {
+                    let names = self.expand(after_mods);
+                    for n in words(&names) {
+                        let d = self.vars.entry(n.to_string()).or_insert_with(|| {
+                            let mut d = VarDef::new(String::new(), true, Origin::File);
+                            d.export = None;
+                            d
+                        });
+                        d.export = Some(exp);
+                    }
+                }
+                continue;
+            }
+            // Assignment? (The value keeps trailing blanks, as in GNU make.)
+            let (_, after_mods_full) = take_modifiers(line.trim_start_matches([' ', '\t']));
+            if let Some((name, op, value)) = find_assign(after_mods_full) {
+                if !name.is_empty() && !name.contains(char::is_whitespace) || name.contains('$') {
+                    let name = self.expand(name);
+                    let name = name.trim().to_string();
+                    let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+                    self.assign(&name, op, value, origin);
+                    if mods.contains(&"export") {
+                        if let Some(v) = self.vars.get_mut(&name) {
+                            v.export = Some(true);
+                        }
+                    }
+                    if mods.contains(&"unexport") {
+                        if let Some(v) = self.vars.get_mut(&name) {
+                            v.export = Some(false);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Rule.
+            if find_colon(t).is_some() {
+                ctx = self.parse_rule(t, &file, lineno)?;
+                continue;
+            }
+            // Something else: GNU's "missing separator".
+            let exp = self.expand(t);
+            if exp.trim().is_empty() {
+                continue;
+            }
+            let hint = if raw.starts_with("        ") { " (did you mean TAB instead of 8 spaces?)" } else { "" };
+            return Err(MakeError(format!("{}:{lineno}: *** missing separator{hint}.  Stop.", file)));
+        }
+        if let Some(f) = self.fatal.take() {
+            return Err(MakeError(f));
+        }
+        if !conds.is_empty() {
+            return Err(MakeError(format!("{}:{}: *** missing 'endif'.  Stop.", file, line0 + lines.len())));
+        }
+        Ok(())
+    }
+
+    fn eval_cond(&mut self, kw: &str, rest: &str) -> MResult<bool> {
+        match kw {
+            "ifdef" | "ifndef" => {
+                let name = self.expand(rest.trim());
+                let v = self.lookup(name.trim()).map(|(v, _)| !v.is_empty()).unwrap_or(false);
+                Ok(if kw == "ifdef" { v } else { !v })
+            }
+            "ifeq" | "ifneq" => {
+                let (a, b) = self.cond_args(rest)?;
+                let a = self.expand(&a);
+                let b = self.expand(&b);
+                Ok((a == b) == (kw == "ifeq"))
+            }
+            _ => Err(MakeError(format!("{}: *** invalid syntax in conditional.  Stop.", self.here()))),
+        }
+    }
+
+    fn cond_args(&self, rest: &str) -> MResult<(String, String)> {
+        let r = rest.trim();
+        let bad = || MakeError(format!("{}: *** invalid syntax in conditional.  Stop.", self.here()));
+        if let Some(inner) = r.strip_prefix('(') {
+            let inner = inner.strip_suffix(')').ok_or_else(bad)?;
+            let c = find_top(inner, b',').ok_or_else(bad)?;
+            return Ok((inner[..c].trim().to_string(), inner[c + 1..].trim().to_string()));
+        }
+        // "a" "b" or 'a' 'b'
+        let mut parts = Vec::new();
+        let mut s = r;
+        for _ in 0..2 {
+            let q = s.chars().next().ok_or_else(bad)?;
+            if q != '"' && q != '\'' {
+                return Err(bad());
+            }
+            let end = s[1..].find(q).ok_or_else(bad)? + 1;
+            parts.push(s[1..end].to_string());
+            s = s[end + 1..].trim_start();
+        }
+        Ok((parts[0].clone(), parts[1].clone()))
+    }
+
+    fn add_recipe_line(&mut self, ctx: &Ctx, text: String, file: &Arc<str>, lineno: usize) {
+        let push = |r: &mut Option<Recipe>| match r {
+            Some(rc) => rc.lines.push(text.clone()),
+            None => *r = Some(Recipe { lines: vec![text.clone()], file: file.clone(), line: lineno }),
+        };
+        match ctx {
+            Ctx::Targets(ts, rule_line) => {
+                let mut warns = String::new();
+                for (k, idx, start, len) in ts {
+                    if let Some(t) = self.targets.get_mut(k) {
+                        if let Some(r) = t.rules.get_mut(*idx) {
+                            // The rule with the recipe lists its prerequisites first.
+                            if r.recipe.is_none() && *start > 0 && start + len <= r.deps.len() {
+                                r.deps[..start + len].rotate_right(*len);
+                            }
+                            let stale = r.recipe.as_ref().is_some_and(|rc| *rc.file != **file || rc.line < *rule_line);
+                            if stale {
+                                let old = r.recipe.take().unwrap();
+                                warns.push_str(&format!(
+                                    "{file}:{lineno}: warning: overriding recipe for target '{k}'\n{}:{}: warning: ignoring old recipe for target '{k}'\n",
+                                    old.file, old.line
+                                ));
+                            }
+                            push(&mut r.recipe);
+                        }
+                    }
+                }
+                if !warns.is_empty() {
+                    self.host.write_err(warns.as_bytes());
+                }
+            }
+            Ctx::Pattern(i) => {
+                if let Some(r) = self.pattern_rules.get_mut(*i) {
+                    push(&mut r.recipe);
+                }
+            }
+            Ctx::Suffix(i) => {
+                if let Some(r) = self.suffix_rules.get_mut(*i) {
+                    push(&mut r.2);
+                }
+            }
+            Ctx::Ignore | Ctx::None => {}
+        }
+    }
+
+    fn split_words_glob(&self, s: &str) -> Vec<String> {
+        let mut v = Vec::new();
+        for w in words(s) {
+            if qcore::has_glob_meta(w) && !w.contains('%') {
+                let g = self.glob(w);
+                if !g.is_empty() {
+                    v.extend(g);
+                    continue;
+                }
+            }
+            v.push(w.to_string());
+        }
+        v
+    }
+
+    fn known_suffix(&self, s: &str) -> bool {
+        self.vars.get(".SUFFIXES").map(|v| words(&v.value).any(|x| x == s)).unwrap_or(false)
+    }
+
+    fn parse_rule(&mut self, line: &str, file: &Arc<str>, lineno: usize) -> MResult<Ctx> {
+        let colon = find_colon(line).unwrap();
+        let targets_raw = &line[..colon];
+        let mut rest = &line[colon + 1..];
+        let mut double = false;
+        if let Some(r) = rest.strip_prefix(':') {
+            double = true;
+            rest = r;
+        }
+        if let Some(r) = rest.strip_prefix('&') {
+            // Grouped targets `a b &: deps` — built separately here.
+            rest = r;
+        }
+        let targets_s = self.expand(targets_raw);
+        let targets = self.split_words_glob(&targets_s);
+        if targets.is_empty() {
+            return Ok(Ctx::Ignore);
+        }
+        // Target-specific variable?
+        if let Some((name, op, value)) = find_assign(rest) {
+            let (mods, name_m) = take_modifiers(name.trim());
+            let name = self.expand(name_m);
+            let name = name.trim().to_string();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+                let value = value.trim_start();
+                let mut d = match op {
+                    ":=" | "::=" | ":::=" => VarDef::new(self.expand(value), false, origin),
+                    "!=" => {
+                        let c = self.expand(value);
+                        VarDef::new(self.run_shell(&c).0, true, origin)
+                    }
+                    _ => VarDef::new(value.to_string(), true, origin),
+                };
+                d.append = op == "+=";
+                d.cond = op == "?=";
+                if mods.contains(&"export") {
+                    d.export = Some(true);
+                }
+                for t in &targets {
+                    if find_percent(t).is_some() {
+                        match self.pattern_vars.iter_mut().find(|(p, _)| p == t) {
+                            Some((_, tbl)) => {
+                                Arc::make_mut(tbl).insert(name.clone(), d.clone());
+                            }
+                            None => {
+                                let mut tbl = VarTable::new();
+                                tbl.insert(name.clone(), d.clone());
+                                self.pattern_vars.push((t.clone(), Arc::new(tbl)));
+                            }
+                        }
+                    } else {
+                        let k = Make::key(t);
+                        let tbl = self.target_vars.entry(k).or_default();
+                        Arc::make_mut(tbl).insert(name.clone(), d.clone());
+                    }
+                }
+                return Ok(Ctx::None);
+            }
+        }
+        // Recipe after ';'.
+        let (deps_raw, inline_recipe) = match find_top(rest, b';') {
+            Some(p) => (&rest[..p], Some(rest[p + 1..].to_string())),
+            None => (rest, None),
+        };
+        // Static pattern rule: targets: tpat: deps
+        let (static_pat, deps_raw) = match find_colon(deps_raw) {
+            Some(c2) => (Some(self.expand(&deps_raw[..c2]).trim().to_string()), &deps_raw[c2 + 1..]),
+            None => (None, deps_raw),
+        };
+        let deps_s = self.expand(deps_raw);
+        let (normal_s, oo_s) = match deps_s.find('|') {
+            Some(p) => (&deps_s[..p], &deps_s[p + 1..]),
+            None => (deps_s.as_str(), ""),
+        };
+        let (deps, order_only) = if self.second_expansion && deps_s.contains('$') {
+            (split_top_words(normal_s), split_top_words(oo_s))
+        } else {
+            (self.split_words_glob(normal_s), self.split_words_glob(oo_s))
+        };
+        let recipe = inline_recipe.map(|r| Recipe { lines: vec![r.trim_start().to_string()], file: file.clone(), line: lineno });
+
+        // Special targets.
+        let first = targets[0].as_str();
+        if targets.len() == 1 && first.starts_with('.') && static_pat.is_none() {
+            let all = deps.is_empty();
+            let handled = match first {
+                ".PHONY" => {
+                    for d in &deps {
+                        self.phony.insert(Make::key(d));
+                    }
+                    true
+                }
+                ".SUFFIXES" => {
+                    if all {
+                        self.vars.insert(".SUFFIXES".into(), VarDef::new(String::new(), false, Origin::Default));
+                    } else {
+                        let cur = self.vars.get(".SUFFIXES").map(|v| v.value.clone()).unwrap_or_default();
+                        let add = deps.join(" ");
+                        self.vars.insert(".SUFFIXES".into(), VarDef::new(format!("{cur} {add}").trim().to_string(), false, Origin::Default));
+                    }
+                    true
+                }
+                ".PRECIOUS" => {
+                    self.precious.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".INTERMEDIATE" => {
+                    self.intermediate.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".SECONDARY" => {
+                    if all {
+                        self.all_secondary = true;
+                    }
+                    self.secondary.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".NOTINTERMEDIATE" | ".LOW_RESOLUTION_TIME" | ".EXTRA_PREREQS" => true,
+                ".DELETE_ON_ERROR" => {
+                    self.delete_on_error = true;
+                    true
+                }
+                ".IGNORE" => {
+                    if all {
+                        self.all_ignore = true;
+                    }
+                    self.ignore_targets.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".SILENT" => {
+                    if all {
+                        self.all_silent = true;
+                    }
+                    self.silent_targets.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".EXPORT_ALL_VARIABLES" => {
+                    self.export_all = true;
+                    true
+                }
+                ".NOTPARALLEL" => {
+                    self.not_parallel = true;
+                    true
+                }
+                ".ONESHELL" => {
+                    self.oneshell = true;
+                    true
+                }
+                ".POSIX" => {
+                    self.posix = true;
+                    true
+                }
+                ".SECONDEXPANSION" => {
+                    self.second_expansion = true;
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return Ok(Ctx::Ignore);
+            }
+            // Suffix rule: .c.o: or .c:
+            if deps.is_empty() && !first.contains('/') && !first.contains('%') {
+                let rest_s = &first[1..];
+                let (s1, s2) = match rest_s.find('.') {
+                    Some(p) => (format!(".{}", &rest_s[..p]), rest_s[p..].to_string()),
+                    None => (first.to_string(), String::new()),
+                };
+                if self.known_suffix(&s1) && (s2.is_empty() || self.known_suffix(&s2)) {
+                    self.suffix_rules.push((s1, s2, recipe));
+                    return Ok(Ctx::Suffix(self.suffix_rules.len() - 1));
+                }
+            }
+        }
+
+        // Pattern rule.
+        if static_pat.is_none() && targets.iter().any(|t| find_percent(t).is_some()) {
+            if !targets.iter().all(|t| find_percent(t).is_some()) {
+                return Err(MakeError(format!("{}:{lineno}: *** mixed implicit and normal rules.  Stop.", file)));
+            }
+            // Same targets and deps: replace. A rule left without a recipe
+            // cancels matching rules (resolved in all_pattern_rules).
+            if let Some(pos) = self.pattern_rules.iter().position(|r| r.targets == targets && r.deps == deps) {
+                self.pattern_rules.remove(pos);
+            }
+            self.pattern_rules.push(PatternRule { targets, deps, order_only, recipe, terminal: double });
+            return Ok(Ctx::Pattern(self.pattern_rules.len() - 1));
+        }
+
+        // Explicit (possibly static pattern) rule.
+        let mut ctx_targets = Vec::with_capacity(targets.len());
+        for t in &targets {
+            let k = Make::key(t);
+            let (tdeps, stem) = match &static_pat {
+                Some(sp) => match pattern_match(sp, t) {
+                    Some(stem) => (deps.iter().map(|d| subst_percent(d, stem)).collect::<Vec<_>>(), Some(stem.to_string())),
+                    None => {
+                        self.err(&format!("{}:{lineno}: target '{t}' doesn't match the target pattern", file));
+                        (deps.clone(), None)
+                    }
+                },
+                None => (deps.clone(), None),
+            };
+            let too = match (&static_pat, &stem) {
+                (Some(_), Some(s)) => order_only.iter().map(|d| subst_percent(d, s)).collect(),
+                _ => order_only.clone(),
+            };
+            if self.default_goal.is_none() && (!t.starts_with('.') || t.contains('/')) {
+                self.default_goal = Some(t.clone());
+            }
+            let is_new = !self.targets.contains_key(&k);
+            if is_new {
+                self.target_order.push(k.clone());
+            }
+            let entry = self.targets.entry(k.clone()).or_default();
+            if !is_new && entry.double_colon != double && !entry.rules.is_empty() {
+                return Err(MakeError(format!("{}:{lineno}: *** target file '{t}' has both : and :: entries.  Stop.", file)));
+            }
+            entry.double_colon = double;
+            let idx;
+            let (mut dep_start, dep_len) = (0usize, tdeps.len());
+            if double || entry.rules.is_empty() {
+                entry.rules.push(Rule { deps: tdeps, order_only: too, recipe: recipe.clone(), stem });
+                idx = entry.rules.len() - 1;
+            } else {
+                let r = &mut entry.rules[0];
+                if recipe.is_some() {
+                    // The rule with the recipe lists its prerequisites first.
+                    let old = std::mem::take(&mut r.deps);
+                    r.deps = tdeps;
+                    r.deps.extend(old);
+                } else {
+                    dep_start = r.deps.len();
+                    r.deps.extend(tdeps);
+                }
+                r.order_only.extend(too);
+                if stem.is_some() {
+                    r.stem = stem;
+                }
+                if let Some(new) = &recipe {
+                    if let Some(old) = r.recipe.replace(new.clone()) {
+                        let msg = format!(
+                            "{}:{lineno}: warning: overriding recipe for target '{t}'\n{}:{}: warning: ignoring old recipe for target '{t}'\n",
+                            file, old.file, old.line
+                        );
+                        self.host.write_err(msg.as_bytes());
+                    }
+                }
+                idx = 0;
+            }
+            ctx_targets.push((k, idx, dep_start, dep_len));
+        }
+        Ok(Ctx::Targets(ctx_targets, lineno))
+    }
+}
+
+/// Split on blanks outside `$(...)` / `${...}` (for second expansion).
+fn split_top_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '(' | '{' => depth += 1,
+            ')' | '}' => depth -= 1,
+            _ => {}
+        }
+        if (c == ' ' || c == '\t') && depth <= 0 {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Leading `override`, `export`, `unexport`, `private` keywords.
+fn take_modifiers(s: &str) -> (Vec<&'static str>, &str) {
+    let mut mods = Vec::new();
+    let mut rest = s;
+    loop {
+        let mut matched = false;
+        for m in ["override", "export", "unexport", "private"] {
+            if let Some(r) = rest.strip_prefix(m) {
+                if r.is_empty() || r.starts_with([' ', '\t']) {
+                    // `export = x` is an assignment to a variable named export.
+                    let rt = r.trim_start();
+                    if rt.starts_with('=') || rt.starts_with(":=") || rt.starts_with("+=") || rt.starts_with("?=") {
+                        break;
+                    }
+                    mods.push(m);
+                    rest = rt;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    (mods, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_detection() {
+        assert_eq!(find_assign("CC = gcc"), Some(("CC", "=", " gcc")));
+        assert_eq!(find_assign("X := $(Y)"), Some(("X", ":=", " $(Y)")));
+        assert_eq!(find_assign("X += a"), Some(("X", "+=", " a")));
+        assert_eq!(find_assign("all: foo"), None);
+        assert_eq!(find_assign("C:/x/y.o: foo"), None);
+        assert_eq!(find_assign("$(A:.c=.o): x"), None);
+        assert_eq!(find_colon("C:/x/y.o: foo"), Some(8));
+    }
+
+    #[test]
+    fn comments() {
+        assert_eq!(strip_comment("a # b"), "a ");
+        assert_eq!(strip_comment("a \\# b"), "a # b");
+    }
+}
+//! Make's database: variables, rules, options.
+
+use crate::MakeHost;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    Default,
+    Environment,
+    File,
+    EnvOverride,
+    CommandLine,
+    Override,
+    Automatic,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Default => "default",
+            Origin::Environment => "environment",
+            Origin::File => "file",
+            Origin::EnvOverride => "environment override",
+            Origin::CommandLine => "command line",
+            Origin::Override => "override",
+            Origin::Automatic => "automatic",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VarDef {
+    pub value: String,
+    pub recursive: bool,
+    pub origin: Origin,
+    /// Some(true) = export, Some(false) = unexport, None = default rule.
+    pub export: Option<bool>,
+    /// Target-specific `+=`: append to the inherited value.
+    pub append: bool,
+    /// Target-specific `?=`: only if not set further up.
+    pub cond: bool,
+}
+
+impl VarDef {
+    pub fn new(value: String, recursive: bool, origin: Origin) -> VarDef {
+        VarDef { value, recursive, origin, export: None, append: false, cond: false }
+    }
+}
+
+pub type VarTable = HashMap<String, VarDef>;
+
+#[derive(Clone, Debug)]
+pub struct Recipe {
+    pub lines: Vec<String>,
+    pub file: Arc<str>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Rule {
+    pub deps: Vec<String>,
+    pub order_only: Vec<String>,
+    pub recipe: Option<Recipe>,
+    /// Stem from a static pattern rule.
+    pub stem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Target {
+    pub rules: Vec<Rule>,
+    pub double_colon: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatternRule {
+    pub targets: Vec<String>,
+    pub deps: Vec<String>,
+    pub order_only: Vec<String>,
+    pub recipe: Option<Recipe>,
+    pub terminal: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Opts {
+    pub jobs: usize,
+    pub keep_going: bool,
+    pub dry_run: bool,
+    pub silent: bool,
+    pub ignore_errors: bool,
+    pub always_make: bool,
+    pub question: bool,
+    pub touch: bool,
+    pub env_override: bool,
+    pub no_builtin_rules: bool,
+    pub no_builtin_vars: bool,
+    pub print_dir: Option<bool>,
+    pub output_sync: bool,
+    pub trace: bool,
+    pub debug: bool,
+    pub old_files: Vec<String>,
+    pub new_files: Vec<String>,
+    pub print_db: bool,
+    pub check_symlinks: bool,
+    pub warn_undefined: bool,
+}
+
+/// Automatic variables of the recipe being expanded.
+#[derive(Clone, Debug, Default)]
+pub struct Auto {
+    pub target: String,
+    pub deps: Vec<String>,
+    pub newer: Vec<String>,
+    pub order_only: Vec<String>,
+    pub stem: String,
+}
+
+pub struct Make {
+    pub vars: VarTable,
+    pub target_vars: HashMap<String, Arc<VarTable>>,
+    pub pattern_vars: Vec<(String, Arc<VarTable>)>,
+    pub targets: HashMap<String, Target>,
+    /// Target names in definition order.
+    pub target_order: Vec<String>,
+    pub pattern_rules: Vec<PatternRule>,
+    pub builtin_rules: Vec<PatternRule>,
+    pub suffix_rules: Vec<(String, String, Option<Recipe>)>,
+    pub vpaths: Vec<(String, Vec<String>)>,
+    pub default_goal: Option<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub host: Arc<dyn MakeHost>,
+    pub opts: Opts,
+    pub level: u32,
+    pub progname: String,
+    pub makefiles: Vec<String>,
+    pub missing_includes: Vec<(String, Arc<str>, usize)>,
+    pub phony: HashSet<String>,
+    pub precious: HashSet<String>,
+    pub intermediate: HashSet<String>,
+    pub secondary: HashSet<String>,
+    pub silent_targets: HashSet<String>,
+    pub ignore_targets: HashSet<String>,
+    pub all_silent: bool,
+    pub all_ignore: bool,
+    pub all_secondary: bool,
+    pub not_parallel: bool,
+    pub oneshell: bool,
+    pub export_all: bool,
+    pub delete_on_error: bool,
+    pub second_expansion: bool,
+    pub posix: bool,
+    // Expansion state.
+    pub auto: Option<Arc<Auto>>,
+    pub scope: Vec<Arc<VarTable>>,
+    pub locals: Vec<(String, String)>,
+    pub expanding: Vec<String>,
+    pub depth: u32,
+    pub fatal: Option<String>,
+    /// Current makefile position for messages.
+    pub pos: (Arc<str>, usize),
+    pub mtimes: std::sync::Mutex<MtimeCache>,
+    pub restarts: u32,
+    pub clock_skew: std::sync::atomic::AtomicBool,
+}
+
+/// Error that stops make: message already formatted (without "make: ").
+#[derive(Debug, Clone)]
+pub struct MakeError(pub String);
+
+pub type MResult<T> = Result<T, MakeError>;
+
+impl Make {
+    pub fn prefix(&self) -> String {
+        if self.level > 0 { format!("{}[{}]", self.progname, self.level) } else { self.progname.clone() }
+    }
+
+    pub fn msg(&self, s: &str) {
+        let line = format!("{}: {s}\n", self.prefix());
+        self.host.write_out(line.as_bytes());
+    }
+
+    pub fn err(&self, s: &str) {
+        // Messages with a file location ("Makefile:3: ...") carry no prefix.
+        let line = if has_location(s) { format!("{s}\n") } else { format!("{}: {s}\n", self.prefix()) };
+        self.host.write_err(line.as_bytes());
+    }
+
+    pub fn here(&self) -> String {
+        format!("{}:{}", self.pos.0, self.pos.1)
+    }
+
+    /// Normalised key for the node / mtime tables.
+    pub fn key(name: &str) -> String {
+        let mut s = name.replace('\\', "/");
+        while let Some(r) = s.strip_prefix("./") {
+            s = r.to_string();
+        }
+        s
+    }
+
+    pub fn file_key(path: &str) -> String {
+        Make::key(path).to_ascii_lowercase()
+    }
+
+    pub fn resolve_path(&self, p: &str) -> PathBuf {
+        qcore::resolve(&self.cwd, p)
+    }
+
+    /// Modification time in ns since the epoch, or None if missing. On
+    /// Windows a target `foo` is also satisfied by `foo.exe`.
+    pub fn mtime(&self, name: &str) -> Option<i128> {
+        let k = Make::file_key(name);
+        let mut cache = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = cache.files.get(&k) {
+            return *v;
+        }
+        let p = self.resolve_path(name);
+        let mut t = cache.stat(&p);
+        if t.is_none() && !name.ends_with('/') && p.extension().is_none() {
+            let mut q = p.clone().into_os_string();
+            q.push(".exe");
+            t = cache.stat(std::path::Path::new(&q));
+        }
+        drop(cache);
+        if let Some(tm) = t {
+            let now = file_now();
+            if tm > now + 1_000_000_000 {
+                let secs = (tm - now) as f64 / 1e9;
+                let s = if secs >= 99.0 && secs <= u64::MAX as f64 { format!("{}", secs as u64) } else { fmt_g2(secs) };
+                self.clock_skew.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.err(&format!("Warning: File '{name}' has modification time {s} s in the future"));
+            }
+        }
+        if self.opts.old_files.iter().any(|f| Make::key(f) == Make::key(name)) {
+            t = t.map(|_| i128::MIN + 1);
+        }
+        if self.opts.new_files.iter().any(|f| Make::key(f) == Make::key(name)) {
+            t = Some(i128::MAX - 1);
+        }
+        self.mtimes.lock().unwrap_or_else(|e| e.into_inner()).files.insert(k, t);
+        t
+    }
+
+    pub fn forget_mtime(&self, name: &str) {
+        let p = self.resolve_path(name);
+        let mut c = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        c.files.remove(&Make::file_key(name));
+        let pk = path_key(&p);
+        c.stale.insert(format!("{pk}.exe"));
+        c.stale.insert(pk);
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.mtime(name).is_some()
+    }
+
+    /// Search VPATH / vpath for a prerequisite that does not exist as named.
+    pub fn vpath_find(&self, name: &str) -> Option<String> {
+        if qcore::is_absolute(name) {
+            return None;
+        }
+        for (pat, dirs) in &self.vpaths {
+            if pattern_match(pat, name).is_some() {
+                for d in dirs {
+                    let cand = format!("{}/{}", d.trim_end_matches(['/', '\\']), name);
+                    if self.exists(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(v) = self.vars.get("VPATH").map(|v| v.value.clone()) {
+            let v = if self.vars.get("VPATH").is_some_and(|d| d.recursive) { v } else { v };
+            for d in split_path_list(&v) {
+                let cand = format!("{}/{}", d.trim_end_matches(['/', '\\']), name);
+                if self.exists(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// `file:line: ...` (also `C:/dir/file:12: ...`).
+pub fn has_location(s: &str) -> bool {
+    if s.starts_with("***") {
+        return false;
+    }
+    let Some(end) = s.find(": ") else { return false };
+    let head = &s[..end];
+    match head.rfind(':') {
+        Some(c) => c > 0 && head[c + 1..].bytes().all(|b| b.is_ascii_digit()) && c + 1 < head.len(),
+        None => false,
+    }
+}
+
+pub fn file_now() -> i128 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(_) => 0,
+    }
+}
+
+/// printf("%.2g") for the small positive numbers make prints.
+fn fmt_g2(x: f64) -> String {
+    let s = if x >= 10.0 { format!("{x:.0}") } else if x >= 1.0 { format!("{x:.1}") } else { format!("{x:.2}") };
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// File times, filled a directory at a time: one FindFirstFileExW pass
+/// replaces thousands of handle-opening stat calls.
+#[derive(Default)]
+pub struct MtimeCache {
+    pub files: HashMap<String, Option<i128>>,
+    /// Lowercased directory -> lowercased entry name -> mtime (REPARSE:
+    /// stat individually).
+    dirs: HashMap<String, HashMap<String, i128>>,
+    /// Lookups per directory not yet enumerated.
+    misses: HashMap<String, u32>,
+    /// Files changed since their directory was read.
+    stale: HashSet<String>,
+}
+
+const REPARSE: i128 = i128::MIN;
+
+fn path_key(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+impl MtimeCache {
+    pub fn stat(&mut self, p: &std::path::Path) -> Option<i128> {
+        let key = path_key(p);
+        if self.stale.contains(&key) {
+            return file_mtime(p);
+        }
+        let Some(slash) = key.rfind('/') else { return file_mtime(p) };
+        let (dk, base) = (&key[..slash], &key[slash + 1..]);
+        if base.is_empty() || dk.is_empty() || dk.ends_with(':') && slash + 1 == key.len() {
+            return file_mtime(p);
+        }
+        if !self.dirs.contains_key(dk) {
+            // Small lookups don't pay for reading a big directory.
+            let n = self.misses.entry(dk.to_string()).or_insert(0);
+            *n += 1;
+            if *n < 3 {
+                return file_mtime(p);
+            }
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let entries = read_dir_times(&dir);
+            self.dirs.insert(dk.to_string(), entries);
+        }
+        match self.dirs.get(dk).and_then(|m| m.get(base)) {
+            Some(&REPARSE) => file_mtime(p),
+            Some(&t) => Some(t),
+            None => None,
+        }
+    }
+}
+
+#[repr(C)]
+struct FindData {
+    attrs: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    size_high: u32,
+    size_low: u32,
+    reserved0: u32,
+    reserved1: u32,
+    name: [u16; 260],
+    alt_name: [u16; 14],
+}
+
+#[repr(C)]
+struct AttrData {
+    attrs: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    size_high: u32,
+    size_low: u32,
+}
+
+unsafe extern "system" {
+    fn FindFirstFileExW(name: *const u16, level: i32, data: *mut FindData, op: i32, filter: *mut core::ffi::c_void, flags: u32) -> isize;
+    fn FindNextFileW(h: isize, data: *mut FindData) -> i32;
+    fn FindClose(h: isize) -> i32;
+    fn GetFileAttributesExW(name: *const u16, level: i32, data: *mut AttrData) -> i32;
+}
+
+const ATTR_REPARSE: u32 = 0x400;
+
+fn filetime_ns(ft: [u32; 2]) -> i128 {
+    let t = ((ft[1] as i128) << 32) | ft[0] as i128;
+    (t - 116_444_736_000_000_000) * 100
+}
+
+fn wide(p: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn read_dir_times(dir: &std::path::Path) -> HashMap<String, i128> {
+    let mut out = HashMap::new();
+    let pat = wide(&dir.join("*"));
+    let mut d: FindData = unsafe { std::mem::zeroed() };
+    // FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH
+    let h = unsafe { FindFirstFileExW(pat.as_ptr(), 1, &mut d, 0, std::ptr::null_mut(), 2) };
+    if h == -1 {
+        return out;
+    }
+    loop {
+        let len = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
+        let name = String::from_utf16_lossy(&d.name[..len]);
+        if name != "." && name != ".." {
+            let t = if d.attrs & ATTR_REPARSE != 0 { REPARSE } else { filetime_ns(d.written) };
+            out.insert(name.to_lowercase(), t);
+        }
+        if unsafe { FindNextFileW(h, &mut d) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(h) };
+    out
+}
+
+pub fn file_mtime(p: &std::path::Path) -> Option<i128> {
+    let w = wide(p);
+    let mut a: AttrData = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileAttributesExW(w.as_ptr(), 0, &mut a) } != 0 && a.attrs & ATTR_REPARSE == 0 {
+        return Some(filetime_ns(a.written));
+    }
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?;
+    Some(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    })
+}
+
+/// VPATH-style list: separated by `;`, whitespace, or `:` (not after a drive letter).
+pub fn split_path_list(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let b: Vec<char> = s.chars().collect();
+    for i in 0..b.len() {
+        let c = b[i];
+        let drive = c == ':' && cur.len() == 1 && cur.chars().all(|x| x.is_ascii_alphabetic()) && b.get(i + 1).is_some_and(|&n| n == '/' || n == '\\');
+        if (c == ';' || c.is_whitespace() || c == ':') && !drive {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Match `pat` (one `%`, or none = exact) against `s`; returns the stem.
+pub fn pattern_match<'a>(pat: &str, s: &'a str) -> Option<&'a str> {
+    match find_percent(pat) {
+        None => (pat == s).then_some(""),
+        Some(i) => {
+            let (pre, suf) = (&pat[..i], &pat[i + 1..]);
+            if s.len() >= pre.len() + suf.len() && s.starts_with(pre) && s.ends_with(suf) {
+                Some(&s[pre.len()..s.len() - suf.len()])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Index of the first unescaped `%`.
+pub fn find_percent(p: &str) -> Option<usize> {
+    let b = p.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'%' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'%' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replace the `%` in `pat` with `stem`.
+pub fn subst_percent(pat: &str, stem: &str) -> String {
+    match find_percent(pat) {
+        Some(i) => format!("{}{}{}", &pat[..i], stem, &pat[i + 1..]),
+        None => pat.to_string(),
+    }
+}
+
+pub fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split_ascii_whitespace()
+}

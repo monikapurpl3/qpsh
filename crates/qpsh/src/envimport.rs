@@ -426,7 +426,8 @@ pub fn organic_refresh(sh: &mut Shell) {
     let off = sh.get("ORGANIC_AUTO").as_deref() == Some("0");
     let env = sh.env_pairs();
     let prefixes = if off { Vec::new() } else { organic::detect(&sh.cwd, &env) };
-    let key: String = prefixes.iter().map(|p| qcore::display_path(&p.root)).collect::<Vec<_>>().join("|");
+    let wanted = organic::entries(&prefixes);
+    let key: String = wanted.iter().map(|(v, e)| format!("{v}={}", e.join(";"))).collect::<Vec<_>>().join("|");
     if key == sh.organic_key {
         return;
     }
@@ -442,7 +443,7 @@ pub fn organic_refresh(sh: &mut Shell) {
         }
         path_changed |= var == "PATH";
     }
-    for (var, add) in organic::entries(&prefixes) {
+    for (var, add) in wanted {
         if add.is_empty() {
             continue;
         }

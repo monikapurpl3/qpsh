@@ -42,6 +42,7 @@ fn qpsh(script: &str, cwd: &Path) -> String {
         .env_remove("ORGANIC_PREFIX")
         .env_remove("INCLUDE")
         .env_remove("LIB")
+        .env("ORGANIC_HOME", Path::new(env!("CARGO_TARGET_TMPDIR")).join("organic-home"))
         .output()
         .unwrap();
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();

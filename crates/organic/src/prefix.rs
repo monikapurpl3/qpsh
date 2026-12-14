@@ -18,6 +18,10 @@ pub enum Kind {
     Pixi,
     /// Listed in `ORGANIC_PREFIX`.
     Explicit,
+    /// An organic project (`organic.toml` + `.organic/env`).
+    Organic,
+    /// organic's global environment (`organic add -g`).
+    Global,
 }
 
 impl Kind {
@@ -28,6 +32,8 @@ impl Kind {
             Kind::Conda => "conda",
             Kind::Pixi => "pixi",
             Kind::Explicit => "ORGANIC_PREFIX",
+            Kind::Organic => "organic",
+            Kind::Global => "organic (global)",
         }
     }
 }
@@ -161,6 +167,7 @@ fn walk_up(cwd: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// All prefixes that apply in `cwd`, most specific first.
 pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
+    crate::conda::set_home_from_env(env);
     let mut out: Vec<Prefix> = Vec::new();
     let mut push = |p: Prefix| {
         if !out.iter().any(|q| same_path(&q.root, &p.root)) {
@@ -198,7 +205,14 @@ pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
                 push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
             }
         }
-        if found || dir.join("organic.toml").is_file() {
+        if dir.join("organic.toml").is_file() {
+            found = true;
+            let lib = dir.join(".organic").join("env").join("Library");
+            if lib.is_dir() {
+                push(Prefix { kind: Kind::Organic, root: lib, detail: String::new(), source: qcore::display_path(&dir) });
+            }
+        }
+        if found {
             break;
         }
     }
@@ -213,6 +227,10 @@ pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
         if let Some((root, t)) = pick_triplet(&Path::new(r).join("installed"), env) {
             push(Prefix { kind: Kind::VcpkgClassic, root, detail: t, source: "VCPKG_ROOT".into() });
         }
+    }
+    let global = crate::conda::cache_root().join("global").join("env").join("Library");
+    if global.is_dir() {
+        push(Prefix { kind: Kind::Global, root: global, detail: String::new(), source: "organic add -g".into() });
     }
     out
 }
@@ -339,7 +357,8 @@ mod tests {
         std::fs::create_dir_all(proj.join("src/deep")).unwrap();
         std::fs::write(proj.join("vcpkg.json"), "{}").unwrap();
         let env = vec![];
-        let p = detect(&proj.join("src/deep"), &env);
+        // The machine's global environment may exist; it isn't part of this.
+        let p: Vec<Prefix> = detect(&proj.join("src/deep"), &env).into_iter().filter(|p| p.kind != Kind::Global).collect();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].kind, Kind::VcpkgManifest);
         assert_eq!(p[0].detail, "x64-windows");

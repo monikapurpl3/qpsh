@@ -1,0 +1,462 @@
+//! Projects: which backend owns a directory (organic.toml for conda-forge,
+//! vcpkg.json for vcpkg, pixi.toml for pixi), the manifest and lock file,
+//! and the add / remove / sync / update flows.
+
+use crate::conda::{cache_root, Channel, MatchSpec, Solver};
+use crate::install::{human, Env, Pin};
+use crate::value::{parse_json, to_json, Value};
+use qcore::RunOpts;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const MANIFEST: &str = "organic.toml";
+pub const LOCK: &str = "organic.lock";
+pub const DEFAULT_CHANNEL: &str = "conda-forge";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Conda,
+    Vcpkg,
+    Pixi,
+}
+
+pub struct Project {
+    pub root: PathBuf,
+    pub backend: Backend,
+    pub global: bool,
+}
+
+pub fn global_root() -> PathBuf {
+    cache_root().join("global")
+}
+
+/// The project for `cwd`: the nearest directory with a manifest, else
+/// the git root (or `cwd`) as a new organic project.
+pub fn find(cwd: &Path, global: bool, force: Option<Backend>) -> Project {
+    if global {
+        return Project { root: global_root(), backend: Backend::Conda, global: true };
+    }
+    let mut cur = Some(cwd.to_path_buf());
+    let mut git_root: Option<PathBuf> = None;
+    while let Some(d) = cur {
+        let found = if d.join(MANIFEST).is_file() {
+            Some(Backend::Conda)
+        } else if d.join("vcpkg.json").is_file() {
+            Some(Backend::Vcpkg)
+        } else if d.join("pixi.toml").is_file() {
+            Some(Backend::Pixi)
+        } else {
+            None
+        };
+        if let Some(b) = found {
+            return Project { root: d, backend: force.unwrap_or(b), global: false };
+        }
+        if git_root.is_none() && d.join(".git").exists() {
+            git_root = Some(d.clone());
+        }
+        cur = d.parent().map(|p| p.to_path_buf());
+    }
+    Project { root: git_root.unwrap_or_else(|| cwd.to_path_buf()), backend: force.unwrap_or(Backend::Conda), global: false }
+}
+
+impl Project {
+    pub fn env_dir(&self) -> PathBuf {
+        if self.global { self.root.join("env") } else { self.root.join(".organic").join("env") }
+    }
+    fn lock(&self) -> PathBuf {
+        self.root.join(LOCK)
+    }
+}
+
+// ------------------------------------------------------------ organic.toml
+
+/// `[dependencies]` entries and the channel, in file order.
+pub struct Manifest {
+    pub deps: Vec<(String, String)>,
+    pub channel: String,
+    text: String,
+}
+
+fn unquote(v: &str) -> String {
+    let v = v.trim();
+    let v = v.split(" #").next().unwrap_or(v).trim();
+    v.trim_matches('"').trim_matches('\'').to_string()
+}
+
+impl Manifest {
+    pub fn read(path: &Path) -> Manifest {
+        let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
+        let mut m = Manifest { deps: Vec::new(), channel: DEFAULT_CHANNEL.into(), text: text.clone() };
+        let mut section = String::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('#') || t.is_empty() {
+                continue;
+            }
+            if t.starts_with('[') {
+                section = t.trim_matches(['[', ']']).trim().to_string();
+                continue;
+            }
+            let Some((k, v)) = t.split_once('=') else { continue };
+            let (k, v) = (unquote(k), unquote(v));
+            match section.as_str() {
+                "dependencies" => m.deps.push((k, v)),
+                "organic" if k == "channel" => m.channel = v,
+                _ => {}
+            }
+        }
+        m
+    }
+
+    fn new_text() -> String {
+        "# Libraries for this project, installed by `organic` from conda-forge\n\
+         # into .organic/env (prebuilt, MSVC-compatible). Versions use conda\n\
+         # syntax: \"*\", \">=3\", \"1.3.*\".\n\n[dependencies]\n"
+            .to_string()
+    }
+
+    /// Set (or add) a dependency, keeping the rest of the file as it is.
+    pub fn set(&mut self, name: &str, spec: &str) {
+        if self.text.trim().is_empty() {
+            self.text = Manifest::new_text();
+        }
+        let line = format!("{name} = \"{spec}\"");
+        let mut lines: Vec<String> = self.text.lines().map(|l| l.to_string()).collect();
+        let mut section = String::new();
+        let (mut header, mut last_entry) = (None, None);
+        let mut done = false;
+        for (i, l) in lines.iter_mut().enumerate() {
+            let t = l.trim().to_string();
+            if t.starts_with('[') {
+                section = t.trim_matches(['[', ']']).trim().to_string();
+                if section == "dependencies" {
+                    header = Some(i);
+                }
+                continue;
+            }
+            if section == "dependencies" && !t.is_empty() && !t.starts_with('#') {
+                last_entry = Some(i);
+                if t.split_once('=').is_some_and(|(k, _)| unquote(k) == name) {
+                    *l = line.clone();
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            match last_entry.or(header) {
+                Some(i) => lines.insert(i + 1, line),
+                None => {
+                    if !lines.last().is_some_and(|l| l.is_empty()) {
+                        lines.push(String::new());
+                    }
+                    lines.push("[dependencies]".into());
+                    lines.push(line);
+                }
+            }
+        }
+        self.text = lines.join("\n") + "\n";
+        match self.deps.iter_mut().find(|(k, _)| k == name) {
+            Some(d) => d.1 = spec.to_string(),
+            None => self.deps.push((name.to_string(), spec.to_string())),
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.deps.len();
+        self.deps.retain(|(k, _)| k != name);
+        let mut section = String::new();
+        let kept: Vec<&str> = self
+            .text
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                if t.starts_with('[') {
+                    section = t.trim_matches(['[', ']']).trim().to_string();
+                    return true;
+                }
+                !(section == "dependencies" && t.split_once('=').is_some_and(|(k, _)| unquote(k) == name))
+            })
+            .collect();
+        self.text = kept.join("\n") + "\n";
+        before != self.deps.len()
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        std::fs::write(path, &self.text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn specs(&self) -> Vec<MatchSpec> {
+        self.deps.iter().map(|(n, v)| MatchSpec::parse(&if v.trim().is_empty() || v == "*" { n.clone() } else { format!("{n} {v}") })).collect()
+    }
+
+    /// Identifies the inputs of a solve (for an up-to-date lock).
+    pub fn hash(&self) -> String {
+        let mut d: Vec<String> = self.deps.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        d.sort();
+        d.push(format!("channel={}", self.channel));
+        crate::net::hex(&crate::net::sha256(d.join("\n").as_bytes())[..8])
+    }
+}
+
+// ------------------------------------------------------------ organic.lock
+
+pub fn read_lock(path: &Path) -> Option<(String, Vec<Pin>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut hash = String::new();
+    let mut pins = Vec::new();
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix("# inputs: ") {
+            hash = h.trim().to_string();
+            continue;
+        }
+        if l.starts_with('#') || l.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() >= 5 {
+            pins.push(Pin { name: f[0].into(), version: f[1].into(), build: f[2].into(), sha256: f[3].into(), url: f[4].into(), size: f.get(5).and_then(|s| s.parse().ok()).unwrap_or(0) });
+        }
+    }
+    Some((hash, pins))
+}
+
+pub fn write_lock(path: &Path, hash: &str, pins: &[Pin]) -> Result<(), String> {
+    let mut s = String::from("# organic.lock: exact packages for organic.toml. Commit it; `organic sync`\n# installs exactly these. Regenerate with `organic update`.\n");
+    s.push_str(&format!("# inputs: {hash}\n"));
+    let mut p = pins.to_vec();
+    p.sort_by(|a, b| a.name.cmp(&b.name));
+    for x in p {
+        s.push_str(&format!("{} {} {} {} {} {}\n", x.name, x.version, x.build, x.sha256, x.url, x.size));
+    }
+    std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+// ------------------------------------------------------------ conda flows
+
+pub struct Ui<'a> {
+    pub err: std::sync::Mutex<&'a mut dyn Write>,
+}
+
+impl Ui<'_> {
+    pub fn say(&self, s: &str) {
+        let _ = writeln!(self.err.lock().unwrap(), "organic: {s}");
+    }
+}
+
+fn display(p: &Path, cwd: &Path) -> String {
+    let s = qcore::display_path(p);
+    let c = qcore::display_path(cwd);
+    s.strip_prefix(&format!("{}/", c.trim_end_matches('/'))).map(|r| r.to_string()).unwrap_or(s)
+}
+
+pub struct CondaOpts {
+    pub refresh: bool,
+    /// Re-resolve these names freely (empty: keep what is installed).
+    pub update: Option<Vec<String>>,
+    pub command: String,
+}
+
+/// Solve the manifest, install into the environment, write the lock.
+pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd: &Path, o: &CondaOpts, ui: &Ui) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let env = Env::new(p.env_dir());
+    let lock_path = p.lock();
+    let hash = m.hash();
+    let lock = read_lock(&lock_path);
+    let pins: Vec<Pin> = match (&lock, &o.update) {
+        // An up-to-date lock is installed as it is.
+        (Some((h, pins)), None) if *h == hash && !pins.is_empty() => pins.clone(),
+        _ if m.deps.is_empty() => Vec::new(),
+        _ => {
+            let chan = Channel::new(&m.channel, o.refresh);
+            let mut solver = Solver::new(&chan, env_vars);
+            let mut keep: HashMap<String, String> = HashMap::new();
+            if let Some((_, pins)) = &lock {
+                for x in pins {
+                    keep.insert(x.name.clone(), x.filename().to_string());
+                }
+            }
+            for i in env.installed() {
+                keep.entry(i.name.clone()).or_insert(i.filename.clone());
+            }
+            match &o.update {
+                Some(names) if names.is_empty() => keep.clear(),
+                Some(names) => keep.retain(|k, _| !names.contains(k)),
+                None => {}
+            }
+            solver.prefer(keep);
+            ui.say(&format!("resolving {} from {}", m.deps.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "), m.channel));
+            let sol = solver.solve(&m.specs())?;
+            if let Some(py) = sol.iter().find(|r| r.noarch == "python") {
+                return Err(format!("{} is a Python package; install Python packages with pip/uv (or use pixi)", py.name));
+            }
+            sol.iter().map(Pin::from_record).collect()
+        }
+    };
+    // Show the plan.
+    let installed = env.installed();
+    let mut plan: Vec<String> = Vec::new();
+    for x in &pins {
+        match installed.iter().find(|i| i.name == x.name) {
+            None => plan.push(format!("  + {} {}", x.name, x.version)),
+            Some(i) if i.filename != x.filename() => plan.push(format!("  ~ {} {} -> {}", x.name, i.version, x.version)),
+            _ => {}
+        }
+    }
+    for i in &installed {
+        if !pins.iter().any(|x| x.name == i.name) {
+            plan.push(format!("  - {} {}", i.name, i.version));
+        }
+    }
+    for l in &plan {
+        let _ = writeln!(ui.err.lock().unwrap(), "{l}");
+    }
+    let log = |s: &str| ui.say(s);
+    let (added, removed) = env.apply(&pins, &o.command, &log)?;
+    if !p.global {
+        let dot = p.root.join(".organic");
+        let _ = std::fs::write(dot.join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
+    }
+    write_lock(&lock_path, &hash, &pins)?;
+    let total: u64 = pins.iter().map(|x| x.size).sum();
+    let secs = t0.elapsed().as_secs_f64();
+    let where_ = display(&p.env_dir(), cwd);
+    if added.is_empty() && removed.is_empty() {
+        ui.say(&format!("{} packages up to date in {where_}", pins.len()));
+    } else {
+        ui.say(&format!("{} packages ({}) in {where_}: {} added, {} removed, {secs:.1}s", pins.len(), human(total), added.len(), removed.len()));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ vcpkg
+
+/// vcpkg.exe: VCPKG_ROOT, PATH, then the copy bundled with Visual Studio.
+pub fn find_vcpkg(env: &[(String, String)]) -> Option<PathBuf> {
+    let get = |k: &str| env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+    if let Some(r) = get("VCPKG_ROOT") {
+        let p = Path::new(&r).join("vcpkg.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(path) = get("PATH") {
+        for d in crate::prefix::split_list(&path) {
+            let p = Path::new(&d).join("vcpkg.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for pf in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Some(base) = get(pf) else { continue };
+        let vs = Path::new(&base).join("Microsoft Visual Studio");
+        let Ok(years) = std::fs::read_dir(&vs) else { continue };
+        let mut found: Vec<PathBuf> = Vec::new();
+        for y in years.flatten() {
+            if let Ok(eds) = std::fs::read_dir(y.path()) {
+                for e in eds.flatten() {
+                    let p = e.path().join("VC").join("vcpkg").join("vcpkg.exe");
+                    if p.is_file() {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        found.sort();
+        if let Some(p) = found.pop() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn run(ctx: &mut qcore::Ctx, argv: &[String], cwd: &Path) -> i32 {
+    run_env(ctx, argv, cwd, None)
+}
+
+fn run_env(ctx: &mut qcore::Ctx, argv: &[String], cwd: &Path, env: Option<Vec<(String, String)>>) -> i32 {
+    let _ = ctx.stdout.flush();
+    ctx.host.run(argv, &RunOpts { cwd: Some(cwd.to_path_buf()), env, ..Default::default() })
+}
+
+/// The environment for vcpkg.exe, with VCPKG_ROOT matching that copy
+/// (a Visual Studio prompt may point it at another installation).
+fn vcpkg_env(ctx: &qcore::Ctx, exe: &Path) -> Vec<(String, String)> {
+    let root = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut env: Vec<(String, String)> = ctx.env.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("VCPKG_ROOT")).cloned().collect();
+    env.push(("VCPKG_ROOT".into(), root));
+    env
+}
+
+pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
+    let exe = find_vcpkg(ctx.env).ok_or("vcpkg not found: install it (or the Visual Studio 'vcpkg' component) or set VCPKG_ROOT")?;
+    let exe_s = exe.to_string_lossy().into_owned();
+    let manifest = p.root.join("vcpkg.json");
+    if !manifest.is_file() {
+        let _ = writeln!(ctx.stderr, "organic: creating vcpkg.json in {}", qcore::display_path(&p.root));
+        let env = vcpkg_env(ctx, &exe);
+        if run_env(ctx, &[exe_s.clone(), "new".into(), "--application".into()], &p.root, Some(env)) != 0 {
+            return Err("vcpkg new failed".into());
+        }
+    }
+    match action {
+        "add" => {
+            for n in names {
+                let (port, ver) = match n.find(['<', '>', '=', ' ']) {
+                    Some(i) => (n[..i].to_string(), Some(n[i..].to_string())),
+                    None => (n.clone(), None),
+                };
+                if let Some(v) = ver {
+                    let _ = writeln!(ctx.stderr, "organic: note: vcpkg pins versions with a baseline; ignoring '{}' for {port}", v.trim());
+                }
+                let env = vcpkg_env(ctx, &exe);
+                if run_env(ctx, &[exe_s.clone(), "add".into(), "port".into(), port.clone()], &p.root, Some(env)) != 0 {
+                    return Err(format!("vcpkg add port {port} failed"));
+                }
+            }
+        }
+        "remove" => {
+            let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+            let mut v = parse_json(&text)?;
+            let deps: Vec<Value> = v.get("dependencies").map(|d| d.arr().to_vec()).unwrap_or_default();
+            let before = deps.len();
+            let kept: Vec<Value> = deps
+                .into_iter()
+                .filter(|d| {
+                    let name = d.str().map(|s| s.to_string()).unwrap_or_else(|| d.s("name").to_string());
+                    !names.contains(&name)
+                })
+                .collect();
+            if kept.len() == before {
+                return Err(format!("{} not in vcpkg.json", names.join(", ")));
+            }
+            v.set("dependencies", Value::Arr(kept));
+            std::fs::write(&manifest, to_json(&v)).map_err(|e| e.to_string())?;
+        }
+        _ => {}
+    }
+    let _ = writeln!(ctx.stderr, "organic: vcpkg install (builds from source the first time)");
+    let env = vcpkg_env(ctx, &exe);
+    if run_env(ctx, &[exe_s, "install".into()], &p.root, Some(env)) != 0 {
+        return Err("vcpkg install failed".into());
+    }
+    Ok(())
+}
+
+pub fn pixi_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
+    let mut argv = vec!["pixi".to_string()];
+    match action {
+        "add" => argv.push("add".into()),
+        "remove" => argv.push("remove".into()),
+        "update" => argv.push("update".into()),
+        _ => argv.push("install".into()),
+    }
+    argv.extend(names.iter().cloned());
+    match run(ctx, &argv, &p.root) {
+        0 => Ok(()),
+        127 => Err("this is a pixi project but pixi is not installed (see https://pixi.sh)".into()),
+        st => Err(format!("pixi exited with status {st}")),
+    }
+}

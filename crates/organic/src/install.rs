@@ -1,0 +1,492 @@
+//! Installing conda packages into a prefix: a shared package cache
+//! (download, verify, unpack once) and transactions on an environment
+//! that keep conda's `conda-meta/` records, so conda/pixi tools can read
+//! an organic environment and vice versa.
+
+use crate::archive::{self, Kind};
+use crate::net;
+use crate::value::{parse_json, to_json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// One package to have in an environment (from the solver or the lock).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub name: String,
+    pub version: String,
+    pub build: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+impl Pin {
+    pub fn filename(&self) -> &str {
+        self.url.rsplit('/').next().unwrap_or(&self.url)
+    }
+    pub fn stem(&self) -> &str {
+        let f = self.filename();
+        f.strip_suffix(".conda").or_else(|| f.strip_suffix(".tar.bz2")).unwrap_or(f)
+    }
+    pub fn from_record(r: &crate::conda::Record) -> Pin {
+        Pin { name: r.name.clone(), version: r.version.clone(), build: r.build.clone(), url: r.url.clone(), sha256: r.sha256.clone(), size: r.size }
+    }
+}
+
+pub fn pkgs_dir() -> PathBuf {
+    crate::conda::cache_root().join("pkgs")
+}
+
+fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.replace('\\', "/");
+    if rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|c| c == "..") {
+        return None;
+    }
+    Some(base.join(rel))
+}
+
+fn unpack_tar(tar: &[u8], dest: &Path) -> Result<(), String> {
+    let entries = archive::tar_entries(tar)?;
+    let mut links: Vec<(PathBuf, String, bool)> = Vec::new();
+    for e in &entries {
+        let Some(p) = safe_join(dest, &e.path) else { return Err(format!("unsafe path in package: {}", e.path)) };
+        match e.kind {
+            Kind::Dir => {
+                std::fs::create_dir_all(&p).map_err(|x| format!("{}: {x}", p.display()))?;
+            }
+            Kind::File => {
+                if let Some(d) = p.parent() {
+                    std::fs::create_dir_all(d).map_err(|x| format!("{}: {x}", d.display()))?;
+                }
+                std::fs::write(&p, e.data).map_err(|x| format!("{}: {x}", p.display()))?;
+            }
+            Kind::Symlink => links.push((p, e.link.clone(), true)),
+            Kind::Hardlink => links.push((p, e.link.clone(), false)),
+        }
+    }
+    // Links become copies (symlinks need privileges on Windows).
+    for (p, target, sym) in links {
+        let src = if sym { p.parent().unwrap_or(dest).join(&target) } else { dest.join(&target) };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if src.is_file() {
+            std::fs::copy(&src, &p).map_err(|x| format!("{}: {x}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a downloaded package archive into `dest`.
+pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> Result<(), String> {
+    if filename.ends_with(".conda") {
+        for (name, member) in archive::zip_stored(data)? {
+            if name.ends_with(".tar.zst") && (name.starts_with("pkg-") || name.starts_with("info-")) {
+                unpack_tar(&crate::zstd::decompress(member)?, dest)?;
+            }
+        }
+        Ok(())
+    } else if filename.ends_with(".tar.bz2") {
+        unpack_tar(&crate::bzip2::decompress(data)?, dest)
+    } else {
+        Err(format!("unknown package format: {filename}"))
+    }
+}
+
+/// Make sure the package is in the cache; returns its directory.
+pub fn fetch(pin: &Pin, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
+    let dir = pkgs_dir().join(pin.stem());
+    let marker = dir.join(".organic-ok");
+    if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == pin.sha256 || pin.sha256.is_empty()) {
+        return Ok(dir);
+    }
+    log(&format!("downloading {} {} ({})", pin.name, pin.version, human(pin.size)));
+    let data = net::fetch(&pin.url)?;
+    if !pin.sha256.is_empty() && net::hex(&net::sha256(&data)) != pin.sha256 {
+        return Err(format!("{}: checksum mismatch (download corrupted?)", pin.filename()));
+    }
+    let tmp = pkgs_dir().join(format!("{}.partial-{}", pin.stem(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(e) = unpack(pin.filename(), &data, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("{}: {e}", pin.filename()));
+    }
+    let _ = std::fs::write(tmp.join(".organic-ok"), &pin.sha256);
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::rename(&tmp, &dir).is_err() {
+        // Another process unpacked it meanwhile.
+        let _ = std::fs::remove_dir_all(&tmp);
+        if !marker.exists() {
+            return Err(format!("cannot move {} into the package cache", pin.stem()));
+        }
+    }
+    Ok(dir)
+}
+
+pub fn human(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1u64 << 20) as f64)
+    } else if n >= 1024 {
+        format!("{} KB", n / 1024)
+    } else {
+        format!("{n} B")
+    }
+}
+
+// ------------------------------------------------------------ environments
+
+pub struct Installed {
+    pub name: String,
+    pub version: String,
+    pub build: String,
+    pub filename: String,
+    pub url: String,
+    pub sha256: String,
+    pub files: Vec<String>,
+    meta: PathBuf,
+}
+
+pub struct Env {
+    pub prefix: PathBuf,
+}
+
+/// Prefix-placeholder replacement for one file.
+fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) -> Option<Vec<u8>> {
+    let mut out = data.to_vec();
+    if binary {
+        let (ph, new) = (placeholder.as_bytes(), prefix.as_bytes());
+        if new.len() > ph.len() {
+            return None;
+        }
+        let mut i = 0;
+        while let Some(pos) = find(&out[i..], ph).map(|p| p + i) {
+            // Replace within this NUL-terminated string and pad it.
+            let end = out[pos..].iter().position(|&b| b == 0).map(|e| pos + e).unwrap_or(out.len());
+            let seg = out[pos..end].to_vec();
+            let mut rep = Vec::with_capacity(seg.len());
+            let mut j = 0;
+            while j < seg.len() {
+                if seg[j..].starts_with(ph) {
+                    rep.extend_from_slice(new);
+                    j += ph.len();
+                } else {
+                    rep.push(seg[j]);
+                    j += 1;
+                }
+            }
+            rep.resize(seg.len(), 0);
+            out[pos..end].copy_from_slice(&rep);
+            i = end.max(pos + 1);
+        }
+        return Some(out);
+    }
+    for (old, new) in [(placeholder.to_string(), prefix.to_string()), (placeholder.replace('\\', "/"), prefix.replace('\\', "/"))] {
+        if old.is_empty() {
+            continue;
+        }
+        let mut res = Vec::with_capacity(out.len());
+        let mut i = 0;
+        while let Some(p) = find(&out[i..], old.as_bytes()) {
+            res.extend_from_slice(&out[i..i + p]);
+            res.extend_from_slice(new.as_bytes());
+            i += p + old.len();
+        }
+        res.extend_from_slice(&out[i..]);
+        out = res;
+    }
+    Some(out)
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w == n)
+}
+
+struct PathEntry {
+    path: String,
+    placeholder: Option<String>,
+    binary: bool,
+    softlink: bool,
+}
+
+fn package_paths(pkg: &Path) -> Vec<PathEntry> {
+    if let Ok(t) = std::fs::read_to_string(pkg.join("info/paths.json")) {
+        if let Ok(v) = parse_json(&t) {
+            return v
+                .get("paths")
+                .map(|p| p.arr())
+                .unwrap_or(&[])
+                .iter()
+                .map(|e| PathEntry {
+                    path: e.s("_path").to_string(),
+                    placeholder: e.get("prefix_placeholder").and_then(|x| x.str()).map(|s| s.to_string()),
+                    binary: e.s("file_mode") == "binary",
+                    softlink: e.s("path_type") == "softlink",
+                })
+                .filter(|e| !e.path.is_empty())
+                .collect();
+        }
+    }
+    // Old packages: info/files plus info/has_prefix.
+    let mut prefixed: Vec<(String, String, bool)> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(pkg.join("info/has_prefix")) {
+        for l in t.lines() {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            match parts.as_slice() {
+                [ph, mode, path] => prefixed.push((path.to_string(), ph.trim_matches('"').to_string(), *mode == "binary")),
+                [path] => prefixed.push((path.to_string(), String::new(), false)),
+                _ => {}
+            }
+        }
+    }
+    std::fs::read_to_string(pkg.join("info/files"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let pf = prefixed.iter().find(|(p, _, _)| p == l);
+            PathEntry { path: l.to_string(), placeholder: pf.map(|(_, ph, _)| ph.clone()).filter(|s| !s.is_empty()), binary: pf.is_some_and(|x| x.2), softlink: false }
+        })
+        .collect()
+}
+
+impl Env {
+    pub fn new(prefix: PathBuf) -> Env {
+        Env { prefix }
+    }
+
+    fn meta(&self) -> PathBuf {
+        self.prefix.join("conda-meta")
+    }
+
+    pub fn installed(&self) -> Vec<Installed> {
+        let mut v = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.meta()) else { return v };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let Ok(t) = std::fs::read_to_string(&p) else { continue };
+            let Ok(j) = parse_json(&t) else { continue };
+            v.push(Installed {
+                name: j.s("name").to_string(),
+                version: j.s("version").to_string(),
+                build: j.s("build").to_string(),
+                filename: j.s("fn").to_string(),
+                url: j.s("url").to_string(),
+                sha256: j.s("sha256").to_string(),
+                files: j.get("files").map(|f| f.strs()).unwrap_or_default(),
+                meta: p,
+            });
+        }
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    fn unlink(&self, inst: &Installed) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for f in &inst.files {
+            if let Some(p) = safe_join(&self.prefix, f) {
+                let _ = std::fs::remove_file(&p);
+                if let Some(d) = p.parent() {
+                    dirs.push(d.to_path_buf());
+                }
+            }
+        }
+        // Remove directories left empty, deepest first.
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        dirs.dedup();
+        for d in dirs {
+            let mut cur = Some(d);
+            while let Some(c) = cur {
+                if c == self.prefix || std::fs::remove_dir(&c).is_err() {
+                    break;
+                }
+                cur = c.parent().map(|p| p.to_path_buf());
+            }
+        }
+        let _ = std::fs::remove_file(&inst.meta);
+    }
+
+    fn link(&self, pin: &Pin, pkg: &Path, warnings: &Mutex<Vec<String>>) -> Result<(), String> {
+        let prefix_str = self.prefix.to_string_lossy().replace('/', "\\");
+        let mut files = Vec::new();
+        let mut paths_data = Vec::new();
+        for e in package_paths(pkg) {
+            if e.path.starts_with("info/") {
+                continue;
+            }
+            let Some(src) = safe_join(pkg, &e.path) else { continue };
+            let Some(dst) = safe_join(&self.prefix, &e.path) else { continue };
+            if let Some(d) = dst.parent() {
+                std::fs::create_dir_all(d).map_err(|x| format!("{}: {x}", d.display()))?;
+            }
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            let mut kind = "hardlink";
+            match &e.placeholder {
+                Some(ph) => {
+                    let data = std::fs::read(&src).map_err(|x| format!("{}: {x}", src.display()))?;
+                    let out = match replace_prefix(&data, ph, &prefix_str, e.binary) {
+                        Some(o) => o,
+                        None => {
+                            // Debug databases keep the build path; harmless.
+                            if !e.path.ends_with(".pdb") {
+                                warnings.lock().unwrap().push(format!("{}: {} keeps its build path (the environment's path is longer)", pin.name, e.path));
+                            }
+                            data
+                        }
+                    };
+                    std::fs::write(&dst, out).map_err(|x| format!("{}: {x}", dst.display()))?;
+                    kind = "copy";
+                }
+                None if e.softlink || std::fs::hard_link(&src, &dst).is_err() => {
+                    std::fs::copy(&src, &dst).map_err(|x| format!("{}: {x}", dst.display()))?;
+                    kind = "copy";
+                }
+                None => {}
+            }
+            files.push(e.path.clone());
+            paths_data.push(Value::Obj(vec![("_path".into(), Value::Str(e.path.clone())), ("path_type".into(), Value::Str(kind.into()))]));
+        }
+        // The record: info/index.json plus where it came from.
+        let mut rec = std::fs::read_to_string(pkg.join("info/index.json")).ok().and_then(|t| parse_json(&t).ok()).unwrap_or(Value::Obj(vec![]));
+        let channel = pin.url.rsplitn(3, '/').nth(2).unwrap_or("").to_string();
+        rec.set("fn", Value::Str(pin.filename().to_string()));
+        rec.set("url", Value::Str(pin.url.clone()));
+        rec.set("channel", Value::Str(channel));
+        rec.set("sha256", Value::Str(pin.sha256.clone()));
+        rec.set("size", Value::Int(pin.size as i64));
+        rec.set("files", Value::Arr(files.into_iter().map(Value::Str).collect()));
+        rec.set("paths_data", Value::Obj(vec![("paths".into(), Value::Arr(paths_data)), ("paths_version".into(), Value::Int(1))]));
+        rec.set("extracted_package_dir", Value::Str(pkg.to_string_lossy().into_owned()));
+        rec.set("link", Value::Obj(vec![("source".into(), Value::Str(pkg.to_string_lossy().into_owned())), ("type".into(), Value::Int(1))]));
+        rec.set("requested_spec", Value::Str(String::new()));
+        let meta = self.meta().join(format!("{}.json", pin.stem()));
+        std::fs::write(&meta, to_json(&rec)).map_err(|x| format!("{}: {x}", meta.display()))?;
+        Ok(())
+    }
+
+    /// Make the environment contain exactly `want`. Returns (added,
+    /// removed) names.
+    pub fn apply(&self, want: &[Pin], command: &str, log: &dyn Fn(&str)) -> Result<(Vec<String>, Vec<String>), String> {
+        std::fs::create_dir_all(self.meta()).map_err(|e| format!("{}: {e}", self.meta().display()))?;
+        let installed = self.installed();
+        let keep = |i: &Installed| want.iter().any(|w| w.filename() == i.filename && (w.sha256.is_empty() || i.sha256.is_empty() || w.sha256 == i.sha256));
+        let to_add: Vec<&Pin> = want.iter().filter(|w| !installed.iter().any(|i| i.filename == w.filename() && keep(i))).collect();
+        let to_remove: Vec<&Installed> = installed.iter().filter(|i| !keep(i)).collect();
+        // Fetch everything first: nothing changes if a download fails.
+        let dirs: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+        let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let next = Mutex::new(0usize);
+        // Workers report progress through a channel; this thread prints.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::scope(|s| {
+            for _ in 0..6.min(to_add.len().max(1)) {
+                let tx = tx.clone();
+                let (next, dirs, errors, to_add) = (&next, &dirs, &errors, &to_add);
+                s.spawn(move || loop {
+                    let i = {
+                        let mut n = next.lock().unwrap();
+                        let i = *n;
+                        *n += 1;
+                        i
+                    };
+                    if i >= to_add.len() {
+                        break;
+                    }
+                    match fetch(to_add[i], &|m: &str| {
+                        let _ = tx.send(m.to_string());
+                    }) {
+                        Ok(d) => dirs.lock().unwrap().push((i, d)),
+                        Err(e) => errors.lock().unwrap().push(e),
+                    }
+                });
+            }
+            drop(tx);
+            for m in rx {
+                log(&m);
+            }
+        });
+        let errors = errors.into_inner().unwrap();
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let mut dirs = dirs.into_inner().unwrap();
+        dirs.sort();
+        for (i, d) in &dirs {
+            let idx = std::fs::read_to_string(d.join("info/index.json")).ok().and_then(|t| parse_json(&t).ok());
+            if idx.as_ref().is_some_and(|v| v.s("noarch") == "python") {
+                return Err(format!("{} is a Python package; install it with pip/uv (or use pixi)", to_add[*i].name));
+            }
+        }
+        for r in &to_remove {
+            self.unlink(r);
+        }
+        let warnings = Mutex::new(Vec::new());
+        for (i, d) in &dirs {
+            self.link(to_add[*i], d, &warnings)?;
+        }
+        for w in warnings.into_inner().unwrap() {
+            log(&format!("warning: {w}"));
+        }
+        // conda-meta/history, as conda writes it.
+        if !to_add.is_empty() || !to_remove.is_empty() {
+            let mut h = String::new();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            h.push_str(&format!("==> {} <==\n# cmd: {command}\n# conda version: organic {}\n", fmt_time(now), crate::VERSION));
+            for r in &to_remove {
+                h.push_str(&format!("-{}\n", r.filename.trim_end_matches(".conda").trim_end_matches(".tar.bz2")));
+            }
+            for a in &to_add {
+                h.push_str(&format!("+{}\n", a.stem()));
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.meta().join("history")) {
+                let _ = f.write_all(h.as_bytes());
+            }
+        }
+        Ok((to_add.iter().map(|p| p.name.clone()).collect(), to_remove.iter().map(|r| r.name.clone()).collect()))
+    }
+}
+
+/// UTC "YYYY-MM-DD HH:MM:SS".
+pub fn fmt_time(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_replacement() {
+        let ph = "D:\\bld\\pkg_h_env";
+        let t = b"prefix=D:/bld/pkg_h_env/Library\nx=D:\\bld\\pkg_h_env\\bin\n";
+        let out = replace_prefix(t, ph, "C:\\proj\\.organic\\env", false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "prefix=C:/proj/.organic/env/Library\nx=C:\\proj\\.organic\\env\\bin\n");
+        let b = b"\x00abc/ph_long_placeholder/lib\x00tail";
+        let out = replace_prefix(b, "/ph_long_placeholder", "/p", true).unwrap();
+        assert_eq!(&out, b"\x00abc/p/lib\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00tail");
+        assert_eq!(fmt_time(0), "1970-01-01 00:00:00");
+        assert_eq!(fmt_time(1_765_000_000), "2025-12-06 05:46:40");
+    }
+}

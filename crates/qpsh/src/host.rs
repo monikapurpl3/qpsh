@@ -34,7 +34,12 @@ fn run_cmd(sh: &mut Shell, cmd: &str) -> i32 {
 
 /// Run an applet with this shell's fds, cwd and environment.
 pub fn run_applet(sh: &mut Shell, f: AppletFn, canon: &str, argv: &[String]) -> i32 {
-    with_ctx(sh, canon, argv, |a, ctx| f(a, ctx))
+    let st = with_ctx(sh, canon, argv, |a, ctx| f(a, ctx));
+    if canon == "organic" {
+        // An environment may have appeared or changed.
+        crate::envimport::organic_refresh(sh);
+    }
+    st
 }
 
 /// Build a `qcore::Ctx` for `sh` and call `body` with it. Panics in the
