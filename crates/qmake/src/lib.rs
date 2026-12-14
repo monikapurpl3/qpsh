@@ -405,6 +405,7 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         pos: (Arc::from("<command-line>"), 0),
         mtimes: Default::default(),
         restarts: 0,
+        clock_skew: std::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -508,7 +509,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
         return 2;
     }
     let cwd = PathBuf::from(qcore::normalize(&qcore::display_path(&cwd)));
-    let print_dir = opts.print_dir.unwrap_or(level > 0 || !cli.dirs.is_empty());
+    let print_dir = opts.print_dir.unwrap_or(!opts.silent && (level > 0 || !cli.dirs.is_empty()));
     let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
 
     let dir_msg = |what: &str| host.write_out(format!("{pfx}: {what} directory '{}'\n", qcore::display_path(&cwd)).as_bytes());
@@ -626,6 +627,7 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
         m.err(&f);
         return Err(2);
     }
+    m.second_expand();
     Ok((m, found_any))
 }
 
@@ -638,6 +640,7 @@ fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>) -> Res
         return Ok(false);
     }
     let mut g = build::Graph::new();
+    g.makefile_goals = true;
     let ids = m.plan_goals(&mut g, &names, true);
     let goal_ids: Vec<usize> = ids
         .into_iter()
@@ -693,7 +696,7 @@ fn run(e: &Env) -> i32 {
                 let mut g = build::Graph::new();
                 m.plan_goals(&mut g, std::slice::from_ref(&n), false);
                 match g.errors.first() {
-                    Some(err) => m.err(&format!("{err}  Stop.")),
+                    Some(err) => report(&m, err, true),
                     None => m.err(&format!("*** No rule to make target '{n}'.  Stop.")),
                 }
                 return 2;
@@ -722,7 +725,7 @@ fn run(e: &Env) -> i32 {
         let ids = m.plan_goals(&mut g, &goals, false);
         if !g.errors.is_empty() {
             for err in &g.errors {
-                m.err(&format!("{err}{}", if e.opts.keep_going { "" } else { "  Stop." }));
+                report(&m, err, !e.opts.keep_going);
             }
             if !e.opts.keep_going {
                 return 2;
@@ -743,10 +746,26 @@ fn run(e: &Env) -> i32 {
                 }
             }
         }
+        if m.clock_skew.load(std::sync::atomic::Ordering::Relaxed) {
+            m.err("warning:  Clock skew detected.  Your build may be incomplete.");
+        }
         if !g.errors.is_empty() && st == 0 {
             return 2;
         }
         return st;
+    }
+}
+
+/// Print a planning error: GNU's line (plus "  Stop."), then qmake's
+/// extra hint lines.
+fn report(m: &Make, err: &str, stop: bool) {
+    let (first, rest) = match err.split_once('\n') {
+        Some((a, b)) => (a, Some(b)),
+        None => (err, None),
+    };
+    m.err(&format!("{first}{}", if stop { "  Stop." } else { "" }));
+    if let Some(r) = rest {
+        m.host.write_err(format!("{r}\n").as_bytes());
     }
 }
 

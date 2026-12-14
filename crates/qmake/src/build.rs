@@ -40,6 +40,19 @@ struct Node {
     needed: bool,
     /// The target was found as a plain file with no rule.
     leaf: bool,
+    /// Made by an implicit-rule chain and not mentioned in the makefile
+    /// (or listed in .INTERMEDIATE / .SECONDARY).
+    intermediate: bool,
+    /// Intermediate that did not need to be made (yet).
+    skipped: bool,
+    /// Intermediate that a parent needs: make it.
+    forced: bool,
+    /// For a skipped intermediate: newest prerequisite time.
+    vmtime: Option<i128>,
+    /// One rule of a double-colon target (its own node, run in order).
+    dc_rule: bool,
+    /// A double-colon target whose rules are `dc_rule` sub-nodes.
+    dc_parent: bool,
 }
 
 struct Implicit {
@@ -54,11 +67,15 @@ pub struct Graph {
     nodes: Vec<Node>,
     index: HashMap<String, usize>,
     pub errors: Vec<String>,
+    /// Keys of every prerequisite named in an explicit rule.
+    mentioned: Option<std::collections::HashSet<String>>,
+    /// Planning makefiles: goals never use match-anything rules.
+    pub makefile_goals: bool,
 }
 
 impl Graph {
     pub fn new() -> Graph {
-        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new() }
+        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new(), mentioned: None, makefile_goals: false }
     }
 }
 
@@ -117,7 +134,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
         if qcore::interrupted() {
             return JobResult { status: 130, failed_line: lineno, command: text, output: out };
         }
-        if !silent || (job.dry && !force) {
+        if !silent || job.dry {
             let mut s = String::with_capacity(text.len() + job.progress.len() + 1);
             s.push_str(&job.progress);
             s.push_str(&text);
@@ -142,7 +159,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
         out.extend_from_slice(&cap);
         if st != 0 {
             if ignore {
-                let m = format!("{}: [{}:{}: {}] Error {} (ignored)\n", job.prefix, job.file, lineno, job.target, st);
+                let m = format!("{}: [{}: {}] Error {} (ignored)\n", job.prefix, loc(&job.file, lineno), job.target, st);
                 emit(host, &mut out, m.as_bytes(), job.sync);
                 continue;
             }
@@ -319,6 +336,12 @@ impl Make {
             order: 0,
             needed: false,
             leaf: false,
+            intermediate: self.intermediate.contains(&key) || self.secondary.contains(&key),
+            skipped: false,
+            forced: false,
+            vmtime: None,
+            dc_rule: false,
+            dc_parent: false,
         });
         g.index.insert(key, id);
         id
@@ -353,7 +376,16 @@ impl Make {
         let mut recipe: Option<Recipe> = None;
         let mut stem = String::new();
         let mut dcolon_rules: Vec<(Vec<String>, Option<Recipe>)> = Vec::new();
+        // How many leading entries of `deps` an implicit rule supplied.
+        let mut n_imp = 0usize;
         match target {
+            Some(t) if t.double_colon && t.rules.len() > 1 => {
+                // Each rule becomes its own node, made in order.
+                for r in &t.rules {
+                    dcolon_rules.push((r.deps.clone(), r.recipe.clone()));
+                }
+                g.nodes[id].dc_parent = true;
+            }
             Some(t) if t.double_colon => {
                 for (i, r) in t.rules.iter().enumerate() {
                     if i == 0 {
@@ -373,6 +405,7 @@ impl Make {
                 stem = r.stem.clone().unwrap_or_default();
                 if recipe.is_none() && !phony {
                     if let Some(imp) = self.find_implicit(rules, name, 0) {
+                        n_imp = imp.deps.len();
                         let mut d = imp.deps;
                         d.extend(deps);
                         deps = d;
@@ -388,9 +421,12 @@ impl Make {
                 }
             }
             None => {
-                let imp = if phony { None } else { self.find_implicit(rules, name, 0) };
+                // Makefiles are never remade through match-anything rules.
+                let start = if parent.is_none() && g.makefile_goals { 1 } else { 0 };
+                let imp = if phony { None } else { self.find_implicit(rules, name, start) };
                 match imp {
                     Some(imp) => {
+                        n_imp = imp.deps.len();
                         deps = imp.deps;
                         oo = imp.oo;
                         recipe = imp.recipe;
@@ -409,7 +445,7 @@ impl Make {
                                 let msg = match chain.last() {
                                     Some(p) => {
                                         let mut m = format!("*** No rule to make target '{name}', needed by '{p}'.");
-                                        if chain.len() > 1 {
+                                        if chain.len() > 1 && self.hints_on() {
                                             m.push_str(&format!("\n{}:   dependency chain: {} -> {name}", self.prefix(), chain.join(" -> ")));
                                         }
                                         m.push_str(&self.missing_hint(name));
@@ -430,15 +466,22 @@ impl Make {
         g.nodes[id].recipe = recipe;
         g.nodes[id].stem = stem;
         chain.push(name.to_string());
-        let mut resolve_deps = |g: &mut Graph, list: &[String]| -> (Vec<usize>, Vec<String>) {
+        let mut resolve_deps = |g: &mut Graph, list: &[String], n_imp: usize, id: usize| -> (Vec<usize>, Vec<String>) {
             let mut ids = Vec::new();
             let mut names = Vec::new();
-            for d in list {
+            for (i, d) in list.iter().enumerate() {
                 if d.is_empty() {
                     continue;
                 }
                 match self.plan(g, rules, d, Some(id), chain, false) {
                     Some(did) => {
+                        if i < n_imp {
+                            let dn = &g.nodes[did];
+                            let mentioned = g.mentioned.as_ref().is_some_and(|m| m.contains(&dn.key));
+                            if !mentioned && !dn.leaf && !dn.phony && dn.recipe.is_some() && !self.targets.contains_key(&dn.key) && self.mtime(&dn.file).is_none() {
+                                g.nodes[did].intermediate = true;
+                            }
+                        }
                         ids.push(did);
                         names.push(g.nodes[did].file.clone());
                     }
@@ -455,12 +498,38 @@ impl Make {
             }
             (ids, names)
         };
-        let (dids, dnames) = resolve_deps(g, &deps);
-        let (oids, onames) = resolve_deps(g, &oo);
+        let (mut dids, mut dnames) = resolve_deps(g, &deps, n_imp, id);
+        let (oids, onames) = resolve_deps(g, &oo, 0, id);
         let mut dc = Vec::new();
-        for (d, r) in dcolon_rules {
-            let (ids, names) = resolve_deps(g, &d);
-            dc.push((ids, names, r));
+        if g.nodes[id].dc_parent {
+            let mut prev: Option<usize> = None;
+            for (i, (d, r)) in dcolon_rules.into_iter().enumerate() {
+                let sid = self.new_node(g, name, format!("{key}\u{1}{i}"));
+                let (file, scope) = (g.nodes[id].file.clone(), g.nodes[id].scope.clone());
+                let sn = &mut g.nodes[sid];
+                sn.file = file;
+                sn.scope = scope;
+                sn.phony = phony;
+                sn.dc_rule = true;
+                sn.recipe = r;
+                sn.parents.push(id);
+                let (ids, names) = resolve_deps(g, &d, 0, sid);
+                let sn = &mut g.nodes[sid];
+                sn.deps = ids;
+                sn.dep_names = names;
+                if let Some(p) = prev {
+                    sn.oo = vec![p];
+                }
+                sn.state = St::Planned;
+                prev = Some(sid);
+                dids.push(sid);
+                dnames.push(name.to_string());
+            }
+        } else {
+            for (d, r) in dcolon_rules {
+                let (ids, names) = resolve_deps(g, &d, 0, id);
+                dc.push((ids, names, r));
+            }
         }
         chain.pop();
         let n = &mut g.nodes[id];
@@ -475,6 +544,9 @@ impl Make {
 
     /// Hint for a missing source file: similar names nearby.
     fn missing_hint(&self, name: &str) -> String {
+        if !self.hints_on() {
+            return String::new();
+        }
         let p = self.resolve_path(name);
         let Some(dir) = p.parent() else { return String::new() };
         let base = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -599,6 +671,9 @@ impl Make {
                         }
                     }
                     s = &t[1..];
+                }
+                if s.trim().is_empty() {
+                    continue;
                 }
                 out.push(Line { text: s.to_string(), silent, ignore, force, lineno: recipe.line + i });
             }
@@ -725,6 +800,17 @@ impl Make {
     // ------------------------------------------------------------ running
 
     pub fn plan_goals(&self, g: &mut Graph, goals: &[String], soft: bool) -> Vec<Option<usize>> {
+        if g.mentioned.is_none() {
+            let mut s = std::collections::HashSet::new();
+            for t in self.targets.values() {
+                for r in &t.rules {
+                    for d in r.deps.iter().chain(r.order_only.iter()) {
+                        s.insert(Make::key(d));
+                    }
+                }
+            }
+            g.mentioned = Some(s);
+        }
         let rules = self.all_pattern_rules();
         let mut out = Vec::new();
         for goal in goals {
@@ -849,13 +935,23 @@ impl Make {
                     self.complete(g, id, &mut ready);
                     continue;
                 }
-                // Pick the rule to run (double-colon: first out-of-date one).
-                let mut work: Option<(Recipe, Vec<usize>, Vec<String>, Vec<String>)> = None;
+                // A missing intermediate whose prerequisites are older than
+                // every target needing it is not made; it is made later if a
+                // parent has to be rebuilt anyway.
+                if self.can_skip_intermediate(g, id) {
+                    ready.remove(&(o, id));
+                    g.nodes[id].vmtime = self.virtual_mtime(g, id);
+                    g.nodes[id].skipped = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                // Pick the rules to run (double-colon: every out-of-date one).
+                let mut work: Vec<(Recipe, Vec<usize>, Vec<String>, Vec<String>)> = Vec::new();
                 {
                     let n = &g.nodes[id];
                     let mut rules: Vec<(Vec<usize>, Vec<String>, Option<Recipe>)> = vec![(n.deps.clone(), n.dep_names.clone(), n.recipe.clone())];
                     rules.extend(n.dcolon.iter().cloned());
-                    let dcolon = !n.dcolon.is_empty() || self.targets.get(&n.key).is_some_and(|t| t.double_colon);
+                    let dcolon = n.dc_rule || !n.dcolon.is_empty() || self.targets.get(&n.key).is_some_and(|t| t.double_colon);
                     for (deps, names, r) in rules {
                         let (need, newer) = self.out_of_date(g, id, &deps);
                         let need = need || (dcolon && deps.is_empty() && r.is_some());
@@ -864,8 +960,10 @@ impl Make {
                         }
                         match r {
                             Some(r) => {
-                                work = Some((r, deps, names, newer));
-                                break;
+                                work.push((r, deps, names, newer));
+                                if !dcolon {
+                                    break;
+                                }
                             }
                             None => {
                                 // No recipe but out of date: counts as updated
@@ -876,11 +974,15 @@ impl Make {
                         }
                     }
                 }
-                let Some((recipe, deps, names, newer)) = work else {
+                if work.is_empty() {
                     ready.remove(&(o, id));
                     self.complete(g, id, &mut ready);
                     continue;
-                };
+                }
+                if !self.opts.question && !self.opts.touch && self.materialize(g, id, &mut ready) {
+                    // Waits for the intermediates it needs.
+                    continue;
+                }
                 if self.opts.question {
                     status = 1;
                     ready.remove(&(o, id));
@@ -890,7 +992,10 @@ impl Make {
                 }
                 // Job slot.
                 if running > 0 {
-                    let ok = match &js {
+                    let ok = if self.not_parallel {
+                        false
+                    } else {
+                        match &js {
                         Some(j) => {
                             if held + 1 > running {
                                 true
@@ -910,6 +1015,7 @@ impl Make {
                             }
                         }
                         None => running < limit,
+                        }
                     };
                     if !ok {
                         break;
@@ -926,10 +1032,21 @@ impl Make {
                         self.forget_mtime(&n.file);
                     }
                     g.nodes[id].rebuilt = true;
+                    g.nodes[id].ran = true;
                     self.complete(g, id, &mut ready);
                     continue;
                 }
-                let lines = self.recipe_lines(g, id, &recipe, &deps, &names, newer);
+                let recipe_file = work[0].0.file.clone();
+                let mut lines = Vec::new();
+                for (recipe, deps, names, newer) in work {
+                    lines.extend(self.recipe_lines(g, id, &recipe, &deps, &names, newer));
+                }
+                if lines.is_empty() {
+                    // Empty recipe: the target counts as updated, nothing runs.
+                    g.nodes[id].rebuilt = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
                 let env = if g.nodes[id].scope.is_empty() {
                     env_global.clone()
                 } else {
@@ -969,7 +1086,7 @@ impl Make {
                     dry: self.opts.dry_run,
                     oneshell: self.oneshell,
                     target: g.nodes[id].name.clone(),
-                    file: recipe.file.clone(),
+                    file: recipe_file,
                     progress: prog,
                     prefix: prefix.clone(),
                 };
@@ -1024,10 +1141,11 @@ impl Make {
                         let n = &g.nodes[id];
                         if is_int {
                             interrupted = true;
-                            self.host.write_err(format!("{prefix}: *** [{}:{}: {}] Interrupt\n", n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default(), r.failed_line, n.name).as_bytes());
+                            let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
+                            self.host.write_err(format!("{prefix}: *** [{}: {}] Interrupt\n", loc(&file, r.failed_line), n.name).as_bytes());
                         } else {
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
-                            self.host.write_err(format!("{prefix}: *** [{file}:{}: {}] Error {}\n", r.failed_line, n.name, r.status).as_bytes());
+                            self.host.write_err(format!("{prefix}: *** [{}: {}] Error {}\n", loc(&file, r.failed_line), n.name, r.status).as_bytes());
                             if r.status == 127 {
                                 let hint = self.tool_hint(&command_word(&r.command), &env_global);
                                 if !hint.is_empty() {
@@ -1036,7 +1154,7 @@ impl Make {
                             }
                         }
                         // Delete a half-written target.
-                        let precious = self.precious.contains(&n.key) || n.phony;
+                        let precious = self.is_precious(&n.key) || n.phony;
                         if (is_int || self.delete_on_error) && !precious && !self.opts.dry_run {
                             let p = self.resolve_path(&n.file);
                             if p.is_file() {
@@ -1069,6 +1187,22 @@ impl Make {
                 held -= 1;
             }
         }
+        // Remove intermediate files this run created.
+        if !self.opts.dry_run && !self.opts.question && !self.opts.touch && !self.all_secondary {
+            let mut del = Vec::new();
+            for n in &g.nodes {
+                if n.intermediate && n.ran && n.rebuilt && !n.phony && !self.secondary.contains(&n.key) && !self.is_precious(&n.key) {
+                    let p = self.resolve_path(&n.file);
+                    if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                        self.forget_mtime(&n.file);
+                        del.push(n.file.clone());
+                    }
+                }
+            }
+            if !del.is_empty() && !self.opts.silent {
+                self.host.write_out(format!("rm {}\n", del.join(" ")).as_bytes());
+            }
+        }
         if progress && self.level == 0 && total > 0 {
             self.host.write_err(b"\x1b]9;4;0;0\x07");
         }
@@ -1089,6 +1223,119 @@ impl Make {
             status = 130;
         }
         (status, any_goal_ran)
+    }
+
+    fn is_precious(&self, key: &str) -> bool {
+        self.precious.contains(key) || self.precious.iter().any(|p| find_percent(p).is_some() && pattern_match(p, key).is_some())
+    }
+
+    fn hints_on(&self) -> bool {
+        !self.env.iter().any(|(k, v)| k == "QMAKE_HINTS" && v == "0")
+    }
+
+    /// Newest prerequisite time of an intermediate (None if unknown).
+    fn virtual_mtime(&self, g: &Graph, id: usize) -> Option<i128> {
+        let n = &g.nodes[id];
+        if n.deps.is_empty() {
+            return None;
+        }
+        let mut v = i128::MIN;
+        for &d in &n.deps {
+            let dn = &g.nodes[d];
+            let t = if dn.skipped { dn.vmtime } else { self.mtime(&dn.file) };
+            v = v.max(t?);
+        }
+        Some(v)
+    }
+
+    fn can_skip_intermediate(&self, g: &Graph, id: usize) -> bool {
+        let n = &g.nodes[id];
+        if !n.intermediate || n.forced || n.phony || n.parents.is_empty() || n.recipe.is_none() || self.opts.always_make {
+            return false;
+        }
+        if self.mtime(&n.file).is_some() {
+            return false;
+        }
+        if n.deps.iter().chain(n.oo.iter()).any(|&d| g.nodes[d].rebuilt || g.nodes[d].ran || g.nodes[d].phony) {
+            return false;
+        }
+        let Some(v) = self.virtual_mtime(g, id) else { return false };
+        n.parents.iter().all(|&p| {
+            let pn = &g.nodes[p];
+            !pn.needed || (!pn.phony && self.mtime(&pn.file).is_some_and(|pm| pm >= v))
+        })
+    }
+
+    /// Re-queue skipped intermediates that `id` needs. Returns true if
+    /// `id` now waits for them.
+    fn materialize(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
+        let n = &g.nodes[id];
+        let mut kids: Vec<usize> = n.deps.clone();
+        kids.extend(n.oo.iter().copied());
+        for (d, _, _) in &n.dcolon {
+            kids.extend(d.iter().copied());
+        }
+        kids.sort_unstable();
+        kids.dedup();
+        let mut any = false;
+        for k in kids {
+            if !g.nodes[k].skipped {
+                continue;
+            }
+            any = true;
+            g.nodes[k].skipped = false;
+            g.nodes[k].forced = true;
+            g.nodes[k].state = St::Planned;
+            for p in g.nodes[k].parents.clone() {
+                let pn = &mut g.nodes[p];
+                if pn.state == St::Done || !pn.needed {
+                    continue;
+                }
+                if pn.pending == 0 {
+                    ready.remove(&(pn.order, p));
+                }
+                pn.pending += 1;
+            }
+            ready.insert((g.nodes[k].order, k));
+        }
+        any
+    }
+
+    /// `.SECONDEXPANSION`: expand prerequisites of explicit rules again,
+    /// with `$@` and `$*` set.
+    pub fn second_expand(&mut self) {
+        if !self.second_expansion {
+            return;
+        }
+        for k in self.target_order.clone() {
+            let Some(t) = self.targets.get(&k) else { continue };
+            if !t.rules.iter().any(|r| r.deps.iter().chain(r.order_only.iter()).any(|d| d.contains('$'))) {
+                continue;
+            }
+            let mut rules = t.rules.clone();
+            for r in rules.iter_mut() {
+                let plain: Vec<String> = r.deps.iter().filter(|d| !d.contains('$')).cloned().collect();
+                self.auto = Some(Arc::new(Auto { target: k.clone(), deps: plain, newer: Vec::new(), order_only: Vec::new(), stem: r.stem.clone().unwrap_or_default() }));
+                self.scope = self.scope_for(&k, &k, &[]);
+                for list in [&mut r.deps, &mut r.order_only] {
+                    let mut out = Vec::with_capacity(list.len());
+                    for d in list.iter() {
+                        if d.contains('$') {
+                            let e = self.expand(d);
+                            out.extend(words(&e).map(|s| s.to_string()));
+                        } else {
+                            out.push(d.clone());
+                        }
+                    }
+                    *list = out;
+                }
+                self.auto = None;
+                self.scope.clear();
+            }
+            if let Some(t) = self.targets.get_mut(&k) {
+                t.rules = rules;
+            }
+        }
     }
 
     fn complete(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) {
@@ -1116,7 +1363,7 @@ impl Make {
 
     /// Explain a "command not found" and name installed alternatives.
     fn tool_hint(&self, cmd: &str, env: &[(String, String)]) -> String {
-        if cmd.is_empty() || cmd.contains(['/', '\\']) && std::path::Path::new(cmd).is_absolute() {
+        if !self.hints_on() || cmd.is_empty() || cmd.contains(['/', '\\']) && std::path::Path::new(cmd).is_absolute() {
             return String::new();
         }
         let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
@@ -1149,6 +1396,11 @@ impl Make {
         }
         format!("{p}: hint: '{base}' was not found on PATH.\n")
     }
+}
+
+/// `file:line` for messages; built-in rules have no line.
+fn loc(file: &str, line: usize) -> String {
+    if file.starts_with('<') { file.to_string() } else { format!("{file}:{line}") }
 }
 
 fn valid_env_name(k: &str) -> bool {
@@ -1203,6 +1455,9 @@ fn touch(p: &std::path::Path) {
 impl Graph {
     pub fn has_recipe(&self, id: usize) -> bool {
         let n = &self.nodes[id];
+        if n.dc_parent {
+            return n.deps.iter().any(|&d| self.nodes[d].dc_rule && self.nodes[d].recipe.is_some());
+        }
         n.recipe.is_some() || n.dcolon.iter().any(|(_, _, r)| r.is_some())
     }
 

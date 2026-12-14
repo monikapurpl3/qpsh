@@ -9,7 +9,8 @@ enum Ctx {
     None,
     /// Explicit targets (keys) receiving recipe lines; rule index per
     /// target; line of the rule.
-    Targets(Vec<(String, usize)>, usize),
+    /// (key, rule index, first dep added by this line, count), rule line.
+    Targets(Vec<(String, usize, usize, usize)>, usize),
     Pattern(usize),
     Suffix(usize),
     /// Special target or inactive rule: swallow recipe lines.
@@ -430,8 +431,9 @@ impl Make {
                 }
                 continue;
             }
-            // Assignment?
-            if let Some((name, op, value)) = find_assign(after_mods) {
+            // Assignment? (The value keeps trailing blanks, as in GNU make.)
+            let (_, after_mods_full) = take_modifiers(line.trim_start_matches([' ', '\t']));
+            if let Some((name, op, value)) = find_assign(after_mods_full) {
                 if !name.is_empty() && !name.contains(char::is_whitespace) || name.contains('$') {
                     let name = self.expand(name);
                     let name = name.trim().to_string();
@@ -520,9 +522,13 @@ impl Make {
         match ctx {
             Ctx::Targets(ts, rule_line) => {
                 let mut warns = String::new();
-                for (k, idx) in ts {
+                for (k, idx, start, len) in ts {
                     if let Some(t) = self.targets.get_mut(k) {
                         if let Some(r) = t.rules.get_mut(*idx) {
+                            // The rule with the recipe lists its prerequisites first.
+                            if r.recipe.is_none() && *start > 0 && start + len <= r.deps.len() {
+                                r.deps[..start + len].rotate_right(*len);
+                            }
                             let stale = r.recipe.as_ref().is_some_and(|rc| *rc.file != **file || rc.line < *rule_line);
                             if stale {
                                 let old = r.recipe.take().unwrap();
@@ -647,8 +653,11 @@ impl Make {
             Some(p) => (&deps_s[..p], &deps_s[p + 1..]),
             None => (deps_s.as_str(), ""),
         };
-        let deps = self.split_words_glob(normal_s);
-        let order_only = self.split_words_glob(oo_s);
+        let (deps, order_only) = if self.second_expansion && deps_s.contains('$') {
+            (split_top_words(normal_s), split_top_words(oo_s))
+        } else {
+            (self.split_words_glob(normal_s), self.split_words_glob(oo_s))
+        };
         let recipe = inline_recipe.map(|r| Recipe { lines: vec![r.trim_start().to_string()], file: file.clone(), line: lineno });
 
         // Special targets.
@@ -790,12 +799,21 @@ impl Make {
             }
             entry.double_colon = double;
             let idx;
+            let (mut dep_start, dep_len) = (0usize, tdeps.len());
             if double || entry.rules.is_empty() {
                 entry.rules.push(Rule { deps: tdeps, order_only: too, recipe: recipe.clone(), stem });
                 idx = entry.rules.len() - 1;
             } else {
                 let r = &mut entry.rules[0];
-                r.deps.extend(tdeps);
+                if recipe.is_some() {
+                    // The rule with the recipe lists its prerequisites first.
+                    let old = std::mem::take(&mut r.deps);
+                    r.deps = tdeps;
+                    r.deps.extend(old);
+                } else {
+                    dep_start = r.deps.len();
+                    r.deps.extend(tdeps);
+                }
                 r.order_only.extend(too);
                 if stem.is_some() {
                     r.stem = stem;
@@ -811,10 +829,35 @@ impl Make {
                 }
                 idx = 0;
             }
-            ctx_targets.push((k, idx));
+            ctx_targets.push((k, idx, dep_start, dep_len));
         }
         Ok(Ctx::Targets(ctx_targets, lineno))
     }
+}
+
+/// Split on blanks outside `$(...)` / `${...}` (for second expansion).
+fn split_top_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '(' | '{' => depth += 1,
+            ')' | '}' => depth -= 1,
+            _ => {}
+        }
+        if (c == ' ' || c == '\t') && depth <= 0 {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Leading `override`, `export`, `unexport`, `private` keywords.

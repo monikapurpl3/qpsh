@@ -162,6 +162,7 @@ pub struct Make {
     pub pos: (Arc<str>, usize),
     pub mtimes: std::sync::Mutex<HashMap<String, Option<i128>>>,
     pub restarts: u32,
+    pub clock_skew: std::sync::atomic::AtomicBool,
 }
 
 /// Error that stops make: message already formatted (without "make: ").
@@ -181,7 +182,8 @@ impl Make {
     }
 
     pub fn err(&self, s: &str) {
-        let line = format!("{}: {s}\n", self.prefix());
+        // Messages with a file location ("Makefile:3: ...") carry no prefix.
+        let line = if has_location(s) { format!("{s}\n") } else { format!("{}: {s}\n", self.prefix()) };
         self.host.write_err(line.as_bytes());
     }
 
@@ -219,6 +221,15 @@ impl Make {
             let mut q = p.clone().into_os_string();
             q.push(".exe");
             t = file_mtime(std::path::Path::new(&q));
+        }
+        if let Some(tm) = t {
+            let now = file_now();
+            if tm > now + 1_000_000_000 {
+                let secs = (tm - now) as f64 / 1e9;
+                let s = if secs >= 99.0 && secs <= u64::MAX as f64 { format!("{}", secs as u64) } else { fmt_g2(secs) };
+                self.clock_skew.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.err(&format!("Warning: File '{name}' has modification time {s} s in the future"));
+            }
         }
         if self.opts.old_files.iter().any(|f| Make::key(f) == Make::key(name)) {
             t = t.map(|_| i128::MIN + 1);
@@ -264,6 +275,32 @@ impl Make {
         }
         None
     }
+}
+
+/// `file:line: ...` (also `C:/dir/file:12: ...`).
+pub fn has_location(s: &str) -> bool {
+    if s.starts_with("***") {
+        return false;
+    }
+    let Some(end) = s.find(": ") else { return false };
+    let head = &s[..end];
+    match head.rfind(':') {
+        Some(c) => c > 0 && head[c + 1..].bytes().all(|b| b.is_ascii_digit()) && c + 1 < head.len(),
+        None => false,
+    }
+}
+
+pub fn file_now() -> i128 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(_) => 0,
+    }
+}
+
+/// printf("%.2g") for the small positive numbers make prints.
+fn fmt_g2(x: f64) -> String {
+    let s = if x >= 10.0 { format!("{x:.0}") } else if x >= 1.0 { format!("{x:.1}") } else { format!("{x:.2}") };
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
 pub fn file_mtime(p: &std::path::Path) -> Option<i128> {

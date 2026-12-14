@@ -1,0 +1,993 @@
+=== basic
+--- Makefile
+all: a b
+> @echo all: $^
+a:
+> @echo making a
+b: a
+> @echo making b after $<
+--- expect
+making a
+making b after a
+all: a b
+[exit 0]
+
+=== flavors
+--- Makefile
+X = 1
+Y := $(X)
+X = 2
+Z = $(X)
+W ::= $(X)
+V ?= v1
+V ?= v2
+A = a
+A += b
+B := b
+B += c
+C :::= $(A) $$x
+all:
+> @echo "$(Y) $(Z) $(W) $(V) $(A) $(B) $(C)"
+> @echo '$(flavor X) $(flavor Y) $(flavor NOPE) $(origin X) $(origin CC) $(origin PATH) $(origin @)'
+--- expect
+1 2 2 v1 a b b c a b 
+recursive simple undefined file default environment automatic
+[exit 0]
+
+=== shell-assign
+--- Makefile
+S != echo hello world
+T = $(shell echo one; echo two)
+all:
+> @echo "[$(S)] [$(T)] $(.SHELLSTATUS)"
+--- expect
+[hello world] [one two] 0
+[exit 0]
+
+=== functions
+--- Makefile
+L := foo.c bar.c baz.h  qux.c
+all:
+> @echo '$(patsubst %.c,%.o,$(L))|$(L:.c=.o)|$(L:%.c=obj/%.o)'
+> @echo '$(subst o,0,$(L))|$(strip  a   b  )|$(findstring ba,$(L))|$(findstring zz,$(L))'
+> @echo '$(filter %.c,$(L))|$(filter-out %.c,$(L))|$(sort c b a b)'
+> @echo '$(word 2,$(L))|$(wordlist 2,3,$(L))|$(words $(L))|$(firstword $(L))|$(lastword $(L))'
+> @echo '$(dir src/a.c b.c)|$(notdir src/a.c b.c)|$(suffix a.c b.tar.gz c)|$(basename a.c dir/b.x c)'
+> @echo '$(addsuffix .x,a b)|$(addprefix p/,a b)|$(join a b c,1 2)'
+> @echo '$(if $(L),yes,no)|$(if ,yes,no)|$(or ,,x,y)|$(and a,b,c)|$(and a,,c)'
+> @echo '$(foreach v,1 2 3,<$(v)>)|$(let a b,1 2 3,$(b)-$(a))'
+> @echo '$(intcmp 1,2,lt,eq,gt)|$(intcmp 3,3,lt,eq,gt)|$(intcmp 5,2,lt)'
+> @echo '$(value L)|$(patsubst $(CURDIR)/%,%,$(abspath x/../y/z))|$(words $(wildcard *.mk))'
+--- expect
+foo.o bar.o baz.h qux.o|foo.o bar.o baz.h qux.o|obj/foo.o obj/bar.o baz.h obj/qux.o
+f00.c bar.c baz.h  qux.c|a b|ba|
+foo.c bar.c qux.c|baz.h|a b c
+bar.c|bar.c baz.h|4|foo.c|qux.c
+src/ ./|a.c b.c|.c .gz|a dir/b c
+a.x b.x|p/a p/b|a1 b2 c
+yes|no|x|c|
+<1> <2> <3>|2 3-1
+lt|eq|
+foo.c bar.c baz.h  qux.c|y/z|0
+[exit 0]
+
+=== call-eval
+--- Makefile
+reverse = $(2) $(1)
+map = $(foreach x,$(2),$(call $(1),$(x)))
+upper = $(subst a,A,$(1))
+define mkrule
+$(1)_target:
+> @echo rule for $(1)
+TARGETS += $(1)_target
+endef
+$(foreach n,one two,$(eval $(call mkrule,$(n))))
+all: $(TARGETS)
+> @echo '$(call reverse,a,b)|$(call map,upper,abc bad)|$(TARGETS)'
+--- expect
+rule for one
+[exit 0]
+
+=== conditionals
+--- Makefile
+X = yes
+ifeq ($(X),yes)
+A = 1
+else ifeq ($(X),no)
+A = 2
+else
+A = 3
+endif
+ifneq "$(X)" "no"
+B = ok
+endif
+ifdef X
+C = def
+endif
+ifndef NOPE
+D = undef
+endif
+ifeq ($(X),no)
+define FOO
+ifeq
+endef
+else
+E = e
+endif
+all:
+> @echo $(A) $(B) $(C) $(D) $(E)
+--- expect
+1 ok def undef e
+[exit 0]
+
+=== target-vars
+--- Makefile
+CFLAGS = -O2
+all: a b
+a: CFLAGS += -g
+a: X = from-a
+b: override CFLAGS = -O0
+a b: c
+> @echo $@: $(CFLAGS) $(X)
+c:
+> @echo $@: $(CFLAGS) $(X)
+%.o: CFLAGS += -pat
+x.o:
+> @echo $@: $(CFLAGS)
+--- expect
+c: -O2 -g from-a
+a: -O2 -g from-a
+b: -O0
+[exit 0]
+
+=== target-vars-2
+cmd: make all x.o
+--- Makefile
+CFLAGS = -O2
+all: a b
+a: CFLAGS += -g
+a: X = from-a
+b: override CFLAGS = -O0
+a b: c
+> @echo $@: $(CFLAGS) $(X)
+c:
+> @echo $@: $(CFLAGS) $(X)
+%.o: CFLAGS += -pat
+x.o:
+> @echo $@: $(CFLAGS)
+--- expect
+c: -O2 -g from-a
+a: -O2 -g from-a
+b: -O0
+x.o: -O2 -pat
+[exit 0]
+
+=== automatic
+--- Makefile
+all: out/x.o
+out/x.o: src/a.c src/b.c src/a.c | dir
+> @echo '@=$@ <=$< ^=$^ +=$+ |=$| *=$*'
+> @echo 'D=$(@D) F=$(@F) <D=$(<D) <F=$(<F) ^D=$(^D)'
+dir:
+> @:
+src/a.c src/b.c:
+> @:
+--- expect
+@=out/x.o <=src/a.c ^=src/a.c src/b.c +=src/a.c src/b.c src/a.c |=dir *=out/x
+D=out F=x.o <D=src <F=a.c ^D=src src
+[exit 0]
+
+=== pattern-stem
+--- Makefile
+all: lib/foo.x
+> @echo done
+lib/%.x: %.y
+> @echo '$@ from $< stem=$*'
+%.y:
+> @echo 'make $@ stem=$*'
+--- expect
+make foo.y stem=foo
+lib/foo.x from foo.y stem=foo
+done
+[exit 0]
+
+=== static-pattern
+--- Makefile
+OBJS = a.o b.o
+all: $(OBJS)
+> @echo linked
+$(OBJS): %.o: %.c
+> @echo compile $< to $@ stem $*
+%.c:
+> @echo gen $@
+--- expect
+gen a.c
+compile a.c to a.o stem a
+gen b.c
+compile b.c to b.o stem b
+linked
+[exit 0]
+
+=== double-colon
+--- Makefile
+all:: ; @echo first
+all:: ; @echo second
+xx:: yy
+> @echo xx-one
+xx:: zz
+> @echo xx-two
+yy zz:
+> @echo $@
+--- expect
+first
+second
+[exit 0]
+
+=== double-colon-2
+cmd: make xx; touch zz; make xx; touch -d 2099-01-01 yy; make xx 2>&1 | grep -v Warn | grep -v skew
+--- Makefile
+xx:: yy
+> @echo xx-one; touch xx
+xx:: zz
+> @echo xx-two; touch xx
+yy zz:
+> @echo $@; touch $@
+--- expect
+yy
+xx-one
+zz
+xx-two
+xx-two
+xx-one
+[exit 0]
+
+=== order-only
+cmd: make; touch d; make; echo ---; touch dep; make
+--- Makefile
+t: dep | d
+> @echo build t; touch t
+dep d:
+> @echo make $@; touch $@
+--- expect
+make dep
+make d
+build t
+make: 't' is up to date.
+---
+build t
+[exit 0]
+
+=== implicit-chain
+cmd: make; make
+--- Makefile
+all: prog.out
+%.out: %.mid
+> @echo "$< -> $@"; cat $< > $@
+%.mid: %.src
+> @echo "$< -> $@"; cat $< > $@
+--- prog.src
+data
+--- expect
+prog.src -> prog.mid
+prog.mid -> prog.out
+rm prog.mid
+make: Nothing to be done for 'all'.
+[exit 0]
+
+=== intermediate-secondary
+cmd: make; ls *.mid 2>/dev/null; echo end
+--- Makefile
+all: a.out b.out
+.SECONDARY: b.mid
+%.out: %.mid
+> @cat $< > $@
+%.mid: %.src
+> @cp $< $@
+--- a.src
+a
+--- b.src
+b
+--- expect
+rm a.mid
+b.mid
+end
+[exit 0]
+
+=== suffix-rules
+cmd: make -r
+--- Makefile
+.SUFFIXES:
+.SUFFIXES: .in .out
+.in.out:
+> @echo "suffix $< -> $@"
+all: x.out
+--- x.in
+--- expect
+suffix x.in -> x.out
+[exit 0]
+
+=== vpath
+--- Makefile
+vpath %.h inc
+VPATH = src
+all: main.o
+main.o: main.c defs.h
+> @echo "$@: $^"
+--- src/main.c
+--- inc/defs.h
+--- expect
+main.o: src/main.c inc/defs.h
+[exit 0]
+
+=== phony-uptodate
+cmd: touch clean all; make clean; make all; make nothing
+--- Makefile
+.PHONY: clean
+clean:
+> @echo cleaning
+all:
+> @echo building
+nothing:
+--- expect
+cleaning
+make: 'all' is up to date.
+make: Nothing to be done for 'nothing'.
+[exit 0]
+
+=== nothing-to-be-done
+cmd: touch f; make f; make g; make
+--- Makefile
+h: f
+f:
+> touch f
+g:
+--- expect
+make: 'f' is up to date.
+make: Nothing to be done for 'g'.
+make: Nothing to be done for 'h'.
+[exit 0]
+
+=== missing-prereq
+--- Makefile
+all: main.o
+main.o: main.c nothere.h
+> @echo never
+--- main.c
+--- expect
+make: *** No rule to make target 'nothere.h', needed by 'main.o'.  Stop.
+[exit 2]
+
+=== missing-target
+cmd: make nope
+--- Makefile
+all:
+> @echo all
+--- expect
+make: *** No rule to make target 'nope'.  Stop.
+[exit 2]
+
+=== keep-going
+cmd: make -k
+--- Makefile
+all: a b c
+a:
+> @echo a; exit 3
+b:
+> @echo b
+c: a
+> @echo c
+--- expect
+a
+make: *** [Makefile:3: a] Error 3
+b
+make: Target 'all' not remade because of errors.
+[exit 2]
+
+=== error-exit
+--- Makefile
+all: a b
+a:
+> @false
+b:
+> @echo b
+--- expect
+make: *** [Makefile:3: a] Error 1
+[exit 2]
+
+=== ignore-errors
+--- Makefile
+all:
+> -@exit 2
+> @echo after
+--- expect
+make: [Makefile:2: all] Error 2 (ignored)
+after
+[exit 0]
+
+=== ignore-errors-flag
+cmd: make -i
+--- Makefile
+all:
+> @exit 2
+> @echo after
+--- expect
+make: [Makefile:2: all] Error 2 (ignored)
+after
+[exit 0]
+
+=== dry-run
+cmd: make -n
+--- Makefile
+all: x
+> echo all
+> @echo silent-but-shown
+x:
+> +@echo plus-runs
+> echo x
+--- expect
+echo plus-runs
+plus-runs
+echo x
+echo all
+echo silent-but-shown
+[exit 0]
+
+=== silent
+cmd: make -s
+--- Makefile
+all:
+> echo one
+> @echo two
+--- expect
+one
+two
+[exit 0]
+
+=== special-silent
+--- Makefile
+.SILENT: a
+all: a b
+a:
+> echo a
+b:
+> echo b
+--- expect
+a
+echo b
+b
+[exit 0]
+
+=== touch-question
+cmd: make -q; echo "q=$?"; make -t; make -q; echo "q=$?"
+--- Makefile
+t: s
+> @echo build
+s:
+> @echo s
+--- expect
+q=1
+touch s
+touch t
+q=0
+[exit 0]
+
+=== always-make
+cmd: touch t; make; make -B
+--- Makefile
+t:
+> @echo rebuilt t
+--- expect
+make: 't' is up to date.
+rebuilt t
+[exit 0]
+
+=== directory
+cmd: make -C sub --no-print-directory
+--- sub/Makefile
+all:
+> @echo in sub $(notdir $(CURDIR))
+--- expect
+in sub sub
+[exit 0]
+
+=== recursive
+cmd: make --no-print-directory
+--- Makefile
+export FOO = bar
+all:
+> @$(MAKE) -C sub X=1
+> @echo level $(MAKELEVEL)
+--- sub/Makefile
+all:
+> @echo sub level=$(MAKELEVEL) FOO=$(FOO) X=$(X) origin=$(origin X)
+--- expect
+sub level=1 FOO=bar X=1 origin=command line
+level 0
+[exit 0]
+
+=== recursive-print
+cmd: make -s; make -w 2>&1 | sed "s|'.*'|'DIR'|"
+--- Makefile
+all:
+> $(MAKE) -C sub
+--- sub/Makefile
+all:
+> @echo hi
+--- expect
+hi
+make: Entering directory 'DIR'
+make -C sub
+make[1]: Entering directory 'DIR'
+hi
+make[1]: Leaving directory 'DIR'
+make: Leaving directory 'DIR'
+[exit 0]
+=== cmdline-override
+cmd: make X=cmd Y=cmd
+--- Makefile
+X = file
+override Y = file-override
+all:
+> @echo $(X) $(Y) $(origin X) $(origin Y)
+--- expect
+cmd file-override command line override
+[exit 0]
+
+=== env-vars
+cmd: FOO=env BAR=env make; FOO=env make -e
+--- Makefile
+FOO = file
+all:
+> @echo $(FOO) $(BAR) $(origin FOO) $(origin BAR)
+--- expect
+file env file environment
+env environment override undefined
+[exit 0]
+
+=== export
+--- Makefile
+export A = 1
+B = 2
+export B
+C = 3
+unexport D
+all:
+> @echo "A=$$A B=$$B C=$$C"
+--- expect
+A=1 B=2 C=
+[exit 0]
+
+=== define-canned
+--- Makefile
+define two-lines
+@echo line one $@
+@echo line two $@
+endef
+define multi =
+a
+b
+endef
+all:
+> $(two-lines)
+> @echo '$(words $(multi))'
+--- expect
+line one all
+line two all
+2
+[exit 0]
+
+=== include
+cmd: make; echo ---; make
+--- Makefile
+all:
+> @echo VAR=$(VAR)
+include gen.mk
+gen.mk:
+> @echo generating $@
+> @echo 'VAR = generated' > $@
+--- expect
+generating gen.mk
+VAR=generated
+---
+VAR=generated
+[exit 0]
+
+=== include-optional
+--- Makefile
+-include nothere.mk
+sinclude alsonot.mk
+all:
+> @echo ok
+--- expect
+ok
+[exit 0]
+
+=== include-missing
+--- Makefile
+include nothere.mk
+all:
+> @echo ok
+--- expect
+Makefile:1: nothere.mk: No such file or directory
+make: *** No rule to make target 'nothere.mk'.  Stop.
+[exit 2]
+
+=== oneshell
+--- Makefile
+.ONESHELL:
+all:
+> @x=1
+> echo x=$$x
+> cd sub 2>/dev/null || echo nosub
+--- expect
+x=1
+nosub
+[exit 0]
+
+=== delete-on-error
+cmd: make; ls
+--- Makefile
+.DELETE_ON_ERROR:
+out:
+> @echo partial > $@; false
+--- expect
+Makefile
+[exit 0]
+
+=== multiline-recipe
+--- Makefile
+all:
+> @echo one \
+> two \
+> three
+> @for i in 1 2; do \
+>   echo i=$$i; \
+> done
+--- expect
+one two three
+i=1
+i=2
+[exit 0]
+
+=== comments-escapes
+--- Makefile
+# comment
+X = a\#b # trailing
+Y = $$HOME-literal
+all: ; @echo '$(X) $(Y)'   # comment after recipe? no, part of it
+--- expect
+a#b  $HOME-literal
+[exit 0]
+
+=== default-goal
+--- Makefile
+.DEFAULT_GOAL := second
+first:
+> @echo first
+second:
+> @echo second
+--- expect
+second
+[exit 0]
+
+=== makecmdgoals
+cmd: make a b
+--- Makefile
+a b:
+> @echo $@ goals=$(MAKECMDGOALS)
+--- expect
+a goals=a b
+b goals=a b
+[exit 0]
+
+=== no-targets
+--- Makefile
+X = 1
+--- expect
+make: *** No targets.  Stop.
+[exit 2]
+
+=== no-makefile
+cmd: rm Makefile; make
+--- Makefile
+--- expect
+make: *** No targets specified and no makefile found.  Stop.
+[exit 2]
+
+=== missing-separator
+--- Makefile
+all:
+        echo spaces
+--- expect
+Makefile:2: *** missing separator (did you mean TAB instead of 8 spaces?).  Stop.
+[exit 2]
+
+=== circular
+--- Makefile
+a: b
+> @echo a
+b: a
+> @echo b
+--- expect
+make: Circular b <- a dependency dropped.
+b
+a
+[exit 0]
+
+=== rule-merge
+--- Makefile
+all: x
+x: a
+x: b
+> @echo $@ from $^
+a b:
+> @:
+--- expect
+x from b a
+[exit 0]
+
+=== override-recipe
+--- Makefile
+all:
+> @echo first
+all:
+> @echo second
+--- expect
+Makefile:4: warning: overriding recipe for target 'all'
+Makefile:2: warning: ignoring old recipe for target 'all'
+second
+[exit 0]
+
+=== error-function
+--- Makefile
+X = 1
+$(warning warn $(X))
+$(info info $(X))
+ifeq ($(X),1)
+$(error stop here)
+endif
+all:
+--- expect
+Makefile:2: warn 1
+info 1
+Makefile:5: *** stop here.  Stop.
+[exit 2]
+
+=== exe-suffix
+cmd: touch prog.exe prog.c; touch -d 2000-01-01 prog.c; make prog
+--- Makefile
+--- expect
+make: 'prog' is up to date.
+[exit 0]
+
+=== builtin-cc
+cmd: make -n CC=mycc foo.o bar
+--- Makefile
+--- foo.c
+--- bar.c
+--- expect
+mycc    -c -o foo.o foo.c
+mycc     bar.c   -o bar
+[exit 0]
+
+=== file-function
+cmd: make; cat out.txt
+--- Makefile
+$(file >out.txt,first)
+$(file >>out.txt,second)
+X := $(file <out.txt)
+all:
+> @echo '$(X)'
+--- expect
+first
+second
+[exit 0]
+
+=== secondexpansion
+--- Makefile
+.SECONDEXPANSION:
+DEPS_a = x y
+a: $$(DEPS_$$@)
+> @echo $@: $^
+x y:
+> @:
+--- expect
+a: x y
+[exit 0]
+
+=== notparallel-j
+cmd: make -j4
+--- Makefile
+all: a b c
+a b c:
+> @echo $@
+.NOTPARALLEL:
+--- expect
+a
+b
+c
+[exit 0]
+
+=== parallel-deps
+cmd: make -j8 2>&1 | sort
+--- Makefile
+all: $(foreach i,1 2 3 4 5 6 7 8 9 10,t$(i))
+> @echo done
+t%:
+> @echo $@
+--- expect
+done
+t1
+t10
+t2
+t3
+t4
+t5
+t6
+t7
+t8
+t9
+[exit 0]
+
+=== makeflags
+cmd: make -k -s X=1 --no-print-directory
+--- Makefile
+all:
+> @echo 'MAKEFLAGS=$(MAKEFLAGS)'
+--- expect
+MAKEFLAGS=ks --no-print-directory -- X=1
+[exit 0]
+
+=== undefine
+--- Makefile
+X = 1
+undefine X
+all:
+> @echo '[$(X)] $(origin X)'
+--- expect
+[] undefined
+[exit 0]
+
+=== computed-names
+--- Makefile
+a_b = nested
+x = a
+y = b
+v = $($(x)_$(y))
+all:
+> @echo $(v) $($(x)_$(y))
+--- expect
+nested nested
+[exit 0]
+
+=== crlf-makefile
+cmd: printf 'X = 1\r\nall:\r\n\t@echo X=$(X)\r\n' > Makefile; make
+--- Makefile
+--- expect
+X=1
+[exit 0]
+
+=== prereq-newer
+cmd: touch a; touch t; make; touch -d '2099-01-01' a; make 2>&1 | sed 's/time [0-9.]* s/time N s/'
+--- Makefile
+t: a
+> @echo rebuild t
+--- expect
+make: 't' is up to date.
+make: Warning: File 'a' has modification time N s in the future
+rebuild t
+make: warning:  Clock skew detected.  Your build may be incomplete.
+[exit 0]
+
+=== empty-recipe
+cmd: make; echo st=$?
+--- Makefile
+all: x
+x: ;
+--- expect
+make: Nothing to be done for 'all'.
+st=0
+[exit 0]
+
+=== recipe-prefix
+--- Makefile
+.RECIPEPREFIX = +
+all:
++@echo plus prefix
+--- expect
+plus prefix
+[exit 0]
+
+=== percent-in-vars
+--- Makefile
+P = %.c
+all:
+> @echo '$(patsubst $(P),%.o,a.c b.c)' '$(filter $(P),x.c y.h)'
+--- expect
+a.o b.o x.c
+[exit 0]
+
+=== question-uptodate
+cmd: touch t; make -q t; echo $?; make -q u; echo $?
+--- Makefile
+t:
+> @echo t
+u:
+> @echo u
+--- expect
+0
+1
+[exit 0]
+
+=== remake-no-match-anything
+--- Makefile
+all: ; @echo all
+%:: ; @echo terminal $@
+--- expect
+all
+[exit 0]
+
+=== intermediate-rebuild
+cmd: make; touch -d 2000-01-01 x.src; touch -d 2001-01-01 x.out; touch extra; make; echo ---; make
+--- Makefile
+x.out: x.mid extra
+> @echo "out from $^"; touch $@
+%.mid: %.src
+> @echo "mid from $<"; touch $@
+extra:
+> touch extra
+--- x.src
+--- expect
+mid from x.src
+touch extra
+out from x.mid extra
+out from x.mid extra
+---
+make: 'x.out' is up to date.
+[exit 0]
+
+=== precious-pattern
+cmd: make; ls *.mid
+--- Makefile
+.PRECIOUS: %.mid
+all: a.out
+> @:
+%.out: %.mid ; @cp $< $@
+%.mid: %.src ; @cp $< $@
+--- a.src
+--- expect
+a.mid
+[exit 0]
+
+=== trailing-space
+--- Makefile
+X = abc   
+Y = def   # c
+all: ; @echo "[$(X)][$(Y)]"
+--- expect
+[abc   ][def   ]
+[exit 0]
+
+=== merge-recipe-deps
+--- Makefile
+all: t ; @echo all
+t: a
+t: b ; @echo $^
+t: c
+a b c: ; @:
+--- expect
+b a c
+all
+[exit 0]
+
+=== builtin-error-loc
+cmd: make -r -f Makefile x.o 2>&1; make --no-builtin-rules x 2>&1 | head -1
+--- Makefile
+%.o: %.c
+> @exit 3
+--- x.c
+--- expect
+make: *** [Makefile:2: x.o] Error 3
+make: *** No rule to make target 'x'.  Stop.
+[exit 0]
+
