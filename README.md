@@ -51,6 +51,11 @@ native way. That makes it much faster:
   `./configure` and `pkg-config` find them as soon as you `cd` into the
   project.
 
+For a real-world check, [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh)
+builds FFmpeg 9.1 with MSVC or clang from a clean checkout in a few
+minutes. It gets x264, dav1d, opus, lame and webp from organic and needs
+no setup.
+
 ## Install
 
 You need Rust (nightly, MSVC):
