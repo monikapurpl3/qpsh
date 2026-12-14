@@ -561,15 +561,15 @@ impl Make {
 
     fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
-        for w in words(s) {
-            if qcore::has_glob_meta(w) && !w.contains('%') {
-                let g = self.glob(w);
+        for w in name_words(s) {
+            if qcore::has_glob_meta(&w) && !w.contains('%') {
+                let g = self.glob(&w);
                 if !g.is_empty() {
                     v.extend(g);
                     continue;
                 }
             }
-            v.push(w.to_string());
+            v.push(w);
         }
         v
     }
@@ -833,6 +833,29 @@ impl Make {
         }
         Ok(Ctx::Targets(ctx_targets, lineno))
     }
+}
+
+/// Target/prerequisite names: blanks separate, `\ ` is a space inside a
+/// name (dependency files write `C:/Program\ Files/...`).
+fn name_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && matches!(it.peek(), Some(' ') | Some('\t')) {
+            cur.push(it.next().unwrap());
+        } else if c.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Split on blanks outside `$(...)` / `${...}` (for second expansion).

@@ -224,7 +224,7 @@ second
 [exit 0]
 
 === double-colon-2
-cmd: make xx; touch zz; make xx; touch -d 2099-01-01 yy; make xx 2>&1 | grep -v Warn | grep -v skew
+cmd: make xx; sleep 0.1; touch zz; make xx; touch -d 2099-01-01 yy; make xx 2>&1 | grep -v Warn | grep -v skew
 --- Makefile
 xx:: yy
 > @echo xx-one; touch xx

@@ -270,7 +270,9 @@ impl Make {
         // GNU make: a non-terminal match-anything rule never applies to a
         // prerequisite of an implicit rule (depth > 0), nor to a name that
         // another rule's target pattern says is a specific type of file.
-        let specific = rules.iter().any(|r| r.targets.iter().any(|t| t != "%" && pattern_match(t, if t.contains('/') { name } else { base }).is_some_and(|s| !s.is_empty())));
+        // GNU gives every suffix in .SUFFIXES a dummy rule `%.suf:` for this.
+        let specific = rules.iter().any(|r| r.targets.iter().any(|t| t != "%" && pattern_match(t, if t.contains('/') { name } else { base }).is_some_and(|s| !s.is_empty())))
+            || self.suffixes().iter().any(|s| base.len() > s.len() && base.ends_with(s.as_str()));
         // (stem len, rule idx, stem, dir-prefixed?)
         let mut cands: Vec<(usize, usize, String, bool)> = Vec::new();
         for (ri, r) in rules.iter().enumerate() {
@@ -421,7 +423,10 @@ impl Make {
                         stem = imp.stem;
                         let _ = imp.pattern;
                     } else if !self.exists(name) {
-                        if let Some(def) = self.targets.get(".DEFAULT").and_then(|t| t.rules[0].recipe.clone()) {
+                        // Directory search applies to named targets too.
+                        if let Some(found) = self.vpath_find(name) {
+                            g.nodes[id].file = found;
+                        } else if let Some(def) = self.targets.get(".DEFAULT").and_then(|t| t.rules[0].recipe.clone()) {
                             recipe = Some(def);
                         }
                     }
@@ -469,6 +474,13 @@ impl Make {
                         }
                     }
                 }
+            }
+        }
+        // GNU: directory search applies to every target, ruled or not. A
+        // target found that way is used as found while it is up to date.
+        if g.nodes[id].file == name && !self.exists(name) {
+            if let Some(found) = self.vpath_find(name) {
+                g.nodes[id].file = found;
             }
         }
         g.nodes[id].recipe = recipe;
@@ -960,8 +972,13 @@ impl Make {
                 let mut work: Vec<(Recipe, Vec<usize>, Vec<String>, Vec<String>)> = Vec::new();
                 {
                     let n = &g.nodes[id];
-                    let mut rules: Vec<(Vec<usize>, Vec<String>, Option<Recipe>)> = vec![(n.deps.clone(), n.dep_names.clone(), n.recipe.clone())];
-                    rules.extend(n.dcolon.iter().cloned());
+                    // Prerequisite names as they are now (a vpath'd file that
+                    // was rebuilt is used under its local name).
+                    let fresh = |ids: &[usize], names: &[String]| -> Vec<String> {
+                        if ids.len() == names.len() { ids.iter().map(|&d| g.nodes[d].file.clone()).collect() } else { names.to_vec() }
+                    };
+                    let mut rules: Vec<(Vec<usize>, Vec<String>, Option<Recipe>)> = vec![(n.deps.clone(), fresh(&n.deps, &n.dep_names), n.recipe.clone())];
+                    rules.extend(n.dcolon.iter().map(|(d, nm, r)| (d.clone(), fresh(d, nm), r.clone())));
                     let dcolon = n.dc_rule || !n.dcolon.is_empty() || self.targets.get(&n.key).is_some_and(|t| t.double_colon);
                     for (deps, names, r) in rules {
                         let (need, newer) = self.out_of_date(g, id, &deps);
@@ -1147,6 +1164,12 @@ impl Make {
                     self.forget_mtime(&n.file);
                     if r.status == 0 {
                         g.nodes[id].rebuilt = true;
+                        // Rebuilt targets live under their own name (GNU without GPATH).
+                        if g.nodes[id].file != g.nodes[id].name {
+                            let nm = g.nodes[id].name.clone();
+                            g.nodes[id].file = nm.clone();
+                            self.forget_mtime(&nm);
+                        }
                     } else {
                         let is_int = r.status == 130 || qcore::interrupted();
                         let n = &g.nodes[id];
