@@ -403,6 +403,10 @@ fn install(args: &[String]) -> i32 {
     names.extend(applets::names());
     let (mut linked, mut skipped) = (0, Vec::new());
     for n in names {
+        // link.exe would shadow MSVC's linker for CMake, meson, ...
+        if shell::lookup::WEAK_APPLETS.contains(&n) {
+            continue;
+        }
         if !all && sys32.join(format!("{n}.exe")).exists() {
             // Keep Windows' own find/sort/timeout/... for cmd scripts;
             // inside qpsh the applet is used anyway.

@@ -247,23 +247,47 @@ fn applet_disabled(sh: &Shell, name: &str) -> bool {
 
 /// Resolve a command name.
 pub fn resolve(sh: &mut Shell, name: &str) -> Resolved {
+    let r = resolve_inner(sh, name);
+    // A toolchain command that isn't on PATH yet (cl, link, icx, ...):
+    // load its environment and look again, also for `command -v`/`type`.
+    if matches!(r, Resolved::NotFound) && !name.contains(['/', '\\']) && crate::envimport::auto_import(sh, name, None) {
+        clear_cache();
+        return resolve_inner(sh, name);
+    }
+    r
+}
+
+fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
     if name.is_empty() {
         return Resolved::NotFound;
     }
     let has_sep = name.contains('/') || name.contains('\\');
+    // `link.exe` means a program, never the builtin/applet `link`.
+    let explicit_exe = name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe");
     if !has_sep {
-        if let Some(f) = super::builtins::special(name) {
-            return Resolved::Special(f);
-        }
-        if let Some(b) = sh.funcs.get(name) {
-            return Resolved::Function(b.clone());
-        }
-        if let Some(f) = super::builtins::regular(name) {
-            return Resolved::Builtin(f);
-        }
-        if let Some((f, canon)) = crate::applets::find(name) {
-            if !applet_disabled(sh, name) {
-                return Resolved::Applet(f, canon);
+        if !explicit_exe {
+            if let Some(f) = super::builtins::special(name) {
+                return Resolved::Special(f);
+            }
+            if let Some(b) = sh.funcs.get(name) {
+                return Resolved::Function(b.clone());
+            }
+            if let Some(f) = super::builtins::regular(name) {
+                return Resolved::Builtin(f);
+            }
+            if let Some((f, canon)) = crate::applets::find(name) {
+                // Weak applets yield to a real program of that name
+                // (`link` is far more often MSVC's linker than coreutils').
+                if WEAK_APPLETS.contains(&canon) {
+                    if let Some(p) = find_in_path(sh, name) {
+                        if !is_own_exe(&p) {
+                            return Resolved::External(p);
+                        }
+                    }
+                }
+                if !applet_disabled(sh, name) {
+                    return Resolved::Applet(f, canon);
+                }
             }
         }
         if let Some(p) = sh.hashed.lock().unwrap().get(name).cloned() {
@@ -312,6 +336,13 @@ pub fn resolve(sh: &mut Shell, name: &str) -> Resolved {
 }
 
 /// If `p` is one of our own hardlinks (bin/ls.exe → qpsh), run in-process.
+/// Applets that give way to a program of the same name on PATH.
+pub const WEAK_APPLETS: &[&str] = &["link"];
+
+fn is_own_exe(p: &Path) -> bool {
+    p.parent().is_some_and(|d| same_dir(d, &super::exec::global().bin_dir))
+}
+
 fn own_exe(_sh: &Shell, p: PathBuf) -> Resolved {
     let g = super::exec::global();
     if let (Some(parent), Some(stem)) = (p.parent(), p.file_stem()) {

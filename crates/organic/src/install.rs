@@ -288,9 +288,13 @@ impl Env {
         v
     }
 
-    fn unlink(&self, inst: &Installed) {
+    fn unlink(&self, inst: &Installed, others: &std::collections::HashSet<String>) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for f in &inst.files {
+            // Another package owns this path too (it replaced ours).
+            if others.contains(&f.to_ascii_lowercase()) {
+                continue;
+            }
             if let Some(p) = safe_join(&self.prefix, f) {
                 let _ = std::fs::remove_file(&p);
                 if let Some(d) = p.parent() {
@@ -354,6 +358,23 @@ impl Env {
             }
             files.push(e.path.clone());
             paths_data.push(Value::Obj(vec![("_path".into(), Value::Str(e.path.clone())), ("path_type".into(), Value::Str(kind.into()))]));
+        }
+        // Unix-style `-lfoo` means foo.lib to MSVC, but many packages ship
+        // libfoo.lib: add foo.lib as an alias when nothing has that name.
+        for f in files.clone() {
+            let Some(rest) = f.strip_prefix("Library/lib/") else { continue };
+            if rest.contains('/') || rest.len() < 8 || !rest[..3].eq_ignore_ascii_case("lib") || !rest.to_ascii_lowercase().ends_with(".lib") {
+                continue;
+            }
+            let alias = format!("Library/lib/{}", &rest[3..]);
+            let (src, dst) = (self.prefix.join(&f), self.prefix.join(&alias));
+            if dst.exists() || files.iter().any(|x| x.eq_ignore_ascii_case(&alias)) {
+                continue;
+            }
+            if std::fs::hard_link(&src, &dst).is_ok() || std::fs::copy(&src, &dst).is_ok() {
+                files.push(alias.clone());
+                paths_data.push(Value::Obj(vec![("_path".into(), Value::Str(alias)), ("path_type".into(), Value::Str("hardlink".into()))]));
+            }
         }
         // The record: info/index.json plus where it came from.
         let mut rec = std::fs::read_to_string(pkg.join("info/index.json")).ok().and_then(|t| parse_json(&t).ok()).unwrap_or(Value::Obj(vec![]));
@@ -426,8 +447,10 @@ impl Env {
                 return Err(format!("{} is a Python package; install it with pip/uv (or use pixi)", to_add[*i].name));
             }
         }
+        // Files that packages staying in the environment still own.
+        let staying: std::collections::HashSet<String> = installed.iter().filter(|i| keep(i)).flat_map(|i| i.files.iter().map(|f| f.to_ascii_lowercase())).collect();
         for r in &to_remove {
-            self.unlink(r);
+            self.unlink(r, &staying);
         }
         let warnings = Mutex::new(Vec::new());
         for (i, d) in &dirs {

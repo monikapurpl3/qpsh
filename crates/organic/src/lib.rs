@@ -371,7 +371,20 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             };
             let o = project::CondaOpts { refresh, update, command: format!("organic {}", args.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")) };
             let ui = project::Ui { err: std::sync::Mutex::new(&mut *ctx.stderr) };
-            let r = project::conda_sync(&p, &m, &env, &cwd, &o, &ui);
+            let mut r = project::conda_sync(&p, &m, &env, &cwd, &o, &ui);
+            if r.is_ok() && action == "add" {
+                // A package without headers or import libraries (dav1d,
+                // libdav1d on conda-forge) usually has a -devel companion.
+                let added: Vec<String> = names.iter().map(|n| conda::MatchSpec::parse(n).name).collect();
+                let companions = project::dev_companions(&p, &m, &added);
+                if !companions.is_empty() {
+                    for (pkg, dev) in &companions {
+                        ui.say(&format!("{pkg} has no headers or libraries to build against; adding {dev}, which has them"));
+                        m.set(dev, "*");
+                    }
+                    r = m.write(&mpath).and_then(|_| project::conda_sync(&p, &m, &env, &cwd, &o, &ui));
+                }
+            }
             if r.is_err() && action == "add" {
                 // Don't leave a manifest that cannot be solved.
                 match &original {

@@ -223,9 +223,17 @@ impl<'a> Tester<'a, '_, '_> {
                 _ => d == qcore::Dev::Tty && op == "-t",
             });
         }
-        let p = self.ctx.path(arg);
+        let mut p = self.ctx.path(arg);
         if op == "-h" || op == "-L" {
             return Ok(std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false));
+        }
+        // As on Cygwin/MSYS: `foo` also means `foo.exe` (`test -x "$dir/link"`).
+        if !p.exists() && p.extension().is_none() && matches!(op, "-e" | "-a" | "-f" | "-x" | "-s" | "-r") {
+            let mut q = p.clone().into_os_string();
+            q.push(".exe");
+            if std::path::Path::new(&q).is_file() {
+                p = q.into();
+            }
         }
         let Ok(md) = std::fs::metadata(&p) else { return Ok(false) };
         Ok(match op {

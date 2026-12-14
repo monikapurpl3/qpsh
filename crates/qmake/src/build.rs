@@ -71,11 +71,13 @@ pub struct Graph {
     mentioned: Option<std::collections::HashSet<String>>,
     /// Planning makefiles: goals never use match-anything rules.
     pub makefile_goals: bool,
+    /// Keys planned as prerequisites of implicit rules.
+    implicit_prereqs: std::collections::HashSet<String>,
 }
 
 impl Graph {
     pub fn new() -> Graph {
-        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new(), mentioned: None, makefile_goals: false }
+        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new(), mentioned: None, makefile_goals: false, implicit_prereqs: Default::default() }
     }
 }
 
@@ -265,11 +267,15 @@ impl Make {
             Some(i) => (&name[..=i], &name[i + 1..]),
             None => ("", name),
         };
+        // GNU make: a non-terminal match-anything rule never applies to a
+        // prerequisite of an implicit rule (depth > 0), nor to a name that
+        // another rule's target pattern says is a specific type of file.
+        let specific = rules.iter().any(|r| r.targets.iter().any(|t| t != "%" && pattern_match(t, if t.contains('/') { name } else { base }).is_some_and(|s| !s.is_empty())));
         // (stem len, rule idx, stem, dir-prefixed?)
         let mut cands: Vec<(usize, usize, String, bool)> = Vec::new();
         for (ri, r) in rules.iter().enumerate() {
             for tp in &r.targets {
-                if tp == "%" && depth > 0 {
+                if tp == "%" && !r.terminal && (depth > 0 || specific) {
                     continue;
                 }
                 let has_slash = tp.contains('/');
@@ -404,7 +410,8 @@ impl Make {
                 recipe = r.recipe.clone();
                 stem = r.stem.clone().unwrap_or_default();
                 if recipe.is_none() && !phony {
-                    if let Some(imp) = self.find_implicit(rules, name, 0) {
+                    let start = if g.implicit_prereqs.contains(&key) { 1 } else { 0 };
+                    if let Some(imp) = self.find_implicit(rules, name, start) {
                         n_imp = imp.deps.len();
                         let mut d = imp.deps;
                         d.extend(deps);
@@ -421,8 +428,9 @@ impl Make {
                 }
             }
             None => {
-                // Makefiles are never remade through match-anything rules.
-                let start = if parent.is_none() && g.makefile_goals { 1 } else { 0 };
+                // Makefiles and prerequisites of implicit rules are never
+                // made through match-anything rules.
+                let start = if (parent.is_none() && g.makefile_goals) || g.implicit_prereqs.contains(&key) { 1 } else { 0 };
                 let imp = if phony { None } else { self.find_implicit(rules, name, start) };
                 match imp {
                     Some(imp) => {
@@ -472,6 +480,9 @@ impl Make {
             for (i, d) in list.iter().enumerate() {
                 if d.is_empty() {
                     continue;
+                }
+                if i < n_imp {
+                    g.implicit_prereqs.insert(Make::key(d));
                 }
                 match self.plan(g, rules, d, Some(id), chain, false) {
                     Some(did) => {
@@ -1146,7 +1157,8 @@ impl Make {
                         } else {
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
                             self.host.write_err(format!("{prefix}: *** [{}: {}] Error {}\n", loc(&file, r.failed_line), n.name, r.status).as_bytes());
-                            if r.status == 127 {
+                            // Only a single command tells us which word was missing.
+                            if r.status == 127 && !r.command.contains([';', '|', '&', '\n']) {
                                 let hint = self.tool_hint(&command_word(&r.command), &env_global);
                                 if !hint.is_empty() {
                                     self.host.write_err(hint.as_bytes());
@@ -1368,6 +1380,10 @@ impl Make {
         }
         let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
         let base = base.strip_suffix(".exe").unwrap_or(base);
+        const SHELL_BUILTINS: &[&str] = &["printf", "echo", "test", "[", "cd", "exit", "true", "false", ":", "set", "export", "read", "eval", "exec", "command", "type", "unset", "trap", "wait", "umask", ".", "source"];
+        if SHELL_BUILTINS.contains(&base) {
+            return String::new();
+        }
         let p = self.prefix();
         for (var, fam) in FAMILIES {
             if fam.contains(&base) {

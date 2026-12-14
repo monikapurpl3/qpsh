@@ -330,6 +330,34 @@ pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd:
     Ok(())
 }
 
+/// For packages that installed nothing to build against, the development
+/// package that conda-forge splits off (`dav1d` -> `dav1d-devel`).
+pub fn dev_companions(p: &Project, m: &Manifest, added: &[String]) -> Vec<(String, String)> {
+    let env = Env::new(p.env_dir());
+    let installed = env.installed();
+    let dev_file = |f: &str| {
+        let l = f.to_ascii_lowercase();
+        l.starts_with("library/include/") || (l.starts_with("library/lib/") && l.ends_with(".lib")) || l.ends_with(".pc")
+    };
+    let chan = Channel::new(&m.channel, false);
+    let names = chan.all_names().unwrap_or_default();
+    let mut out = Vec::new();
+    for a in added {
+        let Some(inst) = installed.iter().find(|i| &i.name == a) else { continue };
+        if inst.files.iter().any(|f| dev_file(f)) {
+            continue;
+        }
+        let base = a.strip_prefix("lib").unwrap_or(a);
+        let cands = [format!("{a}-devel"), format!("{base}-devel"), format!("lib{base}-devel"), format!("{a}-dev"), format!("{base}-dev"), format!("lib{base}-dev")];
+        if let Some(dev) = cands.iter().find(|c| names.binary_search(c).is_ok()) {
+            if !m.deps.iter().any(|(n, _)| n == dev) {
+                out.push((a.clone(), dev.clone()));
+            }
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------ vcpkg
 
 /// vcpkg.exe: VCPKG_ROOT, PATH, then the copy bundled with Visual Studio.
