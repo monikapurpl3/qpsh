@@ -1,0 +1,349 @@
+//! Virtual file descriptors. Each shell instance owns an fd table; entries
+//! are cheap `Arc` clones so subshells and pipeline threads share handles
+//! the way forked processes would.
+
+use crate::sys;
+use std::io::{self, Read, Write};
+use std::os::windows::io::OwnedHandle;
+use std::sync::{Arc, Mutex};
+
+pub struct HandleFd {
+    pub h: OwnedHandle,
+    pub console: bool,
+    /// Incomplete UTF-8 sequence carried between console writes.
+    carry: Mutex<Vec<u8>>,
+    /// UTF-8 bytes read from the console but not yet consumed.
+    rcarry: Mutex<Vec<u8>>,
+}
+
+impl HandleFd {
+    pub fn new(h: OwnedHandle) -> HandleFd {
+        let console = sys::is_console(sys::raw(&h));
+        HandleFd { h, console, carry: Mutex::new(Vec::new()), rcarry: Mutex::new(Vec::new()) }
+    }
+    pub fn raw(&self) -> sys::HANDLE {
+        sys::raw(&self.h)
+    }
+}
+
+/// In-memory input (heredocs, here-strings) with a shared read cursor.
+pub struct DataFd {
+    pub data: Vec<u8>,
+    pub pos: Mutex<usize>,
+}
+
+#[derive(Clone)]
+pub enum Fd {
+    Handle(Arc<HandleFd>),
+    /// Output captured in memory (command substitution).
+    Buffer(Arc<Mutex<Vec<u8>>>),
+    /// Input from memory.
+    Data(Arc<DataFd>),
+    /// /dev/null
+    Null,
+}
+
+impl Fd {
+    pub fn from_handle(h: OwnedHandle) -> Fd {
+        Fd::Handle(Arc::new(HandleFd::new(h)))
+    }
+    pub fn from_file(f: std::fs::File) -> Fd {
+        Fd::from_handle(OwnedHandle::from(f))
+    }
+    pub fn data(d: Vec<u8>) -> Fd {
+        Fd::Data(Arc::new(DataFd { data: d, pos: Mutex::new(0) }))
+    }
+    pub fn is_console(&self) -> bool {
+        matches!(self, Fd::Handle(h) if h.console)
+    }
+    pub fn same(&self, other: &Fd) -> bool {
+        match (self, other) {
+            (Fd::Handle(a), Fd::Handle(b)) => Arc::ptr_eq(a, b),
+            (Fd::Buffer(a), Fd::Buffer(b)) => Arc::ptr_eq(a, b),
+            (Fd::Data(a), Fd::Data(b)) => Arc::ptr_eq(a, b),
+            (Fd::Null, Fd::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct FdTable {
+    pub fds: Vec<Option<Fd>>,
+}
+
+impl FdTable {
+    pub fn get(&self, n: usize) -> Option<&Fd> {
+        self.fds.get(n).and_then(|f| f.as_ref())
+    }
+    pub fn set(&mut self, n: usize, fd: Option<Fd>) {
+        if self.fds.len() <= n {
+            self.fds.resize(n + 1, None);
+        }
+        self.fds[n] = fd;
+    }
+}
+
+/// `Write` adapter over an fd.
+pub struct FdWriter {
+    fd: Option<Fd>,
+}
+
+impl FdWriter {
+    pub fn new(fd: Option<&Fd>) -> FdWriter {
+        FdWriter { fd: fd.cloned() }
+    }
+}
+
+fn utf8_complete_prefix(b: &[u8]) -> usize {
+    // Length of the longest prefix not ending in an incomplete sequence.
+    let n = b.len();
+    let start = n.saturating_sub(3);
+    for i in (start..n).rev() {
+        let c = b[i];
+        if c & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = if c & 0x80 == 0 {
+            1
+        } else if c & 0xE0 == 0xC0 {
+            2
+        } else if c & 0xF0 == 0xE0 {
+            3
+        } else if c & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        return if i + need <= n { n } else { i };
+    }
+    n
+}
+
+pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
+    let mut carry = h.carry.lock().unwrap();
+    let data: std::borrow::Cow<[u8]> = if carry.is_empty() {
+        std::borrow::Cow::Borrowed(buf)
+    } else {
+        let mut v = std::mem::take(&mut *carry);
+        v.extend_from_slice(buf);
+        std::borrow::Cow::Owned(v)
+    };
+    let cut = utf8_complete_prefix(&data);
+    let (done, rest) = data.split_at(cut);
+    let s = String::from_utf8_lossy(done);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    sys::write_console_w(h.raw(), &w)?;
+    carry.extend_from_slice(rest);
+    Ok(())
+}
+
+impl Write for FdWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &self.fd {
+            None => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
+            Some(Fd::Null) => Ok(buf.len()),
+            Some(Fd::Buffer(b)) => {
+                b.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            Some(Fd::Data(_)) => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
+            Some(Fd::Handle(h)) => {
+                if h.console {
+                    write_console(h, buf)?;
+                    Ok(buf.len())
+                } else {
+                    sys::write(h.raw(), buf)
+                }
+            }
+        }
+    }
+    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        if let Some(Fd::Handle(h)) = &self.fd {
+            if h.console {
+                return write_console(h, buf);
+            }
+        }
+        while !buf.is_empty() {
+            let n = self.write(buf)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `Read` adapter over an fd.
+pub struct FdReader {
+    fd: Option<Fd>,
+}
+
+impl FdReader {
+    pub fn new(fd: Option<&Fd>) -> FdReader {
+        FdReader { fd: fd.cloned() }
+    }
+}
+
+pub fn read_console(h: &HandleFd, buf: &mut [u8]) -> io::Result<usize> {
+    let mut rc = h.rcarry.lock().unwrap();
+    if rc.is_empty() {
+        let mut w = vec![0u16; 4096];
+        let n = sys::read_console_w(h.raw(), &mut w)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        // Ctrl-Z at line start = EOF (Windows convention).
+        if w[0] == 0x1A {
+            return Ok(0);
+        }
+        let s = String::from_utf16_lossy(&w[..n]).replace("\r\n", "\n");
+        rc.extend_from_slice(s.as_bytes());
+    }
+    let n = rc.len().min(buf.len());
+    buf[..n].copy_from_slice(&rc[..n]);
+    rc.drain(..n);
+    Ok(n)
+}
+
+impl Read for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.fd {
+            None => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
+            Some(Fd::Null) | Some(Fd::Buffer(_)) => Ok(0),
+            Some(Fd::Data(d)) => {
+                let mut pos = d.pos.lock().unwrap();
+                let rem = &d.data[(*pos).min(d.data.len())..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                *pos += n;
+                Ok(n)
+            }
+            Some(Fd::Handle(h)) => {
+                if h.console {
+                    read_console(h, buf)
+                } else {
+                    sys::read(h.raw(), buf)
+                }
+            }
+        }
+    }
+}
+
+/// Read one byte-delimited record from an fd without over-consuming input
+/// that other commands may need (POSIX `read` semantics). Returns None at
+/// EOF with nothing read.
+pub fn read_record(fd: Option<&Fd>, delim: u8, max: Option<usize>) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let limit = max.unwrap_or(usize::MAX);
+    match fd {
+        None => return Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
+        Some(Fd::Null) | Some(Fd::Buffer(_)) => return Ok(None),
+        Some(Fd::Data(d)) => {
+            let mut pos = d.pos.lock().unwrap();
+            let start = (*pos).min(d.data.len());
+            if start >= d.data.len() {
+                return Ok(None);
+            }
+            let rem = &d.data[start..];
+            let end = rem.iter().take(limit).position(|&b| b == delim);
+            match end {
+                Some(i) => {
+                    out.extend_from_slice(&rem[..i]);
+                    *pos = start + i + 1;
+                }
+                None => {
+                    let n = rem.len().min(limit);
+                    out.extend_from_slice(&rem[..n]);
+                    *pos = start + n;
+                }
+            }
+            return Ok(Some(out));
+        }
+        Some(Fd::Handle(h)) => {
+            if h.console {
+                let mut b = [0u8; 1];
+                loop {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let n = read_console(h, &mut b)?;
+                    if n == 0 {
+                        if out.is_empty() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    if b[0] == delim {
+                        return Ok(Some(out));
+                    }
+                    out.push(b[0]);
+                }
+                return Ok(Some(out));
+            }
+            // Regular file: read a block and seek back over the unused part.
+            if !sys::is_pipe(h.raw()) {
+                if let Some(r) = read_record_seekable(h, delim, limit)? {
+                    return Ok(r);
+                }
+            }
+            let mut b = [0u8; 1];
+            loop {
+                if out.len() >= limit {
+                    break;
+                }
+                let n = sys::read(h.raw(), &mut b)?;
+                if n == 0 {
+                    if out.is_empty() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                if b[0] == delim {
+                    break;
+                }
+                out.push(b[0]);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetFilePointerEx(h: sys::HANDLE, dist: i64, newpos: *mut i64, method: u32) -> i32;
+}
+
+/// Returns Ok(None) if the handle is not seekable.
+fn read_record_seekable(h: &HandleFd, delim: u8, limit: usize) -> io::Result<Option<Option<Vec<u8>>>> {
+    let mut cur: i64 = 0;
+    if unsafe { SetFilePointerEx(h.raw(), 0, &mut cur, 1) } == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = sys::read(h.raw(), &mut buf)?;
+        if n == 0 {
+            return Ok(Some(if out.is_empty() { None } else { Some(out) }));
+        }
+        let room = limit - out.len();
+        let chunk = &buf[..n.min(room)];
+        if let Some(i) = chunk.iter().position(|&b| b == delim) {
+            out.extend_from_slice(&chunk[..i]);
+            let unused = n as i64 - (i as i64 + 1);
+            unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
+            return Ok(Some(Some(out)));
+        }
+        out.extend_from_slice(chunk);
+        if out.len() >= limit {
+            let unused = n as i64 - chunk.len() as i64;
+            unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
+            return Ok(Some(Some(out)));
+        }
+    }
+}

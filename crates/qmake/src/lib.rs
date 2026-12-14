@@ -1,0 +1,775 @@
+//! qmake — GNU-make-compatible build tool, native on Windows.
+//!
+//! The embedding shell supplies a [`MakeHost`] that runs recipe lines
+//! (in-process for POSIX shells) and captures `$(shell ...)` output.
+//!
+//! Beyond GNU make: `[n/total]` progress counters and a summary on a
+//! terminal, Windows Terminal taskbar progress, hints for missing tools,
+//! and the dependency chain for missing prerequisites.
+
+mod build;
+mod expand;
+mod jobserver;
+mod parse;
+mod state;
+
+use state::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// One recipe invocation.
+pub struct RunRequest<'a> {
+    /// Recipe text after make expansion (possibly several lines joined by
+    /// backslash-newline, as make passes it to the shell).
+    pub script: &'a str,
+    pub cwd: &'a Path,
+    /// Full environment for the recipe.
+    pub env: &'a [(String, String)],
+    /// Value of `$(SHELL)`.
+    pub shell: &'a str,
+    /// Value of `$(.SHELLFLAGS)`, e.g. `-c` or `-ec`.
+    pub shellflags: &'a str,
+    /// When set, stdout and stderr go here instead of the terminal
+    /// (output synchronisation, `-O`).
+    pub capture: Option<&'a mut Vec<u8>>,
+}
+
+pub trait MakeHost: Send + Sync {
+    /// Run a recipe; returns its exit status.
+    fn run(&self, req: RunRequest<'_>) -> i32;
+    /// Run a command for `$(shell ...)`; returns (stdout, status).
+    fn capture(&self, cmd: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str) -> (Vec<u8>, i32);
+    /// Write to make's stdout / stderr (thread-safe, unbuffered).
+    fn write_out(&self, data: &[u8]);
+    fn write_err(&self, data: &[u8]);
+}
+
+/// Embedder-provided defaults.
+#[derive(Clone, Debug, Default)]
+pub struct MakeConfig {
+    /// Default variable values (origin "default"), e.g. `CC=clang`.
+    pub default_vars: Vec<(String, String)>,
+}
+
+pub type Applet = fn(&[String], &mut qcore::Ctx) -> i32;
+
+const VERSION: &str = "4.4.1";
+
+const DEFAULT_VARS: &[(&str, &str)] = &[
+    ("AR", "ar"),
+    ("ARFLAGS", "rv"),
+    ("AS", "as"),
+    ("CC", "cc"),
+    ("CXX", "c++"),
+    ("CPP", "$(CC) -E"),
+    ("FC", "f77"),
+    ("F77", "$(FC)"),
+    ("RM", "rm -f"),
+    ("LEX", "lex"),
+    ("YACC", "yacc"),
+    ("MAKEINFO", "makeinfo"),
+    ("TEX", "tex"),
+    ("COMPILE.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.cpp", "$(COMPILE.cc)"),
+    ("COMPILE.C", "$(COMPILE.cc)"),
+    ("COMPILE.s", "$(AS) $(ASFLAGS) $(TARGET_MACH)"),
+    ("COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.f", "$(FC) $(FFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.cpp", "$(LINK.cc)"),
+    ("LINK.C", "$(LINK.cc)"),
+    ("LINK.o", "$(CC) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.f", "$(FC) $(FFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.s", "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
+    ("LINK.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
+    ("OUTPUT_OPTION", "-o $@"),
+    ("PREPROCESS.S", "$(CC) -E $(CPPFLAGS)"),
+];
+
+const BUILTIN_RULES: &[(&str, &str, &str)] = &[
+    ("%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.cxx", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.s", "$(COMPILE.s) -o $@ $<"),
+    ("%.o", "%.S", "$(COMPILE.S) -o $@ $<"),
+    ("%.o", "%.f", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.F", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.f90", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    ("%.o", "%.F90", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    ("%.exe", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%.exe", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.f", "$(LINK.f) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.s", "$(LINK.s) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.S", "$(LINK.S) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    ("%", "%.sh", "cat $< >$@ \n chmod a+x $@"),
+];
+
+struct Cli {
+    makefiles: Vec<String>,
+    dirs: Vec<String>,
+    jobs: Option<usize>,
+    jobserver_auth: Option<String>,
+    goals: Vec<String>,
+    assigns: Vec<String>,
+    evals: Vec<String>,
+    progress: Option<bool>,
+    version: bool,
+    help: bool,
+}
+
+fn help_text(prog: &str) -> String {
+    format!(
+        "Usage: {prog} [options] [target] ...\n\
+Options:\n\
+  -B, --always-make           Unconditionally make all targets.\n\
+  -C DIR, --directory=DIR     Change to DIR before doing anything.\n\
+  -e, --environment-overrides Environment variables override makefiles.\n\
+  -E STRING, --eval=STRING    Evaluate STRING as a makefile statement.\n\
+  -f FILE, --file=FILE        Read FILE as a makefile.\n\
+  -i, --ignore-errors         Ignore errors from recipes.\n\
+  -j [N], --jobs[=N]          Allow N jobs at once; all CPUs with no arg.\n\
+  -k, --keep-going            Keep going when some targets can't be made.\n\
+  -n, --just-print, --dry-run Don't actually run any recipe; just print them.\n\
+  -o FILE, --old-file=FILE    Consider FILE to be very old.\n\
+  -O[TYPE], --output-sync[=TYPE]  Synchronize output of parallel jobs.\n\
+  -p, --print-data-base       Print make's internal database.\n\
+  -q, --question              Run no recipe; exit status says if up to date.\n\
+  -r, --no-builtin-rules      Disable the built-in implicit rules.\n\
+  -s, --silent, --quiet       Don't echo recipes.\n\
+  -t, --touch                 Touch targets instead of remaking them.\n\
+  -v, --version               Print the version number of make and exit.\n\
+  -w, --print-directory       Print the current directory.\n\
+  --no-print-directory        Turn off -w.\n\
+  -W FILE, --what-if=FILE     Consider FILE to be infinitely new.\n\
+  --warn-undefined-variables  Warn when an undefined variable is referenced.\n\
+  --progress / --no-progress  [n/total] counters and summary (default: on a terminal;\n\
+                              QMAKE_PROGRESS=0/1 in the environment also works).\n\
+\n\
+qmake: GNU Make {VERSION} compatible, native Windows build (qpsh).\n"
+    )
+}
+
+fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<Cli, String> {
+    let mut cli = Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false };
+    let mut i = 0;
+    let mut only_assigns = false;
+    let need = |i: &mut usize, opt: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i).cloned().ok_or_else(|| format!("option requires an argument -- '{opt}'"))
+    };
+    while i < args.len() {
+        let a = args[i].clone();
+        if only_assigns || (!a.starts_with('-') || a == "-") {
+            if a.contains('=') && !a.starts_with('=') {
+                cli.assigns.push(a);
+            } else if !from_makeflags {
+                cli.goals.push(a);
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            only_assigns = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let take = |i: &mut usize| -> Result<String, String> {
+                match &val {
+                    Some(v) => Ok(v.clone()),
+                    None => need(i, name),
+                }
+            };
+            match name {
+                "file" | "makefile" => cli.makefiles.push(take(&mut i)?),
+                "directory" => cli.dirs.push(take(&mut i)?),
+                "jobs" => cli.jobs = Some(val.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0)),
+                "jobserver-auth" | "jobserver-fds" => cli.jobserver_auth = val.clone(),
+                "keep-going" => opts.keep_going = true,
+                "no-keep-going" | "stop" => opts.keep_going = false,
+                "just-print" | "dry-run" | "recon" => opts.dry_run = true,
+                "silent" | "quiet" => opts.silent = true,
+                "no-silent" => opts.silent = false,
+                "ignore-errors" => opts.ignore_errors = true,
+                "always-make" => opts.always_make = true,
+                "question" => opts.question = true,
+                "touch" => opts.touch = true,
+                "environment-overrides" => opts.env_override = true,
+                "no-builtin-rules" => opts.no_builtin_rules = true,
+                "no-builtin-variables" => {
+                    opts.no_builtin_vars = true;
+                    opts.no_builtin_rules = true;
+                }
+                "print-directory" => opts.print_dir = Some(true),
+                "no-print-directory" => opts.print_dir = Some(false),
+                "output-sync" => opts.output_sync = val.as_deref() != Some("none"),
+                "old-file" | "assume-old" => opts.old_files.push(take(&mut i)?),
+                "what-if" | "new-file" | "assume-new" => opts.new_files.push(take(&mut i)?),
+                "print-data-base" => opts.print_db = true,
+                "trace" => opts.trace = true,
+                "debug" => opts.debug = true,
+                "check-symlink-times" => opts.check_symlinks = true,
+                "warn-undefined-variables" => opts.warn_undefined = true,
+                "eval" => cli.evals.push(take(&mut i)?),
+                "include-dir" => {
+                    take(&mut i)?;
+                }
+                "load-average" | "max-load" | "shuffle" | "no-shuffle" => {}
+                "version" => cli.version = true,
+                "help" => cli.help = true,
+                "progress" => cli.progress = Some(true),
+                "no-progress" => cli.progress = Some(false),
+                _ => {
+                    if !from_makeflags {
+                        return Err(format!("unrecognized option '--{name}'"));
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Short options, possibly bundled: -ks, -j8, -fFILE.
+        let chars: Vec<char> = a[1..].chars().collect();
+        let mut k = 0;
+        while k < chars.len() {
+            let c = chars[k];
+            let rest: String = chars[k + 1..].iter().collect();
+            let arg = |i: &mut usize| -> Result<String, String> { if !rest.is_empty() { Ok(rest.clone()) } else { need(i, &c.to_string()) } };
+            match c {
+                'f' => {
+                    cli.makefiles.push(arg(&mut i)?);
+                    break;
+                }
+                'C' => {
+                    cli.dirs.push(arg(&mut i)?);
+                    break;
+                }
+                'o' => {
+                    opts.old_files.push(arg(&mut i)?);
+                    break;
+                }
+                'W' => {
+                    opts.new_files.push(arg(&mut i)?);
+                    break;
+                }
+                'I' => {
+                    arg(&mut i)?;
+                    break;
+                }
+                'E' => {
+                    cli.evals.push(arg(&mut i)?);
+                    break;
+                }
+                'j' => {
+                    if !rest.is_empty() {
+                        cli.jobs = Some(rest.parse().unwrap_or(0));
+                    } else if let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                        cli.jobs = Some(n);
+                        i += 1;
+                    } else {
+                        cli.jobs = Some(0);
+                    }
+                    break;
+                }
+                'l' => {
+                    if rest.is_empty() && args.get(i + 1).is_some_and(|s| s.parse::<f64>().is_ok()) {
+                        i += 1;
+                    }
+                    break;
+                }
+                'O' => {
+                    opts.output_sync = rest != "none";
+                    break;
+                }
+                'k' => opts.keep_going = true,
+                'S' => opts.keep_going = false,
+                'n' => opts.dry_run = true,
+                's' => opts.silent = true,
+                'i' => opts.ignore_errors = true,
+                'B' => opts.always_make = true,
+                'q' => opts.question = true,
+                't' => opts.touch = true,
+                'e' => opts.env_override = true,
+                'r' => opts.no_builtin_rules = true,
+                'R' => {
+                    opts.no_builtin_vars = true;
+                    opts.no_builtin_rules = true;
+                }
+                'w' => opts.print_dir = Some(true),
+                'p' => opts.print_db = true,
+                'd' => opts.debug = true,
+                'L' => opts.check_symlinks = true,
+                'v' => cli.version = true,
+                'h' => cli.help = true,
+                'b' | 'm' => {}
+                _ => {
+                    if !from_makeflags {
+                        return Err(format!("invalid option -- '{c}'"));
+                    }
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    Ok(cli)
+}
+
+/// Split MAKEFLAGS into words, honouring `\ ` escapes.
+fn split_makeflags(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            ' ' | '\t' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    // First word of single letters without a dash (GNU style).
+    if let Some(f) = out.first_mut() {
+        if !f.starts_with('-') && !f.contains('=') {
+            f.insert(0, '-');
+        }
+    }
+    out
+}
+
+fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, opts: Opts, level: u32, progname: &str) -> Make {
+    Make {
+        vars: VarTable::new(),
+        target_vars: Default::default(),
+        pattern_vars: Vec::new(),
+        targets: Default::default(),
+        target_order: Vec::new(),
+        pattern_rules: Vec::new(),
+        builtin_rules: Vec::new(),
+        suffix_rules: Vec::new(),
+        vpaths: Vec::new(),
+        default_goal: None,
+        cwd,
+        env,
+        host,
+        opts,
+        level,
+        progname: progname.to_string(),
+        makefiles: Vec::new(),
+        missing_includes: Vec::new(),
+        phony: Default::default(),
+        precious: Default::default(),
+        intermediate: Default::default(),
+        secondary: Default::default(),
+        silent_targets: Default::default(),
+        ignore_targets: Default::default(),
+        all_silent: false,
+        all_ignore: false,
+        all_secondary: false,
+        not_parallel: false,
+        oneshell: false,
+        export_all: false,
+        delete_on_error: false,
+        second_expansion: false,
+        posix: false,
+        auto: None,
+        scope: Vec::new(),
+        locals: Vec::new(),
+        expanding: Vec::new(),
+        depth: 0,
+        fatal: None,
+        pos: (Arc::from("<command-line>"), 0),
+        mtimes: Default::default(),
+        restarts: 0,
+    }
+}
+
+fn builtin_rules() -> Vec<PatternRule> {
+    let file: Arc<str> = Arc::from("<builtin>");
+    BUILTIN_RULES
+        .iter()
+        .map(|(t, d, r)| PatternRule {
+            targets: vec![t.to_string()],
+            deps: vec![d.to_string()],
+            order_only: Vec::new(),
+            recipe: Some(Recipe { lines: r.split('\n').map(|l| l.trim().to_string()).collect(), file: file.clone(), line: 0 }),
+            terminal: false,
+        })
+        .collect()
+}
+
+struct Env<'a> {
+    cli: &'a Cli,
+    mf: &'a Cli,
+    opts: Opts,
+    js: Option<Arc<jobserver::JobServer>>,
+    env: &'a [(String, String)],
+    cwd: PathBuf,
+    host: Arc<dyn MakeHost>,
+    cfg: &'a MakeConfig,
+    level: u32,
+    prog: &'a str,
+    make_cmd: &'a str,
+    progress: bool,
+}
+
+/// Entry point: `args[0]` is the program name.
+pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg: &MakeConfig) -> i32 {
+    let prog = args.first().map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches(".exe").to_string()).unwrap_or_else(|| "make".into());
+    let make_cmd = args.first().cloned().unwrap_or_else(|| "make".into());
+    let env: Vec<(String, String)> = ctx.env.to_vec();
+    let getenv = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let level: u32 = getenv("MAKELEVEL").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let pfx = if level > 0 { format!("{prog}[{level}]") } else { prog.clone() };
+    let say_err = |m: &str| host.write_err(format!("{pfx}: {m}\n").as_bytes());
+
+    // MAKEFLAGS from a parent make first, then our own arguments.
+    let mut opts = Opts { jobs: 1, ..Default::default() };
+    let mf_words = getenv("MAKEFLAGS").map(|s| split_makeflags(&s)).unwrap_or_default();
+    let mf = match parse_cli(&mf_words, &mut opts, true) {
+        Ok(c) => c,
+        Err(_) => Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false },
+    };
+    let cli = match parse_cli(&args[1.min(args.len())..], &mut opts, false) {
+        Ok(c) => c,
+        Err(e) => {
+            say_err(&e);
+            host.write_err(help_text(&prog).as_bytes());
+            return 2;
+        }
+    };
+    if cli.help {
+        host.write_out(help_text(&prog).as_bytes());
+        return 0;
+    }
+    if cli.version {
+        host.write_out(format!("GNU Make {VERSION} (qmake, native Windows build)\nBuilt for x86_64-pc-windows-msvc\nLicense: EUPL-1.2\n").as_bytes());
+        return 0;
+    }
+    let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // Jobs: explicit -j wins; else inherit the parent's jobserver.
+    let mut js: Option<Arc<jobserver::JobServer>> = None;
+    match cli.jobs {
+        Some(n) => {
+            opts.jobs = if n == 0 { ncpu } else { n };
+            if mf.jobserver_auth.is_some() && level > 0 && opts.jobs > 1 {
+                say_err(&format!("warning: -j{} forced in submake: resetting jobserver mode.", opts.jobs));
+            }
+        }
+        None => {
+            if let Some(auth) = &mf.jobserver_auth {
+                js = jobserver::JobServer::open(auth).map(Arc::new);
+                if js.is_none() {
+                    say_err("warning: jobserver unavailable: using -j1.  Add '+' to parent make rule.");
+                    opts.jobs = 1;
+                } else {
+                    opts.jobs = mf.jobs.filter(|&n| n > 0).unwrap_or(2);
+                }
+            } else {
+                opts.jobs = mf.jobs.map(|n| if n == 0 { ncpu } else { n }).unwrap_or(1);
+            }
+        }
+    }
+    if js.is_none() && opts.jobs > 1 {
+        js = jobserver::JobServer::create(opts.jobs - 1).map(Arc::new);
+    }
+
+    // Working directory.
+    let mut cwd = ctx.cwd.to_path_buf();
+    for d in &cli.dirs {
+        cwd = qcore::resolve(&cwd, d);
+    }
+    if !cwd.is_dir() {
+        say_err(&format!("*** {}: No such file or directory.  Stop.", qcore::display_path(&cwd)));
+        return 2;
+    }
+    let cwd = PathBuf::from(qcore::normalize(&qcore::display_path(&cwd)));
+    let print_dir = opts.print_dir.unwrap_or(level > 0 || !cli.dirs.is_empty());
+    let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
+
+    let dir_msg = |what: &str| host.write_out(format!("{pfx}: {what} directory '{}'\n", qcore::display_path(&cwd)).as_bytes());
+    if print_dir {
+        dir_msg("Entering");
+    }
+    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: host.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress };
+    let st = run(&e);
+    if print_dir {
+        dir_msg("Leaving");
+    }
+    st
+}
+
+fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
+    let opts = &e.opts;
+    let mut m = new_make(e.host.clone(), e.cwd.clone(), e.env.to_vec(), opts.clone(), e.level, e.prog);
+    m.restarts = restarts;
+    if !opts.no_builtin_vars {
+        for (k, v) in DEFAULT_VARS {
+            m.vars.insert(k.to_string(), VarDef::new(v.to_string(), true, Origin::Default));
+        }
+        for (k, v) in &e.cfg.default_vars {
+            m.vars.insert(k.clone(), VarDef::new(v.clone(), true, Origin::Default));
+        }
+        m.builtin_rules = builtin_rules();
+    }
+    let simple = |m: &mut Make, k: &str, v: String, o: Origin| {
+        m.vars.insert(k.to_string(), VarDef::new(v, false, o));
+    };
+    simple(&mut m, ".SUFFIXES", if opts.no_builtin_rules { String::new() } else { parse::DEFAULT_SUFFIXES.to_string() }, Origin::Default);
+    for (k, v) in e.env {
+        if k.is_empty() || matches!(k.as_str(), "SHELL" | "MAKEFLAGS" | "MFLAGS" | "MAKELEVEL" | "MAKEOVERRIDES") {
+            continue;
+        }
+        m.vars.insert(k.clone(), VarDef::new(v.clone(), true, if opts.env_override { Origin::EnvOverride } else { Origin::Environment }));
+    }
+    simple(&mut m, "SHELL", "/bin/sh".into(), Origin::Default);
+    simple(&mut m, ".SHELLFLAGS", "-c".into(), Origin::Default);
+    simple(&mut m, "MAKE", e.make_cmd.to_string(), Origin::Default);
+    simple(&mut m, "MAKE_COMMAND", e.make_cmd.to_string(), Origin::Default);
+    simple(&mut m, "MAKE_VERSION", VERSION.into(), Origin::Default);
+    simple(&mut m, "MAKE_HOST", "x86_64-pc-windows-msvc".into(), Origin::Default);
+    simple(&mut m, "MAKELEVEL", e.level.to_string(), Origin::Environment);
+    simple(&mut m, "CURDIR", qcore::display_path(&e.cwd), Origin::File);
+    simple(&mut m, "MAKECMDGOALS", e.cli.goals.join(" "), Origin::Default);
+    simple(&mut m, "MAKE_RESTARTS", if restarts > 0 { restarts.to_string() } else { String::new() }, Origin::Default);
+    simple(&mut m, ".FEATURES", "target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export".into(), Origin::Default);
+    simple(&mut m, ".RECIPEPREFIX", String::new(), Origin::Default);
+    simple(&mut m, "MAKEFILE_LIST", String::new(), Origin::File);
+    if let Some(j) = &e.js {
+        simple(&mut m, "\u{1}jobserver", j.name.clone(), Origin::Automatic);
+    }
+    simple(&mut m, "\u{1}progress", if e.progress { "1".into() } else { "0".into() }, Origin::Automatic);
+    for a in e.mf.assigns.iter().chain(e.cli.assigns.iter()) {
+        if let Some((name, op, value)) = parse::find_assign(a) {
+            let name = name.trim().to_string();
+            m.vars.remove(&name);
+            m.assign(&name, op, value, Origin::CommandLine);
+        }
+    }
+    let mflags = m.makeflags();
+    simple(&mut m, "MAKEFLAGS", mflags.clone(), Origin::File);
+    simple(&mut m, "MFLAGS", mflags.split(" -- ").next().unwrap_or("").to_string(), Origin::File);
+    for (i, ev) in e.cli.evals.iter().enumerate() {
+        if let Err(err) = m.parse_text(ev, Arc::from("--eval"), i + 1) {
+            m.err(&err.0);
+            return Err(2);
+        }
+    }
+    if let Some(list) = e.env.iter().find(|(k, _)| k == "MAKEFILES").map(|(_, v)| v.clone()) {
+        for f in list.split_whitespace() {
+            let dg = m.default_goal.clone();
+            let _ = m.read_makefile(f);
+            m.default_goal = dg;
+        }
+    }
+    let mut found_any = false;
+    if e.cli.makefiles.is_empty() {
+        // The file system ignores case: use the name as it is on disk.
+        let on_disk: Vec<String> = std::fs::read_dir(&e.cwd)
+            .map(|rd| rd.flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let pick = ["GNUmakefile", "makefile", "Makefile"]
+            .iter()
+            .find_map(|n| on_disk.iter().find(|d| d == n))
+            .or_else(|| ["GNUmakefile", "makefile", "Makefile"].iter().find_map(|n| on_disk.iter().find(|d| d.eq_ignore_ascii_case(n))))
+            .cloned();
+        for n in pick.iter().map(|s| s.as_str()) {
+            match m.read_makefile(n) {
+                Ok(true) => {
+                    found_any = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    m.err(&err.0);
+                    return Err(2);
+                }
+            }
+        }
+    } else {
+        for f in &e.cli.makefiles {
+            match m.read_makefile(f) {
+                Ok(true) => found_any = true,
+                Ok(false) => m.missing_includes.push((f.clone(), Arc::from("<command-line>"), 1)),
+                Err(err) => {
+                    m.err(&err.0);
+                    return Err(2);
+                }
+            }
+        }
+    }
+    if let Some(f) = m.fatal.take() {
+        m.err(&f);
+        return Err(2);
+    }
+    Ok((m, found_any))
+}
+
+/// Try to remake the makefiles. Returns Ok(true) if any was remade (restart).
+fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>) -> Result<bool, i32> {
+    let mut names: Vec<String> = m.makefiles.clone();
+    names.extend(m.missing_includes.iter().map(|(n, _, _)| n.clone()));
+    names.dedup();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut g = build::Graph::new();
+    let ids = m.plan_goals(&mut g, &names, true);
+    let goal_ids: Vec<usize> = ids
+        .into_iter()
+        .zip(names.iter())
+        .filter_map(|(id, n)| {
+            let k = Make::key(n);
+            if m.phony.contains(&k) {
+                return None;
+            }
+            // Double-colon rules without prerequisites would loop forever.
+            if m.targets.get(&k).is_some_and(|t| t.double_colon && t.rules.iter().all(|r| r.deps.is_empty())) {
+                return None;
+            }
+            id.filter(|&i| g.has_recipe_or_deps(i))
+        })
+        .collect();
+    if goal_ids.is_empty() {
+        return Ok(false);
+    }
+    let (q, t) = (m.opts.question, m.opts.touch);
+    m.opts.question = false;
+    m.opts.touch = false;
+    let (st, ran) = m.execute(&mut g, &goal_ids, true, js.clone());
+    m.opts.question = q;
+    m.opts.touch = t;
+    if st == 130 {
+        return Err(130);
+    }
+    Ok(ran && st == 0 && !m.opts.dry_run)
+}
+
+fn run(e: &Env) -> i32 {
+    let mut restarts = 0;
+    loop {
+        let (mut m, found_any) = match setup(e, restarts) {
+            Ok(x) => x,
+            Err(st) => return st,
+        };
+        if restarts < 10 {
+            match remake_makefiles(&mut m, &e.js) {
+                Ok(true) => {
+                    restarts += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(st) => return st,
+            }
+        }
+        // Required includes that still do not exist.
+        for (n, file, line) in m.missing_includes.clone() {
+            if line > 0 && !m.exists(&n) {
+                m.err(&format!("{file}:{line}: {n}: No such file or directory"));
+                let mut g = build::Graph::new();
+                m.plan_goals(&mut g, std::slice::from_ref(&n), false);
+                match g.errors.first() {
+                    Some(err) => m.err(&format!("{err}  Stop.")),
+                    None => m.err(&format!("*** No rule to make target '{n}'.  Stop.")),
+                }
+                return 2;
+            }
+        }
+        if e.opts.print_db {
+            print_db(&m);
+        }
+        let goals: Vec<String> = if !e.cli.goals.is_empty() {
+            e.cli.goals.clone()
+        } else {
+            let dg = m.vars.get(".DEFAULT_GOAL").map(|v| v.value.trim().to_string()).filter(|s| !s.is_empty());
+            match dg.or_else(|| m.default_goal.clone()) {
+                Some(g) => vec![g],
+                None => {
+                    if found_any {
+                        m.err("*** No targets.  Stop.");
+                    } else {
+                        m.err("*** No targets specified and no makefile found.  Stop.");
+                    }
+                    return 2;
+                }
+            }
+        };
+        let mut g = build::Graph::new();
+        let ids = m.plan_goals(&mut g, &goals, false);
+        if !g.errors.is_empty() {
+            for err in &g.errors {
+                m.err(&format!("{err}{}", if e.opts.keep_going { "" } else { "  Stop." }));
+            }
+            if !e.opts.keep_going {
+                return 2;
+            }
+        }
+        let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();
+        let (st, _) = m.execute(&mut g, &goal_ids, false, e.js.clone());
+        if st == 0 && !e.opts.question {
+            for (gname, id) in goals.iter().zip(ids.iter()) {
+                let Some(id) = id else { continue };
+                if g.subtree_ran(*id) {
+                    continue;
+                }
+                if g.has_recipe(*id) || g.is_leaf(*id) {
+                    m.msg(&format!("'{gname}' is up to date."));
+                } else {
+                    m.msg(&format!("Nothing to be done for '{gname}'."));
+                }
+            }
+        }
+        if !g.errors.is_empty() && st == 0 {
+            return 2;
+        }
+        return st;
+    }
+}
+
+fn print_db(m: &Make) {
+    let mut s = String::from("# Make data base (qmake)\n\n# Variables\n\n");
+    let mut keys: Vec<&String> = m.vars.keys().filter(|k| !k.starts_with('\u{1}')).collect();
+    keys.sort();
+    for k in keys {
+        let v = &m.vars[k];
+        s.push_str(&format!("# {}\n{k} {} {}\n", v.origin.name(), if v.recursive { "=" } else { ":=" }, v.value));
+    }
+    s.push_str("\n# Files\n\n");
+    for k in &m.target_order {
+        let t = &m.targets[k];
+        for r in &t.rules {
+            s.push_str(&format!("{k}:{} {}{}\n", if t.double_colon { ":" } else { "" }, r.deps.join(" "), if r.order_only.is_empty() { String::new() } else { format!(" | {}", r.order_only.join(" ")) }));
+            if let Some(rc) = &r.recipe {
+                for l in &rc.lines {
+                    s.push_str(&format!("\t{l}\n"));
+                }
+            }
+        }
+        s.push('\n');
+    }
+    m.host.write_out(s.as_bytes());
+}

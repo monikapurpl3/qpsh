@@ -1,0 +1,6 @@
+[package]
+name = "qregex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

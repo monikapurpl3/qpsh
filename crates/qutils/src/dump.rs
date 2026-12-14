@@ -1,0 +1,2013 @@
+//! Encoding and dump applets: base64 base32 od hexdump xxd strings.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+
+use crate::cat::open_in;
+use crate::common::*;
+use qcore::Ctx;
+
+pub const APPLETS: &[(&str, Applet)] = &[
+    ("base64", base64),
+    ("base32", base32),
+    ("od", od),
+    ("hexdump", hexdump),
+    ("xxd", xxd),
+    ("strings", strings),
+];
+
+use HasArg::{No, Opt, Req};
+
+fn read_some(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            x => return x,
+        }
+    }
+}
+
+/// Outcome of a streaming pass.
+enum Fail {
+    R(io::Error),
+    W(io::Error),
+    Int,
+    Invalid,
+}
+
+// ===========================================================================
+// base64 / base32
+// ===========================================================================
+
+struct Codec {
+    name: &'static str,
+    alpha: &'static [u8],
+    in_grp: usize,
+    out_grp: usize,
+    bits: u32,
+}
+
+const B64: Codec = Codec {
+    name: "base64",
+    alpha: b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    in_grp: 3,
+    out_grp: 4,
+    bits: 6,
+};
+
+const B32: Codec = Codec { name: "base32", alpha: b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", in_grp: 5, out_grp: 8, bits: 5 };
+
+impl Codec {
+    fn encode_group(&self, inp: &[u8], out: &mut Vec<u8>) {
+        let mut v: u64 = 0;
+        for i in 0..self.in_grp {
+            v = (v << 8) | *inp.get(i).unwrap_or(&0) as u64;
+        }
+        let total_bits = self.in_grp as u32 * 8;
+        let used = (inp.len() * 8).div_ceil(self.bits as usize);
+        let mask = (1u64 << self.bits) - 1;
+        for k in 0..self.out_grp {
+            if k < used {
+                let shift = total_bits - self.bits * (k as u32 + 1);
+                out.push(self.alpha[((v >> shift) & mask) as usize]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+
+    fn table(&self) -> [u8; 256] {
+        let mut t = [0xFFu8; 256];
+        for (i, &c) in self.alpha.iter().enumerate() {
+            t[c as usize] = i as u8;
+        }
+        t
+    }
+}
+
+fn codec_encode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, wrap: usize) -> Result<(), Fail> {
+    let mut inbuf = vec![0u8; c.in_grp * 16384];
+    let mut have = 0usize;
+    let mut enc: Vec<u8> = Vec::with_capacity(inbuf.len() * 2);
+    let mut col = 0usize;
+    let mut eof = false;
+    while !eof {
+        if qcore::interrupted() {
+            return Err(Fail::Int);
+        }
+        let n = read_some(src, &mut inbuf[have..]).map_err(Fail::R)?;
+        if n == 0 {
+            eof = true;
+        }
+        have += n;
+        let usable = if eof { have } else { have / c.in_grp * c.in_grp };
+        if usable == 0 {
+            continue;
+        }
+        enc.clear();
+        let mut chars = Vec::with_capacity(usable / c.in_grp * c.out_grp + c.out_grp);
+        for g in inbuf[..usable].chunks(c.in_grp) {
+            c.encode_group(g, &mut chars);
+        }
+        if wrap == 0 {
+            enc.extend_from_slice(&chars);
+        } else {
+            let mut s = &chars[..];
+            while !s.is_empty() {
+                let take = (wrap - col).min(s.len());
+                enc.extend_from_slice(&s[..take]);
+                col += take;
+                s = &s[take..];
+                if col == wrap {
+                    enc.push(b'\n');
+                    col = 0;
+                }
+            }
+        }
+        out.write_all(&enc).map_err(Fail::W)?;
+        inbuf.copy_within(usable..have, 0);
+        have -= usable;
+    }
+    if wrap > 0 && col > 0 {
+        out.write_all(b"\n").map_err(Fail::W)?;
+    }
+    Ok(())
+}
+
+fn codec_decode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, ignore_garbage: bool) -> Result<(), Fail> {
+    let table = c.table();
+    let mut buf = vec![0u8; BUF];
+    let mut grp: u64 = 0;
+    let mut ng = 0usize; // chars in current group
+    let mut pad = 0usize; // '=' seen in current group
+    let mut dec: Vec<u8> = Vec::with_capacity(BUF);
+    let flush_group = |grp: u64, nchars: usize, dec: &mut Vec<u8>| -> bool {
+        // Number of whole bytes encoded by nchars characters.
+        let nbytes = nchars * c.bits as usize / 8;
+        if nbytes == 0 {
+            return nchars == 0;
+        }
+        let total_bits = c.out_grp as u32 * c.bits;
+        let v = grp << (c.bits * (c.out_grp - nchars) as u32);
+        for k in 0..nbytes {
+            dec.push((v >> (total_bits - 8 * (k as u32 + 1))) as u8);
+        }
+        true
+    };
+    loop {
+        if qcore::interrupted() {
+            return Err(Fail::Int);
+        }
+        let n = read_some(src, &mut buf).map_err(Fail::R)?;
+        if n == 0 {
+            break;
+        }
+        dec.clear();
+        for &b in &buf[..n] {
+            if b == b'\n' || b == b'\r' {
+                continue;
+            }
+            if b == b'=' {
+                if ng == 0 && pad == 0 {
+                    if ignore_garbage {
+                        continue;
+                    }
+                    out.write_all(&dec).map_err(Fail::W)?;
+                    return Err(Fail::Invalid);
+                }
+                pad += 1;
+                if ng + pad == c.out_grp {
+                    if !flush_group(grp, ng, &mut dec) {
+                        out.write_all(&dec).map_err(Fail::W)?;
+                        return Err(Fail::Invalid);
+                    }
+                    grp = 0;
+                    ng = 0;
+                    pad = 0;
+                }
+                continue;
+            }
+            let v = table[b as usize];
+            if v == 0xFF || pad > 0 {
+                if ignore_garbage && v == 0xFF {
+                    continue;
+                }
+                out.write_all(&dec).map_err(Fail::W)?;
+                return Err(Fail::Invalid);
+            }
+            grp = (grp << c.bits) | v as u64;
+            ng += 1;
+            if ng == c.out_grp {
+                flush_group(grp, ng, &mut dec);
+                grp = 0;
+                ng = 0;
+            }
+        }
+        out.write_all(&dec).map_err(Fail::W)?;
+    }
+    if ng > 0 || pad > 0 {
+        dec.clear();
+        flush_group(grp, ng, &mut dec);
+        out.write_all(&dec).map_err(Fail::W)?;
+        return Err(Fail::Invalid);
+    }
+    Ok(())
+}
+
+fn codec_main(args: &[String], ctx: &mut Ctx, c: &Codec) -> i32 {
+    const LONG: &[LongOpt] = &[lo("decode", No, 'd'), lo("ignore-garbage", No, 'i'), lo("wrap", Req, 'w')];
+    let prog = c.name;
+    let mut decode = false;
+    let mut ign = false;
+    let mut wrap = 76usize;
+    let mut g = Getopt::new(args, "diw:", LONG);
+    while let Some(r) = g.next() {
+        match r {
+            Err(e) => {
+                usage_err(ctx.stderr, prog, e);
+                return 1;
+            }
+            Ok((ch, v)) => match ch {
+                'd' => decode = true,
+                'i' => ign = true,
+                'w' => {
+                    let s = v.unwrap_or_default();
+                    match s.parse::<usize>() {
+                        Ok(n) => wrap = n,
+                        Err(_) => {
+                            err(ctx.stderr, prog, format!("invalid wrap size: {}", squote(&s)));
+                            return 1;
+                        }
+                    }
+                }
+                HELP => {
+                    let u = format!(
+                        "Usage: {prog} [OPTION]... [FILE]\n{} encode or decode FILE, or standard input, to standard output.\n\n  -d, --decode          decode data\n  -i, --ignore-garbage  when decoding, ignore non-alphabet characters\n  -w, --wrap=COLS       wrap encoded lines after COLS character (default 76).\n                          Use 0 to disable line wrapping\n",
+                        if c.bits == 6 { "Base64" } else { "Base32" }
+                    );
+                    return help(ctx.stdout, &u);
+                }
+                VERSION_OPT => return version(ctx.stdout, prog),
+                _ => {}
+            },
+        }
+    }
+    let ops = g.operands();
+    if ops.len() > 1 {
+        usage_err(ctx.stderr, prog, format!("extra operand {}", squote(&ops[1])));
+        return 1;
+    }
+    let name = ops.first().cloned().unwrap_or_else(|| "-".into());
+    let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, &name) {
+        Ok(s) => s,
+        Err(e) => {
+            file_err(ctx.stderr, prog, &name, &e);
+            return 1;
+        }
+    };
+    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let r = if decode { codec_decode(c, &mut src, &mut out, ign) } else { codec_encode(c, &mut src, &mut out, wrap) };
+    let fl = out.flush();
+    match r {
+        Ok(()) => match fl {
+            Ok(()) => 0,
+            Err(e) => write_failed(ctx.stderr, prog, &e),
+        },
+        Err(Fail::R(e)) => {
+            file_err(ctx.stderr, prog, &name, &e);
+            1
+        }
+        Err(Fail::W(e)) => write_failed(ctx.stderr, prog, &e),
+        Err(Fail::Int) => 130,
+        Err(Fail::Invalid) => {
+            err(ctx.stderr, prog, "invalid input");
+            1
+        }
+    }
+}
+
+pub fn base64(args: &[String], ctx: &mut Ctx) -> i32 {
+    codec_main(args, ctx, &B64)
+}
+
+pub fn base32(args: &[String], ctx: &mut Ctx) -> i32 {
+    codec_main(args, ctx, &B32)
+}
+
+// ===========================================================================
+// Shared dump driver
+// ===========================================================================
+
+/// A streaming formatter fed with consecutive input bytes.
+trait Sink {
+    fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()>;
+    fn finish(&mut self, out: &mut dyn Write) -> io::Result<()>;
+}
+
+/// Feed all inputs (concatenated) through `sink`, honouring skip/limit.
+fn drive(prog: &str, files: &[String], ctx: &mut Ctx, mut skip: u64, mut limit: Option<u64>, sink: &mut dyn Sink) -> i32 {
+    let mut files = files.to_vec();
+    if files.is_empty() {
+        files.push("-".into());
+    }
+    let mut status = 0;
+    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut buf = vec![0u8; BUF];
+    'files: for f in &files {
+        if limit == Some(0) {
+            break;
+        }
+        let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
+            Ok(s) => s,
+            Err(e) => {
+                file_err(ctx.stderr, prog, f, &e);
+                status = 1;
+                continue;
+            }
+        };
+        if skip > 0 {
+            if let Input::File(fh) = &mut src {
+                if let Ok(m) = fh.metadata() {
+                    if m.is_file() {
+                        let s = skip.min(m.len());
+                        if fh.seek(SeekFrom::Start(s)).is_ok() {
+                            skip -= s;
+                        }
+                    }
+                }
+            }
+        }
+        loop {
+            if qcore::interrupted() {
+                let _ = out.flush();
+                return 130;
+            }
+            let want = match limit {
+                Some(l) => (l + skip).min(buf.len() as u64) as usize,
+                None => buf.len(),
+            };
+            if want == 0 {
+                break 'files;
+            }
+            let n = match read_some(&mut src, &mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    file_err(ctx.stderr, prog, f, &e);
+                    status = 1;
+                    break;
+                }
+            };
+            let mut d = &buf[..n];
+            if skip > 0 {
+                let s = (skip as usize).min(d.len());
+                skip -= s as u64;
+                d = &d[s..];
+            }
+            if let Some(l) = limit.as_mut() {
+                let take = (*l as usize).min(d.len());
+                d = &d[..take];
+                *l -= take as u64;
+            }
+            if !d.is_empty() {
+                if let Err(e) = sink.feed(d, &mut out) {
+                    return write_failed(ctx.stderr, prog, &e);
+                }
+            }
+            if limit == Some(0) {
+                break 'files;
+            }
+        }
+    }
+    if skip > 0 {
+        let _ = out.flush();
+        err(ctx.stderr, prog, "cannot skip past end of combined input");
+        return 1;
+    }
+    if let Err(e) = sink.finish(&mut out).and_then(|_| out.flush()) {
+        return write_failed(ctx.stderr, prog, &e);
+    }
+    status
+}
+
+// ===========================================================================
+// od
+// ===========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Named,
+    Char,
+    Signed,
+    Unsigned,
+    Octal,
+    Hex,
+    Float,
+}
+
+#[derive(Clone, Debug)]
+struct Spec {
+    kind: Kind,
+    size: usize,
+    width: usize,
+    z: bool,
+    pad: usize,
+}
+
+fn spec_width(kind: Kind, size: usize) -> usize {
+    match (kind, size) {
+        (Kind::Named | Kind::Char, _) => 3,
+        (Kind::Signed, 1) => 4,
+        (Kind::Signed, 2) => 6,
+        (Kind::Signed, 4) => 11,
+        (Kind::Signed, _) => 20,
+        (Kind::Unsigned, 1) => 3,
+        (Kind::Unsigned, 2) => 5,
+        (Kind::Unsigned, 4) => 10,
+        (Kind::Unsigned, _) => 20,
+        (Kind::Octal, 1) => 3,
+        (Kind::Octal, 2) => 6,
+        (Kind::Octal, 4) => 11,
+        (Kind::Octal, _) => 22,
+        (Kind::Hex, s) => 2 * s,
+        (Kind::Float, 4) => 15,
+        (Kind::Float, _) => 24,
+    }
+}
+
+/// Parse a `-t` TYPE string (possibly several concatenated types).
+fn parse_types(s: &str) -> Result<Vec<Spec>, String> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut v = Vec::new();
+    let bad = || format!("invalid type string {}", squote(s));
+    while i < b.len() {
+        let kind = match b[i] {
+            b'a' => Kind::Named,
+            b'c' => Kind::Char,
+            b'd' => Kind::Signed,
+            b'u' => Kind::Unsigned,
+            b'o' => Kind::Octal,
+            b'x' => Kind::Hex,
+            b'f' => Kind::Float,
+            _ => return Err(bad()),
+        };
+        i += 1;
+        let mut size = match kind {
+            Kind::Named | Kind::Char => 1,
+            Kind::Float => 8,
+            _ => 4,
+        };
+        if matches!(kind, Kind::Signed | Kind::Unsigned | Kind::Octal | Kind::Hex | Kind::Float) && i < b.len() {
+            let c = b[i];
+            if c.is_ascii_digit() {
+                let st = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                size = s[st..i].parse().map_err(|_| bad())?;
+            } else {
+                let named = match (kind, c) {
+                    (Kind::Float, b'F') => Some(4),
+                    (Kind::Float, b'D') => Some(8),
+                    (Kind::Float, b'L') => Some(8),
+                    (Kind::Float, _) => None,
+                    (_, b'C') => Some(1),
+                    (_, b'S') => Some(2),
+                    (_, b'I') => Some(4),
+                    (_, b'L') => Some(8),
+                    _ => None,
+                };
+                if let Some(n) = named {
+                    size = n;
+                    i += 1;
+                }
+            }
+        }
+        let ok = match kind {
+            Kind::Float => size == 4 || size == 8,
+            Kind::Named | Kind::Char => true,
+            _ => matches!(size, 1 | 2 | 4 | 8),
+        };
+        if !ok {
+            return Err(format!("invalid type string {};\nthis system doesn't provide a {size}-byte {} type", squote(s), if kind == Kind::Float { "floating point" } else { "integral" }));
+        }
+        let mut z = false;
+        if i < b.len() && b[i] == b'z' {
+            z = true;
+            i += 1;
+        }
+        v.push(Spec { kind, size, width: spec_width(kind, size), z, pad: 0 });
+    }
+    if v.is_empty() {
+        return Err(bad());
+    }
+    Ok(v)
+}
+
+/// C `%.{prec}g` formatting.
+fn fmt_g(x: f64, prec: usize) -> String {
+    if x.is_nan() {
+        return if x.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let prec = prec.max(1);
+    let e = format!("{:.*e}", prec - 1, x);
+    let (mant, exp) = e.split_once('e').unwrap_or((&e, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let strip = |s: &str| -> String {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if exp < -4 || exp >= prec as i32 {
+        let m = strip(mant);
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{m}e{sign}{:02}", exp.abs())
+    } else {
+        let decimals = (prec as i32 - 1 - exp).max(0) as usize;
+        strip(&format!("{x:.decimals$}"))
+    }
+}
+
+fn fmt_f32(x: f32) -> String {
+    let start = if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 1 } else { 6 };
+    for p in start..=9 {
+        let s = fmt_g(x as f64, p);
+        if s.parse::<f32>().map(|y| y == x || (y.is_nan() && x.is_nan())).unwrap_or(false) {
+            return s;
+        }
+    }
+    fmt_g(x as f64, 9)
+}
+
+fn fmt_f64(x: f64) -> String {
+    let start = if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 1 } else { 15 };
+    for p in start..=17 {
+        let s = fmt_g(x, p);
+        if s.parse::<f64>().map(|y| y == x || (y.is_nan() && x.is_nan())).unwrap_or(false) {
+            return s;
+        }
+    }
+    fmt_g(x, 17)
+}
+
+const NAMED: [&str; 33] = [
+    "nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "nl", "vt", "ff", "cr", "so", "si", "dle", "dc1", "dc2",
+    "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub", "esc", "fs", "gs", "rs", "us", "sp",
+];
+
+struct Od {
+    specs: Vec<Spec>,
+    bpl: usize,
+    addr_base: Option<u32>,
+    addr_width: usize,
+    verbose: bool,
+    big_endian: bool,
+    block: Vec<u8>,
+    offset: u64,
+    prev: Option<Vec<u8>>,
+    in_dup: bool,
+    line: String,
+}
+
+impl Od {
+    fn fmt_addr(&self, a: u64, s: &mut String) {
+        match self.addr_base {
+            Some(8) => s.push_str(&format!("{a:07o}")),
+            Some(10) => s.push_str(&format!("{a:07}")),
+            Some(16) => s.push_str(&format!("{a:06x}")),
+            _ => {}
+        }
+    }
+
+    fn value(&self, d: &[u8], size: usize) -> u64 {
+        let mut v: u64 = 0;
+        if self.big_endian {
+            for &b in &d[..size] {
+                v = (v << 8) | b as u64;
+            }
+        } else {
+            for &b in d[..size].iter().rev() {
+                v = (v << 8) | b as u64;
+            }
+        }
+        v
+    }
+
+    fn field(&self, spec: &Spec, d: &[u8]) -> String {
+        let v = self.value(d, spec.size);
+        match spec.kind {
+            Kind::Octal => format!("{:0w$o}", v, w = spec.width),
+            Kind::Hex => format!("{:0w$x}", v, w = spec.width),
+            Kind::Unsigned => v.to_string(),
+            Kind::Signed => {
+                let bits = spec.size * 8;
+                let sv = if bits == 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) };
+                sv.to_string()
+            }
+            Kind::Float => {
+                if spec.size == 4 {
+                    fmt_f32(f32::from_bits(v as u32))
+                } else {
+                    fmt_f64(f64::from_bits(v))
+                }
+            }
+            Kind::Char => {
+                let b = d[0];
+                match b {
+                    0 => "\\0".into(),
+                    7 => "\\a".into(),
+                    8 => "\\b".into(),
+                    9 => "\\t".into(),
+                    10 => "\\n".into(),
+                    11 => "\\v".into(),
+                    12 => "\\f".into(),
+                    13 => "\\r".into(),
+                    32..=126 => (b as char).to_string(),
+                    _ => format!("{b:03o}"),
+                }
+            }
+            Kind::Named => {
+                let b = d[0] & 0x7f;
+                match b {
+                    0..=32 => NAMED[b as usize].into(),
+                    127 => "del".into(),
+                    _ => (b as char).to_string(),
+                }
+            }
+        }
+    }
+
+    /// Print one block (n valid bytes; block zero-padded to bpl).
+    fn print_block(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        let n = data.len();
+        let mut blk = data.to_vec();
+        blk.resize(self.bpl, 0);
+        let mut s = std::mem::take(&mut self.line);
+        for (si, spec) in self.specs.iter().enumerate() {
+            s.clear();
+            if si == 0 {
+                self.fmt_addr(self.offset, &mut s);
+            } else if self.addr_base.is_some() {
+                s.extend(std::iter::repeat_n(' ', self.addr_width));
+            }
+            let fields = self.bpl / spec.size;
+            let blank = (self.bpl - n) / spec.size;
+            let mut pad_rem = spec.pad;
+            let mut i = fields;
+            while i > blank {
+                let next_pad = spec.pad * (i - 1) / fields;
+                let w = pad_rem - next_pad + spec.width;
+                let idx = fields - i;
+                let f = self.field(spec, &blk[idx * spec.size..]);
+                for _ in f.len()..w {
+                    s.push(' ');
+                }
+                s.push_str(&f);
+                pad_rem = next_pad;
+                i -= 1;
+            }
+            if spec.z {
+                let padw = spec.width * blank + spec.pad * blank / fields;
+                s.extend(std::iter::repeat_n(' ', padw));
+                s.push_str("  >");
+                for &b in data {
+                    s.push(if (32..127).contains(&b) { b as char } else { '.' });
+                }
+                s.push('<');
+            }
+            s.push('\n');
+            out.write_all(s.as_bytes())?;
+        }
+        self.line = s;
+        Ok(())
+    }
+
+    fn line_full(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let blk: Vec<u8> = self.block.drain(..self.bpl).collect();
+        if !self.verbose && self.prev.as_deref() == Some(&blk[..]) {
+            if !self.in_dup {
+                out.write_all(b"*\n")?;
+                self.in_dup = true;
+            }
+        } else {
+            self.in_dup = false;
+            self.print_block(&blk, out)?;
+            self.prev = Some(blk);
+        }
+        self.offset += self.bpl as u64;
+        Ok(())
+    }
+}
+
+impl Sink for Od {
+    fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        self.block.extend_from_slice(data);
+        while self.block.len() >= self.bpl {
+            self.line_full(out)?;
+        }
+        Ok(())
+    }
+    fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if !self.block.is_empty() {
+            let blk = std::mem::take(&mut self.block);
+            self.print_block(&blk, out)?;
+            self.offset += blk.len() as u64;
+        }
+        if self.addr_base.is_some() {
+            let mut s = String::new();
+            self.fmt_addr(self.offset, &mut s);
+            s.push('\n');
+            out.write_all(s.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+const OD_USAGE: &str = "Usage: od [OPTION]... [FILE]...
+Write an unambiguous representation, octal bytes by default,
+of FILE to standard output.
+
+  -A, --address-radix=RADIX   output format for file offsets; RADIX is one
+                                of [doxn], for Decimal, Octal, Hex or None
+      --endian={big|little}   swap input bytes according the specified order
+  -j, --skip-bytes=BYTES      skip BYTES input bytes first
+  -N, --read-bytes=BYTES      limit dump to BYTES input bytes
+  -S BYTES, --strings[=BYTES]  (not supported)
+  -t, --format=TYPE           select output format or formats
+  -v, --output-duplicates     do not use * to mark line suppression
+  -w[BYTES], --width[=BYTES]  output BYTES bytes per output line;
+                                32 is implied when BYTES is not specified
+
+Traditional format specifications may be intermixed; they accumulate:
+  -a   same as -t a,  select named characters, ignoring high-order bit
+  -b   same as -t o1, select octal bytes
+  -c   same as -t c,  select printable characters or backslash escapes
+  -d   same as -t u2, select unsigned decimal 2-byte units
+  -f   same as -t fF, select floats
+  -i   same as -t dI, select decimal ints
+  -l   same as -t dL, select decimal longs
+  -o   same as -t o2, select octal 2-byte units
+  -s   same as -t d2, select decimal 2-byte units
+  -x   same as -t x2, select hexadecimal 2-byte units
+";
+
+pub fn od(args: &[String], ctx: &mut Ctx) -> i32 {
+    const ENDIAN: char = '\u{E001}';
+    const TRAD: char = '\u{E002}';
+    const LONG: &[LongOpt] = &[
+        lo("address-radix", Req, 'A'),
+        lo("endian", Req, ENDIAN),
+        lo("skip-bytes", Req, 'j'),
+        lo("read-bytes", Req, 'N'),
+        lo("format", Req, 't'),
+        lo("output-duplicates", No, 'v'),
+        lo("width", Opt, 'w'),
+        lo("strings", Opt, 'S'),
+        lo("traditional", No, TRAD),
+    ];
+    let mut specs: Vec<Spec> = Vec::new();
+    let mut addr_base = Some(8u32);
+    let mut skip = 0u64;
+    let mut limit = None;
+    let mut verbose = false;
+    let mut width: Option<usize> = None;
+    let mut big = false;
+    let mut g = Getopt::new(args, "A:j:N:t:vw::S:abcdDefFhHiIlLoOsxX", LONG);
+    while let Some(r) = g.next() {
+        let (c, v) = match r {
+            Err(e) => {
+                usage_err(ctx.stderr, "od", e);
+                return 1;
+            }
+            Ok(x) => x,
+        };
+        let trad = match c {
+            'a' => Some("a"),
+            'b' => Some("o1"),
+            'c' => Some("c"),
+            'd' => Some("u2"),
+            'D' => Some("u4"),
+            'e' | 'F' => Some("fD"),
+            'f' => Some("fF"),
+            'h' | 'x' => Some("x2"),
+            'H' | 'X' => Some("x4"),
+            'i' => Some("dI"),
+            'I' | 'L' | 'l' => Some("dL"),
+            'o' => Some("o2"),
+            'O' => Some("o4"),
+            's' => Some("d2"),
+            _ => None,
+        };
+        if let Some(t) = trad {
+            if let Ok(mut s) = parse_types(t) {
+                specs.append(&mut s);
+            }
+            continue;
+        }
+        let v = v.unwrap_or_default();
+        match c {
+            'A' => {
+                addr_base = match v.as_str() {
+                    "d" => Some(10),
+                    "o" => Some(8),
+                    "x" => Some(16),
+                    "n" => None,
+                    _ => {
+                        err(ctx.stderr, "od", format!("invalid output address radix '{v}'; it must be one character from [doxn]"));
+                        return 1;
+                    }
+                }
+            }
+            'j' | 'N' => match parse_size(&v) {
+                Some(n) => {
+                    if c == 'j' {
+                        skip = n
+                    } else {
+                        limit = Some(n)
+                    }
+                }
+                None => {
+                    err(ctx.stderr, "od", format!("invalid {} argument {}", if c == 'j' { "skip" } else { "limit" }, squote(&v)));
+                    return 1;
+                }
+            },
+            't' => match parse_types(&v) {
+                Ok(mut s) => specs.append(&mut s),
+                Err(e) => {
+                    err(ctx.stderr, "od", e);
+                    return 1;
+                }
+            },
+            'v' => verbose = true,
+            'w' => {
+                if v.is_empty() {
+                    width = Some(32);
+                } else {
+                    match v.parse::<usize>() {
+                        Ok(n) if n > 0 => width = Some(n),
+                        _ => {
+                            err(ctx.stderr, "od", format!("invalid -w argument {}", squote(&v)));
+                            return 1;
+                        }
+                    }
+                }
+            }
+            'S' => {
+                err(ctx.stderr, "od", "-S/--strings is not supported; use strings");
+                return 1;
+            }
+            ENDIAN => match v.as_str() {
+                "big" => big = true,
+                "little" => big = false,
+                _ => {
+                    err(ctx.stderr, "od", format!("invalid argument {} for '--endian'", squote(&v)));
+                    return 1;
+                }
+            },
+            TRAD => {}
+            HELP => return help(ctx.stdout, OD_USAGE),
+            VERSION_OPT => return version(ctx.stdout, "od"),
+            _ => {}
+        }
+    }
+    let mut files = g.operands();
+    // Traditional `od FILE +OFFSET` offset operand.
+    if files.len() == 2 && files[1].starts_with('+') {
+        let o = files[1][1..].trim_end_matches('.');
+        let parsed = if files[1].ends_with('.') { o.parse::<u64>().ok() } else { u64::from_str_radix(o, 8).ok() };
+        if let Some(n) = parsed {
+            skip = n;
+            files.pop();
+        }
+    }
+    if specs.is_empty() {
+        specs = parse_types("o2").unwrap_or_default();
+    }
+    let lcm = specs.iter().fold(1usize, |l, s| l / gcd(l, s.size) * s.size);
+    let mut bpl = width.unwrap_or(16);
+    if bpl % lcm != 0 {
+        err(ctx.stderr, "od", format!("warning: invalid width {bpl}; using {lcm} instead"));
+        bpl = lcm;
+    }
+    let wpb = specs.iter().map(|s| (s.width + 1) * (bpl / s.size)).max().unwrap_or(0);
+    for s in specs.iter_mut() {
+        s.pad = wpb - s.width * (bpl / s.size);
+    }
+    let addr_width = match addr_base {
+        Some(16) => 6,
+        Some(_) => 7,
+        None => 0,
+    };
+    let mut sink = Od {
+        specs,
+        bpl,
+        addr_base,
+        addr_width,
+        verbose,
+        big_endian: big,
+        block: Vec::new(),
+        offset: skip,
+        prev: None,
+        in_dup: false,
+        line: String::new(),
+    };
+    drive("od", &files, ctx, skip, limit, &mut sink)
+}
+
+// ===========================================================================
+// hexdump
+// ===========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HdFmt {
+    Default,
+    Canonical,
+    OctalBytes,
+    Chars,
+    Dec2,
+    Oct2,
+    Hex2,
+}
+
+struct Hexdump {
+    fmts: Vec<HdFmt>,
+    verbose: bool,
+    block: Vec<u8>,
+    offset: u64,
+    total: u64,
+    prev: Option<Vec<u8>>,
+    in_dup: bool,
+}
+
+fn hd_char(b: u8) -> String {
+    match b {
+        0 => "\\0".into(),
+        7 => "\\a".into(),
+        8 => "\\b".into(),
+        9 => "\\t".into(),
+        10 => "\\n".into(),
+        11 => "\\v".into(),
+        12 => "\\f".into(),
+        13 => "\\r".into(),
+        32..=126 => (b as char).to_string(),
+        _ => format!("{b:03o}"),
+    }
+}
+
+impl Hexdump {
+    fn print_block(&self, d: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        let mut s = String::with_capacity(96);
+        for f in &self.fmts {
+            s.clear();
+            match f {
+                HdFmt::Canonical => {
+                    s.push_str(&format!("{:08x}  ", self.offset));
+                    for i in 0..16 {
+                        match d.get(i) {
+                            Some(b) => s.push_str(&format!("{b:02x} ")),
+                            None => s.push_str("   "),
+                        }
+                        if i == 7 {
+                            s.push(' ');
+                        }
+                    }
+                    s.push_str(" |");
+                    for &b in d {
+                        s.push(if (32..127).contains(&b) { b as char } else { '.' });
+                    }
+                    s.push('|');
+                }
+                HdFmt::OctalBytes | HdFmt::Chars => {
+                    s.push_str(&format!("{:07x}", self.offset));
+                    for &b in d {
+                        if *f == HdFmt::OctalBytes {
+                            s.push_str(&format!(" {b:03o}"));
+                        } else {
+                            s.push_str(&format!(" {:>3}", hd_char(b)));
+                        }
+                    }
+                }
+                HdFmt::Default | HdFmt::Dec2 | HdFmt::Oct2 | HdFmt::Hex2 => {
+                    s.push_str(&format!("{:07x}", self.offset));
+                    for pair in d.chunks(2) {
+                        let v = pair[0] as u16 | (*pair.get(1).unwrap_or(&0) as u16) << 8;
+                        match f {
+                            HdFmt::Default => s.push_str(&format!(" {v:04x}")),
+                            HdFmt::Hex2 => s.push_str(&format!("    {v:04x}")),
+                            HdFmt::Dec2 => s.push_str(&format!("   {v:05}")),
+                            _ => s.push_str(&format!("  {v:06o}")),
+                        }
+                    }
+                }
+            }
+            s.push('\n');
+            out.write_all(s.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+impl Sink for Hexdump {
+    fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        self.block.extend_from_slice(data);
+        self.total += data.len() as u64;
+        while self.block.len() >= 16 {
+            let blk: Vec<u8> = self.block.drain(..16).collect();
+            if !self.verbose && self.prev.as_deref() == Some(&blk[..]) {
+                if !self.in_dup {
+                    out.write_all(b"*\n")?;
+                    self.in_dup = true;
+                }
+            } else {
+                self.in_dup = false;
+                self.print_block(&blk, out)?;
+                self.prev = Some(blk);
+            }
+            self.offset += 16;
+        }
+        Ok(())
+    }
+    fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if !self.block.is_empty() {
+            let blk = std::mem::take(&mut self.block);
+            self.print_block(&blk, out)?;
+            self.offset += blk.len() as u64;
+        }
+        if self.total > 0 {
+            let s = if self.fmts.contains(&HdFmt::Canonical) {
+                format!("{:08x}\n", self.offset)
+            } else {
+                format!("{:07x}\n", self.offset)
+            };
+            out.write_all(s.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+const HEXDUMP_USAGE: &str = "Usage: hexdump [options] <file>...
+Display file contents in hexadecimal, decimal, octal, or ascii.
+
+  -b   one-byte octal display
+  -c   one-byte character display
+  -C   canonical hex+ASCII display
+  -d   two-byte decimal display
+  -o   two-byte octal display
+  -x   two-byte hexadecimal display
+  -n LENGTH   interpret only length bytes of input
+  -s OFFSET   skip offset bytes from the beginning
+  -v          display without squeezing similar lines
+";
+
+pub fn hexdump(args: &[String], ctx: &mut Ctx) -> i32 {
+    const LONG: &[LongOpt] = &[
+        lo("one-byte-octal", No, 'b'),
+        lo("one-byte-char", No, 'c'),
+        lo("canonical", No, 'C'),
+        lo("two-bytes-decimal", No, 'd'),
+        lo("two-bytes-octal", No, 'o'),
+        lo("two-bytes-hex", No, 'x'),
+        lo("length", Req, 'n'),
+        lo("skip", Req, 's'),
+        lo("no-squeezing", No, 'v'),
+        lo("format", Req, 'e'),
+        lo("format-file", Req, 'f'),
+    ];
+    let mut fmts = Vec::new();
+    let mut skip = 0u64;
+    let mut limit = None;
+    let mut verbose = false;
+    let mut g = Getopt::new(args, "bcCdoxn:s:ve:f:L::", LONG);
+    while let Some(r) = g.next() {
+        let (c, v) = match r {
+            Err(e) => {
+                usage_err(ctx.stderr, "hexdump", e);
+                return 1;
+            }
+            Ok(x) => x,
+        };
+        match c {
+            'b' => fmts.push(HdFmt::OctalBytes),
+            'c' => fmts.push(HdFmt::Chars),
+            'C' => fmts.push(HdFmt::Canonical),
+            'd' => fmts.push(HdFmt::Dec2),
+            'o' => fmts.push(HdFmt::Oct2),
+            'x' => fmts.push(HdFmt::Hex2),
+            'v' => verbose = true,
+            'L' => {}
+            'n' | 's' => {
+                let s = v.unwrap_or_default();
+                match parse_size(&s) {
+                    Some(n) => {
+                        if c == 'n' {
+                            limit = Some(n)
+                        } else {
+                            skip = n
+                        }
+                    }
+                    None => {
+                        err(ctx.stderr, "hexdump", format!("invalid {}: '{s}'", if c == 'n' { "length" } else { "offset" }));
+                        return 1;
+                    }
+                }
+            }
+            'e' | 'f' => {
+                err(ctx.stderr, "hexdump", "custom format strings (-e/-f) are not supported");
+                return 1;
+            }
+            HELP => return help(ctx.stdout, HEXDUMP_USAGE),
+            VERSION_OPT => return version(ctx.stdout, "hexdump"),
+            _ => {}
+        }
+    }
+    if fmts.is_empty() {
+        fmts.push(HdFmt::Default);
+    }
+    let files = g.operands();
+    let mut sink = Hexdump { fmts, verbose, block: Vec::new(), offset: skip, total: 0, prev: None, in_dup: false };
+    drive("hexdump", &files, ctx, skip, limit, &mut sink)
+}
+
+// ===========================================================================
+// xxd
+// ===========================================================================
+
+const XXD_USAGE: &str = "Usage:
+       xxd [options] [infile [outfile]]
+    or
+       xxd -r [-s [-]offset] [-c cols] [-ps] [infile [outfile]]
+Options:
+    -a          toggle autoskip: A single '*' replaces nul-lines. Default off.
+    -b          binary digit dump. Default hex.
+    -C          capitalize variable names in C include file style (-i).
+    -c cols     format <cols> octets per line. Default 16 (-i: 12, -ps: 30).
+    -E          show characters in EBCDIC (not supported).
+    -e          little-endian dump.
+    -g bytes    number of octets per group in normal output. Default 2 (-e: 4).
+    -i          output in C include file style.
+    -l len      stop after <len> octets.
+    -n name     set the variable name used in C include output (-i).
+    -o off      add <off> to the displayed file position.
+    -p          output in postscript plain hexdump style.
+    -r          reverse operation: convert (or patch) hexdump into binary.
+    -s [+][-]seek  start at <seek> bytes abs. (or +: rel.) infile offset.
+    -u          use upper case hex letters.
+";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XMode {
+    Normal,
+    Bits,
+    Plain,
+    Include,
+}
+
+struct Xxd {
+    mode: XMode,
+    cols: usize,
+    group: usize,
+    little: bool,
+    upper: bool,
+    autoskip: bool,
+    disp_off: u64,
+    offset: u64,
+    block: Vec<u8>,
+    total: u64,
+    skipping: bool,
+    first_inc: bool,
+}
+
+impl Xxd {
+    fn hex2(&self, b: u8, s: &mut String) {
+        if self.upper {
+            s.push_str(&format!("{b:02X}"));
+        } else {
+            s.push_str(&format!("{b:02x}"));
+        }
+    }
+
+    fn line(&mut self, d: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        let mut s = String::with_capacity(128);
+        match self.mode {
+            XMode::Plain => {
+                for &b in d {
+                    self.hex2(b, &mut s);
+                }
+                s.push('\n');
+            }
+            XMode::Include => {
+                s.push_str("  ");
+                let items: Vec<String> =
+                    d.iter().map(|b| if self.upper { format!("0X{b:02X}") } else { format!("0x{b:02x}") }).collect();
+                s.push_str(&items.join(", "));
+                // Separator for the previous line is handled by `first_inc`.
+                if !self.first_inc {
+                    out.write_all(b",\n")?;
+                }
+                self.first_inc = false;
+                out.write_all(s.as_bytes())?;
+                return Ok(());
+            }
+            XMode::Normal | XMode::Bits => {
+                let addr = self.offset + self.disp_off;
+                if self.upper && false {
+                    s.push_str(&format!("{addr:08X}:"));
+                } else {
+                    s.push_str(&format!("{addr:08x}:"));
+                }
+                let g = if self.group == 0 { self.cols } else { self.group };
+                let per = if self.mode == XMode::Bits { 8 } else { 2 };
+                let mut i = 0;
+                while i < self.cols {
+                    s.push(' ');
+                    let gend = (i + g).min(self.cols);
+                    if self.little && self.mode == XMode::Normal {
+                        // Bytes of the group in reverse order, right-aligned.
+                        for k in (i..gend).rev() {
+                            match d.get(k) {
+                                Some(&b) => self.hex2(b, &mut s),
+                                None => s.push_str("  "),
+                            }
+                        }
+                    } else {
+                        for k in i..gend {
+                            match d.get(k) {
+                                Some(&b) => {
+                                    if per == 8 {
+                                        s.push_str(&format!("{b:08b}"));
+                                    } else {
+                                        self.hex2(b, &mut s)
+                                    }
+                                }
+                                None => s.extend(std::iter::repeat_n(' ', per)),
+                            }
+                        }
+                    }
+                    i = gend;
+                }
+                s.push_str("  ");
+                for &b in d {
+                    s.push(if (32..127).contains(&b) { b as char } else { '.' });
+                }
+                s.push('\n');
+            }
+        }
+        out.write_all(s.as_bytes())
+    }
+
+    fn emit(&mut self, blk: Vec<u8>, out: &mut dyn Write) -> io::Result<()> {
+        if self.autoskip && matches!(self.mode, XMode::Normal | XMode::Bits) && blk.len() == self.cols && blk.iter().all(|&b| b == 0) {
+            if self.skipping {
+                self.offset += blk.len() as u64;
+                return Ok(());
+            }
+            // First nul line is printed; subsequent ones become '*'.
+            self.skipping = true;
+            self.line(&blk, out)?;
+            self.offset += blk.len() as u64;
+            return Ok(());
+        }
+        self.skipping = false;
+        self.line(&blk, out)?;
+        self.offset += blk.len() as u64;
+        Ok(())
+    }
+}
+
+impl Sink for Xxd {
+    fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        self.total += data.len() as u64;
+        self.block.extend_from_slice(data);
+        while self.block.len() >= self.cols {
+            let blk: Vec<u8> = self.block.drain(..self.cols).collect();
+            let was_skipping = self.skipping;
+            let zero = blk.iter().all(|&b| b == 0);
+            if self.autoskip && was_skipping && zero && matches!(self.mode, XMode::Normal | XMode::Bits) {
+                // Print '*' once when the run of nul lines starts repeating.
+                if self.skipping {
+                    out.write_all(b"*\n")?;
+                    self.skipping = false;
+                    // Mark as in-run without printing again.
+                    self.offset += blk.len() as u64;
+                    self.block_skip_run(out)?;
+                    continue;
+                }
+            }
+            self.emit(blk, out)?;
+        }
+        Ok(())
+    }
+    fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if !self.block.is_empty() {
+            let blk = std::mem::take(&mut self.block);
+            self.skipping = false;
+            self.line(&blk, out)?;
+            self.offset += blk.len() as u64;
+        }
+        if self.mode == XMode::Include && !self.first_inc {
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+
+impl Xxd {
+    /// Consume further all-nul full lines silently after a '*'.
+    fn block_skip_run(&mut self, _out: &mut dyn Write) -> io::Result<()> {
+        while self.block.len() >= self.cols && self.block[..self.cols].iter().all(|&b| b == 0) {
+            self.block.drain(..self.cols);
+            self.offset += self.cols as u64;
+        }
+        // Remain in "run" state so the next nul lines from later reads are
+        // also skipped.
+        self.skipping = true;
+        Ok(())
+    }
+}
+
+fn xxd_reverse(data: &[u8], plain: bool, out: &mut Vec<u8>) {
+    let hexv = |c: u8| -> Option<u8> { (c as char).to_digit(16).map(|v| v as u8) };
+    if plain {
+        let mut hi: Option<u8> = None;
+        for &c in data {
+            if let Some(v) = hexv(c) {
+                match hi {
+                    None => hi = Some(v),
+                    Some(h) => {
+                        out.push(h << 4 | v);
+                        hi = None;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let mut pos: usize = 0;
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
+        let addr_s = String::from_utf8_lossy(&line[..colon]);
+        let Ok(addr) = usize::from_str_radix(addr_s.trim(), 16) else { continue };
+        if addr > pos {
+            if out.len() < addr {
+                out.resize(addr, 0);
+            }
+            pos = addr;
+        } else {
+            pos = addr;
+        }
+        let rest = &line[colon + 1..];
+        let mut i = 0;
+        let mut spaces = 0;
+        let mut hi: Option<u8> = None;
+        while i < rest.len() {
+            let c = rest[i];
+            if c == b' ' {
+                spaces += 1;
+                if spaces >= 2 && hi.is_none() && i > 1 {
+                    // Two spaces end the hex area (ascii column follows).
+                    let after_hex = rest[..i].iter().any(|b| b.is_ascii_hexdigit());
+                    if after_hex {
+                        break;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            spaces = 0;
+            match hexv(c) {
+                Some(v) => match hi {
+                    None => hi = Some(v),
+                    Some(h) => {
+                        let b = h << 4 | v;
+                        if pos < out.len() {
+                            out[pos] = b;
+                        } else {
+                            out.push(b);
+                        }
+                        pos += 1;
+                        hi = None;
+                    }
+                },
+                None => break,
+            }
+            i += 1;
+        }
+    }
+}
+
+fn xxd_c_name(path: &str, cap: bool) -> String {
+    let mut s: String = path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert_str(0, "__");
+    }
+    if cap { s.to_ascii_uppercase() } else { s }
+}
+
+pub fn xxd(args: &[String], ctx: &mut Ctx) -> i32 {
+    // xxd accepts single-dash long names.
+    let mut norm: Vec<String> = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        let m = if i == 0 {
+            None
+        } else {
+            match a.as_str() {
+                "-ps" | "-postscript" | "-plain" => Some("-p"),
+                "-include" => Some("-i"),
+                "-revert" => Some("-r"),
+                "-cols" => Some("-c"),
+                "-groupsize" => Some("-g"),
+                "-len" => Some("-l"),
+                "-seek" => Some("-s"),
+                "-bits" => Some("-b"),
+                "-autoskip" => Some("-a"),
+                "-uppercase" => Some("-u"),
+                "-capitalize" => Some("-C"),
+                "-name" => Some("-n"),
+                "-help" | "-h" => Some("--help"),
+                "-version" | "-v" => Some("--version"),
+                _ => None,
+            }
+        };
+        norm.push(m.map(|s| s.to_string()).unwrap_or_else(|| a.clone()));
+    }
+    let mut mode = XMode::Normal;
+    let mut cols: Option<usize> = None;
+    let mut group: Option<usize> = None;
+    let mut little = false;
+    let mut upper = false;
+    let mut autoskip = false;
+    let mut cap = false;
+    let mut reverse = false;
+    let mut len: Option<u64> = None;
+    let mut seek: Option<String> = None;
+    let mut disp_off = 0u64;
+    let mut name: Option<String> = None;
+    let mut g = Getopt::new(&norm, "abCc:Eeg:il:n:o:prs:ud", &[]);
+    g.numbers_are_operands = false;
+    while let Some(r) = g.next() {
+        let (c, v) = match r {
+            Err(e) => {
+                usage_err(ctx.stderr, "xxd", e);
+                return 1;
+            }
+            Ok(x) => x,
+        };
+        let num = |s: &str| -> Option<u64> {
+            let s = s.trim();
+            if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(h, 16).ok()
+            } else {
+                parse_size(s)
+            }
+        };
+        match c {
+            'a' => autoskip = !autoskip,
+            'b' => mode = XMode::Bits,
+            'C' => cap = true,
+            'E' | 'd' => {}
+            'e' => little = true,
+            'i' => mode = XMode::Include,
+            'p' => mode = XMode::Plain,
+            'r' => reverse = true,
+            'u' => upper = true,
+            'c' | 'g' | 'l' | 'o' => {
+                let s = v.unwrap_or_default();
+                let Some(n) = num(&s) else {
+                    err(ctx.stderr, "xxd", format!("invalid number: {s}"));
+                    return 2;
+                };
+                match c {
+                    'c' => {
+                        if n == 0 || n > 256 {
+                            err(ctx.stderr, "xxd", "invalid number of columns (max. 256).");
+                            return 2;
+                        }
+                        cols = Some(n as usize)
+                    }
+                    'g' => group = Some(n as usize),
+                    'l' => len = Some(n),
+                    _ => disp_off = n,
+                }
+            }
+            's' => seek = v,
+            'n' => name = v,
+            HELP => return help(ctx.stdout, XXD_USAGE),
+            VERSION_OPT => {
+                let _ = writeln!(ctx.stdout, "xxd (qpsh coreutils) {VERSION}");
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    let ops = g.operands();
+    if ops.len() > 2 {
+        usage_err(ctx.stderr, "xxd", format!("extra operand {}", squote(&ops[2])));
+        return 1;
+    }
+    let infile = ops.first().cloned().unwrap_or_else(|| "-".into());
+    let outfile = ops.get(1).cloned();
+
+    if reverse {
+        let data = match crate::cat::read_in(&mut *ctx.stdin, ctx.cwd, &infile) {
+            Ok(d) => d,
+            Err(e) => {
+                err(ctx.stderr, "xxd", format!("{infile}: {}", qcore::strerror(&e)));
+                return 2;
+            }
+        };
+        let mut bin = Vec::with_capacity(data.len() / 2);
+        xxd_reverse(&data, mode == XMode::Plain, &mut bin);
+        return write_xxd_out(ctx, outfile.as_deref(), &bin);
+    }
+
+    let cols = cols.unwrap_or(match mode {
+        XMode::Plain => 30,
+        XMode::Include => 12,
+        XMode::Bits => 6,
+        XMode::Normal => 16,
+    });
+    let group = group.unwrap_or(match mode {
+        XMode::Bits => 1,
+        _ => {
+            if little {
+                4
+            } else {
+                2
+            }
+        }
+    });
+    // Seek handling.
+    let mut skip = 0u64;
+    if let Some(s) = &seek {
+        let t = s.trim_start_matches('+');
+        if let Some(back) = t.strip_prefix('-') {
+            let n = parse_size(back).unwrap_or(0);
+            match std::fs::metadata(qcore::resolve(ctx.cwd, &infile)) {
+                Ok(m) if infile != "-" => skip = m.len().saturating_sub(n),
+                _ => {
+                    err(ctx.stderr, "xxd", "sorry, cannot seek.");
+                    return 4;
+                }
+            }
+        } else {
+            match parse_size(t).or_else(|| t.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok())) {
+                Some(n) => skip = n,
+                None => {
+                    err(ctx.stderr, "xxd", format!("invalid seek: {s}"));
+                    return 2;
+                }
+            }
+        }
+    }
+    let mut sink = Xxd {
+        mode,
+        cols,
+        group,
+        little,
+        upper,
+        autoskip,
+        disp_off,
+        offset: skip,
+        block: Vec::new(),
+        total: 0,
+        skipping: false,
+        first_inc: true,
+    };
+    let cname = name.unwrap_or_else(|| xxd_c_name(&infile, cap));
+    let include_hdr = mode == XMode::Include && infile != "-";
+    if let Some(of) = outfile {
+        // Render to memory, then write the output file.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp_out: &mut dyn Write = &mut buf;
+        let code = {
+            let mut sub = Ctx {
+                stdin: &mut *ctx.stdin,
+                stdout: &mut tmp_out,
+                stderr: &mut *ctx.stderr,
+                cwd: ctx.cwd,
+                env: ctx.env,
+                stdout_tty: false,
+                stdin_tty: ctx.stdin_tty,
+                host: ctx.host,
+            };
+            xxd_run(&mut sub, &infile, skip, len, &mut sink, include_hdr, &cname, cap)
+        };
+        if code != 0 {
+            return code;
+        }
+        return match std::fs::write(qcore::resolve(ctx.cwd, &of), &buf) {
+            Ok(()) => 0,
+            Err(e) => {
+                err(ctx.stderr, "xxd", format!("{of}: {}", qcore::strerror(&e)));
+                3
+            }
+        };
+    }
+    xxd_run(ctx, &infile, skip, len, &mut sink, include_hdr, &cname, cap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xxd_run(ctx: &mut Ctx, infile: &str, skip: u64, len: Option<u64>, sink: &mut Xxd, include_hdr: bool, cname: &str, cap: bool) -> i32 {
+    if include_hdr {
+        if let Err(e) = write!(ctx.stdout, "unsigned char {cname}[] = {{\n") {
+            return write_failed(ctx.stderr, "xxd", &e);
+        }
+    }
+    let files = vec![infile.to_string()];
+    let code = drive("xxd", &files, ctx, skip, len, sink);
+    if code != 0 {
+        return if code == 1 { 2 } else { code };
+    }
+    if include_hdr {
+        let lenname = if cap { format!("{cname}_LEN") } else { format!("{cname}_len") };
+        if let Err(e) = write!(ctx.stdout, "}};\nunsigned int {lenname} = {};\n", sink.total) {
+            return write_failed(ctx.stderr, "xxd", &e);
+        }
+    }
+    let _ = ctx.stdout.flush();
+    0
+}
+
+fn write_xxd_out(ctx: &mut Ctx, outfile: Option<&str>, data: &[u8]) -> i32 {
+    match outfile {
+        None => {
+            if let Err(e) = ctx.stdout.write_all(data).and_then(|_| ctx.stdout.flush()) {
+                return write_failed(ctx.stderr, "xxd", &e);
+            }
+            0
+        }
+        Some(of) => {
+            let p = qcore::resolve(ctx.cwd, of);
+            let r = (|| -> io::Result<()> {
+                let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&p)?;
+                f.write_all(data)?;
+                let pos = f.stream_position()?;
+                let len = f.metadata()?.len();
+                if len > pos {
+                    // xxd -r patches in place; keep tail beyond written data.
+                }
+                Ok(())
+            })();
+            match r {
+                Ok(()) => 0,
+                Err(e) => {
+                    err(ctx.stderr, "xxd", format!("{of}: {}", qcore::strerror(&e)));
+                    3
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// strings
+// ===========================================================================
+
+const STRINGS_USAGE: &str = "Usage: strings [option(s)] [file(s)]
+ Display printable strings in [file(s)] (stdin by default)
+  -a - --all                Scan the entire file (default)
+  -f --print-file-name      Print the name of the file before each string
+  -n <number>               Locate & print any sequence of at least <number>
+    --bytes=<number>          displayable characters.  (The default is 4).
+  -t --radix={o,d,x}        Print the location of the string in base 8, 10 or 16
+  -w --include-all-whitespace Include all whitespace as valid string characters
+  -e --encoding={s}         Select character size and endianness (only s)
+";
+
+pub fn strings(args: &[String], ctx: &mut Ctx) -> i32 {
+    const LONG: &[LongOpt] = &[
+        lo("all", No, 'a'),
+        lo("print-file-name", No, 'f'),
+        lo("bytes", Req, 'n'),
+        lo("radix", Req, 't'),
+        lo("include-all-whitespace", No, 'w'),
+        lo("encoding", Req, 'e'),
+    ];
+    // Legacy `-NUM`.
+    let mut norm = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 && a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            norm.push("-n".to_string());
+            norm.push(a[1..].to_string());
+        } else {
+            norm.push(a.clone());
+        }
+    }
+    let mut min = 4usize;
+    let mut radix: Option<char> = None;
+    let mut fname = false;
+    let mut allws = false;
+    let mut g = Getopt::new(&norm, "afn:t:we:od", LONG);
+    while let Some(r) = g.next() {
+        let (c, v) = match r {
+            Err(e) => {
+                usage_err(ctx.stderr, "strings", e);
+                return 1;
+            }
+            Ok(x) => x,
+        };
+        match c {
+            'a' => {}
+            'f' => fname = true,
+            'w' => allws = true,
+            'o' => radix = Some('o'),
+            'd' => {}
+            'n' => {
+                let s = v.unwrap_or_default();
+                match s.parse::<usize>() {
+                    Ok(n) if n > 0 => min = n,
+                    _ => {
+                        err(ctx.stderr, "strings", format!("invalid minimum string length {s}"));
+                        return 1;
+                    }
+                }
+            }
+            't' => {
+                let s = v.unwrap_or_default();
+                match s.as_str() {
+                    "o" | "d" | "x" => radix = s.chars().next(),
+                    _ => {
+                        err(ctx.stderr, "strings", format!("invalid radix: {s}"));
+                        return 1;
+                    }
+                }
+            }
+            'e' => {
+                let s = v.unwrap_or_default();
+                if s != "s" && s != "S" {
+                    err(ctx.stderr, "strings", format!("encoding {s} is not supported"));
+                    return 1;
+                }
+            }
+            HELP => return help(ctx.stdout, STRINGS_USAGE),
+            VERSION_OPT => return version(ctx.stdout, "strings"),
+            _ => {}
+        }
+    }
+    let mut files = g.operands();
+    let show_name = fname;
+    if files.is_empty() {
+        files.push("-".into());
+    }
+    let mut status = 0;
+    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut buf = vec![0u8; BUF];
+    for f in &files {
+        let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
+            Ok(s) => s,
+            Err(e) => {
+                err(ctx.stderr, "strings", format!("'{f}': {}", qcore::strerror(&e)));
+                status = 1;
+                continue;
+            }
+        };
+        let label = if f == "-" { "{standard input}" } else { f.as_str() };
+        let mut run: Vec<u8> = Vec::new();
+        let mut run_start = 0u64;
+        let mut off = 0u64;
+        let emit = |run: &[u8], start: u64, out: &mut dyn Write| -> io::Result<()> {
+            let mut s = String::new();
+            if show_name {
+                s.push_str(label);
+                s.push_str(": ");
+            }
+            match radix {
+                Some('o') => s.push_str(&format!("{start:7o} ")),
+                Some('d') => s.push_str(&format!("{start:7} ")),
+                Some('x') => s.push_str(&format!("{start:7x} ")),
+                _ => {}
+            }
+            out.write_all(s.as_bytes())?;
+            out.write_all(run)?;
+            out.write_all(b"\n")
+        };
+        loop {
+            if qcore::interrupted() {
+                let _ = out.flush();
+                return 130;
+            }
+            let n = match read_some(&mut src, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    err(ctx.stderr, "strings", format!("{f}: {}", qcore::strerror(&e)));
+                    status = 1;
+                    break;
+                }
+            };
+            for &b in &buf[..n] {
+                let printable = (32..127).contains(&b) || b == b'\t' || (allws && matches!(b, b'\n' | b'\r' | b'\x0b' | b'\x0c'));
+                if printable {
+                    if run.is_empty() {
+                        run_start = off;
+                    }
+                    run.push(b);
+                } else {
+                    if run.len() >= min {
+                        if let Err(e) = emit(&run, run_start, &mut out) {
+                            return write_failed(ctx.stderr, "strings", &e);
+                        }
+                    }
+                    run.clear();
+                }
+                off += 1;
+            }
+        }
+        if run.len() >= min {
+            if let Err(e) = emit(&run, run_start, &mut out) {
+                return write_failed(ctx.stderr, "strings", &e);
+            }
+        }
+    }
+    if let Err(e) = out.flush() {
+        return write_failed(ctx.stderr, "strings", &e);
+    }
+    status
+}
+
+#[allow(dead_code)]
+fn _unused(_: File) {}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::testing::{TempDir, run, run_in};
+
+    #[test]
+    fn base64_roundtrip() {
+        assert_eq!(run(base64, &["base64"], b"").1, "");
+        assert_eq!(run(base64, &["base64"], b"a").1, "YQ==\n");
+        assert_eq!(run(base64, &["base64"], b"ab").1, "YWI=\n");
+        assert_eq!(run(base64, &["base64"], b"abc").1, "YWJj\n");
+        assert_eq!(run(base64, &["base64", "-w0"], b"abcd").1, "YWJjZA==");
+        assert_eq!(run(base64, &["base64", "-w", "4"], b"abcdef").1, "YWJj\nZGVm\n");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
+        let r = run(base64, &["base64"], &data);
+        assert!(r.1.lines().all(|l| l.len() <= 76));
+        assert_eq!(r.1.lines().next().unwrap().len(), 76);
+        let t = TempDir::new("b64");
+        let back = run_in(base64, &["base64", "-d"], r.1.as_bytes(), t.path());
+        assert_eq!(back.code, 0);
+        assert_eq!(back.out, data);
+        let bad = run(base64, &["base64", "-d"], b"YW!j");
+        assert_eq!(bad.0, 1);
+        assert!(bad.2.contains("base64: invalid input"));
+        assert_eq!(run(base64, &["base64", "-d", "-i"], b"YW!Jj\n").1, "abc");
+        let partial = run(base64, &["base64", "-d"], b"YQ");
+        assert_eq!((partial.0, partial.1.as_str()), (1, "a"));
+        assert_eq!(run(base64, &["base64", "-d"], b"YQ==\nYWI=\n").1, "aab");
+    }
+
+    #[test]
+    fn base32_roundtrip() {
+        assert_eq!(run(base32, &["base32"], b"f").1, "MY======\n");
+        assert_eq!(run(base32, &["base32"], b"foobar").1, "MZXW6YTBOI======\n");
+        assert_eq!(run(base32, &["base32", "-d"], b"MZXW6YTBOI======\n").1, "foobar");
+        assert_eq!(run(base32, &["base32", "-d"], b"MZXW6===").1, "foo");
+    }
+
+    #[test]
+    fn od_formats() {
+        assert_eq!(run(od, &["od", "-c"], b"abc\n").1, "0000000   a   b   c  \\n\n0000004\n");
+        assert_eq!(run(od, &["od"], b"abc\n").1, "0000000 061141 005143\n0000004\n");
+        assert_eq!(run(od, &["od"], b"abc").1, "0000000 061141 000143\n0000003\n");
+        assert_eq!(run(od, &["od", "-An", "-tx1"], b"abc\n").1, " 61 62 63 0a\n");
+        assert_eq!(run(od, &["od", "-t", "x2"], b"abc\n").1, "0000000 6261 0a63\n0000004\n");
+        assert_eq!(run(od, &["od", "-x"], b"abc\n").1, "0000000 6261 0a63\n0000004\n");
+        assert_eq!(run(od, &["od", "-td2"], b"abc\n").1, "0000000  25185   2659\n0000004\n");
+        assert_eq!(run(od, &["od", "-An", "-td4"], b"\xff\xff\xff\xff\x01\0\0\0").1, "          -1           1\n");
+        assert_eq!(run(od, &["od", "-tu1", "-Ad"], b"\x00\xff").1, "0000000   0 255\n0000002\n");
+        assert_eq!(run(od, &["od", "-b"], b"A\n").1, "0000000 101 012\n0000002\n");
+        assert_eq!(run(od, &["od", "-ta"], b"a \x7f\x00\n").1, "0000000   a  sp del nul  nl\n0000005\n");
+        assert_eq!(run(od, &["od", "-Ax", "-tx1"], b"\x01").1, "000000 01\n000001\n");
+        assert_eq!(run(od, &["od"], b"").1, "0000000\n");
+        // Two formats: second line indented by the address width.
+        assert_eq!(
+            run(od, &["od", "-c", "-tx1"], b"abc\n").1,
+            "0000000   a   b   c  \\n\n         61  62  63  0a\n0000004\n"
+        );
+        // Duplicate suppression.
+        let z = vec![0u8; 64];
+        assert_eq!(
+            run(od, &["od", "-tx1"], &z).1,
+            "0000000 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n*\n0000100\n"
+        );
+        let v = run(od, &["od", "-v", "-tx1"], &z).1;
+        assert_eq!(v.lines().count(), 5);
+        // z trailer.
+        let r = run(od, &["od", "-tx1z"], b"abc\n").1;
+        assert_eq!(r, format!("0000000 61 62 63 0a{}  >abc.<\n0000004\n", " ".repeat(36)));
+        // skip/limit.
+        assert_eq!(run(od, &["od", "-An", "-c", "-j", "1", "-N", "2"], b"abcd").1, "   b   c\n");
+        // Floats.
+        assert_eq!(run(od, &["od", "-An", "-tf4"], &1.0f32.to_le_bytes()).1, format!("{}1\n", " ".repeat(15)));
+        assert_eq!(run(od, &["od", "-An", "-tf8"], &0.1f64.to_le_bytes()).1, format!("{}0.1\n", " ".repeat(22)));
+        let (c, _, e) = run(od, &["od", "-t", "q"], b"");
+        assert_eq!(c, 1);
+        assert!(e.contains("invalid type string"));
+        // Width.
+        assert_eq!(run(od, &["od", "-An", "-w4", "-tx1"], b"abcdef").1, " 61 62 63 64\n 65 66\n");
+    }
+
+    #[test]
+    fn fmt_g_cases() {
+        assert_eq!(fmt_g(1.0, 6), "1");
+        assert_eq!(fmt_g(0.0001, 6), "0.0001");
+        assert_eq!(fmt_g(0.00001, 6), "1e-05");
+        assert_eq!(fmt_g(123456789.0, 6), "1.23457e+08");
+        assert_eq!(fmt_f32(std::f32::consts::PI), "3.1415927");
+        assert_eq!(fmt_f64(0.1), "0.1");
+    }
+
+    #[test]
+    fn hexdump_formats() {
+        assert_eq!(
+            run(hexdump, &["hexdump", "-C"], b"abc\n").1,
+            format!("00000000  61 62 63 0a{}|abc.|\n00000004\n", " ".repeat(39))
+        );
+        assert_eq!(run(hexdump, &["hexdump"], b"abc\n").1, "0000000 6261 0a63\n0000004\n");
+        assert_eq!(run(hexdump, &["hexdump"], b"abc").1, "0000000 6261 0063\n0000003\n");
+        assert_eq!(run(hexdump, &["hexdump"], b"").1, "");
+        let full = run(hexdump, &["hexdump", "-C"], b"Hello World\n\0\0\0\0").1;
+        assert_eq!(full, "00000000  48 65 6c 6c 6f 20 57 6f  72 6c 64 0a 00 00 00 00  |Hello World.....|\n00000010\n");
+        let z = vec![0u8; 48];
+        assert_eq!(
+            run(hexdump, &["hexdump", "-C"], &z).1,
+            "00000000  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|\n*\n00000030\n"
+        );
+        assert_eq!(run(hexdump, &["hexdump", "-C", "-s", "1", "-n", "2"], b"abcd").1, format!("00000001  62 63{}|bc|\n00000003\n", " ".repeat(45)));
+        assert_eq!(run(hexdump, &["hexdump", "-c"], b"a\n").1, "0000000   a  \\n\n0000002\n");
+        assert_eq!(run(hexdump, &["hexdump", "-x"], b"ab").1, "0000000    6261\n0000002\n");
+    }
+
+    #[test]
+    fn xxd_formats() {
+        assert_eq!(run(xxd, &["xxd"], b"abc\n").1, format!("00000000: 6162 630a{}abc.\n", " ".repeat(32)));
+        let full = run(xxd, &["xxd"], b"Hello world.\n123").1;
+        assert_eq!(full, "00000000: 4865 6c6c 6f20 776f 726c 642e 0a31 3233  Hello world..123\n");
+        assert_eq!(run(xxd, &["xxd", "-p"], b"abc\n").1, "6162630a\n");
+        assert_eq!(run(xxd, &["xxd", "-ps"], &[0u8; 31]).1, format!("{}\n00\n", "00".repeat(30)));
+        assert_eq!(run(xxd, &["xxd", "-u", "-p"], b"\xab").1, "AB\n");
+        assert_eq!(run(xxd, &["xxd", "-r", "-p"], b"6162 630a\n").1, "abc\n");
+        let dump = run(xxd, &["xxd"], b"The quick brown fox jumps over the lazy dog\n").1;
+        assert_eq!(run(xxd, &["xxd", "-r"], dump.as_bytes()).1, "The quick brown fox jumps over the lazy dog\n");
+        assert_eq!(run(xxd, &["xxd", "-c", "4", "-g", "1"], b"abcde").1, "00000000: 61 62 63 64  abcd\n00000004: 65           e\n");
+        assert_eq!(run(xxd, &["xxd", "-b"], b"a").1, format!("00000000: 01100001{}a\n", " ".repeat(47)));
+        assert_eq!(run(xxd, &["xxd", "-s", "2", "-l", "1"], b"abcd").1, format!("00000002: 63{}c\n", " ".repeat(39)));
+        assert_eq!(run(xxd, &["xxd", "-i"], b"ab").1, "  0x61, 0x62\n");
+        let t = TempDir::new("xxd");
+        t.write("my file.bin", b"abc");
+        let r = run_in(xxd, &["xxd", "-i", "my file.bin"], b"", t.path());
+        assert_eq!(r.out(), "unsigned char my_file_bin[] = {\n  0x61, 0x62, 0x63\n};\nunsigned int my_file_bin_len = 3;\n");
+        let r = run_in(xxd, &["xxd", "-i"], &[7u8; 13], t.path());
+        assert_eq!(
+            r.out(),
+            "  0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,\n  0x07\n"
+        );
+        let r = run_in(xxd, &["xxd", "-e"], b"abcd", t.path());
+        assert_eq!(r.out(), format!("00000000: 64636261{}abcd\n", " ".repeat(29)));
+        // -r to an output file.
+        let r = run_in(xxd, &["xxd", "-r", "-p", "-", "out.bin"], b"414243", t.path());
+        assert_eq!(r.code, 0);
+        assert_eq!(t.read("out.bin"), b"ABC");
+        // Autoskip.
+        let mut z = vec![0u8; 64];
+        z.push(1);
+        let r = run(xxd, &["xxd", "-a"], &z).1;
+        assert_eq!(
+            r,
+            format!(
+                "00000000: 0000 0000 0000 0000 0000 0000 0000 0000  ................\n*\n00000040: 01{}.\n",
+                " ".repeat(39)
+            )
+        );
+    }
+
+    #[test]
+    fn strings_basic() {
+        let data = b"\x00\x01hello\x00ab\x00world wide\x02xyz";
+        assert_eq!(run(strings, &["strings"], data).1, "hello\nworld wide\n");
+        assert_eq!(run(strings, &["strings", "-n", "2"], data).1, "hello\nab\nworld wide\nxyz\n");
+        assert_eq!(run(strings, &["strings", "-3"], data).1, "hello\nworld wide\nxyz\n");
+        assert_eq!(run(strings, &["strings", "-t", "d"], data).1, "      2 hello\n     11 world wide\n");
+        assert_eq!(run(strings, &["strings", "-t", "x", "-f"], data).1, "{standard input}:       2 hello\n{standard input}:       b world wide\n");
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "qpsh"
+version.workspace = true
+edition.workspace = true
+description = "Native POSIX shell and userland for Windows"
+license.workspace = true
+
+[[bin]]
+name = "qpsh"
+path = "src/main.rs"
+
+[dependencies]
+qcore = { path = "../qcore" }
+qregex = { path = "../qregex" }
+qmake = { path = "../qmake" }
+qtext = { path = "../qtext" }
+qawk = { path = "../qawk" }
+qutils = { path = "../qutils" }

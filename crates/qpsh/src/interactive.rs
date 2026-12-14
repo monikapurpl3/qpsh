@@ -1,0 +1,559 @@
+//! The interactive read-eval loop: prompt, line editing, history, job
+//! notifications, completion.
+
+use crate::lineedit::{Completer, Editor, ReadResult};
+use crate::shell::exec::{global, Ctl, Shell};
+use crate::shell::parser::Parser;
+use crate::shell::{ast, lookup};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
+
+const DEFAULT_PS1: &str = "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\] \\[\\e[1;34m\\]\\w\\[\\e[0;36m\\]\\G\\[\\e[0m\\]\\n\\$ ";
+
+pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -> i32 {
+    sh.interactive = true;
+    sh.opts.expand_aliases = true;
+    sh.opts.monitor = true;
+    if sh.get("PS1").is_none() {
+        let _ = sh.set("PS1", DEFAULT_PS1);
+    }
+    let home = sh.get("HOME").unwrap_or_default();
+    if sh.get("HISTFILE").is_none() && !home.is_empty() {
+        let _ = sh.set("HISTFILE", format!("{home}/.qpsh_history"));
+    }
+    if !norc {
+        let rc = rcfile.or_else(|| sh.get("QPSHRC")).unwrap_or_else(|| format!("{home}/.qpshrc"));
+        let p = qcore::resolve(&sh.cwd, &rc);
+        if p.is_file() {
+            crate::source_file(sh, &p);
+        }
+    }
+    let mut ed = match Editor::new() {
+        Some(e) => e,
+        None => return run_dumb(sh),
+    };
+    ed.enable_vt();
+    let histfile = sh.get("HISTFILE").filter(|s| !s.is_empty()).map(PathBuf::from);
+    if let Some(h) = &histfile {
+        ed.history = load_history(h);
+    }
+    let _ = toplevel;
+    let mut last_status_line = 0u64;
+    loop {
+        report_jobs(sh);
+        if let Some(pc) = sh.get("PROMPT_COMMAND").filter(|s| !s.is_empty()) {
+            let st = sh.status;
+            let _ = sh.eval_string(&pc);
+            sh.status = st;
+        }
+        let ps1 = sh.get("PS1").unwrap_or_else(|| "$ ".into());
+        let prompt = expand_prompt(sh, &ps1);
+        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        let mut src = String::new();
+        let mut first = true;
+        let complete = loop {
+            let p = if first { prompt.clone() } else { expand_prompt(sh, &sh.get("PS2").unwrap_or_else(|| "> ".into())) };
+            let r = {
+                let mut comp = ShellCompleter { sh };
+                ed.read_line(&p, &mut comp)
+            };
+            match r {
+                Ok(ReadResult::Line(l)) => {
+                    if !first {
+                        src.push('\n');
+                    }
+                    src.push_str(&l);
+                    first = false;
+                    let mut parser = Parser::new(&src, 1);
+                    parser.interactive = true;
+                    match parser.parse_program() {
+                        Err(e) if e.incomplete => continue,
+                        _ => break Some(src),
+                    }
+                }
+                Ok(ReadResult::Interrupted) => {
+                    sh.status = 130;
+                    break None;
+                }
+                Ok(ReadResult::Eof) => {
+                    if !first {
+                        // EOF inside an incomplete command: discard it.
+                        break None;
+                    }
+                    if sh.opts.ignoreeof {
+                        let _ = writeln!(sh.stderr(), "Use \"exit\" to leave the shell.");
+                        break None;
+                    }
+                    let _ = writeln!(sh.stderr(), "exit");
+                    sh.run_exit_trap();
+                    return sh.status;
+                }
+                Err(_) => {
+                    // Console gone.
+                    sh.run_exit_trap();
+                    return sh.status;
+                }
+            }
+        };
+        let Some(src) = complete else { continue };
+        if src.trim().is_empty() {
+            continue;
+        }
+        add_history(&mut ed, histfile.as_deref(), &src);
+        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        let r = sh.eval_string(&src);
+        crate::shell::exec::flush_pending_io();
+        match r {
+            Ok(s) => sh.status = s,
+            Err(Ctl::Exit(s)) => {
+                sh.status = s;
+                sh.run_exit_trap();
+                return sh.status;
+            }
+            Err(Ctl::Interrupt) => {
+                let _ = writeln!(sh.stderr());
+                sh.status = 130;
+            }
+            Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => sh.status = s,
+            Err(_) => {}
+        }
+        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        // Long-running commands: ring the bell? No — just remember timing for $QPSH_LAST_MS.
+        let ms = t0.elapsed().as_millis() as u64;
+        if ms != last_status_line {
+            let _ = sh.set("QPSH_LAST_MS", ms.to_string());
+            last_status_line = ms;
+        }
+    }
+}
+
+/// No console (e.g. `qpsh -i` with redirected stderr): plain line reading.
+fn run_dumb(sh: &mut Shell) -> i32 {
+    let mut src = String::new();
+    loop {
+        let ps = sh.get(if src.is_empty() { "PS1" } else { "PS2" }).unwrap_or_default();
+        let p = expand_prompt(sh, &ps);
+        let _ = write!(sh.stderr(), "{p}");
+        let line = match crate::shell::io::read_record(sh.fds.get(0), b'\n', None) {
+            Ok(Some(l)) => String::from_utf8_lossy(&l).trim_end_matches(['\n', '\r']).to_string(),
+            _ => return sh.status,
+        };
+        if !src.is_empty() {
+            src.push('\n');
+        }
+        src.push_str(&line);
+        if let Err(e) = Parser::new(&src, 1).parse_program() {
+            if e.incomplete {
+                continue;
+            }
+        }
+        let s = std::mem::take(&mut src);
+        match sh.eval_string(&s) {
+            Ok(st) => sh.status = st,
+            Err(Ctl::Exit(st)) => {
+                sh.status = st;
+                sh.run_exit_trap();
+                return st;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn report_jobs(sh: &mut Shell) {
+    let mut jobs = global().jobs.lock().unwrap();
+    let mut out = String::new();
+    for j in jobs.iter_mut() {
+        if let Some(st) = j.poll() {
+            if !j.reported {
+                j.reported = true;
+                let what = if st == 0 { "Done".to_string() } else { format!("Exit {st}") };
+                out.push_str(&format!("[{}]+  {:<24}{}\n", j.id, what, j.cmd));
+            }
+        }
+    }
+    jobs.retain(|j| !j.reported);
+    drop(jobs);
+    if !out.is_empty() {
+        let _ = write!(sh.stderr(), "{out}");
+    }
+}
+
+// ------------------------------------------------------------ history
+
+fn load_history(p: &Path) -> Vec<String> {
+    let Ok(b) = std::fs::read(p) else { return Vec::new() };
+    let s = String::from_utf8_lossy(&b);
+    let mut v: Vec<String> = Vec::new();
+    // Multi-line entries are stored with a trailing backslash-newline
+    // replaced by "\n" escapes: one entry per line.
+    for l in s.lines() {
+        if l.is_empty() {
+            continue;
+        }
+        v.push(l.replace("\\n", "\n").replace("\\\\", "\\"));
+    }
+    if v.len() > 20000 {
+        v.drain(..v.len() - 10000);
+        let mut out = String::new();
+        for e in &v {
+            out.push_str(&escape_hist(e));
+            out.push('\n');
+        }
+        let _ = std::fs::write(p, out);
+    }
+    v
+}
+
+fn escape_hist(e: &str) -> String {
+    e.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn add_history(ed: &mut Editor, file: Option<&Path>, line: &str) {
+    if line.starts_with(' ') || ed.history.last().is_some_and(|l| l == line) {
+        return;
+    }
+    ed.history.push(line.to_string());
+    global().history.lock().unwrap().push(line.to_string());
+    if let Some(f) = file {
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(fh, "{}", escape_hist(line));
+        }
+    }
+}
+
+// ------------------------------------------------------------ prompt
+
+fn git_branch(cwd: &Path) -> Option<String> {
+    let mut d = Some(cwd);
+    while let Some(dir) = d {
+        let g = dir.join(".git");
+        if g.is_dir() {
+            let head = std::fs::read_to_string(g.join("HEAD")).ok()?;
+            let head = head.trim();
+            return Some(match head.strip_prefix("ref: refs/heads/") {
+                Some(b) => b.to_string(),
+                None => head.chars().take(7).collect(),
+            });
+        }
+        if g.is_file() {
+            // Worktree: "gitdir: path"
+            let s = std::fs::read_to_string(&g).ok()?;
+            let gd = s.trim().strip_prefix("gitdir: ")?;
+            let gd = qcore::resolve(dir, gd);
+            let head = std::fs::read_to_string(gd.join("HEAD")).ok()?;
+            let head = head.trim();
+            return Some(match head.strip_prefix("ref: refs/heads/") {
+                Some(b) => b.to_string(),
+                None => head.chars().take(7).collect(),
+            });
+        }
+        d = dir.parent();
+    }
+    None
+}
+
+/// Expand bash prompt escapes, then parameters/command substitution.
+pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
+    let mut out = String::new();
+    let cwd = qcore::display_path(&sh.cwd);
+    let home = sh.get("HOME").unwrap_or_default();
+    let tilde_cwd = if !home.is_empty() && (cwd.eq_ignore_ascii_case(&home) || cwd.to_ascii_lowercase().starts_with(&(home.to_ascii_lowercase() + "/"))) {
+        format!("~{}", &cwd[home.len()..])
+    } else {
+        cwd.clone()
+    };
+    let mut it = ps.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(e) = it.next() else {
+            out.push('\\');
+            break;
+        };
+        match e {
+            'u' => out.push_str(&global().user),
+            'h' => out.push_str(global().host.split('.').next().unwrap_or("")),
+            'H' => out.push_str(&global().host),
+            'w' => out.push_str(&tilde_cwd),
+            'W' => {
+                if tilde_cwd == "~" {
+                    out.push('~');
+                } else {
+                    let t = cwd.trim_end_matches('/');
+                    out.push_str(t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&cwd));
+                }
+            }
+            '$' => out.push('$'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            'a' => out.push('\x07'),
+            'e' | 'E' => out.push('\x1b'),
+            '[' => out.push('\x01'),
+            ']' => out.push('\x02'),
+            '\\' => out.push('\\'),
+            's' => out.push_str(&sh.arg0.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe").to_string()),
+            'v' | 'V' => out.push_str(env!("CARGO_PKG_VERSION")),
+            'j' => out.push_str(&global().jobs.lock().unwrap().len().to_string()),
+            '!' | '#' => out.push_str(&(global().history.lock().unwrap().len() + 1).to_string()),
+            '?' => out.push_str(&sh.status.to_string()),
+            'G' => {
+                if let Some(b) = git_branch(&sh.cwd) {
+                    out.push_str(&format!(" ({b})"));
+                }
+            }
+            't' | 'T' | '@' | 'A' | 'd' => {
+                let (y, mo, d, h, mi, s, wd) = local_time();
+                match e {
+                    't' => out.push_str(&format!("{h:02}:{mi:02}:{s:02}")),
+                    'T' => out.push_str(&format!("{:02}:{mi:02}:{s:02}", if h % 12 == 0 { 12 } else { h % 12 })),
+                    '@' => out.push_str(&format!("{:02}:{mi:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })),
+                    'A' => out.push_str(&format!("{h:02}:{mi:02}")),
+                    _ => {
+                        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                        const MONS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                        let _ = y;
+                        out.push_str(&format!("{} {} {:02}", DAYS[wd % 7], MONS[(mo - 1) % 12], d));
+                    }
+                }
+            }
+            '0'..='7' => {
+                let mut v = e.to_digit(8).unwrap();
+                for _ in 0..2 {
+                    match it.peek().and_then(|c| c.to_digit(8)) {
+                        Some(d) => {
+                            v = v * 8 + d;
+                            it.next();
+                        }
+                        None => break,
+                    }
+                }
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    if out.contains('$') || out.contains('`') {
+        // Parameter expansion and command substitution, as in "...".
+        let escaped = out.replace('\\', "\\\\").replace('"', "\\\"");
+        let src = format!("\"{escaped}\"");
+        if let Ok(node) = Parser::new(&src, 1).parse_program() {
+            if let Some(w) = first_word(&node) {
+                let st = sh.status;
+                let r = sh.expand_word_str(&w);
+                sh.status = st;
+                if let Ok(s) = r {
+                    return s;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn first_word(n: &ast::Node) -> Option<ast::Word> {
+    match n {
+        ast::Node::Simple { words, .. } => words.first().cloned(),
+        ast::Node::List(v) if v.len() == 1 => first_word(&v[0].0),
+        ast::Node::AndOr { first, rest } if rest.is_empty() => first_word(first),
+        ast::Node::Pipeline { cmds, .. } if cmds.len() == 1 => first_word(&cmds[0]),
+        _ => None,
+    }
+}
+
+fn local_time() -> (u16, usize, u16, u16, u16, u16, usize) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        y: u16,
+        mo: u16,
+        wd: u16,
+        d: u16,
+        h: u16,
+        mi: u16,
+        s: u16,
+        ms: u16,
+    }
+    unsafe extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    (t.y, t.mo as usize, t.d, t.h, t.mi, t.s, t.wd as usize)
+}
+
+// ------------------------------------------------------------ completion
+
+struct ShellCompleter<'a> {
+    sh: &'a mut Shell,
+}
+
+fn escape_word(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        if " \t\n'\"\\$`&|;()<>*?[]{}!#".contains(c) {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o
+}
+
+fn unescape_word(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut esc = false;
+    let mut sq = false;
+    let mut dq = false;
+    for c in s.chars() {
+        if esc {
+            o.push(c);
+            esc = false;
+        } else if sq {
+            if c == '\'' { sq = false } else { o.push(c) }
+        } else if c == '\\' {
+            esc = true;
+        } else if c == '\'' && !dq {
+            sq = true;
+        } else if c == '"' {
+            dq = !dq;
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+fn starts_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Executable names on PATH (cached per PATH value).
+fn path_commands(sh: &Shell) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<(String, Vec<String>)>> = OnceLock::new();
+    let path = sh.get("PATH").unwrap_or_default();
+    let c = CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new())));
+    let mut g = c.lock().unwrap();
+    if g.0 == path && !g.1.is_empty() {
+        return g.1.clone();
+    }
+    let exts: Vec<String> = lookup::pathext_list(sh).iter().map(|e| e.to_ascii_lowercase()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for d in lookup::split_path_list(&path) {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let l = n.to_ascii_lowercase();
+            if let Some(dot) = l.rfind('.') {
+                let ext = &l[dot..];
+                if exts.iter().any(|x| x == ext) {
+                    names.push(n[..dot].to_string());
+                }
+            } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                names.push(n);
+            }
+        }
+    }
+    names.sort_unstable_by_key(|a| a.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    *g = (path, names.clone());
+    names
+}
+
+impl Completer for ShellCompleter<'_> {
+    fn complete(&mut self, line: &str, word_start: usize, word: &str, first: bool) -> Vec<String> {
+        let sh = &mut *self.sh;
+        // Variables.
+        if let Some(v) = word.strip_prefix("${").or_else(|| word.strip_prefix('$')) {
+            let brace = word.starts_with("${");
+            let mut c: Vec<String> = sh
+                .vars
+                .keys()
+                .filter(|k| k.starts_with(v) && crate::shell::parser::is_name(k))
+                .map(|k| if brace { format!("${{{k}}}") } else { format!("${k}") })
+                .collect();
+            c.sort();
+            return c;
+        }
+        let raw = unescape_word(word);
+        if first && !raw.contains('/') && !raw.contains('\\') && !raw.starts_with('~') {
+            let mut c: Vec<String> = Vec::new();
+            for n in crate::shell::builtins::BUILTIN_NAMES {
+                if n.starts_with(&raw) {
+                    c.push(n.to_string());
+                }
+            }
+            for n in crate::applets::names() {
+                if n.starts_with(&raw) {
+                    c.push(n.to_string());
+                }
+            }
+            for k in sh.funcs.keys().chain(sh.aliases.keys()) {
+                if k.starts_with(&raw) {
+                    c.push(k.clone());
+                }
+            }
+            for kw in ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "select", "time"] {
+                if kw.starts_with(&raw) {
+                    c.push(kw.to_string());
+                }
+            }
+            for n in path_commands(sh) {
+                if starts_ci(&n, &raw) {
+                    c.push(n);
+                }
+            }
+            c.sort_unstable_by_key(|a| a.to_ascii_lowercase());
+            c.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            let c: Vec<String> = c.into_iter().map(|s| escape_word(&s)).collect();
+            if !c.is_empty() {
+                return c;
+            }
+        }
+        // Files. Only directories after cd/pushd.
+        let cmd = line[..word_start].split_whitespace().next().unwrap_or("");
+        let dirs_only = matches!(cmd, "cd" | "pushd" | "rmdir") && line[..word_start].split_whitespace().count() <= 1;
+        let (typed_dir, prefix) = match raw.rfind(['/', '\\']) {
+            Some(i) => (raw[..=i].to_string(), raw[i + 1..].to_string()),
+            None => (String::new(), raw.clone()),
+        };
+        let real_dir = if let Some(rest) = typed_dir.strip_prefix('~') {
+            format!("{}{}", sh.get("HOME").unwrap_or_default(), rest)
+        } else if typed_dir.is_empty() {
+            ".".into()
+        } else {
+            typed_dir.clone()
+        };
+        let dir = qcore::resolve(&sh.cwd, &real_dir);
+        let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+        let mut c: Vec<String> = Vec::new();
+        let show_hidden = prefix.starts_with('.');
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !starts_ci(&n, &prefix) || (n.starts_with('.') && !show_hidden) {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir())).unwrap_or(false);
+            if dirs_only && !is_dir {
+                continue;
+            }
+            let mut s = escape_word(&typed_dir);
+            s.push_str(&escape_word(&n));
+            if is_dir {
+                s.push('/');
+            }
+            c.push(s);
+        }
+        c.sort_unstable_by_key(|a| a.to_ascii_lowercase());
+        c
+    }
+}

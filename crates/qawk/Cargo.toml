@@ -1,0 +1,9 @@
+[package]
+name = "qawk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qcore = { path = "../qcore" }
+qregex = { path = "../qregex" }

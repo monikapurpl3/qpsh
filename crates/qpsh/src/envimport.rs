@@ -1,0 +1,417 @@
+//! Import environments set up by Windows batch files — MSVC (`vcvarsall`),
+//! Intel oneAPI (`setvars.bat`), or any `.bat` — into the running shell.
+//!
+//! Running vcvarsall takes seconds, so results are cached per (batch file,
+//! its mtime, arguments, relevant input variables) under
+//! `%LOCALAPPDATA%\qpsh\envcache`. A cached import takes microseconds.
+
+use crate::shell::exec::Shell;
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Serialises imports (parallel make recipes) and remembers results.
+fn mem_cache() -> &'static Mutex<HashMap<u64, Vec<(String, Option<String>)>>> {
+    static C: OnceLock<Mutex<HashMap<u64, Vec<(String, Option<String>)>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const MARKER: &str = "::QPSH-ENV-BEGIN::";
+
+/// Variables whose values feed into the batch scripts' results.
+const KEY_VARS: &[&str] = &["PATH", "INCLUDE", "LIB", "LIBPATH", "CPATH", "ONEAPI_ROOT", "VSCMD_ARG_TGT_ARCH", "SETVARS_COMPLETED", "CMAKE_PREFIX_PATH", "PKG_CONFIG_PATH"];
+
+fn fnv(data: &[u8], mut h: u64) -> u64 {
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let d = PathBuf::from(base).join("qpsh").join("envcache");
+    std::fs::create_dir_all(&d).ok()?;
+    Some(d)
+}
+
+fn mtime(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn upper_env(env: &[(String, String)]) -> HashMap<String, (String, String)> {
+    env.iter().map(|(k, v)| (k.to_ascii_uppercase(), (k.clone(), v.clone()))).collect()
+}
+
+/// Run `bat args` through cmd and return the resulting full environment.
+fn run_bat(sh: &mut Shell, bat: &Path, args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let comspec = sh.get("ComSpec").or_else(|| sh.get("COMSPEC")).unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+    let env = sh.env_pairs();
+    let mut inner = String::new();
+    inner.push_str("call \"");
+    inner.push_str(&bat.to_string_lossy().replace('/', "\\"));
+    inner.push('"');
+    for a in args {
+        inner.push(' ');
+        if a.contains([' ', '&', '(', ')', '^', '|', '<', '>']) {
+            inner.push('"');
+            inner.push_str(a);
+            inner.push('"');
+        } else {
+            inner.push_str(a);
+        }
+    }
+    inner.push_str(" >nul 2>&1 & echo ");
+    inner.push_str(MARKER);
+    inner.push_str(" & set");
+    let mut cmd = std::process::Command::new(&comspec);
+    cmd.raw_arg(format!("/u /d /s /c \"{inner}\""));
+    cmd.env_clear();
+    for (k, v) in env.iter() {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(&sh.cwd);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::inherit());
+    let out = cmd.output().map_err(|e| format!("cannot run cmd: {e}"))?;
+    // /u: internal commands write UTF-16LE to pipes.
+    let wide: Vec<u16> = out.stdout.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let text = String::from_utf16_lossy(&wide);
+    let pos = text.find(MARKER).ok_or_else(|| "batch file produced no environment".to_string())?;
+    let mut res = Vec::new();
+    for line in text[pos + MARKER.len()..].lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(eq) = line[1.min(line.len())..].find('=') {
+            let eq = eq + 1.min(line.len());
+            let (k, v) = (&line[..eq], &line[eq + 1..]);
+            if !k.is_empty() && !k.starts_with('=') {
+                res.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    Ok(res)
+}
+
+/// Compute the delta between the input and output environments.
+fn delta(before: &[(String, String)], after: &[(String, String)]) -> Vec<(String, Option<String>)> {
+    let b = upper_env(before);
+    let a = upper_env(after);
+    let mut d = Vec::new();
+    for (ku, (k, v)) in &a {
+        match b.get(ku) {
+            Some((_, bv)) if bv == v => {}
+            _ => d.push((if ku == "PATH" { "PATH".to_string() } else { k.clone() }, Some(v.clone()))),
+        }
+    }
+    for (ku, (k, _)) in &b {
+        if !a.contains_key(ku) && ku != "PWD" && ku != "SHLVL" && ku != "_" {
+            d.push((k.clone(), None));
+        }
+    }
+    d.sort();
+    d
+}
+
+fn apply(sh: &mut Shell, d: &[(String, Option<String>)]) {
+    for (k, v) in d {
+        match v {
+            Some(v) => {
+                let val = if k == "PATH" { crate::shell::lookup::native_path_list(v) } else { v.clone() };
+                let _ = sh.set_exported(k, val);
+            }
+            None => {
+                let _ = sh.unset(k);
+            }
+        }
+    }
+    crate::shell::lookup::clear_cache();
+}
+
+fn serialize(d: &[(String, Option<String>)]) -> String {
+    let mut s = String::new();
+    for (k, v) in d {
+        match v {
+            Some(v) => s.push_str(&format!("+{k}={v}\n")),
+            None => s.push_str(&format!("-{k}\n")),
+        }
+    }
+    s
+}
+
+fn deserialize(s: &str) -> Vec<(String, Option<String>)> {
+    let mut d = Vec::new();
+    for line in s.lines() {
+        if let Some(r) = line.strip_prefix('+') {
+            if let Some((k, v)) = r.split_once('=') {
+                d.push((k.to_string(), Some(v.to_string())));
+            }
+        } else if let Some(k) = line.strip_prefix('-') {
+            d.push((k.to_string(), None));
+        }
+    }
+    d
+}
+
+/// Import the environment produced by `bat args`. Returns exit status.
+pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh: bool) -> i32 {
+    if !bat.is_file() {
+        sh.error(format!("{}: No such file", qcore::display_path(bat)));
+        return 1;
+    }
+    let env = sh.env_pairs();
+    let up = upper_env(&env);
+    let mut h = fnv(bat.to_string_lossy().to_ascii_lowercase().as_bytes(), 0xcbf29ce484222325);
+    h = fnv(&mtime(bat).to_le_bytes(), h);
+    for a in args {
+        h = fnv(a.as_bytes(), h);
+        h = fnv(b"\0", h);
+    }
+    for k in KEY_VARS {
+        if let Some((_, v)) = up.get(*k) {
+            h = fnv(k.as_bytes(), h);
+            h = fnv(v.as_bytes(), h);
+        }
+        h = fnv(b"\x01", h);
+    }
+    // Hold the lock for the whole import: concurrent callers wait, then
+    // hit the memory cache.
+    let mut mem = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !refresh {
+        if let Some(d) = mem.get(&h) {
+            let d = d.clone();
+            drop(mem);
+            apply(sh, &d);
+            return 0;
+        }
+    }
+    let cache = cache_dir().map(|d| d.join(format!("{h:016x}.env")));
+    if !refresh {
+        if let Some(c) = &cache {
+            if let Ok(s) = std::fs::read_to_string(c) {
+                let d = deserialize(&s);
+                if !d.is_empty() {
+                    mem.insert(h, d.clone());
+                    drop(mem);
+                    apply(sh, &d);
+                    return 0;
+                }
+            }
+        }
+    }
+    if !quiet {
+        let _ = writeln!(sh.stderr(), "qpsh: importing environment from {} (cached afterwards)", qcore::display_path(bat));
+    }
+    let after = match run_bat(sh, bat, args) {
+        Ok(a) => a,
+        Err(e) => {
+            sh.error(e);
+            return 1;
+        }
+    };
+    let d = delta(&env, &after);
+    if d.is_empty() {
+        sh.error(format!("{}: no environment changes (did it fail?)", qcore::display_path(bat)));
+        return 1;
+    }
+    if let Some(c) = &cache {
+        let _ = std::fs::write(c, serialize(&d));
+    }
+    mem.insert(h, d.clone());
+    drop(mem);
+    apply(sh, &d);
+    0
+}
+
+static VS_FAILED: AtomicBool = AtomicBool::new(false);
+static ONEAPI_FAILED: AtomicBool = AtomicBool::new(false);
+static NOTED_VS: AtomicBool = AtomicBool::new(false);
+static NOTED_ONEAPI: AtomicBool = AtomicBool::new(false);
+
+/// Load a toolchain environment on demand. `path` is where the command
+/// was found (None = not found). Returns true if the environment changed,
+/// in which case the caller should resolve the command again.
+pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
+    if sh.get("QPSH_AUTO_ENV").as_deref() == Some("0") {
+        return false;
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
+    let lib_unset = sh.get("LIB").is_none_or(|v| v.trim().is_empty());
+    let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname");
+    let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++")
+        && path.is_some_and(|p| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            !s.contains("msys") && !s.contains("mingw") && !s.contains("cygwin") && !s.contains("ucrt64") && !s.contains("clang64")
+                && (s.contains("clang") || base.starts_with("clang") || base == "lld-link")
+        });
+    let intel = matches!(base.as_str(), "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp") && path.is_none();
+    if ((msvc_tool && path.is_none()) || clang_native) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
+        let st = vsenv(sh, &["-q".to_string()]);
+        if st != 0 {
+            VS_FAILED.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if !NOTED_VS.swap(true, Ordering::Relaxed) {
+            let _ = writeln!(sh.stderr(), "qpsh: loaded the MSVC x64 environment for '{base}' (set QPSH_AUTO_ENV=0 to disable)");
+        }
+        return true;
+    }
+    if intel && !ONEAPI_FAILED.load(Ordering::Relaxed) {
+        let st = oneapi(sh, &["-q".to_string()]);
+        if st != 0 {
+            ONEAPI_FAILED.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if !NOTED_ONEAPI.swap(true, Ordering::Relaxed) {
+            let _ = writeln!(sh.stderr(), "qpsh: loaded the Intel oneAPI environment for '{base}' (set QPSH_AUTO_ENV=0 to disable)");
+        }
+        return true;
+    }
+    false
+}
+
+struct Opts {
+    quiet: bool,
+    refresh: bool,
+    rest: Vec<String>,
+}
+
+fn parse_opts(args: &[String]) -> Opts {
+    let mut o = Opts { quiet: false, refresh: false, rest: Vec::new() };
+    for a in args {
+        match a.as_str() {
+            "-q" | "--quiet" => o.quiet = true,
+            "-r" | "--refresh" => o.refresh = true,
+            _ => o.rest.push(a.clone()),
+        }
+    }
+    o
+}
+
+/// Every installed Visual Studio instance root, newest version first.
+fn vs_roots(sh: &Shell) -> Vec<PathBuf> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    // vswhere knows about all instances, including Build Tools.
+    let pf86 = sh.get("ProgramFiles(x86)").unwrap_or_else(|| r"C:\Program Files (x86)".into());
+    let vswhere = Path::new(&pf86).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.is_file() {
+        if let Ok(o) = std::process::Command::new(&vswhere)
+            .args(["-all", "-prerelease", "-products", "*", "-format", "value", "-property", "installationPath"])
+            .output()
+        {
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                let p = PathBuf::from(l.trim());
+                if !l.trim().is_empty() && p.is_dir() {
+                    roots.push((String::new(), p));
+                }
+            }
+        }
+    }
+    // Fallback scan: <ProgramFiles>\Microsoft Visual Studio\<ver>\<edition>.
+    let pf = sh.get("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    for base in [pf, pf86] {
+        let dir = Path::new(&base).join("Microsoft Visual Studio");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ver in rd.flatten() {
+                if let Ok(rd2) = std::fs::read_dir(ver.path()) {
+                    for ed in rd2.flatten() {
+                        let p = ed.path();
+                        if p.join(r"VC\Auxiliary\Build\vcvarsall.bat").is_file() && !roots.iter().any(|(_, r)| r == &p) {
+                            roots.push((String::new(), p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, p) in roots.iter_mut() {
+        // Sort key: version directory name (e.g. "18", "2022") then edition.
+        let ver = p.parent().and_then(|v| v.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let n: u32 = ver.parse().unwrap_or(0);
+        // Map year-style names onto major versions so 18 > 2022 (=17).
+        let major = match n {
+            2017 => 15,
+            2019 => 16,
+            2022 => 17,
+            x => x,
+        };
+        let ed = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let rank = match ed.as_str() {
+            "Enterprise" => 4,
+            "Professional" => 3,
+            "Community" => 2,
+            "BuildTools" => 1,
+            _ => 0,
+        };
+        *k = format!("{major:04}{rank}");
+    }
+    roots.sort_by(|a, b| b.0.cmp(&a.0));
+    roots.into_iter().map(|(_, p)| p).filter(|p| p.join(r"VC\Auxiliary\Build\vcvarsall.bat").is_file()).collect()
+}
+
+/// `vsenv [-q] [-r] [arch] [vcvarsall args...]` — import the MSVC environment.
+pub fn vsenv(sh: &mut Shell, args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    if o.rest.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = writeln!(
+            sh.stdout(),
+            "usage: vsenv [-q] [-r] [ARCH] [ARGS...]\n  Import the Visual Studio developer environment (vcvarsall.bat).\n  ARCH: x64 (default), x86, arm64, x64_x86, x64_arm64...\n  -q quiet, -r re-run instead of using the cache.\n  VSINSTALLDIR selects an instance; otherwise the newest is used."
+        );
+        return 0;
+    }
+    let root = match sh.get("QPSH_VSINSTALLDIR").map(PathBuf::from).or_else(|| vs_roots(sh).into_iter().next()) {
+        Some(r) => r,
+        None => {
+            sh.error("vsenv: no Visual Studio installation with C++ tools found");
+            return 1;
+        }
+    };
+    let bat = root.join(r"VC\Auxiliary\Build\vcvarsall.bat");
+    let mut rest = o.rest;
+    if rest.is_empty() {
+        rest.push("x64".into());
+    }
+    import(sh, &bat, &rest, o.quiet, o.refresh)
+}
+
+/// `oneapi [-q] [-r] [setvars args...]` — import Intel oneAPI.
+pub fn oneapi(sh: &mut Shell, args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let root = sh
+        .get("ONEAPI_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.join("setvars.bat").is_file())
+        .or_else(|| {
+            let pf86 = sh.get("ProgramFiles(x86)").unwrap_or_else(|| r"C:\Program Files (x86)".into());
+            let p = Path::new(&pf86).join(r"Intel\oneAPI");
+            p.join("setvars.bat").is_file().then_some(p)
+        });
+    let root = match root {
+        Some(r) => r,
+        None => {
+            sh.error("oneapi: Intel oneAPI (setvars.bat) not found; set ONEAPI_ROOT");
+            return 1;
+        }
+    };
+    let mut rest = o.rest;
+    if !rest.iter().any(|a| a == "--force") {
+        rest.push("--force".into());
+    }
+    import(sh, &root.join("setvars.bat"), &rest, o.quiet, o.refresh)
+}
+
+/// `batenv FILE.bat [args...]` — import whatever a batch file sets.
+pub fn batenv(sh: &mut Shell, file: &str, args: &[String]) -> i32 {
+    let o = parse_opts(args);
+    let p = qcore::resolve(&sh.cwd, file);
+    import(sh, &p, &o.rest, o.quiet, o.refresh)
+}

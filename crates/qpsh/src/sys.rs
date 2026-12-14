@@ -1,0 +1,859 @@
+//! Thin Win32 layer: handles, pipes, console, and process creation.
+//!
+//! Process creation uses `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so that each
+//! child inherits *exactly* its three std handles. Without this, parallel
+//! spawns (make -j32) leak pipe handles into each other's children and pipes
+//! never see EOF — one of the classic reasons Windows build tools hang.
+
+#![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms, dead_code)]
+
+use std::ffi::{c_void, OsStr};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
+use std::sync::OnceLock;
+
+pub type HANDLE = *mut c_void;
+pub type BOOL = i32;
+
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+pub const ENABLE_PROCESSED_INPUT: u32 = 0x1;
+pub const ENABLE_LINE_INPUT: u32 = 0x2;
+pub const ENABLE_ECHO_INPUT: u32 = 0x4;
+pub const ENABLE_WINDOW_INPUT: u32 = 0x8;
+pub const ENABLE_MOUSE_INPUT: u32 = 0x10;
+pub const ENABLE_INSERT_MODE: u32 = 0x20;
+pub const ENABLE_QUICK_EDIT_MODE: u32 = 0x40;
+pub const ENABLE_EXTENDED_FLAGS: u32 = 0x80;
+pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x1;
+pub const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x2;
+pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x4;
+
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x80000;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+const STARTF_USESTDHANDLES: u32 = 0x100;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 258;
+const FILE_TYPE_CHAR: u32 = 2;
+const FILE_TYPE_PIPE: u32 = 3;
+pub const KEY_EVENT: u16 = 1;
+pub const WINDOW_BUFFER_SIZE_EVENT: u16 = 4;
+
+#[repr(C)]
+struct SECURITY_ATTRIBUTES {
+    nLength: u32,
+    lpSecurityDescriptor: *mut c_void,
+    bInheritHandle: BOOL,
+}
+
+#[repr(C)]
+struct STARTUPINFOW {
+    cb: u32,
+    lpReserved: *mut u16,
+    lpDesktop: *mut u16,
+    lpTitle: *mut u16,
+    dwX: u32,
+    dwY: u32,
+    dwXSize: u32,
+    dwYSize: u32,
+    dwXCountChars: u32,
+    dwYCountChars: u32,
+    dwFillAttribute: u32,
+    dwFlags: u32,
+    wShowWindow: u16,
+    cbReserved2: u16,
+    lpReserved2: *mut u8,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
+}
+
+#[repr(C)]
+struct STARTUPINFOEXW {
+    StartupInfo: STARTUPINFOW,
+    lpAttributeList: *mut c_void,
+}
+
+#[repr(C)]
+struct PROCESS_INFORMATION {
+    hProcess: HANDLE,
+    hThread: HANDLE,
+    dwProcessId: u32,
+    dwThreadId: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct COORD {
+    pub X: i16,
+    pub Y: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SMALL_RECT {
+    pub Left: i16,
+    pub Top: i16,
+    pub Right: i16,
+    pub Bottom: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CONSOLE_SCREEN_BUFFER_INFO {
+    pub dwSize: COORD,
+    pub dwCursorPosition: COORD,
+    pub wAttributes: u16,
+    pub srWindow: SMALL_RECT,
+    pub dwMaximumWindowSize: COORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct INPUT_RECORD {
+    pub EventType: u16,
+    pub _pad: u16,
+    pub Event: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct KeyEvent {
+    pub down: bool,
+    pub repeat: u16,
+    pub vk: u16,
+    pub ch: u16,
+    pub ctrl_state: u32,
+}
+
+impl INPUT_RECORD {
+    pub fn key(&self) -> Option<KeyEvent> {
+        if self.EventType != KEY_EVENT {
+            return None;
+        }
+        let e = &self.Event;
+        Some(KeyEvent {
+            down: e[0] != 0,
+            repeat: (e[1] & 0xFFFF) as u16,
+            vk: (e[1] >> 16) as u16,
+            ch: (e[2] >> 16) as u16,
+            ctrl_state: e[3],
+        })
+    }
+
+    /// WINDOW_BUFFER_SIZE_EVENT.
+    pub fn is_resize(&self) -> bool {
+        self.EventType == 4
+    }
+}
+
+pub const RIGHT_ALT_PRESSED: u32 = 0x1;
+pub const LEFT_ALT_PRESSED: u32 = 0x2;
+pub const RIGHT_CTRL_PRESSED: u32 = 0x4;
+pub const LEFT_CTRL_PRESSED: u32 = 0x8;
+pub const SHIFT_PRESSED: u32 = 0x10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl FILETIME {
+    pub fn as_u64(&self) -> u64 {
+        ((self.hi as u64) << 32) | self.lo as u64
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateProcessW(
+        app: *const u16,
+        cmd: *mut u16,
+        pa: *const SECURITY_ATTRIBUTES,
+        ta: *const SECURITY_ATTRIBUTES,
+        inherit: BOOL,
+        flags: u32,
+        env: *const c_void,
+        cwd: *const u16,
+        si: *const STARTUPINFOW,
+        pi: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+    fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> BOOL;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        attr: usize,
+        value: *const c_void,
+        size: usize,
+        prev: *mut c_void,
+        retsize: *mut usize,
+    ) -> BOOL;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
+    fn DuplicateHandle(sp: HANDLE, src: HANDLE, dp: HANDLE, dst: *mut HANDLE, access: u32, inherit: BOOL, opts: u32) -> BOOL;
+    fn GetCurrentProcess() -> HANDLE;
+    fn CloseHandle(h: HANDLE) -> BOOL;
+    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, all: BOOL, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
+    fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
+    fn CreatePipe(r: *mut HANDLE, w: *mut HANDLE, sa: *const SECURITY_ATTRIBUTES, size: u32) -> BOOL;
+    fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
+    fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
+    fn GetStdHandle(n: u32) -> HANDLE;
+    fn GetConsoleMode(h: HANDLE, mode: *mut u32) -> BOOL;
+    fn SetConsoleMode(h: HANDLE, mode: u32) -> BOOL;
+    fn GetFileType(h: HANDLE) -> u32;
+    fn SetConsoleCtrlHandler(f: Option<unsafe extern "system" fn(u32) -> BOOL>, add: BOOL) -> BOOL;
+    fn SetConsoleOutputCP(cp: u32) -> BOOL;
+    fn SetConsoleCP(cp: u32) -> BOOL;
+    fn GetConsoleOutputCP() -> u32;
+    fn GetConsoleCP() -> u32;
+    fn WriteConsoleW(h: HANDLE, buf: *const u16, n: u32, written: *mut u32, res: *mut c_void) -> BOOL;
+    fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read: *mut u32, ctl: *mut c_void) -> BOOL;
+    fn ReadConsoleInputW(h: HANDLE, buf: *mut INPUT_RECORD, n: u32, read: *mut u32) -> BOOL;
+    fn GetNumberOfConsoleInputEvents(h: HANDLE, n: *mut u32) -> BOOL;
+    fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut CONSOLE_SCREEN_BUFFER_INFO) -> BOOL;
+    fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
+    fn GetCurrentProcessId() -> u32;
+    fn SetConsoleTitleW(t: *const u16) -> BOOL;
+    fn GetFileAttributesW(p: *const u16) -> u32;
+    fn FlushConsoleInputBuffer(h: HANDLE) -> BOOL;
+    fn SetHandleInformation(h: HANDLE, mask: u32, flags: u32) -> BOOL;
+    fn PeekNamedPipe(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> BOOL;
+    fn GetModuleFileNameW(m: HANDLE, buf: *mut u16, n: u32) -> u32;
+    fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, max: u32, outb: u32, inb: u32, timeout: u32, sa: *const SECURITY_ATTRIBUTES) -> HANDLE;
+    fn ConnectNamedPipe(h: HANDLE, ov: *mut c_void) -> BOOL;
+    fn GetSystemTimeAsFileTime(ft: *mut FILETIME);
+    fn GetEnvironmentStringsW() -> *mut u16;
+    fn FreeEnvironmentStringsW(p: *mut u16) -> BOOL;
+    fn GetTickCount64() -> u64;
+    fn GetCommandLineW() -> *const u16;
+}
+
+pub fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn last_err() -> io::Error {
+    io::Error::last_os_error()
+}
+
+pub fn raw(h: &OwnedHandle) -> HANDLE {
+    h.as_raw_handle() as HANDLE
+}
+
+/// Duplicate a handle (non-inheritable).
+pub fn dup(h: HANDLE) -> io::Result<OwnedHandle> {
+    dup_inherit(h, false)
+}
+
+fn dup_inherit(h: HANDLE, inherit: bool) -> io::Result<OwnedHandle> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mut out, 0, inherit as BOOL, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
+        return Err(last_err());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(out as RawHandle) })
+}
+
+/// Get a duplicate of a standard handle, or None if there is none.
+pub fn std_handle(which: u32) -> Option<OwnedHandle> {
+    let h = unsafe { GetStdHandle(which) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    dup(h).ok()
+}
+
+pub fn raw_std_handle(which: u32) -> HANDLE {
+    unsafe { GetStdHandle(which) }
+}
+
+/// Anonymous pipe (read end, write end), both non-inheritable.
+pub fn pipe(size: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let mut r: HANDLE = std::ptr::null_mut();
+    let mut w: HANDLE = std::ptr::null_mut();
+    if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), size) } == 0 {
+        return Err(last_err());
+    }
+    unsafe { Ok((OwnedHandle::from_raw_handle(r as RawHandle), OwnedHandle::from_raw_handle(w as RawHandle))) }
+}
+
+pub fn read(h: HANDLE, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n: u32 = 0;
+    let len = buf.len().min(u32::MAX as usize) as u32;
+    if unsafe { ReadFile(h, buf.as_mut_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
+        let e = last_err();
+        // Broken pipe on read == EOF.
+        if e.raw_os_error() == Some(109) {
+            return Ok(0);
+        }
+        return Err(e);
+    }
+    Ok(n as usize)
+}
+
+pub fn write(h: HANDLE, buf: &[u8]) -> io::Result<usize> {
+    let mut n: u32 = 0;
+    let len = buf.len().min(u32::MAX as usize) as u32;
+    if unsafe { WriteFile(h, buf.as_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
+        let e = last_err();
+        if e.raw_os_error() == Some(232) || e.raw_os_error() == Some(109) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Broken pipe"));
+        }
+        return Err(e);
+    }
+    Ok(n as usize)
+}
+
+pub fn is_console(h: HANDLE) -> bool {
+    let mut m = 0u32;
+    unsafe { GetFileType(h) == FILE_TYPE_CHAR && GetConsoleMode(h, &mut m) != 0 }
+}
+
+pub fn is_pipe(h: HANDLE) -> bool {
+    unsafe { GetFileType(h) == FILE_TYPE_PIPE }
+}
+
+pub fn console_mode(h: HANDLE) -> Option<u32> {
+    let mut m = 0u32;
+    if unsafe { GetConsoleMode(h, &mut m) } != 0 { Some(m) } else { None }
+}
+
+pub fn set_console_mode(h: HANDLE, m: u32) -> bool {
+    unsafe { SetConsoleMode(h, m) != 0 }
+}
+
+/// Write UTF-16 text to a console handle.
+pub fn write_console_w(h: HANDLE, w: &[u16]) -> io::Result<()> {
+    let mut off = 0;
+    while off < w.len() {
+        let chunk = (w.len() - off).min(8192);
+        let mut n = 0u32;
+        if unsafe { WriteConsoleW(h, w[off..].as_ptr(), chunk as u32, &mut n, std::ptr::null_mut()) } == 0 {
+            return Err(last_err());
+        }
+        if n == 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+/// Read UTF-16 from a console in cooked mode.
+pub fn read_console_w(h: HANDLE, buf: &mut [u16]) -> io::Result<usize> {
+    let mut n = 0u32;
+    if unsafe { ReadConsoleW(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 {
+        return Err(last_err());
+    }
+    Ok(n as usize)
+}
+
+pub fn read_console_input(h: HANDLE, recs: &mut [INPUT_RECORD]) -> io::Result<usize> {
+    let mut n = 0u32;
+    if unsafe { ReadConsoleInputW(h, recs.as_mut_ptr(), recs.len() as u32, &mut n) } == 0 {
+        return Err(last_err());
+    }
+    Ok(n as usize)
+}
+
+pub fn pending_console_input(h: HANDLE) -> u32 {
+    let mut n = 0u32;
+    unsafe { GetNumberOfConsoleInputEvents(h, &mut n) };
+    n
+}
+
+pub fn flush_console_input(h: HANDLE) {
+    unsafe { FlushConsoleInputBuffer(h) };
+}
+
+pub fn screen_info(h: HANDLE) -> Option<CONSOLE_SCREEN_BUFFER_INFO> {
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    if unsafe { GetConsoleScreenBufferInfo(h, &mut info) } != 0 { Some(info) } else { None }
+}
+
+/// Terminal width of the console attached to `h` (window width).
+pub fn console_width(h: HANDLE) -> Option<usize> {
+    let i = screen_info(h)?;
+    let w = (i.srWindow.Right - i.srWindow.Left + 1) as isize;
+    if w > 0 { Some(w as usize) } else { None }
+}
+
+pub fn console_size(h: HANDLE) -> Option<(usize, usize)> {
+    let i = screen_info(h)?;
+    let w = (i.srWindow.Right - i.srWindow.Left + 1).max(1) as usize;
+    let r = (i.srWindow.Bottom - i.srWindow.Top + 1).max(1) as usize;
+    Some((r, w))
+}
+
+pub fn set_utf8_console() {
+    unsafe {
+        if GetConsoleOutputCP() != 65001 {
+            SetConsoleOutputCP(65001);
+        }
+        if GetConsoleCP() != 65001 {
+            SetConsoleCP(65001);
+        }
+    }
+}
+
+pub fn set_title(t: &str) {
+    let w = wide_str(t);
+    unsafe { SetConsoleTitleW(w.as_ptr()) };
+}
+
+pub fn pid() -> u32 {
+    unsafe { GetCurrentProcessId() }
+}
+
+pub fn tick_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+pub fn now_filetime() -> u64 {
+    let mut ft = FILETIME::default();
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    ft.as_u64()
+}
+
+/// Path of the running executable.
+pub fn exe_path() -> std::path::PathBuf {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n < buf.len() {
+            return std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+/// Fast existence/attribute check. Returns None if missing.
+pub fn file_attributes(p: &Path) -> Option<u32> {
+    let w = wide(p.as_os_str());
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if a == 0xFFFF_FFFF { None } else { Some(a) }
+}
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+// ---------------------------------------------------------------- Ctrl-C
+
+static CTRL_HANDLER: OnceLock<()> = OnceLock::new();
+
+unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
+    match kind {
+        0 | 1 => {
+            qcore::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            1
+        }
+        _ => 0,
+    }
+}
+
+pub fn install_ctrl_handler() {
+    CTRL_HANDLER.get_or_init(|| unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    });
+}
+
+// ---------------------------------------------------------------- processes
+
+/// A spawned child process.
+pub struct Child {
+    pub handle: OwnedHandle,
+    pub pid: u32,
+}
+
+unsafe impl Send for Child {}
+unsafe impl Sync for Child {}
+
+static CHILD_USER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHILD_SYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Accumulated (user, sys) CPU time of waited-for children, in 100 ns units.
+pub fn children_times() -> (u64, u64) {
+    (
+        CHILD_USER.load(std::sync::atomic::Ordering::Relaxed),
+        CHILD_SYS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// (user, sys) CPU time of this process in 100 ns units.
+pub fn self_times() -> (u64, u64) {
+    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    (u.as_u64(), k.as_u64())
+}
+
+impl Child {
+    /// Wait for exit; returns the raw exit code.
+    pub fn wait(&self) -> u32 {
+        let h = raw(&self.handle);
+        unsafe { WaitForSingleObject(h, INFINITE) };
+        self.exit_code().unwrap_or(1)
+    }
+
+    /// Wait up to `ms`; None on timeout.
+    pub fn wait_timeout(&self, ms: u32) -> Option<u32> {
+        let h = raw(&self.handle);
+        let r = unsafe { WaitForSingleObject(h, ms) };
+        if r == WAIT_TIMEOUT { None } else { Some(self.exit_code().unwrap_or(1)) }
+    }
+
+    pub fn exit_code(&self) -> Option<u32> {
+        let h = raw(&self.handle);
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+            return None;
+        }
+        if code == 259 {
+            // STILL_ACTIVE
+            return None;
+        }
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0 {
+            CHILD_USER.fetch_add(u.as_u64(), std::sync::atomic::Ordering::Relaxed);
+            CHILD_SYS.fetch_add(k.as_u64(), std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(code)
+    }
+
+    pub fn kill(&self) {
+        unsafe { TerminateProcess(raw(&self.handle), 1) };
+    }
+}
+
+/// Map a Windows exit code to a shell status (0..=255) and an optional
+/// crash description.
+pub fn map_exit_code(code: u32) -> (i32, Option<&'static str>) {
+    match code {
+        0..=255 => (code as i32, None),
+        0xC000013A => (130, None), // STATUS_CONTROL_C_EXIT
+        0xC0000005 => (139, Some("Segmentation fault (access violation)")),
+        0xC00000FD => (139, Some("Stack overflow")),
+        0xC0000409 => (134, Some("Aborted (stack buffer overrun / fail-fast)")),
+        0xC000001D => (132, Some("Illegal instruction")),
+        0xC0000094 | 0xC000008E | 0xC0000090 | 0xC0000091 | 0xC0000093 => (136, Some("Floating point exception")),
+        0xC0000135 => (127, Some("DLL not found (STATUS_DLL_NOT_FOUND)")),
+        0xC0000139 => (127, Some("Entry point not found (STATUS_ENTRYPOINT_NOT_FOUND)")),
+        0xC0000142 => (127, Some("DLL initialization failed")),
+        0xC000007B => (127, Some("Bad executable image (STATUS_INVALID_IMAGE_FORMAT)")),
+        0x40010004 => (143, None), // DBG_TERMINATE_PROCESS
+        _ => ((code & 0xFF) as i32, None),
+    }
+}
+
+/// Global inheritable-capable NUL handles, duplicated per spawn.
+fn nul_handle(write: bool) -> Option<HANDLE> {
+    static R: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    static W: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    let cell = if write { &W } else { &R };
+    cell.get_or_init(|| {
+        let f = std::fs::OpenOptions::new().read(!write).write(write).open(qcore::NULL_DEVICE).ok()?;
+        Some(OwnedHandle::from(f))
+    })
+    .as_ref()
+    .map(raw)
+}
+
+pub fn null_read_handle() -> Option<HANDLE> {
+    nul_handle(false)
+}
+pub fn null_write_handle() -> Option<HANDLE> {
+    nul_handle(true)
+}
+
+/// Append one argument to a command line using the MSVC CRT quoting rules.
+pub fn quote_arg(out: &mut String, arg: &str, force: bool) {
+    let needs = force || arg.is_empty() || arg.contains([' ', '\t', '\n', '\x0b', '"']);
+    if !needs {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
+/// Quote for a cmd.exe command line (batch files). Wraps arguments that
+/// contain cmd metacharacters in quotes and doubles embedded quotes.
+pub fn quote_cmd_arg(out: &mut String, arg: &str) {
+    let special = arg.is_empty() || arg.chars().any(|c| " \t&|<>()^\"%!,;=".contains(c));
+    if !special {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    for c in arg.chars() {
+        if c == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
+pub struct SpawnReq<'a> {
+    pub app: &'a Path,
+    pub cmdline: &'a str,
+    /// UTF-16 environment block (double-NUL terminated); None = inherit.
+    pub env: Option<&'a [u16]>,
+    pub cwd: &'a Path,
+    pub stdin: Option<HANDLE>,
+    pub stdout: Option<HANDLE>,
+    pub stderr: Option<HANDLE>,
+    pub new_group: bool,
+}
+
+/// Create a process that inherits exactly its three std handles.
+pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
+    // Inheritable duplicates of the std handles.
+    let mut dups: Vec<OwnedHandle> = Vec::with_capacity(3);
+    let mut std_h: [HANDLE; 3] = [std::ptr::null_mut(); 3];
+    let srcs = [
+        req.stdin.or_else(null_read_handle),
+        req.stdout.or_else(null_write_handle),
+        req.stderr.or_else(null_write_handle),
+    ];
+    for (i, s) in srcs.iter().enumerate() {
+        if let Some(h) = s {
+            if !h.is_null() && *h != INVALID_HANDLE_VALUE {
+                let d = dup_inherit(*h, true)?;
+                std_h[i] = raw(&d);
+                dups.push(d);
+            }
+        }
+    }
+    let list: Vec<HANDLE> = dups.iter().map(raw).collect();
+
+    let mut size: usize = 0;
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut attr_buf: Vec<u8> = vec![0; size.max(64)];
+    let attrs = attr_buf.as_mut_ptr() as *mut c_void;
+    if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) } == 0 {
+        return Err(last_err());
+    }
+    struct AttrGuard(*mut c_void);
+    impl Drop for AttrGuard {
+        fn drop(&mut self) {
+            unsafe { DeleteProcThreadAttributeList(self.0) };
+        }
+    }
+    let _guard = AttrGuard(attrs);
+    if !list.is_empty()
+        && unsafe {
+            UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                list.as_ptr() as *const c_void,
+                list.len() * std::mem::size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+    {
+        return Err(last_err());
+    }
+
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = std_h[0];
+    si.StartupInfo.hStdOutput = std_h[1];
+    si.StartupInfo.hStdError = std_h[2];
+    si.lpAttributeList = attrs;
+
+    let app_w = wide(req.app.as_os_str());
+    let mut cmd_w: Vec<u16> = req.cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let cwd_s = req.cwd.to_string_lossy().replace('/', "\\");
+    let cwd_w = wide_str(&cwd_s);
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if req.new_group {
+        flags |= CREATE_NEW_PROCESS_GROUP;
+    }
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let env_ptr = req.env.map(|e| e.as_ptr() as *const c_void).unwrap_or(std::ptr::null());
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            if list.is_empty() { 0 } else { 1 },
+            flags,
+            env_ptr,
+            cwd_w.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    };
+    let err = if ok == 0 { Some(last_err()) } else { None };
+    drop(dups);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    unsafe { CloseHandle(pi.hThread) };
+    Ok(Child { handle: unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pid: pi.dwProcessId })
+}
+
+/// Build a UTF-16 environment block from (key, value) pairs.
+pub fn env_block(vars: &[(String, String)]) -> Vec<u16> {
+    let mut sorted: Vec<&(String, String)> = vars.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ka = a.0.to_ascii_uppercase();
+        let kb = b.0.to_ascii_uppercase();
+        ka.cmp(&kb)
+    });
+    let mut out: Vec<u16> = Vec::with_capacity(4096);
+    for (k, v) in sorted {
+        if k.is_empty() {
+            continue;
+        }
+        out.extend(k.encode_utf16());
+        out.push('=' as u16);
+        out.extend(v.encode_utf16());
+        out.push(0);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// The process environment as (key, value) pairs, including the odd
+/// `=C:=C:\x` entries Windows keeps for drive cwds (skipped).
+pub fn process_env() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let p = GetEnvironmentStringsW();
+        if p.is_null() {
+            return out;
+        }
+        let mut cur = p;
+        loop {
+            let mut len = 0usize;
+            while *cur.add(len) != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(cur, len));
+            if !s.starts_with('=') {
+                if let Some(i) = s.find('=') {
+                    out.push((s[..i].to_string(), s[i + 1..].to_string()));
+                }
+            }
+            cur = cur.add(len + 1);
+        }
+        FreeEnvironmentStringsW(p);
+    }
+    out
+}
+
+/// Bytes available to read on a pipe without blocking (None if not a pipe).
+pub fn pipe_available(h: HANDLE) -> Option<u32> {
+    let mut avail = 0u32;
+    if unsafe { PeekNamedPipe(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) } != 0 {
+        Some(avail)
+    } else {
+        None
+    }
+}
+
+/// Create a named pipe server end for process substitution.
+pub fn named_pipe(name: &str, outbound: bool) -> io::Result<OwnedHandle> {
+    const PIPE_ACCESS_INBOUND: u32 = 1;
+    const PIPE_ACCESS_OUTBOUND: u32 = 2;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    let w = wide_str(name);
+    let h = unsafe {
+        CreateNamedPipeW(
+            w.as_ptr(),
+            (if outbound { PIPE_ACCESS_OUTBOUND } else { PIPE_ACCESS_INBOUND }) | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            0,
+            1,
+            65536,
+            65536,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
+}
+
+pub fn connect_named_pipe(h: HANDLE) -> bool {
+    let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+    ok != 0 || io::Error::last_os_error().raw_os_error() == Some(535) // ERROR_PIPE_CONNECTED
+}
+
+pub fn wait_any(handles: &[HANDLE], ms: u32) -> Option<usize> {
+    if handles.is_empty() {
+        return None;
+    }
+    let r = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, ms) };
+    if (r as usize) < handles.len() { Some(r as usize) } else { None }
+}
+
+pub fn set_inheritable(h: HANDLE, on: bool) {
+    unsafe { SetHandleInformation(h, 1, on as u32) };
+}
+
+/// The raw command line of this process.
+pub fn command_line() -> String {
+    unsafe {
+        let p = GetCommandLineW();
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}

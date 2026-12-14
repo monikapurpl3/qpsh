@@ -1,0 +1,384 @@
+//! qcore — shared types and helpers for every qpsh component.
+//!
+//! Every applet (coreutils, grep, sed, awk, make) receives a [`Ctx`]. The
+//! context never relies on process-global state: the working directory and
+//! environment are *virtual* (owned by the calling shell instance), so many
+//! applets can run concurrently on different threads of one process, each
+//! with its own cwd/env. Never call `std::env::set_current_dir`, never read
+//! `std::env::current_dir()` / `std::env::var()` from applet code: use
+//! `ctx.cwd`, `ctx.path()`, `ctx.var()`.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod glob;
+pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
+
+/// Set by the console Ctrl-C handler. Long-running loops in applets should
+/// poll [`interrupted`] and bail out with status 130.
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+/// A child process (or in-process job) whose stdout we read.
+pub trait ChildReader: Read + Send {
+    /// Close our end and wait for the child; returns its exit status.
+    fn wait(self: Box<Self>) -> i32;
+}
+
+/// A child process (or in-process job) whose stdin we write.
+pub trait ChildWriter: Write + Send {
+    /// Close our end (sending EOF) and wait; returns its exit status.
+    fn wait(self: Box<Self>) -> i32;
+}
+
+/// Options for [`Host::run`].
+#[derive(Default, Clone)]
+pub struct RunOpts {
+    /// Replace the environment entirely (None = inherit the applet's env).
+    pub env: Option<Vec<(String, String)>>,
+    /// Working directory (None = applet's cwd).
+    pub cwd: Option<PathBuf>,
+    /// Give the child an empty stdin (NUL) instead of the applet's stdin.
+    pub stdin_null: bool,
+    /// Kill the child after this long; `run` then returns 124.
+    pub timeout: Option<std::time::Duration>,
+}
+
+/// Services the hosting shell provides to applets. All commands run with
+/// the applet's stdin/stdout/stderr unless stated otherwise. The applet
+/// MUST flush its own buffered stdout before calling any of these, or the
+/// output order will be wrong. Implementations are thread-safe, so an
+/// applet may call `run` from several threads at once (e.g. `xargs -P`).
+pub trait Host: Sync {
+    /// Run `cmd` through the shell (like C `system`). Returns exit status.
+    fn system(&self, cmd: &str) -> i32;
+    /// Run an argv directly (no shell parsing). Builtins/applets are
+    /// resolved first, then PATH. Returns exit status (127 = not found).
+    fn run(&self, argv: &[String], opts: &RunOpts) -> i32;
+    /// Run `cmd` through the shell, giving us its stdout.
+    fn popen_read(&self, cmd: &str) -> io::Result<Box<dyn ChildReader>>;
+    /// Run `cmd` through the shell, giving us its stdin; its stdout is the
+    /// applet's stdout.
+    fn popen_write(&self, cmd: &str) -> io::Result<Box<dyn ChildWriter>>;
+    /// Width of the terminal attached to stdout, if any.
+    fn term_width(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A host that cannot run anything (for tests / standalone use).
+pub struct NullHost;
+
+impl Host for NullHost {
+    fn system(&self, _cmd: &str) -> i32 {
+        127
+    }
+    fn run(&self, _argv: &[String], _opts: &RunOpts) -> i32 {
+        127
+    }
+    fn popen_read(&self, _cmd: &str) -> io::Result<Box<dyn ChildReader>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no shell available"))
+    }
+    fn popen_write(&self, _cmd: &str) -> io::Result<Box<dyn ChildWriter>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no shell available"))
+    }
+}
+
+/// Execution context handed to every applet.
+pub struct Ctx<'a> {
+    /// Unbuffered stdin. Wrap in `BufReader` yourself.
+    pub stdin: &'a mut dyn Read,
+    /// Unbuffered stdout (each `write` may be a syscall). Wrap in
+    /// `BufWriter` for many small writes and flush before returning.
+    pub stdout: &'a mut dyn Write,
+    /// Unbuffered stderr.
+    pub stderr: &'a mut dyn Write,
+    /// Virtual working directory (absolute).
+    pub cwd: &'a Path,
+    /// Environment (exported variables), in order; later entries win.
+    pub env: &'a [(String, String)],
+    /// True if stdout is a console/terminal.
+    pub stdout_tty: bool,
+    /// True if stdin is a console/terminal.
+    pub stdin_tty: bool,
+    pub host: &'a dyn Host,
+}
+
+impl<'a> Ctx<'a> {
+    /// Resolve a user-supplied path against the virtual cwd, translating
+    /// POSIX-style paths (see [`resolve`]).
+    pub fn path(&self, p: &str) -> PathBuf {
+        resolve(self.cwd, p)
+    }
+
+    /// Look up an environment variable (case-sensitive; PATH is always
+    /// spelled `PATH`).
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Print `prog: msg` to stderr.
+    pub fn err(&mut self, prog: &str, msg: impl std::fmt::Display) {
+        let _ = writeln!(self.stderr, "{prog}: {msg}");
+    }
+}
+
+/// Special device paths recognised everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dev {
+    Null,
+    Stdin,
+    Stdout,
+    Stderr,
+    Tty,
+    Zero,
+    Random,
+    Fd(u32),
+}
+
+/// Recognise `/dev/...` names.
+pub fn special_dev(p: &str) -> Option<Dev> {
+    let rest = p.strip_prefix("/dev/")?;
+    Some(match rest {
+        "null" => Dev::Null,
+        "stdin" => Dev::Stdin,
+        "stdout" => Dev::Stdout,
+        "stderr" => Dev::Stderr,
+        "tty" | "console" => Dev::Tty,
+        "zero" => Dev::Zero,
+        "random" | "urandom" => Dev::Random,
+        _ => {
+            let n = rest.strip_prefix("fd/")?;
+            Dev::Fd(n.parse().ok()?)
+        }
+    })
+}
+
+/// Windows path of the null device.
+pub const NULL_DEVICE: &str = r"\\.\NUL";
+
+/// The directory `/tmp` maps to.
+pub fn temp_dir() -> PathBuf {
+    static TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TMP.get_or_init(|| {
+        let t = std::env::var_os("QPSH_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        PathBuf::from(to_slash(&t.to_string_lossy()).trim_end_matches('/'))
+    })
+    .clone()
+}
+
+/// True for `C:/...`, `C:\...`, `\\server\...`, `//server/...`.
+pub fn is_windows_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\'))
+        || (b.len() >= 2 && (b[0] == b'/' || b[0] == b'\\') && (b[1] == b'/' || b[1] == b'\\'))
+}
+
+/// True if a path is absolute in either POSIX or Windows sense.
+pub fn is_absolute(p: &str) -> bool {
+    p.starts_with('/') || p.starts_with('\\') || is_windows_absolute(p)
+}
+
+/// Translate a POSIX-flavoured absolute path into a Windows one, if it is
+/// one of the forms we understand. Returns None when no translation applies.
+///
+/// * `/c`, `/c/x`, `/cygdrive/c/x`, `/mnt/c/x` → `C:/x`
+/// * `/tmp`, `/tmp/x`                         → `%TEMP%/x`
+/// * `/dev/null`                              → `\\.\NUL`
+pub fn posix_to_windows(p: &str) -> Option<String> {
+    if !p.starts_with('/') || p.starts_with("//") {
+        return None;
+    }
+    if special_dev(p) == Some(Dev::Null) {
+        return Some(NULL_DEVICE.to_string());
+    }
+    let drive_form = |rest: &str| -> Option<String> {
+        let b = rest.as_bytes();
+        if !b.is_empty() && b[0].is_ascii_alphabetic() && (b.len() == 1 || b[1] == b'/') {
+            let d = (b[0] as char).to_ascii_uppercase();
+            let tail = &rest[1..];
+            return Some(if tail.is_empty() { format!("{d}:/") } else { format!("{d}:{tail}") });
+        }
+        None
+    };
+    if let Some(r) = p.strip_prefix("/cygdrive/").or_else(|| p.strip_prefix("/mnt/")) {
+        if let Some(s) = drive_form(r) {
+            return Some(s);
+        }
+    }
+    if p == "/tmp" || p.starts_with("/tmp/") {
+        let t = temp_dir();
+        return Some(format!("{}{}", t.to_string_lossy(), &p[4..]));
+    }
+    drive_form(&p[1..])
+}
+
+/// Resolve a path supplied by a user/script against `cwd`.
+///
+/// Rules (in order): POSIX translations from [`posix_to_windows`]; Windows
+/// absolute paths unchanged; other rooted paths (`/etc/x`) are taken on the
+/// drive of `cwd` (native Windows semantics); relative paths join `cwd`.
+pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    if p.is_empty() {
+        return cwd.to_path_buf();
+    }
+    if let Some(w) = posix_to_windows(p) {
+        return PathBuf::from(w);
+    }
+    if is_windows_absolute(p) {
+        return PathBuf::from(p);
+    }
+    if p.starts_with('/') || p.starts_with('\\') {
+        let c = cwd.to_string_lossy();
+        let b = c.as_bytes();
+        if b.len() >= 2 && b[1] == b':' {
+            return PathBuf::from(format!("{}{}", &c[..2], p));
+        }
+        return PathBuf::from(p);
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        // Drive-relative ("C:foo"): rare; let Windows interpret it.
+        return PathBuf::from(p);
+    }
+    cwd.join(p)
+}
+
+/// Replace backslashes with forward slashes.
+pub fn to_slash(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
+/// Display form of a path: forward slashes, no `\\?\` prefix.
+pub fn display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    });
+    to_slash(&s)
+}
+
+/// Lexically normalise a path: resolve `.` and `..`, collapse separators,
+/// use `/`. Does not touch the filesystem.
+pub fn normalize(p: &str) -> String {
+    let s = to_slash(p);
+    let (prefix, rest) = split_root(&s);
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rest.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if matches!(parts.last(), Some(l) if *l != "..") {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    let joined = parts.join("/");
+    if prefix.is_empty() {
+        if joined.is_empty() { ".".to_string() } else { joined }
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
+/// Split `C:/a/b` into (`C:/`, `a/b`), `//srv/share/x` into (`//srv/share/`, `x`),
+/// `/x` into (`/`, `x`), `a/b` into (``, `a/b`).
+pub fn split_root(s: &str) -> (&str, &str) {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() >= 3 && b[2] == b'/' {
+            return (&s[..3], &s[3..]);
+        }
+        return (&s[..2], &s[2..]);
+    }
+    if s.starts_with("//") {
+        // //server/share/
+        let mut idx = 2;
+        let mut seen = 0;
+        while idx < b.len() {
+            if b[idx] == b'/' {
+                seen += 1;
+                if seen == 2 {
+                    return (&s[..=idx], &s[idx + 1..]);
+                }
+            }
+            idx += 1;
+        }
+        return (s, "");
+    }
+    if s.starts_with('/') {
+        return (&s[..1], &s[1..]);
+    }
+    ("", s)
+}
+
+/// Format an io::Error the way coreutils do ("No such file or directory").
+pub fn strerror(e: &io::Error) -> String {
+    use io::ErrorKind::*;
+    match e.kind() {
+        NotFound => "No such file or directory".into(),
+        PermissionDenied => "Permission denied".into(),
+        AlreadyExists => "File exists".into(),
+        IsADirectory => "Is a directory".into(),
+        NotADirectory => "Not a directory".into(),
+        DirectoryNotEmpty => "Directory not empty".into(),
+        BrokenPipe => "Broken pipe".into(),
+        InvalidInput => "Invalid argument".into(),
+        _ => {
+            let s = e.to_string();
+            // Strip " (os error N)" noise.
+            match s.find(" (os error") {
+                Some(i) => s[..i].to_string(),
+                None => s,
+            }
+        }
+    }
+}
+
+/// True if this error means the reader went away (e.g. `cmd | head`).
+pub fn is_broken_pipe(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) || e.raw_os_error() == Some(109)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate() {
+        assert_eq!(posix_to_windows("/c/Users/x").unwrap(), "C:/Users/x");
+        assert_eq!(posix_to_windows("/d").unwrap(), "D:/");
+        assert_eq!(posix_to_windows("/cygdrive/e/foo").unwrap(), "E:/foo");
+        assert_eq!(posix_to_windows("/usr/bin"), None);
+        assert_eq!(posix_to_windows("/dev/null").unwrap(), NULL_DEVICE);
+        assert!(posix_to_windows("/tmp/a").unwrap().ends_with("/a"));
+    }
+
+    #[test]
+    fn resolving() {
+        let cwd = Path::new("M:/work");
+        assert_eq!(resolve(cwd, "a/b"), Path::new("M:/work").join("a/b"));
+        assert_eq!(resolve(cwd, "/etc/x"), PathBuf::from("M:/etc/x"));
+        assert_eq!(resolve(cwd, "C:/x"), PathBuf::from("C:/x"));
+    }
+
+    #[test]
+    fn normalizing() {
+        assert_eq!(normalize("C:\\a\\..\\b\\.\\c"), "C:/b/c");
+        assert_eq!(normalize("a/../../b"), "../b");
+        assert_eq!(normalize("/a//b/"), "/a/b");
+        assert_eq!(normalize("//srv/sh/a/../b"), "//srv/sh/b");
+        assert_eq!(normalize("./"), ".");
+    }
+}

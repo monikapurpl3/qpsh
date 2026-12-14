@@ -1,0 +1,8 @@
+[package]
+name = "qtext"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qcore = { path = "../qcore" }
+qregex = { path = "../qregex" }

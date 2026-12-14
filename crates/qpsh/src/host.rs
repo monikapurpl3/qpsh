@@ -1,0 +1,419 @@
+//! Bridges between the shell and in-process tools: the `qcore::Host` given
+//! to applets, and the `qmake::MakeHost` that runs recipes.
+
+use crate::shell::exec::{flush_pending_io, Ctl, Shell, R};
+use crate::shell::io::{Fd, FdReader, FdTable, FdWriter};
+use crate::shell::lookup::{self, AppletFn, Resolved};
+use crate::sys;
+use std::io::{self, Read, Write};
+use std::os::windows::io::OwnedHandle;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const THREAD_STACK: usize = 32 << 20;
+
+fn status_of(r: R, sh: &Shell) -> i32 {
+    match r {
+        Ok(s) => s,
+        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+        Err(Ctl::Interrupt) => 130,
+        Err(_) => sh.status,
+    }
+}
+
+/// Run a command string in `sh` the way `sh -c` would, then its EXIT trap.
+fn run_cmd(sh: &mut Shell, cmd: &str) -> i32 {
+    let r = sh.eval_string(cmd);
+    let st = status_of(r, sh);
+    sh.status = st;
+    sh.run_exit_trap();
+    st
+}
+
+// ------------------------------------------------------------ applets
+
+/// Run an applet with this shell's fds, cwd and environment.
+pub fn run_applet(sh: &mut Shell, f: AppletFn, canon: &str, argv: &[String]) -> i32 {
+    with_ctx(sh, canon, argv, |a, ctx| f(a, ctx))
+}
+
+/// Build a `qcore::Ctx` for `sh` and call `body` with it. Panics in the
+/// tool are contained: the shell survives and the status is 70.
+pub fn with_ctx(sh: &mut Shell, canon: &str, argv: &[String], body: impl FnOnce(&[String], &mut qcore::Ctx) -> i32) -> i32 {
+    let env = sh.env_pairs();
+    let mut stdin = FdReader::new(sh.fds.get(0));
+    let mut stdout = FdWriter::new(sh.fds.get(1));
+    let mut stderr = FdWriter::new(sh.fds.get(2));
+    let stdout_tty = sh.fds.get(1).is_some_and(|f| f.is_console());
+    let stdin_tty = sh.fds.get(0).is_some_and(|f| f.is_console());
+    let mut args: Vec<String> = argv.to_vec();
+    if let Some(a0) = args.first_mut() {
+        *a0 = canon.to_string();
+    }
+    let host = AppletHost { base: sh };
+    let mut ctx = qcore::Ctx {
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        cwd: &host.base.cwd,
+        env: &env,
+        stdout_tty,
+        stdin_tty,
+        host: &host,
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&args, &mut ctx)));
+    let _ = stdout.flush();
+    match r {
+        Ok(st) => st,
+        Err(_) => {
+            let _ = writeln!(stderr, "{canon}: internal error (please report)");
+            70
+        }
+    }
+}
+
+/// Host services for applets (awk's `system()`, `xargs`, `find -exec`...).
+pub struct AppletHost<'a> {
+    pub base: &'a Shell,
+}
+
+impl AppletHost<'_> {
+    fn sub(&self) -> Shell {
+        self.base.subshell()
+    }
+}
+
+impl qcore::Host for AppletHost<'_> {
+    fn system(&self, cmd: &str) -> i32 {
+        let mut s = self.sub();
+        let st = run_cmd(&mut s, cmd);
+        drop(s);
+        flush_pending_io();
+        st
+    }
+
+    fn run(&self, argv: &[String], opts: &qcore::RunOpts) -> i32 {
+        if argv.is_empty() {
+            return 0;
+        }
+        let mut s = match &opts.env {
+            Some(env) => {
+                let mut s = Shell::from_env(env, &self.base.cwd, self.base.fds.clone());
+                s.is_bash = self.base.is_bash;
+                s
+            }
+            None => self.sub(),
+        };
+        if let Some(c) = &opts.cwd {
+            let p = qcore::resolve(&s.cwd, &qcore::display_path(c));
+            s.cwd = PathBuf::from(crate::shell::exec::normalize_cwd(&qcore::display_path(&p)));
+            let _ = s.set_exported("PWD", qcore::display_path(&s.cwd));
+        }
+        if opts.stdin_null {
+            s.fds.set(0, Some(Fd::Null));
+        }
+        if let Some(t) = opts.timeout {
+            if let Resolved::External(p) = s.resolve(&argv[0]) {
+                if matches!(lookup::classify_file(&p), lookup::FileKind::Native) {
+                    let st = match s.spawn_external(&p, argv) {
+                        Ok(child) => {
+                            let ms = t.as_millis().min(u32::MAX as u128 - 1) as u32;
+                            match child.wait_timeout(ms) {
+                                Some(code) => sys::map_exit_code(code).0,
+                                None => {
+                                    child.kill();
+                                    child.wait();
+                                    124
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = writeln!(s.stderr(), "{}: {}", argv[0], qcore::strerror(&e));
+                            if matches!(e.raw_os_error(), Some(2) | Some(3)) { 127 } else { 126 }
+                        }
+                    };
+                    drop(s);
+                    flush_pending_io();
+                    return st;
+                }
+            }
+        }
+        let r = s.exec_argv(argv, &[], &[]);
+        let st = status_of(r, &s);
+        drop(s);
+        flush_pending_io();
+        st
+    }
+
+    fn popen_read(&self, cmd: &str) -> io::Result<Box<dyn qcore::ChildReader>> {
+        let (r, w) = sys::pipe(65536)?;
+        let mut s = self.sub();
+        s.fds.set(1, Some(Fd::from_handle(w)));
+        let cmd = cmd.to_string();
+        let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
+            let st = run_cmd(&mut s, &cmd);
+            drop(s);
+            flush_pending_io();
+            st
+        })?;
+        Ok(Box::new(PipeReader { r: Some(r), h: Some(h) }))
+    }
+
+    fn popen_write(&self, cmd: &str) -> io::Result<Box<dyn qcore::ChildWriter>> {
+        let (r, w) = sys::pipe(65536)?;
+        let mut s = self.sub();
+        s.fds.set(0, Some(Fd::from_handle(r)));
+        let cmd = cmd.to_string();
+        let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
+            let st = run_cmd(&mut s, &cmd);
+            drop(s);
+            flush_pending_io();
+            st
+        })?;
+        Ok(Box::new(PipeWriter { w: Some(w), h: Some(h) }))
+    }
+
+    fn term_width(&self) -> Option<usize> {
+        match self.base.fds.get(1) {
+            Some(Fd::Handle(h)) if h.console => sys::console_width(h.raw()),
+            _ => None,
+        }
+    }
+}
+
+struct PipeReader {
+    r: Option<OwnedHandle>,
+    h: Option<std::thread::JoinHandle<i32>>,
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.r {
+            Some(r) => match sys::read(sys::raw(r), buf) {
+                Ok(n) => Ok(n),
+                Err(e) if qcore::is_broken_pipe(&e) => Ok(0),
+                Err(e) => Err(e),
+            },
+            None => Ok(0),
+        }
+    }
+}
+
+impl qcore::ChildReader for PipeReader {
+    fn wait(mut self: Box<Self>) -> i32 {
+        self.r = None;
+        self.h.take().map(|h| h.join().unwrap_or(70)).unwrap_or(0)
+    }
+}
+
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        self.r = None;
+        if let Some(h) = self.h.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct PipeWriter {
+    w: Option<OwnedHandle>,
+    h: Option<std::thread::JoinHandle<i32>>,
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &self.w {
+            Some(w) => sys::write(sys::raw(w), buf),
+            None => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl qcore::ChildWriter for PipeWriter {
+    fn wait(mut self: Box<Self>) -> i32 {
+        self.w = None;
+        self.h.take().map(|h| h.join().unwrap_or(70)).unwrap_or(0)
+    }
+}
+
+impl Drop for PipeWriter {
+    fn drop(&mut self) {
+        self.w = None;
+        if let Some(h) = self.h.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ------------------------------------------------------------ make
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShellKind {
+    Posix { bash: bool },
+    Cmd,
+    Pwsh,
+    Other,
+}
+
+fn shell_kind(shell: &str) -> ShellKind {
+    let s = shell.trim();
+    // "/usr/bin/env bash" and friends.
+    let s = s.strip_prefix("/usr/bin/env ").or_else(|| s.strip_prefix("/bin/env ")).unwrap_or(s).trim();
+    if s.is_empty() {
+        return ShellKind::Posix { bash: false };
+    }
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    match base {
+        "sh" | "dash" | "ash" | "ksh" | "mksh" | "posh" | "qpsh" | "busybox" => ShellKind::Posix { bash: false },
+        "bash" | "zsh" => ShellKind::Posix { bash: true },
+        "cmd" => ShellKind::Cmd,
+        "pwsh" | "powershell" => ShellKind::Pwsh,
+        _ => ShellKind::Other,
+    }
+}
+
+/// Apply `.SHELLFLAGS` like `-ec`, `-o pipefail -c`, `-eu -o pipefail -c`.
+fn apply_shellflags(sh: &mut Shell, flags: &str) {
+    let mut it = flags.split_whitespace();
+    while let Some(f) = it.next() {
+        if f == "-o" || f == "+o" {
+            if let Some(name) = it.next() {
+                crate::shell::builtins::set_opt(sh, name, f == "-o");
+            }
+            continue;
+        }
+        if let Some(rest) = f.strip_prefix('-').or_else(|| f.strip_prefix('+')) {
+            let on = f.starts_with('-');
+            for c in rest.chars() {
+                if c != 'c' {
+                    crate::shell::builtins::set_opt(sh, c.encode_utf8(&mut [0u8; 4]), on);
+                }
+            }
+        }
+    }
+}
+
+pub struct QMakeHost {
+    fds: FdTable,
+}
+
+impl QMakeHost {
+    fn run_in(&self, script: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str, fds: FdTable) -> i32 {
+        let kind = shell_kind(shell);
+        let mut sh = Shell::from_env(env, cwd, fds);
+        let st = match kind {
+            ShellKind::Posix { bash } => {
+                if bash {
+                    sh.is_bash = true;
+                    sh.set_shell_vars();
+                }
+                sh.arg0 = "sh".into();
+                apply_shellflags(&mut sh, shellflags);
+                sh.run_script(script)
+            }
+            ShellKind::Cmd => {
+                let comspec = sh.get("ComSpec").or_else(|| sh.get("COMSPEC")).unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+                let mut line = String::new();
+                sys::quote_arg(&mut line, &comspec, false);
+                line.push_str(" /d /s /c \"");
+                line.push_str(script);
+                line.push('"');
+                match sh.spawn_raw(Path::new(&comspec), &line) {
+                    Ok(c) => sh.wait_child(&c, "cmd"),
+                    Err(e) => {
+                        sh.error(format!("cmd: {}", qcore::strerror(&e)));
+                        127
+                    }
+                }
+            }
+            ShellKind::Pwsh | ShellKind::Other => {
+                let mut argv: Vec<String> = vec![shell.trim().to_string()];
+                if kind == ShellKind::Pwsh {
+                    argv.push("-NoProfile".into());
+                    argv.push("-NonInteractive".into());
+                }
+                argv.extend(shellflags.split_whitespace().map(|s| s.to_string()));
+                if kind == ShellKind::Pwsh && !shellflags.split_whitespace().any(|f| f.eq_ignore_ascii_case("-command") || f.eq_ignore_ascii_case("-c")) {
+                    argv.push("-Command".into());
+                }
+                argv.push(script.to_string());
+                let r = sh.exec_argv(&argv, &[], &[]);
+                status_of(r, &sh)
+            }
+        };
+        drop(sh);
+        flush_pending_io();
+        st
+    }
+}
+
+impl qmake::MakeHost for QMakeHost {
+    fn run(&self, req: qmake::RunRequest<'_>) -> i32 {
+        match req.capture {
+            Some(cap) => {
+                let buf = Arc::new(Mutex::new(Vec::new()));
+                let mut fds = self.fds.clone();
+                fds.set(1, Some(Fd::Buffer(buf.clone())));
+                fds.set(2, Some(Fd::Buffer(buf.clone())));
+                let st = self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, fds);
+                cap.extend_from_slice(&buf.lock().unwrap());
+                st
+            }
+            None => self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, self.fds.clone()),
+        }
+    }
+
+    fn capture(&self, cmd: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str) -> (Vec<u8>, i32) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut fds = self.fds.clone();
+        fds.set(1, Some(Fd::Buffer(buf.clone())));
+        let st = self.run_in(cmd, cwd, env, shell, shellflags, fds);
+        let mut out = std::mem::take(&mut *buf.lock().unwrap());
+        if out.contains(&b'\r') {
+            out.retain(|&b| b != b'\r');
+        }
+        (out, st)
+    }
+
+    fn write_out(&self, data: &[u8]) {
+        let _ = FdWriter::new(self.fds.get(1)).write_all(data);
+    }
+
+    fn write_err(&self, data: &[u8]) {
+        let _ = FdWriter::new(self.fds.get(2)).write_all(data);
+    }
+}
+
+/// Default tool variables, picked from what is actually installed.
+fn make_config(sh: &Shell) -> qmake::MakeConfig {
+    let has = |n: &str| lookup::find_in_path(sh, n).is_some();
+    let pick = |cands: &[&str], dflt: &str| -> String {
+        for c in cands {
+            if has(c) {
+                return c.to_string();
+            }
+        }
+        dflt.to_string()
+    };
+    let mut v: Vec<(String, String)> = Vec::new();
+    v.push(("CC".into(), pick(&["cc", "clang", "gcc", "icx"], "cc")));
+    v.push(("CXX".into(), pick(&["c++", "clang++", "g++", "icpx"], "c++")));
+    v.push(("AR".into(), pick(&["ar", "llvm-ar"], "ar")));
+    v.push(("FC".into(), pick(&["gfortran", "ifx", "flang"], "f77")));
+    v.push(("F77".into(), pick(&["gfortran", "ifx", "flang"], "f77")));
+    v.push(("RANLIB".into(), pick(&["ranlib", "llvm-ranlib"], "ranlib")));
+    v.push(("LD".into(), pick(&["ld", "ld.lld", "lld-link"], "ld")));
+    v.push(("RC".into(), pick(&["windres", "llvm-rc", "rc"], "windres")));
+    qmake::MakeConfig { default_vars: v }
+}
+
+/// `make` builtin: GNU make, in-process, with recipes run by qpsh.
+pub fn run_make(sh: &mut Shell, argv: &[String]) -> i32 {
+    let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone() });
+    let cfg = make_config(sh);
+    with_ctx(sh, "make", argv, |a, ctx| qmake::main(a, ctx, host.clone(), &cfg))
+}

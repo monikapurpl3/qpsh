@@ -1,0 +1,6 @@
+[package]
+name = "qcore"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

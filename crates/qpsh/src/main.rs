@@ -1,0 +1,438 @@
+//! qpsh — a native POSIX shell and userland for Windows.
+//!
+//! One executable: invoked as `qpsh`/`sh`/`bash` it is the shell; as
+//! `make` it is GNU-compatible make; as `ls`, `grep`, `sed`, `awk`... it
+//! is that tool (the installer hardlinks these names to the binary).
+
+mod applets;
+mod envimport;
+mod host;
+mod interactive;
+mod lineedit;
+mod shell;
+mod sys;
+
+use shell::exec::{Ctl, Shell};
+use shell::io::{FdReader, FdWriter};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".into()
+        };
+        let loc = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let mut e = std::io::stderr();
+        let _ = writeln!(e, "qpsh: internal error: {msg}{loc}");
+    }));
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    // Deeply recursive scripts need a big stack; the main thread's is 1 MB.
+    let t = std::thread::Builder::new().name("qpsh".into()).stack_size(256 << 20).spawn(move || real_main(args));
+    let code = match t {
+        Ok(h) => h.join().unwrap_or(70),
+        Err(_) => 70,
+    };
+    std::process::exit(code);
+}
+
+fn prog_name(a0: &str) -> String {
+    let base = a0.rsplit(['/', '\\']).next().unwrap_or(a0);
+    let base = base.to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn real_main(args: Vec<String>) -> i32 {
+    sys::install_ctrl_handler();
+    let name = prog_name(args.first().map(|s| s.as_str()).unwrap_or("qpsh"));
+    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--install") {
+        return install(&args[2..]);
+    }
+    let mut sh = Shell::new();
+    import_env(&mut sh, &name);
+    match name.as_str() {
+        "qpsh" | "sh" | "bash" | "dash" | "ash" | "ksh" => {
+            sh.is_bash = name == "bash";
+            sh.set_shell_vars();
+            let st = run_shell_args(&mut sh, &args, true);
+            shell::exec::flush_pending_io();
+            st
+        }
+        "make" | "gmake" | "mingw32-make" => {
+            let mut a = args.clone();
+            a[0] = "make".into();
+            host::run_make(&mut sh, &a)
+        }
+        _ => {
+            if let Some((f, canon)) = applets::find(&name) {
+                let st = host::run_applet(&mut sh, f, canon, &args);
+                shell::exec::flush_pending_io();
+                st
+            } else if let Some(b) = shell::builtins::regular(&name) {
+                // Builtins usable as programs (cd is pointless, but echo,
+                // printf, test, kill... are fine).
+                let mut a = args.clone();
+                a[0] = name.clone();
+                match b(&mut sh, &a) {
+                    Ok(s) | Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+                    Err(_) => 1,
+                }
+            } else {
+                // Unknown name: behave as the shell.
+                sh.set_shell_vars();
+                run_shell_args(&mut sh, &args, true)
+            }
+        }
+    }
+}
+
+/// Import the process environment into the shell and fill in the POSIX
+/// variables Windows does not set.
+fn import_env(sh: &mut Shell, prog: &str) {
+    let g = shell::exec::global();
+    let mut path: Option<String> = None;
+    {
+        let vars = Arc::make_mut(&mut sh.vars);
+        for (k, v) in sys::process_env() {
+            if k.is_empty() || k.starts_with('=') {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("PATH") {
+                path = Some(v);
+                continue;
+            }
+            vars.insert(k, shell::vars::Var::exported(v));
+        }
+    }
+    // PATH: our bin dir first so `sh`, `make`, coreutils resolve to us.
+    let bin = qcore::display_path(&g.bin_dir);
+    let mut p = path.unwrap_or_default();
+    let present = shell::lookup::split_path_list(&p).iter().any(|d| {
+        let d = d.replace('\\', "/");
+        d.trim_end_matches('/').eq_ignore_ascii_case(bin.trim_end_matches('/'))
+    });
+    if !present && !bin.is_empty() {
+        p = if p.is_empty() { bin.replace('/', "\\") } else { format!("{};{}", bin.replace('/', "\\"), p) };
+    }
+    let _ = sh.set_exported("PATH", p);
+    let get = |sh: &Shell, k: &str| sh.get(k).filter(|v| !v.is_empty());
+    if get(sh, "HOME").is_none() {
+        if let Some(up) = get(sh, "USERPROFILE") {
+            let _ = sh.set_exported("HOME", qcore::to_slash(&up));
+        }
+    } else if let Some(h) = get(sh, "HOME") {
+        // MSYS-style /c/Users/x or backslashes → C:/Users/x.
+        let h2 = qcore::posix_to_windows(&h).unwrap_or(h.clone());
+        let h2 = qcore::to_slash(&h2);
+        if h2 != h {
+            let _ = sh.set_exported("HOME", h2);
+        }
+    }
+    if get(sh, "USER").is_none() {
+        let _ = sh.set_exported("USER", g.user.clone());
+    }
+    if get(sh, "LOGNAME").is_none() {
+        let _ = sh.set_exported("LOGNAME", g.user.clone());
+    }
+    let _ = sh.set("HOSTNAME", g.host.clone());
+    if get(sh, "TMPDIR").is_none() {
+        let _ = sh.set_exported("TMPDIR", qcore::display_path(&qcore::temp_dir()));
+    }
+    if matches!(prog, "qpsh" | "sh" | "bash" | "dash" | "ash" | "ksh") || get(sh, "SHELL").is_none() {
+        // SHELL points at the shell binary itself (make, editors use it).
+        if get(sh, "SHELL").is_none() || get(sh, "SHELL").is_some_and(|s| s.contains("msys") || s == "/bin/bash" || s == "/usr/bin/bash" || s == "/bin/sh") {
+            let _ = sh.set_exported("SHELL", qcore::display_path(&g.exe));
+        }
+    }
+    if get(sh, "TERM").is_none() {
+        let _ = sh.set_exported("TERM", "xterm-256color");
+    }
+    let lvl: i64 = get(sh, "SHLVL").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let _ = sh.set_exported("SHLVL", (lvl + 1).to_string());
+    let _ = sh.set_exported("QPSH", qcore::display_path(&g.exe));
+    let _ = sh.set_exported("PWD", qcore::display_path(&sh.cwd));
+}
+
+fn usage(out: &mut dyn Write) {
+    let _ = write!(
+        out,
+        "qpsh {VERSION} — native POSIX shell for Windows\n\
+usage: qpsh [-abefhimnuvxC] [-o option] [-c command [name [args...]]]\n\
+       qpsh [options] [script [args...]]\n\
+       qpsh [options] -s [args...]\n\
+\n\
+options:\n\
+  -c CMD      run CMD\n\
+  -s          read commands from stdin\n\
+  -i          interactive\n\
+  -l, --login read ~/.profile first\n\
+  --norc      do not read ~/.qpshrc\n\
+  --posix     POSIX mode\n\
+  --version   print version\n\
+  -e -u -x -v -f -n -a -C -o NAME  as for `set`\n"
+    );
+}
+
+/// Run the shell with command-line arguments `argv` (argv[0] = name).
+/// Used for the process entry point and for in-process `sh`/`bash`.
+pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
+    let mut i = 1;
+    let mut command: Option<String> = None;
+    let mut want_c = false;
+    let mut read_stdin = false;
+    let mut force_interactive = false;
+    let mut login = false;
+    let mut norc = false;
+    let mut rcfile: Option<String> = None;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            match long {
+                "version" => {
+                    let _ = writeln!(sh.stdout(), "qpsh {VERSION} (x86_64-pc-windows-msvc)");
+                    return 0;
+                }
+                "help" => {
+                    usage(&mut sh.stdout());
+                    return 0;
+                }
+                "login" => login = true,
+                "norc" | "noprofile" | "noediting" => norc = norc || long == "norc",
+                "posix" => sh.opts.posix = true,
+                "rcfile" | "init-file" => {
+                    i += 1;
+                    rcfile = argv.get(i).cloned();
+                }
+                "debug" | "dump-strings" | "restricted" | "verbose" => {}
+                _ => {
+                    sh.error(format!("--{long}: invalid option"));
+                    usage(&mut sh.stderr());
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let on = a.starts_with('-');
+        if !(a.starts_with('-') || a.starts_with('+')) || a.len() < 2 {
+            break;
+        }
+        let chars: Vec<char> = a[1..].chars().collect();
+        for c in chars {
+            match c {
+                'c' if on => want_c = true,
+                's' if on => read_stdin = true,
+                'i' if on => force_interactive = true,
+                'l' if on => login = true,
+                'r' | 'D' | 'p' | 'O' => {}
+                'o' => {
+                    i += 1;
+                    if let Some(n) = argv.get(i) {
+                        if !shell::builtins::set_opt(sh, n, on) {
+                            sh.error(format!("{n}: invalid option name"));
+                            return 2;
+                        }
+                    }
+                }
+                _ => {
+                    if !shell::builtins::set_opt(sh, &c.to_string(), on) {
+                        sh.error(format!("-{c}: invalid option"));
+                        usage(&mut sh.stderr());
+                        return 2;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let rest = &argv[i.min(argv.len())..];
+    if want_c {
+        let Some(cmd) = rest.first() else {
+            sh.error("-c: option requires an argument");
+            return 2;
+        };
+        command = Some(cmd.clone());
+        sh.arg0 = rest.get(1).cloned().unwrap_or_else(|| argv[0].clone());
+        sh.positional = rest.get(2..).map(|r| r.to_vec()).unwrap_or_default();
+    }
+    if login {
+        if let Some(home) = sh.get("HOME") {
+            let p = PathBuf::from(&home).join(".profile");
+            if p.is_file() {
+                source_file(sh, &p);
+            }
+        }
+    }
+    if let Some(cmd) = command {
+        sh.script_name = sh.arg0.clone();
+        return sh.run_script(&cmd);
+    }
+    if !read_stdin && !rest.is_empty() {
+        // Script file.
+        let name = &rest[0];
+        let path = match find_script(sh, name) {
+            Some(p) => p,
+            None => {
+                sh.error(format!("{name}: No such file or directory"));
+                return 127;
+            }
+        };
+        let src = match std::fs::read(&path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => {
+                sh.error(format!("{name}: {}", qcore::strerror(&e)));
+                return 126;
+            }
+        };
+        sh.arg0 = name.clone();
+        sh.script_name = name.clone();
+        sh.positional = rest[1..].to_vec();
+        // A shebang with options (#!/bin/sh -e) applies when run as `sh file`? No:
+        // only when executed directly. Plain `sh file` ignores it, like bash.
+        return sh.run_script(&src);
+    }
+    if read_stdin {
+        sh.positional = rest.to_vec();
+    }
+    let stdin_console = sh.fds.get(0).is_some_and(|f| f.is_console());
+    let stdout_console = sh.fds.get(2).is_some_and(|f| f.is_console());
+    if force_interactive || (stdin_console && stdout_console) {
+        sh.arg0 = argv[0].clone();
+        return interactive::run(sh, toplevel, norc, rcfile);
+    }
+    // Non-interactive stdin: read all, then run.
+    let mut src = Vec::new();
+    let mut r = FdReader::new(sh.fds.get(0));
+    if let Err(e) = r.read_to_end(&mut src) {
+        let _ = writeln!(FdWriter::new(sh.fds.get(2)), "qpsh: stdin: {}", qcore::strerror(&e));
+        return 1;
+    }
+    sh.arg0 = argv[0].clone();
+    let src = String::from_utf8_lossy(&src).into_owned();
+    sh.run_script(&src)
+}
+
+/// Locate a script argument: as given (relative to cwd), else on PATH like
+/// bash does for names without a slash.
+fn find_script(sh: &Shell, name: &str) -> Option<PathBuf> {
+    let p = qcore::resolve(&sh.cwd, name);
+    if p.is_file() {
+        return Some(p);
+    }
+    if !name.contains(['/', '\\']) {
+        for d in shell::lookup::split_path_list(&sh.get("PATH").unwrap_or_default()) {
+            let c = Path::new(&d).join(name);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Source a file into the shell, ignoring errors (startup files).
+pub fn source_file(sh: &mut Shell, p: &Path) {
+    if let Ok(b) = std::fs::read(p) {
+        let src = String::from_utf8_lossy(&b).into_owned();
+        let saved = std::mem::replace(&mut sh.script_name, qcore::display_path(p));
+        let saved_line = sh.lineno;
+        sh.lineno = 1;
+        match sh.eval_string(&src) {
+            Ok(s) => sh.status = s,
+            Err(Ctl::Exit(s)) => std::process::exit(s),
+            Err(_) => {}
+        }
+        sh.lineno = saved_line;
+        sh.script_name = saved;
+    }
+}
+
+/// `qpsh --install [--all] [DIR]`: put qpsh.exe and hardlinks for sh,
+/// bash, make and every applet into DIR (default %USERPROFILE%\.qpsh\bin).
+fn install(args: &[String]) -> i32 {
+    let mut all = false;
+    let mut dir: Option<PathBuf> = None;
+    for a in args {
+        match a.as_str() {
+            "--all" => all = true,
+            _ => dir = Some(PathBuf::from(a)),
+        }
+    }
+    let dir = dir.unwrap_or_else(|| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+        PathBuf::from(home).join(".qpsh").join("bin")
+    });
+    let mut out = std::io::stdout();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        let _ = writeln!(out, "qpsh: cannot create {}: {e}", dir.display());
+        return 1;
+    }
+    let exe = shell::exec::global().exe.clone();
+    let target = dir.join("qpsh.exe");
+    let same = std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&target).ok();
+    if !same {
+        // Replace a running copy: rename it away first (Windows allows that).
+        if target.exists() {
+            let old = dir.join("qpsh.old.exe");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&target, &old);
+        }
+        if let Err(e) = std::fs::copy(&exe, &target) {
+            let _ = writeln!(out, "qpsh: cannot copy to {}: {e}", target.display());
+            return 1;
+        }
+    }
+    let sys32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
+    let mut names: Vec<&str> = vec!["sh", "bash", "make", "gmake"];
+    names.extend(applets::names());
+    let (mut linked, mut skipped) = (0, Vec::new());
+    for n in names {
+        if !all && sys32.join(format!("{n}.exe")).exists() {
+            // Keep Windows' own find/sort/timeout/... for cmd scripts;
+            // inside qpsh the applet is used anyway.
+            skipped.push(n);
+            continue;
+        }
+        let link = dir.join(format!("{n}.exe"));
+        if link.exists() {
+            let old = dir.join(format!("{n}.old.exe"));
+            let _ = std::fs::remove_file(&old);
+            if std::fs::remove_file(&link).is_err() {
+                let _ = std::fs::rename(&link, &old);
+            }
+        }
+        if std::fs::hard_link(&target, &link).is_err() && std::fs::copy(&target, &link).is_err() {
+            let _ = writeln!(out, "qpsh: warning: could not create {}", link.display());
+            continue;
+        }
+        linked += 1;
+    }
+    let d = dir.display();
+    let _ = writeln!(out, "Installed qpsh to {d} ({linked} commands linked).");
+    if !skipped.is_empty() {
+        let _ = writeln!(out, "Not linked (would shadow Windows tools for cmd scripts; use --all to force): {}", skipped.join(" "));
+    }
+    let on_path = std::env::var("PATH").unwrap_or_default().split(';').any(|p| Path::new(p) == dir.as_path());
+    if !on_path {
+        let _ = writeln!(out, "\nAdd it to your user PATH (appending keeps Windows tools first outside qpsh):");
+        let _ = writeln!(out, "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';{d}', 'User')");
+    }
+    let _ = writeln!(out, "\nWindows Terminal profile (Settings > Open JSON file > profiles.list):");
+    let _ = writeln!(out, "  {{ \"name\": \"qpsh\", \"commandline\": \"{}\", \"icon\": \"\\u2328\", \"startingDirectory\": \"%USERPROFILE%\" }}", target.display().to_string().replace('\\', "\\\\"));
+    0
+}

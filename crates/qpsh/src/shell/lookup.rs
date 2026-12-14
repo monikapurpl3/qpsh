@@ -1,0 +1,530 @@
+//! Command resolution: builtins, functions, applets, PATH search (cached,
+//! one `FindFirstFileExW` per directory), shebang classification,
+//! native-tool fallbacks, argument path conversion and response files.
+
+#![allow(non_snake_case)]
+
+use super::ast::Node;
+use super::exec::{BuiltinFn, Shell};
+use crate::sys;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub type AppletFn = fn(&[String], &mut qcore::Ctx) -> i32;
+
+pub enum Resolved {
+    Special(BuiltinFn),
+    Function(Arc<Node>),
+    Builtin(BuiltinFn),
+    Applet(AppletFn, &'static str),
+    External(PathBuf),
+    NotFound,
+}
+
+// ------------------------------------------------------------ FFI
+
+#[repr(C)]
+struct WIN32_FIND_DATAW {
+    dwFileAttributes: u32,
+    ftCreationTime: [u32; 2],
+    ftLastAccessTime: [u32; 2],
+    ftLastWriteTime: [u32; 2],
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [u16; 260],
+    cAlternateFileName: [u16; 14],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstFileExW(name: *const u16, level: u32, data: *mut WIN32_FIND_DATAW, op: u32, filter: *mut core::ffi::c_void, flags: u32) -> sys::HANDLE;
+    fn FindNextFileW(h: sys::HANDLE, data: *mut WIN32_FIND_DATAW) -> i32;
+    fn FindClose(h: sys::HANDLE) -> i32;
+}
+
+/// Names (original case) in `dir` matching `pattern` (Windows wildcard).
+fn find_names(dir: &str, pattern: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut full = String::with_capacity(dir.len() + pattern.len() + 1);
+    full.push_str(dir);
+    if !full.ends_with('\\') && !full.ends_with('/') {
+        full.push('\\');
+    }
+    full.push_str(pattern);
+    let w = sys::wide_str(&full);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let h = unsafe { FindFirstFileExW(w.as_ptr(), 1, &mut data, 0, std::ptr::null_mut(), 2) };
+    if h == sys::INVALID_HANDLE_VALUE {
+        return out;
+    }
+    loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(260);
+        let name = String::from_utf16_lossy(&data.cFileName[..len]);
+        out.push((name, data.dwFileAttributes & sys::FILE_ATTRIBUTE_DIRECTORY != 0));
+        if unsafe { FindNextFileW(h, &mut data) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(h) };
+    out
+}
+
+// ------------------------------------------------------------ PATH lists
+
+/// Split a PATH value, accepting both `;` and POSIX `:` separators (a
+/// drive-letter colon is not a separator).
+pub fn split_path_list(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in s.split(';') {
+        let b = piece.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b':' {
+                let is_drive = i == start + 1 && b[start].is_ascii_alphabetic() && (i + 1 == b.len() || b[i + 1] == b'/' || b[i + 1] == b'\\');
+                if !is_drive {
+                    if i > start {
+                        out.push(piece[start..i].to_string());
+                    }
+                    start = i + 1;
+                }
+            }
+            i += 1;
+        }
+        if start < b.len() {
+            out.push(piece[start..].to_string());
+        }
+    }
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
+
+/// PATH as native Windows children expect it.
+pub fn native_path_list(s: &str) -> String {
+    let parts: Vec<String> = split_path_list(s)
+        .into_iter()
+        .map(|p| qcore::posix_to_windows(&p).unwrap_or(p).replace('/', "\\"))
+        .collect();
+    parts.join(";")
+}
+
+// ------------------------------------------------------------ cache
+
+struct Entry {
+    path: Option<PathBuf>,
+    at: u64,
+}
+
+static CACHE: Mutex<Option<HashMap<u64, HashMap<String, Entry>>>> = Mutex::new(None);
+
+fn key_hash(path: &str, pathext: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    pathext.hash(&mut h);
+    h.finish()
+}
+
+pub fn path_changed() {
+    // Entries are keyed by PATH; nothing to do. Kept for symmetry/`hash -r`.
+}
+
+pub fn clear_cache() {
+    *CACHE.lock().unwrap() = None;
+}
+
+pub fn pathext_list(sh: &Shell) -> Vec<String> {
+    let pe = sh.get("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    pe.split(';').filter(|s| s.starts_with('.')).map(|s| s.to_ascii_lowercase()).collect()
+}
+
+/// Search PATH for `name` (no directory part).
+pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
+    let path = sh.get("PATH").unwrap_or_default();
+    let pathext = sh.get("PATHEXT").unwrap_or_default();
+    let k = key_hash(&path, &pathext);
+    let lname = name.to_ascii_lowercase();
+    let now = sys::tick_ms();
+    {
+        let mut g = CACHE.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        if let Some(m) = map.get(&k) {
+            if let Some(e) = m.get(&lname) {
+                match &e.path {
+                    Some(p) => return Some(p.clone()),
+                    None if now.saturating_sub(e.at) < 1500 => return None,
+                    None => {}
+                }
+            }
+        }
+    }
+    let exts = pathext_list(sh);
+    let has_ext = name.rfind('.').is_some_and(|i| exts.contains(&name[i..].to_ascii_lowercase()));
+    let mut found = None;
+    'dirs: for dir in split_path_list(&path) {
+        let dir = qcore::posix_to_windows(&dir).unwrap_or(dir);
+        let names = find_names(&dir, &format!("{name}*"));
+        if names.is_empty() {
+            continue;
+        }
+        let pick = |n: &str| names.iter().find(|(f, d)| !d && f.eq_ignore_ascii_case(n)).map(|(f, _)| f.clone());
+        if has_ext {
+            if let Some(f) = pick(name) {
+                found = Some(Path::new(&dir).join(f));
+                break 'dirs;
+            }
+            continue;
+        }
+        for e in &exts {
+            if let Some(f) = pick(&format!("{name}{e}")) {
+                found = Some(Path::new(&dir).join(f));
+                break 'dirs;
+            }
+        }
+        if let Some(f) = pick(name) {
+            // Extensionless file: only if it is a script.
+            let p = Path::new(&dir).join(&f);
+            if is_script_file(&p) {
+                found = Some(p);
+                break 'dirs;
+            }
+        }
+    }
+    let found = found.map(|p| PathBuf::from(qcore::to_slash(&p.to_string_lossy())));
+    let mut g = CACHE.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() > 64 {
+        map.clear();
+    }
+    map.entry(k).or_default().insert(lname, Entry { path: found.clone(), at: now });
+    found
+}
+
+fn is_script_file(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 2];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"#!"
+}
+
+/// Native tools to try when a POSIX tool name is not on PATH.
+fn fallbacks(name: &str) -> &'static [&'static str] {
+    match name {
+        "cc" | "c99" | "c11" => &["clang", "gcc", "icx"],
+        "c++" | "CC" => &["clang++", "g++", "icpx"],
+        "gcc" => &["clang"],
+        "g++" => &["clang++"],
+        "cpp" => &["clang-cpp"],
+        "ar" => &["llvm-ar"],
+        "ranlib" => &["llvm-ranlib"],
+        "nm" => &["llvm-nm"],
+        "strip" => &["llvm-strip"],
+        "objdump" => &["llvm-objdump"],
+        "objcopy" => &["llvm-objcopy"],
+        "readelf" => &["llvm-readelf"],
+        "size" => &["llvm-size"],
+        "strings" => &["llvm-strings"],
+        "addr2line" => &["llvm-addr2line"],
+        "ld" => &["ld.lld"],
+        "gfortran" | "f77" | "f95" | "fc" => &["ifx", "flang"],
+        "python3" => &["python", "py"],
+        "python" => &["python3", "py"],
+        "pip3" => &["pip"],
+        "gdb" => &["lldb"],
+        _ => &[],
+    }
+}
+
+/// The interpreter search for a shebang name (`python3`, `perl`, ...).
+pub fn find_interpreter(sh: &Shell, name: &str) -> Option<PathBuf> {
+    find_in_path(sh, name).or_else(|| fallbacks(name).iter().find_map(|f| find_in_path(sh, f)))
+}
+
+fn applet_disabled(sh: &Shell, name: &str) -> bool {
+    match sh.var("QPSH_NATIVE").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) {
+        Some(list) => list.split([' ', ',', ':']).any(|n| n == name),
+        None => false,
+    }
+}
+
+/// Resolve a command name.
+pub fn resolve(sh: &mut Shell, name: &str) -> Resolved {
+    if name.is_empty() {
+        return Resolved::NotFound;
+    }
+    let has_sep = name.contains('/') || name.contains('\\');
+    if !has_sep {
+        if let Some(f) = super::builtins::special(name) {
+            return Resolved::Special(f);
+        }
+        if let Some(b) = sh.funcs.get(name) {
+            return Resolved::Function(b.clone());
+        }
+        if let Some(f) = super::builtins::regular(name) {
+            return Resolved::Builtin(f);
+        }
+        if let Some((f, canon)) = crate::applets::find(name) {
+            if !applet_disabled(sh, name) {
+                return Resolved::Applet(f, canon);
+            }
+        }
+        if let Some(p) = sh.hashed.lock().unwrap().get(name).cloned() {
+            return Resolved::External(p);
+        }
+        if let Some(p) = find_in_path(sh, name) {
+            return own_exe(sh, p);
+        }
+        for f in fallbacks(name) {
+            if let Some(p) = find_in_path(sh, f) {
+                return Resolved::External(p);
+            }
+        }
+        return Resolved::NotFound;
+    }
+    let p = qcore::resolve(&sh.cwd, name);
+    if let Some(a) = sys::file_attributes(&p) {
+        if a & sys::FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return own_exe(sh, p);
+        }
+    }
+    // Try PATHEXT extensions.
+    if p.extension().is_none() {
+        for e in pathext_list(sh) {
+            let mut s = p.as_os_str().to_owned();
+            s.push(&e);
+            let c = PathBuf::from(s);
+            if sys::file_attributes(&c).is_some_and(|a| a & sys::FILE_ATTRIBUTE_DIRECTORY == 0) {
+                return own_exe(sh, c);
+            }
+        }
+    }
+    if p.is_dir() {
+        return Resolved::External(p);
+    }
+    // Well-known POSIX locations: /bin/sh, /usr/bin/env, ...
+    let n = qcore::to_slash(name);
+    for prefix in ["/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/", "/usr/local/sbin/", "/usr/xpg4/bin/", "/opt/local/bin/"] {
+        if let Some(base) = n.strip_prefix(prefix) {
+            if !base.contains('/') && !base.is_empty() {
+                return resolve(sh, base);
+            }
+        }
+    }
+    Resolved::NotFound
+}
+
+/// If `p` is one of our own hardlinks (bin/ls.exe → qpsh), run in-process.
+fn own_exe(_sh: &Shell, p: PathBuf) -> Resolved {
+    let g = super::exec::global();
+    if let (Some(parent), Some(stem)) = (p.parent(), p.file_stem()) {
+        let ext_ok = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if ext_ok && same_dir(parent, &g.bin_dir) {
+            let stem = stem.to_string_lossy().to_ascii_lowercase();
+            if let Some(f) = super::builtins::regular(&stem) {
+                return Resolved::Builtin(f);
+            }
+            if let Some((f, canon)) = crate::applets::find(&stem) {
+                return Resolved::Applet(f, canon);
+            }
+        }
+    }
+    Resolved::External(p)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let na = qcore::to_slash(&a.to_string_lossy()).trim_end_matches('/').to_ascii_lowercase();
+    let nb = qcore::to_slash(&b.to_string_lossy()).trim_end_matches('/').to_ascii_lowercase();
+    na == nb
+}
+
+// ------------------------------------------------------------ file kinds
+
+pub enum FileKind {
+    Native,
+    Batch,
+    PowerShell,
+    /// Shell or other script: interpreter (path/name) and its arguments.
+    Script(Option<(String, Vec<String>)>),
+    Directory,
+    Missing,
+    Unreadable,
+}
+
+pub fn classify_file(p: &Path) -> FileKind {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "exe" | "com" => return FileKind::Native,
+        "bat" | "cmd" => return FileKind::Batch,
+        "ps1" => return FileKind::PowerShell,
+        _ => {}
+    }
+    use std::io::Read;
+    let mut f = match std::fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) => {
+            return match e.kind() {
+                std::io::ErrorKind::NotFound => FileKind::Missing,
+                _ if p.is_dir() => FileKind::Directory,
+                _ => FileKind::Unreadable,
+            };
+        }
+    };
+    if p.is_dir() {
+        return FileKind::Directory;
+    }
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = &buf[..n];
+    if head.starts_with(b"MZ") {
+        return FileKind::Native;
+    }
+    if head.starts_with(b"#!") {
+        let end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
+        let line = String::from_utf8_lossy(&head[2..end]).trim().trim_end_matches('\r').to_string();
+        let mut parts = line.split_whitespace().map(|s| s.to_string());
+        let interp = match parts.next() {
+            Some(i) => i,
+            None => return FileKind::Script(None),
+        };
+        let mut args: Vec<String> = parts.collect();
+        let base = interp.rsplit(['/', '\\']).next().unwrap_or(&interp).to_string();
+        if base == "env" {
+            // #!/usr/bin/env [-S] prog args
+            while args.first().is_some_and(|a| a.starts_with('-')) {
+                args.remove(0);
+            }
+            if args.is_empty() {
+                return FileKind::Script(None);
+            }
+            let prog = args.remove(0);
+            return FileKind::Script(Some((prog, args)));
+        }
+        return FileKind::Script(Some((interp, args)));
+    }
+    let probe = &head[..n.min(80)];
+    if probe.contains(&0) {
+        return FileKind::Unreadable;
+    }
+    FileKind::Script(None)
+}
+
+// ------------------------------------------------------------ args
+
+/// Convert a POSIX-style path argument for a native program. Only
+/// unambiguous forms are converted: `/c/...` (with a slash after the
+/// drive letter), `/cygdrive/c/...`, `/tmp...` and `/dev/null`. A bare
+/// `/c` (e.g. `cmd /c`) is never touched.
+pub fn convert_arg(a: &str) -> Option<String> {
+    // MSYS convention: `//c` means a literal `/c` (cmd //c, findstr //i).
+    if let Some(rest) = a.strip_prefix("//") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(format!("/{rest}"));
+        }
+        return None;
+    }
+    // `--prefix=/c/x`, `-I/c/x`, `-L/tmp/lib`: convert the path part.
+    if !a.starts_with('/') {
+        if let Some(eq) = a.find("=/") {
+            if a[..eq].starts_with('-') || a[..eq].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                if let Some(t) = convert_path_only(&a[eq + 1..]) {
+                    return Some(format!("{}{}", &a[..=eq], t));
+                }
+            }
+        }
+        if a.len() > 3 && a.starts_with('-') && a.as_bytes()[2] == b'/' && matches!(a.as_bytes()[1], b'I' | b'L') {
+            if let Some(t) = convert_path_only(&a[2..]) {
+                return Some(format!("{}{}", &a[..2], t));
+            }
+        }
+        return None;
+    }
+    convert_path_only(a)
+}
+
+fn convert_path_only(a: &str) -> Option<String> {
+    if !a.starts_with('/') || a.len() < 3 {
+        if a == "/tmp" {
+            return qcore::posix_to_windows(a);
+        }
+        return None;
+    }
+    let b = a.as_bytes();
+    let drive = b[1].is_ascii_alphabetic() && b[2] == b'/';
+    if drive || a.starts_with("/cygdrive/") || a.starts_with("/tmp/") || a == "/tmp" || a == "/dev/null" {
+        return qcore::posix_to_windows(a);
+    }
+    None
+}
+
+/// Write a response file for long command lines, if the tool supports it.
+pub fn response_file(path: &Path, argv: &[String]) -> std::io::Result<Option<PathBuf>> {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let msvc = matches!(stem.as_str(), "cl" | "link" | "lib" | "lld-link" | "clang-cl" | "icx-cl" | "icl" | "ml64" | "rc" | "mt" | "llvm-lib" | "dumpbin");
+    let gnu = stem.starts_with("clang")
+        || stem.starts_with("gcc")
+        || stem.starts_with("g++")
+        || stem.ends_with("-gcc")
+        || stem.ends_with("-g++")
+        || matches!(stem.as_str(), "cc" | "c++" | "ld" | "ld.lld" | "lld" | "ar" | "llvm-ar" | "icx" | "icpx" | "ifx" | "nvcc" | "llvm-ranlib" | "zig");
+    if !msvc && !gnu {
+        return Ok(None);
+    }
+    let g = super::exec::global();
+    let n = g.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = qcore::temp_dir().join(format!("qpsh-{}-{}.rsp", g.pid, n));
+    let mut text = String::new();
+    for a in &argv[1..] {
+        let a = convert_arg(a).unwrap_or_else(|| a.clone());
+        if msvc {
+            sys::quote_arg(&mut text, &a, false);
+        } else {
+            // GNU response file: backslash escapes inside double quotes.
+            text.push('"');
+            for c in a.chars() {
+                if c == '"' || c == '\\' {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            text.push('"');
+        }
+        text.push('\n');
+    }
+    if msvc {
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&file, bytes)?;
+    } else {
+        std::fs::write(&file, text)?;
+    }
+    Ok(Some(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_lists() {
+        assert_eq!(split_path_list(r"C:\a;D:/b"), vec![r"C:\a", "D:/b"]);
+        assert_eq!(split_path_list("/usr/bin:/bin;C:/x"), vec!["/usr/bin", "/bin", "C:/x"]);
+        assert_eq!(split_path_list("/opt/x:C:/y"), vec!["/opt/x", "C:/y"]);
+        assert_eq!(native_path_list("/c/foo:C:/bar"), r"C:\foo;C:\bar");
+    }
+
+    #[test]
+    fn args() {
+        assert_eq!(convert_arg("/c"), None);
+        assert_eq!(convert_arg("/c/x").as_deref(), Some("C:/x"));
+        assert_eq!(convert_arg("/usr/x"), None);
+        assert_eq!(convert_arg("-I/c/x").as_deref(), Some("-IC:/x"));
+        assert_eq!(convert_arg("//c").as_deref(), Some("/c"));
+        assert_eq!(convert_arg("//srv/share"), None);
+        assert_eq!(convert_arg("--prefix=/c/opt").as_deref(), Some("--prefix=C:/opt"));
+        assert_eq!(convert_arg("a=/usr/x"), None);
+    }
+}
