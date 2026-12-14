@@ -1,0 +1,11 @@
+# comment line
+prefix=/opt/foo
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+Name: Foo
+Description: The foo library
+URL: https://example.org/foo
+Version: 1.4.2
+Libs: -L${libdir} -lfoo
+Cflags: -I${includedir} -DFOO=1

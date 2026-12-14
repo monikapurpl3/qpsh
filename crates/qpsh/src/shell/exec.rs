@@ -218,6 +218,10 @@ pub struct Shell {
     env_cache: Option<(u64, Arc<Vec<(String, String)>>, Arc<Vec<u16>>)>,
     pub pipestatus: Vec<i32>,
     pub dirstack: Vec<PathBuf>,
+    /// organic: fingerprint of the applied prefixes, and what was added
+    /// to each variable (removed again when leaving the project).
+    pub organic_key: String,
+    pub organic_added: Vec<(String, Vec<String>)>,
     pub getopts_sub: usize,
     pub arith_depth: u32,
     pub funcnames: Vec<String>,
@@ -262,6 +266,8 @@ impl Shell {
             env_cache: None,
             pipestatus: Vec::new(),
             dirstack: Vec::new(),
+            organic_key: String::new(),
+            organic_added: Vec::new(),
             getopts_sub: 0,
             arith_depth: 0,
             funcnames: Vec::new(),
@@ -319,6 +325,8 @@ impl Shell {
             env_cache: None,
             pipestatus: Vec::new(),
             dirstack: Vec::new(),
+            organic_key: String::new(),
+            organic_added: Vec::new(),
             getopts_sub: 0,
             arith_depth: 0,
             funcnames: Vec::new(),

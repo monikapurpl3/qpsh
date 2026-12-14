@@ -1,0 +1,5 @@
+Name: prov
+Description: provides virt
+Version: 3.1
+Provides: virt = 3.1
+Libs: -lprov

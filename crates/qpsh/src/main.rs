@@ -57,6 +57,7 @@ fn real_main(args: Vec<String>) -> i32 {
     }
     let mut sh = Shell::new();
     import_env(&mut sh, &name);
+    envimport::organic_refresh(&mut sh);
     match name.as_str() {
         "qpsh" | "sh" | "bash" | "dash" | "ash" | "ksh" => {
             sh.is_bash = name == "bash";

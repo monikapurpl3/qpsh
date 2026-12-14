@@ -245,7 +245,9 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     }
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
-    let lib_unset = sh.get("LIB").is_none_or(|v| v.trim().is_empty());
+    // The MSVC environment is loaded when vcvars' marker is missing (LIB
+    // alone may hold organic's prefix directories).
+    let lib_unset = sh.get("VCToolsInstallDir").is_none_or(|v| v.trim().is_empty());
     let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname");
     let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++")
         && path.is_some_and(|p| {
@@ -414,4 +416,56 @@ pub fn batenv(sh: &mut Shell, file: &str, args: &[String]) -> i32 {
     let o = parse_opts(args);
     let p = qcore::resolve(&sh.cwd, file);
     import(sh, &p, &o.rest, o.quiet, o.refresh)
+}
+
+/// organic: apply the library prefixes of the current directory (vcpkg,
+/// conda, pixi, ORGANIC_PREFIX) to PATH, INCLUDE, LIB, PKG_CONFIG_PATH and
+/// CMAKE_PREFIX_PATH, undoing what the previous directory added. Called at
+/// startup and after every directory change; cheap when nothing changed.
+pub fn organic_refresh(sh: &mut Shell) {
+    let off = sh.get("ORGANIC_AUTO").as_deref() == Some("0");
+    let env = sh.env_pairs();
+    let prefixes = if off { Vec::new() } else { organic::detect(&sh.cwd, &env) };
+    let key: String = prefixes.iter().map(|p| qcore::display_path(&p.root)).collect::<Vec<_>>().join("|");
+    if key == sh.organic_key {
+        return;
+    }
+    let mut path_changed = false;
+    for (var, added) in std::mem::take(&mut sh.organic_added) {
+        if let Some(cur) = sh.get(&var) {
+            let v = organic::remove(&cur, &added);
+            if v.is_empty() {
+                let _ = sh.unset(&var);
+            } else {
+                let _ = sh.set_exported(&var, v);
+            }
+        }
+        path_changed |= var == "PATH";
+    }
+    for (var, add) in organic::entries(&prefixes) {
+        if add.is_empty() {
+            continue;
+        }
+        let (v, added) = organic::prepend(sh.get(var).as_deref(), &add);
+        if added.is_empty() {
+            continue;
+        }
+        let _ = sh.set_exported(var, v);
+        path_changed |= var == "PATH";
+        sh.organic_added.push((var.to_string(), added));
+    }
+    let was_active = !sh.organic_key.is_empty();
+    sh.organic_key = key;
+    if path_changed {
+        crate::shell::lookup::clear_cache();
+    }
+    if sh.interactive && sh.subshell == 0 {
+        let labels: Vec<String> = prefixes.iter().map(|p| p.label()).collect();
+        let msg = if labels.is_empty() {
+            if was_active { "organic: left the project's library prefixes".to_string() } else { return }
+        } else {
+            format!("organic: using {}", labels.join(", "))
+        };
+        let _ = writeln!(sh.stderr(), "\x1b[2m{msg}\x1b[0m");
+    }
 }

@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "organic"
+version = "0.1.0"
+dependencies = [
+ "qcore",
+]
+
+[[package]]
 name = "qawk"
 version = "0.1.0"
 dependencies = [
@@ -25,6 +32,7 @@ dependencies = [
 name = "qpsh"
 version = "0.1.0"
 dependencies = [
+ "organic",
  "qawk",
  "qcore",
  "qmake",

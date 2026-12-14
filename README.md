@@ -65,6 +65,7 @@ numbers.
 ```powershell
 cargo test --workspace                    # unit tests of every crate
 cargo test -p qpsh --test make            # 75 make cases recorded from GNU make 4.4.1
+cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activation
 ```
 
 Re-record the make cases from GNU make (MSYS2) with
@@ -162,6 +163,59 @@ It also adds:
 * A missing prerequisite is reported with its dependency chain and
   similarly named files.
 
+## Libraries: organic
+
+qpsh has no package repository of its own. Windows already has native,
+MSVC-compatible libraries: vcpkg builds them with your compiler, and
+conda-forge (through conda or pixi) ships them prebuilt. What has been
+missing is the glue that lets `./configure`, CMake, make and compilers find
+them. **organic** is that glue.
+
+When you `cd` into a project, qpsh finds its library prefixes. It looks at
+the nearest project first, then the environment:
+
+* `.pixi/envs/<env>` (a pixi project)
+* `vcpkg.json` with `vcpkg_installed/<triplet>`, next to it or in a build
+  directory such as `build/` or `out/build/<preset>/`
+* `CONDA_PREFIX` (an activated conda environment)
+* `VCPKG_ROOT/installed/<triplet>` (vcpkg classic mode)
+* `ORGANIC_PREFIX` (a `;`-list of your own prefixes)
+
+It then puts their directories in front of `PATH`, `INCLUDE`, `LIB`,
+`PKG_CONFIG_PATH` and `CMAKE_PREFIX_PATH`, and takes them out again when
+you leave the project. A plain `clang main.c -lz` compiles and links
+against the project's zlib with no flags, and CMake's `find_package` and
+`pkg_check_modules` find it too.
+
+```
+$ cd ~/src/demo
+organic: using vcpkg x64-windows
+$ organic
+vcpkg x64-windows      ./vcpkg_installed/x64-windows  (12 packages, active)
+$ organic which zlib
+zlib 1.3.1 (vcpkg x64-windows)
+  file    ./vcpkg_installed/x64-windows/lib/pkgconfig/zlib.pc
+  ...
+```
+
+| command | |
+|---|---|
+| `organic` | the prefixes this directory uses |
+| `organic list` | their packages (pkg-config modules) with versions |
+| `organic which NAME` | where a package comes from, with its flags |
+| `organic env [--sh\|--cmd\|--pwsh]` | the same environment for cmd, PowerShell or CI |
+
+`ORGANIC_AUTO=0` turns automatic activation off.
+
+`pkg-config` (also `pkgconf`) is built in and pkgconf-compatible. It
+handles `Requires`/`Requires.private`, `--static`, version checks,
+`Provides`, `--msvc-syntax`, `--define-variable` and the `-only-*` queries,
+and it matches pkgconf's output on the test suite. As pkgconf does on
+Windows, it relocates `prefix` to where the `.pc` file actually is. Its
+default search path is the current project's organic prefixes, so it works
+without `PKG_CONFIG_PATH`. `qpsh --install` links `pkg-config.exe` so
+native CMake and meson use it too.
+
 ## Applets
 
 grep/egrep/fgrep, sed, awk (gawk extensions: `gensub`, `asort`,
@@ -182,6 +236,8 @@ instead.
 | `QPSH_TMP`        | directory used for `/tmp` |
 | `QPSHRC`          | interactive startup file (default `~/.qpshrc`) |
 | `QMAKE_PROGRESS`  | `0`/`1`: make progress counters off/on |
+| `ORGANIC_AUTO=0`  | don't apply project library prefixes on `cd` |
+| `ORGANIC_PREFIX`  | extra library prefixes (`;`-list) for organic |
 
 ## Layout
 
@@ -194,6 +250,7 @@ instead.
 | `crates/qtext` | grep and sed |
 | `crates/qregex`| POSIX BRE/ERE engine (lazy DFA + Pike VM, SIMD prefilters) |
 | `crates/qawk`  | awk |
+| `crates/organic` | organic: library prefixes (vcpkg, conda, pixi) and pkg-config |
 
 Everything is written against `std` and the Win32 API directly: there are
 no third-party crates.

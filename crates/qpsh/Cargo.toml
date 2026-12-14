@@ -16,3 +16,4 @@ qmake = { path = "../qmake" }
 qtext = { path = "../qtext" }
 qawk = { path = "../qawk" }
 qutils = { path = "../qutils" }
+organic = { path = "../organic" }

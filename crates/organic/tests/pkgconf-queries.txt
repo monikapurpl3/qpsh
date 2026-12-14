@@ -1,0 +1,31 @@
+--dont-define-prefix --cflags bar
+--dont-define-prefix --libs bar
+--dont-define-prefix --libs --static bar
+--modversion foo bar
+--exists 'foo >= 2'
+--print-errors --exists 'foo >= 2'
+--atleast-version 1.0 foo
+--dont-define-prefix --variable=prefix bar
+--print-requires bar
+--print-requires-private bar
+--dont-define-prefix --cflags-only-I bar
+--dont-define-prefix --cflags-only-other bar
+--dont-define-prefix --libs-only-l --static bar
+--dont-define-prefix --libs-only-L bar
+--dont-define-prefix --libs-only-other --static bar
+--print-errors --exists nothere
+--cflags nothere
+--short-errors --print-errors --cflags nothere
+--list-all
+--print-variables foo
+--dont-define-prefix --msvc-syntax --libs bar
+--modversion virt
+--print-provides prov
+--dont-define-prefix --cflags --libs sp
+--define-prefix --variable=prefix foo
+--dont-define-prefix --define-variable=prefix=/x --cflags foo
+--exists bar baz
+--modversion 'foo > 1.4.1'
+--modversion 'foo < 1.4.1'
+--atleast-pkgconfig-version 0.9.0
+--dont-define-prefix --variable=pcfiledir zlib

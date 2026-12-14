@@ -1,0 +1,6 @@
+prefix=/opt/with space
+Name: sp
+Description: spaces
+Version: 1
+Cflags: -I"${prefix}/include" -DMSG=\"hi\"
+Libs: -L"${prefix}/lib" -lsp

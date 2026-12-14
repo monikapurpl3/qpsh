@@ -1,0 +1,131 @@
+//! organic tests through the qpsh binary:
+//! - pkg-config against output recorded from pkgconf (MSYS2's 3.x):
+//!   every line of `crates/organic/tests/pkgconf-queries.txt` is run with
+//!   the .pc files of `crates/organic/tests/pc/` as PKG_CONFIG_LIBDIR.
+//!   Re-record with ORGANIC_BLESS=C:/msys64/usr/bin/bash.exe.
+//! - prefix activation: entering a vcpkg manifest project sets PATH,
+//!   INCLUDE, LIB, PKG_CONFIG_PATH and CMAKE_PREFIX_PATH; leaving undoes it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn organic_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../organic/tests")
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// C:/x -> /c/x
+fn msys(p: &Path) -> String {
+    let s = slash(p);
+    format!("/{}{}", s[..1].to_lowercase(), &s[2..])
+}
+
+fn qpsh(script: &str, cwd: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh"))
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .env_remove("PKG_CONFIG_PATH")
+        .env_remove("CMAKE_PREFIX_PATH")
+        .env_remove("CONDA_PREFIX")
+        .env_remove("VCPKG_ROOT")
+        .env_remove("ORGANIC_PREFIX")
+        .env_remove("INCLUDE")
+        .env_remove("LIB")
+        .output()
+        .unwrap();
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    s.replace("\r\n", "\n")
+}
+
+#[test]
+fn pkg_config_matches_pkgconf() {
+    let root = tmp("organic-pc");
+    let libdir = root.join("lib/pkgconfig");
+    std::fs::create_dir_all(&libdir).unwrap();
+    for e in std::fs::read_dir(organic_dir().join("pc")).unwrap().flatten() {
+        std::fs::copy(e.path(), libdir.join(e.file_name())).unwrap();
+    }
+    let queries = std::fs::read_to_string(organic_dir().join("pkgconf-queries.txt")).unwrap().replace("\r\n", "\n");
+    let mut script = String::new();
+    for q in queries.lines().filter(|l| !l.trim().is_empty()) {
+        script.push_str(&format!("echo '## {}'; $PC {q} 2>&1; echo \"[rc=$?]\"\n", q.replace('\'', "")));
+    }
+    let bless = std::env::var("ORGANIC_BLESS").ok();
+    let got = match &bless {
+        Some(bash) => {
+            let usr = Path::new(bash).parent().unwrap().to_string_lossy().into_owned();
+            let unix = msys(&libdir);
+            let out = Command::new(bash)
+                .arg("-c")
+                .arg(format!("export PKG_CONFIG_LIBDIR='{unix}'; unset PKG_CONFIG_PATH; PC=pkgconf\n{script}"))
+                .env("PATH", format!("{usr};{}", std::env::var("PATH").unwrap_or_default()))
+                .output()
+                .unwrap();
+            let s = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            // MSYS spells C:/x as /c/x.
+            s.replace(&msys(&root), "<ROOT>")
+        }
+        None => {
+            let s = qpsh(&format!("export PKG_CONFIG_LIBDIR='{}'; PC=pkg-config\n{script}", slash(&libdir)), &root);
+            s.replace(&slash(&root), "<ROOT>")
+        }
+    };
+    let expected = organic_dir().join("pkgconf-expected.txt");
+    if bless.is_some() {
+        std::fs::write(&expected, &got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n");
+    if got.trim_end() != want.trim_end() {
+        let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
+        for i in 0..g.len().max(w.len()) {
+            if g.get(i) != w.get(i) {
+                panic!("pkg-config differs from pkgconf at line {}:\nwant: {:?}\ngot:  {:?}", i + 1, w.get(i), g.get(i));
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_activation_follows_cd() {
+    let root = tmp("organic-act");
+    let proj = root.join("proj");
+    let inst = proj.join("vcpkg_installed/x64-windows");
+    for d in ["include", "lib/pkgconfig", "bin", "src"] {
+        std::fs::create_dir_all(inst.join(d)).unwrap();
+    }
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("vcpkg.json"), "{\"name\":\"t\",\"version\":\"1.0\"}").unwrap();
+    std::fs::write(
+        inst.join("lib/pkgconfig/zz.pc"),
+        "prefix=${pcfiledir}/../..\nName: zz\nDescription: test\nVersion: 4.2\nCflags: -I${prefix}/include\nLibs: -L${prefix}/lib -lzz\n",
+    )
+    .unwrap();
+    let script = "show() { echo \"PKG=${PKG_CONFIG_PATH:-none}\"; echo \"INC=${INCLUDE:-none}\"; echo \"CMAKE=${CMAKE_PREFIX_PATH:-none}\"; }\n\
+        show\n\
+        cd proj/src; show; pkg-config --modversion zz; pkg-config --libs zz\n\
+        cd ../..; show; pkg-config --exists zz; echo \"exists=$?\"\n\
+        ORGANIC_AUTO=0; cd proj; show\n";
+    let out = qpsh(script, &root).replace(&slash(&root), "<ROOT>").replace(&slash(&root).replace('/', "\\"), "<ROOT>");
+    let want = "PKG=none\nINC=none\nCMAKE=none\n\
+        PKG=<ROOT>/proj/vcpkg_installed/x64-windows/lib/pkgconfig\n\
+        INC=<ROOT>\\proj\\vcpkg_installed\\x64-windows\\include\n\
+        CMAKE=<ROOT>/proj/vcpkg_installed/x64-windows\n\
+        4.2\n\
+        -L<ROOT>/proj/vcpkg_installed/x64-windows/lib -lzz\n\
+        PKG=none\nINC=none\nCMAKE=none\nexists=1\n\
+        PKG=none\nINC=none\nCMAKE=none\n";
+    assert_eq!(out, want);
+}

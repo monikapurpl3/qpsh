@@ -1,0 +1,9 @@
+[package]
+name = "organic"
+description = "organic: native library prefixes (vcpkg, conda-forge, pixi) and pkg-config for qpsh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qcore = { path = "../qcore" }

@@ -318,6 +318,7 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
     sh.cwd = std::path::PathBuf::from(&new);
     let _ = sh.set("OLDPWD", old);
     let _ = sh.set_exported("PWD", new.clone());
+    crate::envimport::organic_refresh(sh);
     if print {
         out(sh, &format!("{new}\n"));
     }

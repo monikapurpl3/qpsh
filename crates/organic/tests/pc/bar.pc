@@ -1,0 +1,11 @@
+prefix=/opt/bar
+libdir=${prefix}/lib
+includedir=${prefix}/include
+Name: Bar
+Description: bar needs foo and zlib
+Version: 2.0.0
+Requires: foo >= 1.0, zlib
+Requires.private: baz
+Libs: -L${libdir} -lbar -lshared
+Libs.private: -lm -pthread
+Cflags: -I${includedir}/bar -DBAR -I${includedir}

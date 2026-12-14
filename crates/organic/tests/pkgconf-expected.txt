@@ -1,0 +1,112 @@
+## --dont-define-prefix --cflags bar
+-I/opt/bar/include/bar -DBAR -I/opt/bar/include -I/opt/foo/include -DFOO=1 -I<ROOT>/lib/pkgconfig/../../include -DBAZ
+[rc=0]
+## --dont-define-prefix --libs bar
+-L/opt/bar/lib -lbar -lshared -L/opt/foo/lib -lfoo -L<ROOT>/lib/pkgconfig/../../lib -lzlib
+[rc=0]
+## --dont-define-prefix --libs --static bar
+-L/opt/bar/lib -lbar -lm -pthread -L/opt/foo/lib -lfoo -L<ROOT>/lib/pkgconfig/../../lib -lzlib -lbaz -lshared
+[rc=0]
+## --modversion foo bar
+1.4.2
+2.0.0
+[rc=0]
+## --exists foo >= 2
+[rc=1]
+## --print-errors --exists foo >= 2
+Package dependency requirement 'foo >= 2' could not be satisfied.
+Package 'foo' has version '1.4.2', required version is '>= 2'
+[rc=1]
+## --atleast-version 1.0 foo
+[rc=0]
+## --dont-define-prefix --variable=prefix bar
+/opt/bar
+[rc=0]
+## --print-requires bar
+foo >= 1.0
+zlib
+[rc=0]
+## --print-requires-private bar
+baz
+[rc=0]
+## --dont-define-prefix --cflags-only-I bar
+-I/opt/bar/include/bar -I/opt/bar/include -I/opt/foo/include -I<ROOT>/lib/pkgconfig/../../include
+[rc=0]
+## --dont-define-prefix --cflags-only-other bar
+-DBAR -DFOO=1 -DBAZ
+[rc=0]
+## --dont-define-prefix --libs-only-l --static bar
+-lbar -lm -lfoo -lzlib -lbaz -lshared
+[rc=0]
+## --dont-define-prefix --libs-only-L bar
+-L/opt/bar/lib -L/opt/foo/lib -L<ROOT>/lib/pkgconfig/../../lib
+[rc=0]
+## --dont-define-prefix --libs-only-other --static bar
+-pthread
+[rc=0]
+## --print-errors --exists nothere
+Package nothere was not found in the pkg-config search path.
+Perhaps you should add the directory containing `nothere.pc'
+to the PKG_CONFIG_PATH environment variable
+Package 'nothere' not found
+[rc=1]
+## --cflags nothere
+Package nothere was not found in the pkg-config search path.
+Perhaps you should add the directory containing `nothere.pc'
+to the PKG_CONFIG_PATH environment variable
+Package 'nothere' not found
+[rc=1]
+## --short-errors --print-errors --cflags nothere
+Package 'nothere' not found
+[rc=1]
+## --list-all
+pkg-config                     pkg-config - virtual package defining pkgconf API version supported
+pkgconf                        pkgconf - virtual package defining pkgconf API version supported
+bar                            Bar - bar needs foo and zlib
+baz                            baz - baz
+foo                            Foo - The foo library
+prov                           prov - provides virt
+virt                           prov - provides virt (provided by prov)
+sp                             sp - spaces
+zlib                           zlib - zlib compression library
+[rc=0]
+## --print-variables foo
+pcfiledir
+prefix
+exec_prefix
+libdir
+includedir
+[rc=0]
+## --dont-define-prefix --msvc-syntax --libs bar
+/libpath:/opt/bar/lib bar.lib shared.lib /libpath:/opt/foo/lib foo.lib /libpath:<ROOT>/lib/pkgconfig/../../lib zlib.lib
+[rc=0]
+## --modversion virt
+3.1
+[rc=0]
+## --print-provides prov
+virt = 3.1
+prov = 3.1
+[rc=0]
+## --dont-define-prefix --cflags --libs sp
+-I/opt/with\ space/include -DMSG=\"hi\" -L/opt/with\ space/lib -lsp
+[rc=0]
+## --define-prefix --variable=prefix foo
+<ROOT>
+[rc=0]
+## --dont-define-prefix --define-variable=prefix=/x --cflags foo
+-I/x/include -DFOO=1
+[rc=0]
+## --exists bar baz
+[rc=0]
+## --modversion foo > 1.4.1
+1.4.2
+[rc=0]
+## --modversion foo < 1.4.1
+Package dependency requirement 'foo < 1.4.1' could not be satisfied.
+Package 'foo' has version '1.4.2', required version is '< 1.4.1'
+[rc=1]
+## --atleast-pkgconfig-version 0.9.0
+[rc=0]
+## --dont-define-prefix --variable=pcfiledir zlib
+<ROOT>/lib/pkgconfig
+[rc=0]
