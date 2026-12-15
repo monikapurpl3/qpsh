@@ -81,9 +81,9 @@ fn unpack_tar(tar: &[u8], dest: &Path) -> Result<(), String> {
 /// Unpack a downloaded package archive into `dest`.
 pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> Result<(), String> {
     if filename.ends_with(".conda") {
-        for (name, member) in archive::zip_stored(data)? {
+        for (name, member) in archive::zip_entries(data)? {
             if name.ends_with(".tar.zst") && (name.starts_with("pkg-") || name.starts_with("info-")) {
-                unpack_tar(&crate::zstd::decompress(member)?, dest)?;
+                unpack_tar(&crate::zstd::decompress(&member)?, dest)?;
             }
         }
         Ok(())

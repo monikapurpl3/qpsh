@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod deflate;
 pub mod glob;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 

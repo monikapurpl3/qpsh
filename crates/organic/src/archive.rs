@@ -117,8 +117,8 @@ pub fn tar_entries(b: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     Ok(out)
 }
 
-/// Stored (uncompressed) zip members: (name, data).
-pub fn zip_stored(b: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
+/// Zip members (stored or deflated): (name, data).
+pub fn zip_entries(b: &[u8]) -> Result<Vec<(String, std::borrow::Cow<'_, [u8]>)>, String> {
     let le16 = |p: usize| b[p] as usize | (b[p + 1] as usize) << 8;
     let le32 = |p: usize| le16(p) | le16(p + 2) << 16;
     // End of central directory: scan back over a possible comment.
@@ -176,7 +176,7 @@ pub fn zip_stored(b: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
             x += 4 + sz;
         }
         cd += 46 + nlen + xlen + clen;
-        if method != 0 {
+        if method != 0 && method != 8 {
             return Err(format!("zip: {name}: compression method {method} is not supported"));
         }
         if off + 30 > b.len() {
@@ -186,7 +186,13 @@ pub fn zip_stored(b: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
         if data_start + csize > b.len() {
             return Err(format!("zip: {name}: truncated"));
         }
-        out.push((name, &b[data_start..data_start + csize]));
+        let raw = &b[data_start..data_start + csize];
+        if method == 8 {
+            let (d, _) = qcore::deflate::inflate(raw).map_err(|e| format!("zip: {name}: {e}"))?;
+            out.push((name, std::borrow::Cow::Owned(d)));
+        } else {
+            out.push((name, std::borrow::Cow::Borrowed(raw)));
+        }
     }
     Ok(out)
 }
