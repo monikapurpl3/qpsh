@@ -1,0 +1,170 @@
+# Using qpsh: a guide for AI agents
+
+qpsh is a native POSIX environment for Windows. It gives you a fast
+`sh`/`bash`-compatible shell, GNU make, coreutils, grep, sed, awk, gzip,
+pkg-config, and **organic**, which gets C/C++ libraries. It has no MSYS2
+or Cygwin underneath, and it uses the toolchains already installed (Visual
+Studio, clang, Intel oneAPI, CMake, Python, Git).
+
+When a task needs Unix tools, a `./configure` script, a Makefile, or
+compiling C/C++ on Windows, run it through qpsh. Don't install MSYS2
+packages, and don't set up Visual Studio environments by hand.
+
+## Is it there?
+
+```powershell
+qpsh --version                      # qpsh 0.1.0 (x86_64-pc-windows-msvc)
+```
+
+The usual install folder is `%USERPROFILE%\.qpsh\bin`. It also contains
+`sh.exe`, `make.exe`, `pkg-config.exe` and `organic.exe`. Inside qpsh,
+`$QPSH` holds the path of `qpsh.exe`. `qpsh --agent-guide` prints this
+guide.
+
+## Running commands
+
+Every `qpsh` invocation is a fresh shell. The working directory and
+variables don't carry over to the next call, so chain steps with `&&` or
+put them in a script.
+
+**From PowerShell**, use single quotes so PowerShell leaves `$` alone.
+Double quotes inside work as written:
+
+```powershell
+qpsh -c 'cd src && make -j && ./app.exe --help'
+qpsh -c 'grep -rn "TODO" --include="*.c" . | head -20'
+$LASTEXITCODE                       # the shell's exit status
+```
+
+**Several lines:** write a `.sh` file and run `qpsh build.sh args…`, or pipe
+a here-string:
+
+```powershell
+@'
+set -euo pipefail
+for f in *.txt; do wc -l "$f"; done
+'@ | qpsh
+```
+
+**From cmd:** `qpsh -c "make -j && echo done"`, using double quotes outside
+and single quotes inside.
+
+**From Git Bash:** `qpsh -c '…'` works. Git Bash rewrites `/c/…` style
+arguments to `C:/…` before qpsh sees them, which is harmless.
+
+Errors look like bash's, `qpsh: line 3: foo: command not found`, with exit
+status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
+
+## Paths
+
+* qpsh prints `C:/Users/me/project` with forward slashes. It accepts
+  `C:\x`, `C:/x`, `/c/x`, `/cygdrive/c/x` and `/mnt/c/x`.
+* `/tmp` is the Windows temp folder; `/dev/null`, `/dev/stdin`,
+  `/dev/stdout` and `/dev/stderr` work.
+* Arguments passed to native programs are converted only when that is
+  unambiguous (`/c/x` → `C:/x`, `-I/c/x`, `--prefix=/c/x`). `cmd /c …`
+  is left alone.
+* `cygpath -w|-u|-m PATH` converts explicitly.
+* The file system is case-insensitive. Quote paths that contain spaces
+  (`"C:/Program Files/…"`).
+* `$(…)` removes the CR from CRLF output of native programs.
+
+## Commands
+
+Coreutils, grep/egrep/fgrep, sed, awk, gzip/gunzip/zcat, make,
+pkg-config and organic are built in. They run inside the shell, which is
+much faster than starting processes, so prefer them in loops. Two ways to
+inspect what exists:
+- `help` lists everything that is built in.
+- `type NAME` shows what a name resolves to.
+
+Everything else comes from `PATH` as usual: python, git, cmake, ninja,
+node, cargo. `.bat`, `.cmd` and `.ps1` files run directly.
+
+Inside qpsh, `find`, `sort` and `timeout` are the POSIX versions, not
+Windows' own. `link` is MSVC's linker once Visual Studio is loaded.
+
+## Compilers: just run them
+
+Run `cl`, `link`, `clang`, `clang-cl`, `lld-link`, `icx` or `ifx`
+directly. qpsh loads the Visual Studio or oneAPI environment the first
+time one of them is needed, and prints one line to stderr:
+
+```
+qpsh: loaded the MSVC x64 environment for 'cl' (set QPSH_AUTO_ENV=0 to disable)
+```
+
+This works in make recipes, for `command -v cl`, and for wrappers such as
+`ccache cl`. Never run `vcvarsall.bat` or set `INCLUDE`/`LIB` by hand. To
+load explicitly, use `vsenv` (MSVC, x64 by default) or `oneapi`.
+
+## Libraries: organic
+
+Run organic from the project root:
+
+```sh
+organic search png                  # what exists (conda-forge, and vcpkg if installed)
+organic add zlib libpng "openssl>=3"
+organic                             # which library prefixes are active here
+pkg-config --cflags --libs libpng zlib
+```
+
+* `organic add` writes `organic.toml` and `organic.lock`; commit both.
+  Packages go into `.organic/env`, which ignores itself in git. `organic
+  sync` recreates exactly what the lock lists.
+* Inside qpsh, the environment is active as soon as you are in the
+  project: in the same session after `organic add`, and in any later `qpsh`
+  started in that folder. Compilers, `pkg-config`, CMake and
+  `./configure` find the libraries with no flags.
+* Using a library from PowerShell or cmd, outside qpsh:
+
+  ```powershell
+  qpsh -c 'organic env --pwsh' | Invoke-Expression    # PowerShell
+  ```
+  ```bat
+  qpsh -c "organic env --cmd" > "%TEMP%\oenv.bat" && call "%TEMP%\oenv.bat"
+  ```
+
+* In a project with `vcpkg.json`, `organic add` uses vcpkg, which builds
+  from source and takes longer. In a project with `pixi.toml`, it uses
+  pixi.
+* Tools go global: `organic add -g ninja nasm`.
+* Python packages are refused: use pip or uv.
+* organic adds the `-devel` package by itself when a library ships its
+  headers separately, and makes `-lfoo` find `libfoo.lib`.
+
+## make, CMake, configure
+
+* `make` is GNU make 4.4. `make -j` uses all CPUs, and recursive makes
+  share the job limit.
+* Output in pipes and logs is plain. `[n/total]` progress appears only on
+  a terminal; `QMAKE_PROGRESS=0` or `1` overrides that.
+* A failed recipe with a missing tool prints a hint naming installed
+  alternatives. `QMAKE_HINTS=0` keeps the output to exactly what GNU make
+  prints.
+* CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
+  `-G Ninja`.
+* Autotools-style `./configure` scripts run in qpsh. FFmpeg's configure
+  and build both work; see `examples/build-ffmpeg.sh` in the qpsh
+  repository.
+
+## Differences from bash on Linux
+
+* There is no `fork`. Subshells are copies inside the same process, so
+  `$$` and `$BASHPID` don't change in them. `&`, `wait`, `jobs` and `kill`
+  work normally; a killed job ends with status 143.
+* Files have no Unix permissions. `chmod` succeeds and does nothing, and
+  `test -x foo` also accepts `foo.exe`.
+* Symlinks are rare on Windows; packages and tools don't rely on them.
+* Command lines over 32 KB are passed through response files
+  automatically.
+
+## When something goes wrong
+
+| symptom | check |
+|---|---|
+| `command not found` | `type NAME`; is it installed and on `PATH`? |
+| headers or libraries not found | `organic` (is the prefix active?), `pkg-config --debug NAME`, `organic which NAME` |
+| the wrong compiler environment | `echo "$VCToolsInstallDir"`; `vsenv -r` reloads it |
+| a make rule does the wrong thing | `make -n` (dry run), `make -p` (database) |
+| need the program on `PATH` instead of a built-in | set `QPSH_NATIVE="find sort"` (in the script, or in the environment before starting qpsh) |

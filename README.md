@@ -7,7 +7,7 @@ qpsh is one executable that gives you:
 
 * a fast `sh`/`bash`-compatible shell
 * a GNU-compatible `make`
-* coreutils, `grep`, `sed` and `awk`
+* coreutils, `grep`, `sed`, `awk` and `gzip`
 * **organic**, which gets libraries for your projects
 
 It works with the tools you already have: Visual Studio, clang, Intel
@@ -80,6 +80,9 @@ details:
 [all built-in commands](https://github.com/monikapurpl3/qpsh/wiki/Applets),
 [benchmarks](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks) and
 [development](https://github.com/monikapurpl3/qpsh/wiki/Development).
+
+**AI coding agents** can read [docs/agents.md](docs/agents.md), which
+`qpsh --agent-guide` also prints, to learn how to drive qpsh.
 
 ## License
 

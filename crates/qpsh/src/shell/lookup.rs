@@ -238,7 +238,7 @@ fn fallbacks(name: &str) -> &'static [&'static str] {
 }
 
 
-fn applet_disabled(sh: &Shell, name: &str) -> bool {
+pub fn applet_disabled(sh: &Shell, name: &str) -> bool {
     match sh.var("QPSH_NATIVE").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) {
         Some(list) => list.split([' ', ',', ':']).any(|n| n == name),
         None => false,

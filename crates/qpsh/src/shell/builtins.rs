@@ -1515,7 +1515,8 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
     if special(name).is_some() || regular(name).is_some() {
         return Some(("builtin", name.into()));
     }
-    if crate::applets::find(name).is_some() {
+    // QPSH_NATIVE and weak applets (link) defer to the program on PATH.
+    if crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) && !matches!(lookup::resolve(sh, name), lookup::Resolved::External(_)) {
         return Some(("applet", name.into()));
     }
     match lookup::resolve(sh, name) {

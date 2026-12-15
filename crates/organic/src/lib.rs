@@ -208,6 +208,8 @@ pub fn organic_main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             }
         }
         "env" => {
+            // For other shells: prepend to *their* current values (this
+            // shell may already have the entries applied).
             let style = args.get(2).map(|s| s.as_str()).unwrap_or("--sh");
             let ps = detect(cwd, env);
             let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
@@ -215,14 +217,14 @@ pub fn organic_main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                 if add.is_empty() {
                     continue;
                 }
-                let (val, added) = prepend(getenv(env, var), &add);
-                if added.is_empty() {
-                    continue;
-                }
+                let val = add.join(";");
                 let _ = match style {
-                    "--cmd" => writeln!(out, "set \"{var}={val}\""),
-                    "--pwsh" | "--powershell" => writeln!(out, "$env:{var} = '{}'", val.replace('\'', "''")),
-                    _ => writeln!(out, "export {var}='{}'", val.replace('\'', "'\\''")),
+                    "--cmd" => writeln!(out, "if defined {var} (set \"{var}={val};%{var}%\") else (set \"{var}={val}\")"),
+                    "--pwsh" | "--powershell" => {
+                        let v = val.replace('\'', "''");
+                        writeln!(out, "$env:{var} = '{v}' + $(if ($env:{var}) {{ ';' + $env:{var} }} else {{ '' }})")
+                    }
+                    _ => writeln!(out, "export {var}='{}'\"${{{var}:+;${var}}}\"", val.replace('\'', "'\\''")),
                 };
             }
             0

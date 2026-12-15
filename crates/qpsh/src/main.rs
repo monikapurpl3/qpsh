@@ -52,6 +52,11 @@ fn prog_name(a0: &str) -> String {
 fn real_main(args: Vec<String>) -> i32 {
     sys::install_ctrl_handler();
     let name = prog_name(args.first().map(|s| s.as_str()).unwrap_or("qpsh"));
+    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--agent-guide") {
+        // How AI agents should drive qpsh, matching this build.
+        let _ = std::io::stdout().write_all(include_str!("../../../docs/agents.md").as_bytes());
+        return 0;
+    }
     if name == "qpsh" && args.get(1).is_some_and(|a| a == "--install") {
         return install(&args[2..]);
     }
@@ -177,7 +182,10 @@ options:\n\
   --norc      do not read ~/.qpshrc\n\
   --posix     POSIX mode\n\
   --version   print version\n\
-  -e -u -x -v -f -n -a -C -o NAME  as for `set`\n"
+  -e -u -x -v -f -n -a -C -o NAME  as for `set`\n\
+\n\
+  qpsh --install [--all] [DIR]   install qpsh, sh, make and the built-in commands\n\
+  qpsh --agent-guide             how AI agents should use qpsh\n"
     );
 }
 
@@ -268,7 +276,13 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
             return 2;
         };
         command = Some(cmd.clone());
-        sh.arg0 = rest.get(1).cloned().unwrap_or_else(|| argv[0].clone());
+        // $0 defaults to the name we were started as (`qpsh`, `sh`, `bash`),
+        // not the full path Windows passes, so messages read "qpsh: line 1: ...".
+        sh.arg0 = rest.get(1).cloned().unwrap_or_else(|| {
+            let a = &argv[0];
+            let base = a.rsplit(['/', '\\']).next().unwrap_or(a);
+            base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base).to_string()
+        });
         sh.positional = rest.get(2..).map(|r| r.to_vec()).unwrap_or_default();
     }
     if login {
