@@ -80,13 +80,13 @@ fn fixed_lit_lengths() -> [u8; 288] {
 // ------------------------------------------------------------ inflate
 
 struct Huff {
-    /// 9-bit fast table: (symbol << 4) | length; 0 = use the slow path.
+    /// FAST_BITS-bit table: (symbol << 4) | length; 0 = use the slow path.
     fast: Vec<u16>,
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
 
-const FAST_BITS: u32 = 9;
+const FAST_BITS: u32 = 11;
 
 impl Huff {
     fn new(lengths: &[u8]) -> Result<Huff, String> {
@@ -151,8 +151,18 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
-    #[inline]
+    #[inline(always)]
     fn refill(&mut self) {
+        if self.pos + 8 <= self.b.len() {
+            // One unaligned load; bits above the new count are the next
+            // bytes and get OR-ed in again identically on the next refill.
+            let v = u64::from_le_bytes(self.b[self.pos..self.pos + 8].try_into().unwrap());
+            self.buf |= v << self.cnt;
+            let bytes = (63 - self.cnt) / 8;
+            self.pos += bytes as usize;
+            self.cnt += bytes * 8;
+            return;
+        }
         while self.cnt <= 56 {
             if self.pos < self.b.len() {
                 self.buf |= (self.b[self.pos] as u64) << self.cnt;
@@ -227,7 +237,12 @@ impl Bits<'_> {
 /// Decompress a raw DEFLATE stream. Returns the data and how many input
 /// bytes the stream used (a gzip trailer follows it).
 pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
-    let mut out: Vec<u8> = Vec::with_capacity(data.len() * 3);
+    inflate_with_capacity(data, data.len().saturating_mul(3))
+}
+
+/// [`inflate`] with the expected output size (gzip stores it).
+pub fn inflate_with_capacity(data: &[u8], expected: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected.min(1 << 32) + 300);
     let mut br = Bits { b: data, pos: 0, buf: 0, cnt: 0, over: 0 };
     let fixed = (Huff::new(&fixed_lit_lengths())?, Huff::new(&[5u8; 30])?);
     loop {
@@ -303,9 +318,18 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
 
 fn codes(br: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> Result<(), String> {
     loop {
+        // Room for a whole match plus an 8-byte over-copy.
+        if out.capacity() - out.len() < 258 + 16 {
+            out.reserve(out.len().max(1 << 16));
+        }
         let sym = br.decode(lit)? as usize;
         if sym < 256 {
-            out.push(sym as u8);
+            // SAFETY: capacity was ensured above.
+            unsafe {
+                let l = out.len();
+                *out.as_mut_ptr().add(l) = sym as u8;
+                out.set_len(l + 1);
+            }
             continue;
         }
         if sym == 256 {
@@ -324,14 +348,26 @@ fn codes(br: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> Result<()
         if d > out.len() {
             return Err("inflate: distance too far back".into());
         }
-        let start = out.len() - d;
-        if d >= len {
-            out.extend_from_within(start..start + len);
-        } else {
-            for k in 0..len {
-                let b = out[start + k];
-                out.push(b);
+        // SAFETY: d <= out.len() was checked; capacity covers len + 8 bytes
+        // of over-copy past the end (beyond len, later overwritten).
+        unsafe {
+            let l = out.len();
+            let dst = out.as_mut_ptr().add(l);
+            let src = dst.sub(d);
+            if d >= 8 {
+                // 8 bytes at a time: each read is at least 8 bytes behind
+                // the write, so it only sees finished output.
+                let mut k = 0;
+                while k < len {
+                    (dst.add(k) as *mut u64).write_unaligned((src.add(k) as *const u64).read_unaligned());
+                    k += 8;
+                }
+            } else {
+                for k in 0..len {
+                    *dst.add(k) = *src.add(k);
+                }
             }
+            out.set_len(l + len);
         }
     }
 }
@@ -345,22 +381,23 @@ struct BitWriter {
 }
 
 impl BitWriter {
-    #[inline]
+    #[inline(always)]
     fn put(&mut self, v: u32, n: u32) {
         self.buf |= (v as u64) << self.cnt;
         self.cnt += n;
-        while self.cnt >= 8 {
-            self.out.push(self.buf as u8);
-            self.buf >>= 8;
-            self.cnt -= 8;
+        if self.cnt >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.cnt -= 32;
         }
     }
     fn align(&mut self) {
-        if self.cnt > 0 {
+        while self.cnt > 0 {
             self.out.push(self.buf as u8);
-            self.buf = 0;
-            self.cnt = 0;
+            self.buf >>= 8;
+            self.cnt = self.cnt.saturating_sub(8);
         }
+        self.buf = 0;
     }
 }
 
@@ -458,21 +495,49 @@ fn codes_for(lens: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn len_code(len: usize) -> usize {
-    // 3..=258 -> 0..=28
-    let mut i = 28;
-    while LEN_BASE[i] as usize > len {
-        i -= 1;
-    }
-    i
+struct CodeTables {
+    len: [u8; 259],
+    dist: [u8; 512],
 }
 
+fn tables() -> &'static CodeTables {
+    static T: OnceLock<CodeTables> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = CodeTables { len: [0; 259], dist: [0; 512] };
+        for (l, slot) in t.len.iter_mut().enumerate().skip(3) {
+            let mut i = 28;
+            while LEN_BASE[i] as usize > l {
+                i -= 1;
+            }
+            *slot = i as u8;
+        }
+        // zlib's layout: distances 1..=256 directly, larger ones by (d-1)>>7.
+        let code = |d: usize| {
+            let mut i = 29;
+            while DIST_BASE[i] as usize > d {
+                i -= 1;
+            }
+            i as u8
+        };
+        for d in 1..=256 {
+            t.dist[d - 1] = code(d);
+        }
+        for k in 2..256 {
+            t.dist[256 + k] = code((k << 7) + 1);
+        }
+        t
+    })
+}
+
+#[inline(always)]
+fn len_code(len: usize) -> usize {
+    tables().len[len] as usize
+}
+
+#[inline(always)]
 fn dist_code(d: usize) -> usize {
-    let mut i = 29;
-    while DIST_BASE[i] as usize > d {
-        i -= 1;
-    }
-    i
+    let t = tables();
+    if d <= 256 { t.dist[d - 1] as usize } else { t.dist[256 + ((d - 1) >> 7)] as usize }
 }
 
 /// A literal (dist == 0) or a match.
@@ -673,14 +738,120 @@ const LEVELS: [(usize, usize, usize, usize); 10] = [
 ];
 
 const WSIZE: usize = 32768;
+const WMASK: usize = WSIZE - 1;
 const HBITS: u32 = 15;
 const NIL: u32 = u32::MAX;
+/// zlib's MAX_DIST: the window minus the lookahead it keeps.
+const MAX_DIST: usize = WSIZE - 262;
+/// Readable bytes past the end, so the match loop needs no bounds checks.
+const PAD: usize = 272;
+
+#[inline(always)]
+fn rd64(b: &[u8], i: usize) -> u64 {
+    debug_assert!(i + 8 <= b.len());
+    // SAFETY: callers keep i + 8 within the padded buffer.
+    unsafe { std::ptr::read_unaligned(b.as_ptr().add(i) as *const u64) }
+}
+
+#[inline(always)]
+fn rd16(b: &[u8], i: usize) -> u16 {
+    debug_assert!(i + 2 <= b.len());
+    // SAFETY: as above.
+    unsafe { std::ptr::read_unaligned(b.as_ptr().add(i) as *const u16) }
+}
+
+#[inline(always)]
+fn hash3(b: &[u8], i: usize) -> usize {
+    let v = rd64(b, i) as u32 & 0x00ff_ffff;
+    (v.wrapping_mul(0x9E37_79B1) >> (32 - HBITS)) as usize
+}
+
+struct Matcher<'a> {
+    b: &'a [u8], // padded input
+    n: usize,    // real length
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    good: usize,
+    nice: usize,
+    max_chain: usize,
+}
+
+impl Matcher<'_> {
+    #[inline(always)]
+    fn insert(&mut self, i: usize) -> u32 {
+        let h = hash3(self.b, i);
+        let old = self.head[h];
+        self.prev[i & WMASK] = old;
+        self.head[h] = i as u32;
+        old
+    }
+
+    /// Longest match at `i` starting from chain entry `cand`, better than
+    /// `prev_len`. Returns (length, distance) or (0, 0).
+    #[inline(always)]
+    fn longest(&self, i: usize, mut cand: u32, prev_len: usize) -> (usize, usize) {
+        let b = self.b;
+        let maxlen = (self.n - i).min(258);
+        if prev_len >= maxlen || maxlen < 3 {
+            return (0, 0);
+        }
+        let mut chain = if prev_len >= self.good { self.max_chain >> 2 } else { self.max_chain };
+        let nice = self.nice.min(maxlen);
+        let limit = i.saturating_sub(MAX_DIST);
+        let mut best = prev_len.max(2);
+        let mut best_d = 0;
+        let start16 = rd16(b, i);
+        let mut end16 = rd16(b, i + best - 1);
+        while cand != NIL {
+            let c = cand as usize;
+            if c <= limit && limit > 0 || c >= i {
+                break;
+            }
+            // Cheap rejection: the two bytes around the current best end,
+            // then the first two (as zlib's scan_end / scan_start).
+            if rd16(b, c + best - 1) == end16 && rd16(b, c) == start16 {
+                let mut l = 2;
+                loop {
+                    let x = rd64(b, c + l) ^ rd64(b, i + l);
+                    if x != 0 {
+                        l += (x.trailing_zeros() / 8) as usize;
+                        break;
+                    }
+                    l += 8;
+                    if l >= maxlen {
+                        break;
+                    }
+                }
+                let l = l.min(maxlen);
+                if l > best {
+                    best = l;
+                    best_d = i - c;
+                    if l >= nice {
+                        break;
+                    }
+                    end16 = rd16(b, i + best - 1);
+                }
+            }
+            chain -= 1;
+            if chain == 0 {
+                break;
+            }
+            let next = self.prev[c & WMASK];
+            // A slot overwritten by a newer position ends the chain.
+            if next != NIL && next as usize >= c {
+                break;
+            }
+            cand = next;
+        }
+        if best_d == 0 { (0, 0) } else { (best, best_d) }
+    }
+}
 
 /// Compress `data` to a raw DEFLATE stream; `level` 0 (stored) to 9.
 pub fn deflate(data: &[u8], level: u32) -> Vec<u8> {
     let level = level.min(9) as usize;
-    let mut w = BitWriter { out: Vec::with_capacity(data.len() / 2 + 64), buf: 0, cnt: 0 };
     if level == 0 || data.len() < 4 {
+        let mut w = BitWriter { out: Vec::with_capacity(data.len() + 64), buf: 0, cnt: 0 };
         if level == 0 {
             write_stored(&mut w, data, true);
         } else {
@@ -690,86 +861,104 @@ pub fn deflate(data: &[u8], level: u32) -> Vec<u8> {
         w.align();
         return w.out;
     }
-    let (good, max_lazy, nice, max_chain) = LEVELS[level];
-    let lazy = level >= 4;
+    let padded = pad(data);
+    let mut tabs = (vec![NIL; 1 << HBITS], vec![NIL; WSIZE]);
+    compress_chunk(&padded, 0, data.len(), level, true, &mut tabs)
+}
+
+/// Chunk size for parallel compression (as pigz).
+pub const CHUNK: usize = 128 * 1024;
+
+/// Like [`deflate`], but compresses 128 KiB chunks on `threads` threads,
+/// each primed with the 32 KiB before it (pigz's method). The output is
+/// one valid stream and doesn't depend on the number of threads.
+pub fn deflate_parallel(data: &[u8], level: u32, threads: usize) -> Vec<u8> {
+    let level9 = level.min(9) as usize;
+    // Chunk whenever the input is large, even on one thread, so the
+    // output is the same for any thread count.
+    if level9 == 0 || data.len() < 2 * CHUNK {
+        return deflate(data, level);
+    }
+    let threads = threads.max(1);
+    let padded = pad(data);
     let n = data.len();
-    let mut head = vec![NIL; 1 << HBITS];
-    let mut prev = vec![NIL; WSIZE];
-    let hash = |i: usize| -> usize { (((data[i] as usize) << 10) ^ ((data[i + 1] as usize) << 5) ^ data[i + 2] as usize) & ((1 << HBITS) - 1) };
-    let insert = |head: &mut Vec<u32>, prev: &mut Vec<u32>, i: usize| {
-        if i + 2 < n {
-            let h = hash(i);
-            prev[i & (WSIZE - 1)] = head[h];
-            head[h] = i as u32;
-        }
-    };
-    let longest = |head: &Vec<u32>, prev: &Vec<u32>, i: usize, prev_len: usize| -> (usize, usize) {
-        if i + 2 >= n {
-            return (0, 0);
-        }
-        let maxlen = (n - i).min(258);
-        if prev_len >= maxlen {
-            return (0, 0);
-        }
-        let mut chain = if prev_len >= good { max_chain >> 2 } else { max_chain };
-        let mut best = prev_len.max(2);
-        let mut best_d = 0;
-        // Position i itself was just inserted: start from its predecessor.
-        let mut cand = head[hash(i)];
-        if cand as usize == i {
-            cand = prev[i & (WSIZE - 1)];
-        }
-        while cand != NIL && chain > 0 {
-            let c = cand as usize;
-            if c >= i || i - c > WSIZE - 262 {
-                break;
-            }
-            if data[c + best.min(maxlen - 1)] == data[i + best.min(maxlen - 1)] && data[c] == data[i] {
-                let mut l = 0;
-                while l < maxlen && data[c + l] == data[i + l] {
-                    l += 1;
-                }
-                if l > best {
-                    best = l;
-                    best_d = i - c;
-                    if l >= nice.min(maxlen) {
+    let chunks = n.div_ceil(CHUNK);
+    let results: Vec<std::sync::Mutex<Vec<u8>>> = (0..chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(chunks) {
+            sc.spawn(|| {
+                let mut tabs = (vec![NIL; 1 << HBITS], vec![NIL; WSIZE]);
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= chunks {
                         break;
                     }
+                    let (start, end) = (k * CHUNK, ((k + 1) * CHUNK).min(n));
+                    let out = compress_chunk(&padded, start, end, level9, k + 1 == chunks, &mut tabs);
+                    *results[k].lock().unwrap() = out;
                 }
-            }
-            let next = prev[c & (WSIZE - 1)];
-            // A slot overwritten by a newer position ends the chain.
-            if next != NIL && next as usize >= c {
-                break;
-            }
-            cand = next;
-            chain -= 1;
+            });
         }
-        if best_d == 0 { (0, 0) } else { (best, best_d) }
-    };
+    });
+    let total: usize = results.iter().map(|r| r.lock().unwrap().len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for r in results {
+        out.extend_from_slice(&r.into_inner().unwrap());
+    }
+    out
+}
 
+fn pad(data: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(data.len() + PAD);
+    p.extend_from_slice(data);
+    p.resize(data.len() + PAD, 0);
+    p
+}
+
+/// Compress padded[start..end] (positions before `start` serve as the
+/// dictionary). Non-final chunks end with an empty stored block so the
+/// output is byte-aligned and chunks concatenate.
+fn compress_chunk(padded: &[u8], start: usize, end: usize, level: usize, last: bool, tabs: &mut (Vec<u32>, Vec<u32>)) -> Vec<u8> {
+    let (good, max_lazy, nice, max_chain) = LEVELS[level];
+    let mut w = BitWriter { out: Vec::with_capacity((end - start) / 2 + 64), buf: 0, cnt: 0 };
+    tabs.0.fill(NIL);
+    tabs.1.fill(NIL);
+    let mut m = Matcher { b: padded, n: end, head: std::mem::take(&mut tabs.0), prev: std::mem::take(&mut tabs.1), good, nice, max_chain };
+    // Positions from end-2 on can't start a 3-byte match: don't hash them.
+    let hash_end = end.saturating_sub(2);
+    for k in start.saturating_sub(WSIZE)..start {
+        m.insert(k);
+    }
     let mut syms: Vec<Sym> = Vec::with_capacity(16384);
-    let mut block_start = 0usize;
-    let mut i = 0usize;
+    let mut block_start = start;
     let flush = |w: &mut BitWriter, syms: &mut Vec<Sym>, block_start: &mut usize, upto: usize, last: bool| {
-        write_block(w, syms, &data[*block_start..upto], last);
+        write_block(w, syms, &padded[*block_start..upto], last);
         syms.clear();
         *block_start = upto;
     };
-    if !lazy {
-        while i < n {
-            insert(&mut head, &mut prev, i);
-            let (l, d) = longest(&head, &prev, i, 0);
+    let mut i = start;
+    if level < 4 {
+        // Greedy (zlib's deflate_fast).
+        while i < end {
+            let mut l = 0;
+            let mut d = 0;
+            if i < hash_end {
+                let cand = m.insert(i);
+                if cand != NIL {
+                    (l, d) = m.longest(i, cand, 0);
+                }
+            }
             if l >= 3 {
                 syms.push(Sym { len: l as u16, dist: d as u16 });
                 if l <= max_lazy {
-                    for k in i + 1..i + l {
-                        insert(&mut head, &mut prev, k);
+                    for k in i + 1..(i + l).min(hash_end) {
+                        m.insert(k);
                     }
                 }
                 i += l;
             } else {
-                syms.push(Sym { len: data[i] as u16, dist: 0 });
+                syms.push(Sym { len: padded[i] as u16, dist: 0 });
                 i += 1;
             }
             if syms.len() >= 16383 {
@@ -777,30 +966,33 @@ pub fn deflate(data: &[u8], level: u32) -> Vec<u8> {
             }
         }
     } else {
-        // zlib's deflate_slow: keep the previous match and take the longer.
+        // Lazy (zlib's deflate_slow): keep the previous match, take the longer.
         let (mut prev_len, mut prev_dist) = (0usize, 0usize);
         let mut have_prev = false; // a literal at i-1 is pending
-        while i < n {
-            insert(&mut head, &mut prev, i);
-            let (mut cur_len, mut cur_dist) = if prev_len < max_lazy { longest(&head, &prev, i, prev_len) } else { (0, 0) };
-            if cur_len == 3 && cur_dist > 4096 {
-                cur_len = 0;
-                cur_dist = 0;
+        while i < end {
+            let (mut cur_len, mut cur_dist) = (0, 0);
+            if i < hash_end {
+                let cand = m.insert(i);
+                if cand != NIL && prev_len < max_lazy {
+                    (cur_len, cur_dist) = m.longest(i, cand, prev_len);
+                    if cur_len == 3 && cur_dist > 4096 {
+                        cur_len = 0;
+                    }
+                }
             }
             if have_prev && prev_len >= 3 && cur_len <= prev_len {
-                // Emit the match that started at i-1.
                 syms.push(Sym { len: prev_len as u16, dist: prev_dist as u16 });
-                let end = i - 1 + prev_len;
-                for k in i + 1..end {
-                    insert(&mut head, &mut prev, k);
+                let e = i - 1 + prev_len;
+                for k in i + 1..e.min(hash_end) {
+                    m.insert(k);
                 }
-                i = end;
+                i = e;
                 have_prev = false;
                 prev_len = 0;
                 prev_dist = 0;
             } else {
                 if have_prev {
-                    syms.push(Sym { len: data[i - 1] as u16, dist: 0 });
+                    syms.push(Sym { len: padded[i - 1] as u16, dist: 0 });
                 }
                 have_prev = true;
                 prev_len = cur_len;
@@ -813,11 +1005,17 @@ pub fn deflate(data: &[u8], level: u32) -> Vec<u8> {
             }
         }
         if have_prev {
-            syms.push(Sym { len: data[n - 1] as u16, dist: 0 });
+            syms.push(Sym { len: padded[end - 1] as u16, dist: 0 });
         }
     }
-    flush(&mut w, &mut syms, &mut block_start, n, true);
+    flush(&mut w, &mut syms, &mut block_start, end, last);
+    if !last {
+        // Sync flush: an empty stored block ends on a byte boundary.
+        write_stored(&mut w, &[], false);
+    }
     w.align();
+    tabs.0 = m.head;
+    tabs.1 = m.prev;
     w.out
 }
 
@@ -831,6 +1029,17 @@ mod tests {
             let (d, used) = inflate(&c).unwrap_or_else(|e| panic!("level {level}: {e}"));
             assert_eq!(d, data, "level {level}");
             assert_eq!(used, c.len(), "level {level}");
+        }
+    }
+
+    #[test]
+    fn parallel_matches_reference() {
+        let text: Vec<u8> = (0..1_000_000u32).map(|i| b"lorem ipsum dolor sit amet, consectetur "[(i as usize * 7 + i as usize / 1000) % 40]).collect();
+        for level in [1, 6, 9] {
+            let p = deflate_parallel(&text, level, 8);
+            assert_eq!(inflate(&p).unwrap().0, text, "level {level}");
+            // Independent of the thread count.
+            assert_eq!(p, deflate_parallel(&text, level, 3));
         }
     }
 

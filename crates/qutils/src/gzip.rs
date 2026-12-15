@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::*;
-use qcore::deflate::{crc32, deflate, inflate};
+use qcore::deflate::{crc32, deflate_parallel, inflate_with_capacity};
 use qcore::Ctx;
 
 pub const APPLETS: &[(&str, Applet)] = &[("gzip", gzip), ("gunzip", gunzip), ("zcat", zcat)];
@@ -22,6 +22,8 @@ struct Opts {
     test: bool,
     verbose: bool,
     level: u32,
+    /// Compression threads (pigz's -p); 0 = all cores.
+    threads: usize,
 }
 
 const USAGE: &str = "Usage: gzip [OPTION]... [FILE]...
@@ -41,6 +43,8 @@ Compress or uncompress FILEs (by default, compress FILES in-place).
   -v, --verbose     verbose mode
   -1, --fast        compress faster
   -9, --best        compress better
+  -p, --processes=N compress on N threads (default: all cores; output is
+                    the same for any N)
 
 With no FILE, or when FILE is -, read standard input.
 ";
@@ -77,13 +81,14 @@ fn run(args: &[String], ctx: &mut Ctx, decompress: bool, to_stdout: bool) -> i32
         lo("verbose", No, 'v'),
         lo("fast", No, '1'),
         lo("best", No, '9'),
+        lo("processes", Req, 'p'),
         lo("rsyncable", No, '\u{1}'),
         lo("synchronous", No, '\u{1}'),
         lo("no-time", No, '\u{1}'),
     ];
     let prog = if to_stdout { "zcat" } else if decompress { "gunzip" } else { "gzip" };
     let mut o = Opts { decompress, stdout: to_stdout, level: 6, suffix: ".gz".into(), ..Default::default() };
-    let mut g = Getopt::new(args, "cdfhklLnNqrS:tvV123456789", LONG);
+    let mut g = Getopt::new(args, "cdfhklLnNp:qrS:tvV123456789", LONG);
     while let Some(r) = g.next() {
         match r {
             Err(e) => {
@@ -101,6 +106,13 @@ fn run(args: &[String], ctx: &mut Ctx, decompress: bool, to_stdout: bool) -> i32
                 'q' => o.quiet = true,
                 'r' => o.recursive = true,
                 'S' => o.suffix = val.unwrap_or_default(),
+                'p' => match val.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => o.threads = n,
+                    _ => {
+                        usage_err(ctx.stderr, prog, "-p needs a positive number of threads");
+                        return 1;
+                    }
+                },
                 't' => o.test = true,
                 'v' => o.verbose = true,
                 '1'..='9' => o.level = c as u32 - '0' as u32,
@@ -244,7 +256,9 @@ fn gunzip_all(d: &[u8]) -> Result<(Vec<u8>, Header, Option<String>), String> {
     let mut first: Option<Header> = None;
     loop {
         let h = parse_header(&d[p..])?;
-        let (data, used) = inflate(&d[p + h.len..]).map_err(|e| if e.contains("unexpected end") { "unexpected end of file".to_string() } else { "invalid compressed data--format violated".to_string() })?;
+        // The last four bytes hold the (last member's) size: size the output.
+        let hint = if d.len() >= 4 { u32::from_le_bytes([d[d.len() - 4], d[d.len() - 3], d[d.len() - 2], d[d.len() - 1]]) as usize } else { 0 };
+        let (data, used) = inflate_with_capacity(&d[p + h.len..], hint.max(d.len() - p)).map_err(|e| if e.contains("unexpected end") { "unexpected end of file".to_string() } else { "invalid compressed data--format violated".to_string() })?;
         let t = p + h.len + used;
         if t + 8 > d.len() {
             return Err("unexpected end of file".into());
@@ -276,7 +290,7 @@ fn gunzip_all(d: &[u8]) -> Result<(Vec<u8>, Header, Option<String>), String> {
     Ok((out, first.unwrap(), None))
 }
 
-fn gzip_bytes(data: &[u8], level: u32, name: Option<&str>, mtime: u32) -> Vec<u8> {
+fn gzip_bytes(data: &[u8], level: u32, name: Option<&str>, mtime: u32, threads: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     let flg = if name.is_some() { 8 } else { 0 };
     out.extend_from_slice(&[0x1f, 0x8b, 8, flg]);
@@ -291,8 +305,16 @@ fn gzip_bytes(data: &[u8], level: u32, name: Option<&str>, mtime: u32) -> Vec<u8
         out.extend_from_slice(n.as_bytes());
         out.push(0);
     }
-    out.extend_from_slice(&deflate(data, level));
-    out.extend_from_slice(&crc32(data).to_le_bytes());
+    // Large inputs compress on all cores (pigz-style chunks); the CRC runs
+    // alongside.
+    let threads = if threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { threads };
+    let (body, crc) = std::thread::scope(|s| {
+        let c = s.spawn(|| crc32(data));
+        let b = deflate_parallel(data, level, threads);
+        (b, c.join().unwrap_or(0))
+    });
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out
 }
@@ -363,7 +385,7 @@ fn one(f: &str, o: &Opts, ctx: &mut Ctx, prog: &str, totals: &mut (u64, u64, usi
         let save_name = o.no_name != Some(true) && !is_stdin;
         let base = f.rsplit(['/', '\\']).next().unwrap_or(f);
         let mtime = if save_name { mtime_secs(&ctx.path(f)).unwrap_or(0) } else { 0 };
-        let out = gzip_bytes(&input, o.level, if save_name { Some(base) } else { None }, mtime);
+        let out = gzip_bytes(&input, o.level, if save_name { Some(base) } else { None }, mtime, o.threads);
         // Like GNU, the ratio counts the compressed payload only.
         let hdr_len = 10 + if save_name { base.len() + 1 } else { 0 };
         let pct = ratio(out.len().saturating_sub(hdr_len + 8) as u64, input.len() as u64);
@@ -502,7 +524,7 @@ mod tests {
     #[test]
     fn gzip_format() {
         let data = b"hello hello hello gzip".repeat(100);
-        let one = gzip_bytes(&data, 9, Some("x.txt"), 1234);
+        let one = gzip_bytes(&data, 9, Some("x.txt"), 1234, 0);
         let h = parse_header(&one).unwrap();
         assert_eq!(h.name.as_deref(), Some("x.txt"));
         assert_eq!(h.mtime, 1234);
@@ -511,7 +533,7 @@ mod tests {
         assert!(w.is_none());
         // Concatenated members decompress to the concatenation.
         let mut two = one.clone();
-        two.extend_from_slice(&gzip_bytes(b"tail", 1, None, 0));
+        two.extend_from_slice(&gzip_bytes(b"tail", 1, None, 0, 1));
         let (d2, _, _) = gunzip_all(&two).unwrap();
         assert_eq!(&d2[..data.len()], &data[..]);
         assert_eq!(&d2[data.len()..], b"tail");
