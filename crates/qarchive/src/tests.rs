@@ -185,3 +185,97 @@ fn crc64_combine_matches() {
     }
     assert_eq!(crate::xz::crc64(b"123456789"), 0x995D_C9BB_DF19_39FA);
 }
+
+#[test]
+fn bzip2_roundtrip_and_reference() {
+    let bz = tool("bzip2");
+    for (name, data) in samples() {
+        for level in [1u32, 9] {
+            let c = crate::bzip2::compress(&data, level);
+            let d = crate::bzip2::decompress(&c).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
+            assert!(d == data, "{name} -{level}: roundtrip differs");
+            if let Some(bz) = &bz {
+                assert!(compress_with(bz, &["-dc"], &c) == data, "{name} -{level}: bzip2 -d differs");
+                let r = compress_with(bz, &["-c", &format!("-{level}")], &data);
+                assert!(crate::bzip2::decompress(&r).unwrap() == data, "{name}: reference stream");
+            }
+        }
+    }
+    let mut bad = crate::bzip2::compress(b"hello hello hello world", 9);
+    let n = bad.len();
+    bad[n / 2] ^= 1;
+    assert!(crate::bzip2::decompress(&bad).is_err());
+}
+
+#[test]
+fn zstd_roundtrip_and_reference() {
+    let zs = tool("zstd");
+    assert_eq!(crate::zstd_enc::xxh64(b""), 0xEF46_DB37_51D8_E999);
+    for (name, data) in samples() {
+        for level in [1i32, 3, 19] {
+            let c = crate::zstd::compress(&data, level);
+            let d = crate::zstd::decompress(&c).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
+            assert!(d == data, "{name} -{level}: roundtrip differs");
+            if let Some(zs) = &zs {
+                assert!(compress_with(zs, &["-dcq"], &c) == data, "{name} -{level}: zstd -d differs");
+            }
+        }
+        if let Some(zs) = &zs {
+            for level in ["-1", "-3", "-19"] {
+                let r = compress_with(zs, &["-cq", level], &data);
+                assert!(crate::zstd::decompress(&r).unwrap() == data, "{name} {level}: reference stream");
+            }
+        }
+    }
+}
+
+/// QARCHIVE_BENCH=file cargo test --release -p qarchive bench_bz_zst -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_bz_zst() {
+    let Ok(path) = std::env::var("QARCHIVE_BENCH") else { return };
+    let data = std::fs::read(&path).unwrap();
+    let time = |f: &dyn Fn() -> Vec<u8>| {
+        let t = std::time::Instant::now();
+        let r = f();
+        (r, t.elapsed().as_secs_f64())
+    };
+    let (c, t) = time(&|| crate::bzip2::compress(&data, 9));
+    let (_, dt) = time(&|| crate::bzip2::decompress(&c).unwrap());
+    let mut line = format!("bzip2 -9: ours {:>10} B {:6.2}s (decode {:5.2}s)", c.len(), t, dt);
+    if let Some(bz) = tool("bzip2") {
+        let (r, rt) = time(&|| compress_with(&bz, &["-c", "-9"], &data));
+        let (_, rdt) = time(&|| compress_with(&bz, &["-dc"], &r));
+        line.push_str(&format!(" | ref {:>10} B {:6.2}s (decode {:5.2}s) | size {:+.1}%", r.len(), rt, rdt, (c.len() as f64 / r.len() as f64 - 1.0) * 100.0));
+    }
+    println!("{line}");
+    for level in [3, 9] {
+        let (c, t) = time(&|| crate::zstd::compress(&data, level));
+        let (_, dt) = time(&|| crate::zstd::decompress(&c).unwrap());
+        let mut line = format!("zstd -{level}: ours {:>10} B {:6.2}s (decode {:5.2}s)", c.len(), t, dt);
+        if let Some(zs) = tool("zstd") {
+            let lv = format!("-{level}");
+            let (r, rt) = time(&|| compress_with(&zs, &["-cq", &lv], &data));
+            let (_, rdt) = time(&|| compress_with(&zs, &["-dcq"], &r));
+            line.push_str(&format!(" | ref {:>10} B {:6.2}s (decode {:5.2}s) | size {:+.1}%", r.len(), rt, rdt, (c.len() as f64 / r.len() as f64 - 1.0) * 100.0));
+        }
+        println!("{line}");
+    }
+}
+
+#[test]
+fn zstd_parallel_jobs() {
+    let mut data = Vec::new();
+    let mut x: u32 = 7;
+    while data.len() < 20 << 20 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        data.extend_from_slice(format!("record {} value {} tag{}\n", x % 100_000, x >> 20, x % 7).as_bytes());
+    }
+    for level in [1, 6] {
+        let c = crate::zstd_enc::compress_threads(&data, level, 8);
+        assert!(crate::zstd::decompress(&c).unwrap() == data, "level {level}");
+        if let Some(zs) = tool("zstd") {
+            assert!(compress_with(&zs, &["-dcq"], &c) == data, "level {level}: zstd -d");
+        }
+    }
+}

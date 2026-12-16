@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod deflate;
 pub mod glob;
+pub mod gzip;
 pub mod hash;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 
