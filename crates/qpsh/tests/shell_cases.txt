@@ -261,3 +261,389 @@ patching file f.txt
 st=0
 1
 [exit 0]
+
+=== m4-basics
+--- script
+m4 <<'EOF'
+define(`foo', `Foo[$1|$2|$#|$*|$@]')dnl
+foo
+foo()
+foo(a, b)
+foo( a ,  b  , c)
+foo(`x,y', (p,q), [r])
+define(`cat', `$1$2$3$4$5$6$7$8$9')cat(1,2,3,4,5,6,7,8,9,10)
+define(`ten', `$10')ten(a,b,c,d,e,f,g,h,i,j)
+define(`zero', `[`$0']')zero zero()
+define
+ifdef
+`define'(x)
+define(`a', `b')define(`b', `c')a `a' ``a''
+define(`p', `(')define(`q', `)')p q
+foo
+(1)
+foo	(2)
+undefine(`foo')foo(3)
+EOF
+echo "st=$?"
+--- expect
+Foo[||0||]
+Foo[||1||]
+Foo[a|b|2|a,b|a,b]
+Foo[a |b  |3|a ,b  ,c|a ,b  ,c]
+Foo[x,y|(p,q)|3|x,y,(p,q),[r]|x,y,(p,q),[r]]
+123456789
+j
+[zero] [zero]
+define
+ifdef
+define(x)
+c a `a'
+( )
+Foo[||0||]
+(1)
+Foo[||0||]	(2)
+foo(3)
+st=0
+[exit 0]
+
+=== m4-quotes-comments
+--- script
+m4 <<'EOF'
+define(`x', `X')dnl
+`x' ``x'' x # x is in a comment
+changequote([, ])dnl
+[x] [[x]] `x'
+changequote(<<, >>)dnl
+<<x>> <<<<x>>>> [x]
+changequote(`, ')dnl
+changequote(, )dnl
+`x' [x]
+changequote`'dnl
+changecom(/*, */)dnl
+x /* x */ x # x
+changecom(`//')dnl
+x // x
+x
+changecom dnl
+x # x
+EOF
+echo "st=$?"
+--- expect
+x `x' X # x is in a comment
+x [x] `X'
+x <<x>> [X]
+`X' [X]
+X /* x */ X # X
+X // x
+X
+ X # X
+st=0
+[exit 0]
+
+=== m4-conditionals
+--- script
+m4 <<'EOF' 2>&1
+define(`y', `Y')dnl
+ifdef(`y', `yes', `no') ifdef(`z', `yes', `no') ifdef(`z', `yes')
+ifelse(`a', `a', `eq', `ne') ifelse(`a', `b', `eq', `ne') ifelse(`a', `b', `eq')
+ifelse(`a', `b', `1', `c', `c', `2', `3') ifelse(`a', `b', `1', `c', `d', `2', `3')
+ifelse(`a') ifelse(`a', `b')
+ifelse(`a', `b', `1', `c')
+shift(a, b, c) shift(a) shift
+define(`rev', `ifelse($#, 0, , $#, 1, `$1', `rev(shift($@)), $1')')rev(1, 2, 3)
+EOF
+echo "st=$?"
+--- expect
+yes no 
+eq ne 
+2 3
+ m4:stdin:5: Warning: too few arguments to builtin `ifelse'
+
+c
+b,c  shift
+3, 2, 1
+st=0
+[exit 0]
+
+=== m4-strings
+--- script
+m4 <<'EOF' 2>&1
+len(`hello') len(`') len
+index(`gnus, gnats, and armadillos', `nat') index(`abc', `x') index(`abc')
+substr(`gnus, gnats', 6) substr(`gnus, gnats', 6, 3) substr(`abc', 5) substr(`abc', -1) substr(`abc', 1, -1) substr(`abc')
+translit(`GNUs not Unix', `A-Z') translit(`GNUs not Unix', `a-z', `A-Z') translit(`abcdef', `a-c', `1') translit(`hello', `lo', `0') translit(`a-b', `-', `_')
+translit(`zyx', `z-x', `abc')
+EOF
+echo "st=$?"
+--- expect
+5 0 len
+7 -1 m4:stdin:2: Warning: too few arguments to builtin `index'
+0
+gnats gna    m4:stdin:3: Warning: too few arguments to builtin `substr'
+abc
+s not nix GNUS NOT UNIX 1def he00 a_b
+abc
+st=0
+[exit 0]
+
+=== m4-regexp
+--- script
+m4 <<'EOF' 2>&1
+regexp(`GNUs not Unix', `\<[a-z]\w+') regexp(`GNUs not Unix', `\<Q\w*') regexp(`GNUs not Unix', `\w\(\w+\)$', `*** \& *** \1 ***')
+regexp(`abc', `b+') regexp(`abbc', `b+', `[\&]') regexp(`a+b', `a\+b') regexp(`a?b', `a?b', `ok')
+patsubst(`GNUs not Unix', `^', `OBS: ') patsubst(`GNUs not Unix', `\<', `OBS: ') patsubst(`GNUs not Unix', `[aeiou]', `<\&>')
+patsubst(`GNUs not Unix', `\w*', `(\&)') patsubst(`  leading', `^ *') patsubst(`a.b.c', `\.', `\\')
+patsubst(`abc', `\(a\)\(b\)', `\2\1') patsubst(`aaa', `a*', `x') patsubst(`ab', `', `-')
+regexp(`abc', `\(') patsubst(`abc')
+EOF
+echo "st=$?"
+--- expect
+5 -1 *** Unix *** nix ***
+1 [bb] 0 ok
+OBS: GNUs not Unix OBS: GNUs OBS: not OBS: Unix GNUs n<o>t Un<i>x
+(GNUs)() (not)() (Unix)() leading a\b\c
+bac xx -a-b-
+m4:stdin:6: bad regular expression: `\(': Unmatched ( or \(
+ m4:stdin:6: Warning: too few arguments to builtin `patsubst'
+abc
+st=0
+[exit 0]
+
+=== m4-eval
+--- script
+m4 <<'EOF' 2>&1
+eval(`1 + 2 * 3') eval(`(1 + 2) * 3') eval(`2 ** 10') eval(`-7 / 2') eval(`-7 % 2') eval(`7 % -2')
+eval(`1 << 4') eval(`-16 >> 2') eval(`5 & 3') eval(`5 | 3') eval(`5 ^ 3') eval(`~0') eval(`!0') eval(`!5')
+eval(`1 < 2') eval(`2 <= 1') eval(`3 == 3') eval(`3 != 3') eval(`1 && 0') eval(`0 || 7') eval(`1 ? 2 : 3') eval(`0 ? 2 : 3')
+eval(`0x1F') eval(`0b101') eval(`0r36:zz') eval(`010') eval(`2147483647 + 1') eval(`-2147483648 / -1')
+eval(`255', 16) eval(`255', 2) eval(`5', 10, 4) eval(`-5', 10, 4) eval(`35', 36)
+eval(`1 / 0') eval(`1 % 0') eval(`1 +') eval(`(1') eval(`') eval(`2 ** -1')
+incr(41) decr(43) incr(`x') incr()
+EOF
+echo "st=$?"
+--- expect
+7 9 1024 -3 -1 1
+16 -4 1 7 6 -1 1 0
+1 0 1 0 0 1 m4:stdin:3: bad expression in eval (bad input): 1 ? 2 : 3
+ m4:stdin:3: bad expression in eval (bad input): 0 ? 2 : 3
+
+31 5 1295 8 -2147483648 -2147483648
+ff 11111111 0005 -0005 z
+m4:stdin:6: divide by zero in eval: 1 / 0
+ m4:stdin:6: modulo by zero in eval: 1 % 0
+ m4:stdin:6: bad expression in eval: 1 +
+ m4:stdin:6: bad expression in eval (missing right parenthesis): (1
+ m4:stdin:6: empty string treated as 0 in builtin `eval'
+0 m4:stdin:6: negative exponent in eval: 2 ** -1
+
+42 42 m4:stdin:7: non-numeric argument to builtin `incr'
+ m4:stdin:7: empty string treated as 0 in builtin `incr'
+1
+st=0
+[exit 0]
+
+=== m4-format
+--- script
+m4 <<'EOF' 2>&1
+format(`Result is %d', 17) format(`%s|%5s|%-5s|', `ab', `cd', `ef') format(`%c%c', 65, 66)
+format(`%x %X %o %u', 255, 255, 8, 7) format(`%05d|%+d|% d', 42, 42, 42) format(`%.3s', `abcdef')
+format(`%*d|%-*d|', 5, 42, 5, 42) format(`%%') format(`%.2f %e %g', `3.14159', `31415.9', `0.0001')
+format(`%d') format(`%d %d', 1)
+EOF
+echo "st=$?"
+--- expect
+Result is 17 ab|   cd|ef   | AB
+ff FF 10 7 00042|+42| 42 abc
+   42|42   | % 3.14 3.141590e+04 0.0001
+0 1 0
+st=0
+[exit 0]
+
+=== m4-diversions
+--- script
+m4 <<'EOF'
+divert(1)one
+divert(2)two
+divert(-1)gone
+divert(0)zero
+divnum
+divert(3)three divnum
+divert
+undivert(2)
+EOF
+echo "st=$?"
+printf 'file contents `x'"'"' define\n' > inc.txt
+m4 <<'EOF'
+define(`x', `X')divert(1)in one
+divert(0)undivert(`inc.txt')dnl
+undivert(1)dnl
+end
+EOF
+--- expect
+zero
+0
+
+two
+
+one
+three 3
+st=0
+file contents `x' define
+in one
+end
+[exit 0]
+
+=== m4-defn
+--- script
+m4 <<'EOF' 2>&1
+define(`foo', `This is `foo'')defn(`foo')
+define(`bar', defn(`foo'))bar
+define(`mydefine', defn(`define'))mydefine(`baz', `BAZ')baz
+pushdef(`v', `1')pushdef(`v', `2')v popdef(`v')v popdef(`v')v
+define(`v', `3')pushdef(`v', `4')define(`v', `5')v popdef(`v')v
+indir(`define', `w', `W')w indir(`nosuch')
+builtin(`define', `bi', `BI')bi builtin(`nosuch')
+define(`$weird', `ok')indir(`$weird')
+defn(`nosuch', `foo')
+undefine(`foo', `bar')foo bar
+defn(`define')
+EOF
+echo "st=$?"
+--- expect
+This is `foo'
+This is foo
+BAZ
+2 1 v
+5 3
+W m4:stdin:6: undefined macro `nosuch'
+
+BI m4:stdin:7: undefined builtin `nosuch'
+
+ok
+This is `foo'
+foo bar
+
+st=0
+[exit 0]
+
+=== m4-include-errors
+--- script
+cat > part.m4 <<'PART'
+define(`inc', `INC')
+line2 __file__:__line__
+PART
+m4 <<'EOF' 2>&1
+include(`part.m4')inc
+sinclude(`nosuch.m4')nothing
+include(`nosuch.m4')after
+__file__:__line__
+errprint(`to stderr
+')dnl
+dnl(`extra')
+define(`f', `$1')f(`unterminated
+EOF
+echo "st=$?"
+m4 nosuchfile.m4; echo "st=$?"
+printf 'm4exit(3)text' | m4; echo "st=$?"
+m4 <<'W'; echo "st=$?"
+m4wrap(`A')m4wrap(`B')start
+W
+printf 'divert(1)diverted\ndivert(0)m4exit(2)' | m4; echo "st=$?"
+--- expect
+
+line2 part.m4:2
+INC
+nothing
+m4:stdin:3: cannot open `nosuch.m4': No such file or directory
+after
+stdin:4
+to stderr
+m4:stdin:7: Warning: excess arguments to builtin `dnl' ignored
+m4:stdin:8: ERROR: end of file in string
+st=1
+m4: cannot open `nosuchfile.m4': No such file or directory
+st=1
+st=3
+start
+BAst=0
+st=2
+[exit 0]
+
+=== m4-trace
+--- script
+m4 -dae -tfoo <<'EOF' 2>&1
+define(`foo', `[$1]')define(`bar', `foo($1)')dnl
+foo(a)
+bar(b)
+EOF
+m4 -daflq --trace=bar <<'EOF' 2>&1
+define(`foo', `[$1]')define(`bar', `foo($1)')dnl
+bar(`x', `y z')
+EOF
+m4 <<'EOF' 2>&1
+define(`foo', `body')traceon(`foo')foo traceoff(`foo')foo
+debugmode(`aeq')traceon(`foo')foo(1)
+dumpdef(`foo', `define')dumpdef(`nosuch')
+EOF
+--- expect
+m4trace: -1- foo(a) -> [a]
+[a]
+m4trace: -1- foo(b) -> [b]
+[b]
+m4trace:stdin:2: -1- bar(`x', `y z')
+[x]
+m4trace: -1- foo
+body body
+m4trace: -1- foo(`1') -> `body'
+body
+define:	<define>
+foo:	`body'
+m4:stdin:3: undefined macro `nosuch'
+
+[exit 0]
+
+=== m4-options
+--- script
+printf 'X Y __gnu__ len(ab) m4_len(ab)\n' > o.m4
+m4 -DX=1 -DY o.m4
+m4 -UX -DX=2 o.m4
+m4 -P o.m4
+m4 -G o.m4
+mkdir -p idir; printf 'from idir\n' > idir/i.m4
+echo "include(\`i.m4')" | m4 -I idir
+cat > fz.m4 <<'FZ'
+define(`k', `K')pushdef(`k', `K2')changequote([,])divert(2)kept
+FZ
+m4 -F fz.m4f fz.m4; echo "freeze st=$?"
+printf '[k] k popdef([k])k\n' | m4 -R fz.m4f
+m4 --version | head -1 | sed 's/ (qpsh)//'
+--- expect
+1   2 m4_len(ab)
+2 Y  2 m4_len(ab)
+X Y  len(ab) 2
+X Y __gnu__ 2 m4_len(ab)
+from idir
+
+freeze st=0
+kept
+k K2 K
+m4 (GNU M4) 1.4.19
+[exit 0]
+
+=== m4-syscmd
+--- script
+m4 <<'EOF' 2>&1
+before syscmd(`echo from syscmd')after
+sysval
+esyscmd(`echo esys; exit 3')sysval
+define(`v', `val')esyscmd(`echo v')
+EOF
+--- expect
+before from syscmd
+after
+0
+esys
+3
+val
+
+[exit 0]
