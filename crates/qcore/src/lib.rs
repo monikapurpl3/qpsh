@@ -373,6 +373,9 @@ pub fn split_root(s: &str) -> (&str, &str) {
 /// Format an io::Error the way coreutils do ("No such file or directory").
 pub fn strerror(e: &io::Error) -> String {
     use io::ErrorKind::*;
+    if is_not_found(e) {
+        return "No such file or directory".into();
+    }
     match e.kind() {
         NotFound => "No such file or directory".into(),
         PermissionDenied => "Permission denied".into(),
@@ -391,6 +394,12 @@ pub fn strerror(e: &io::Error) -> String {
             }
         }
     }
+}
+
+/// "No such file": also a name Windows cannot have (`*`, `?`, `<`...,
+/// ERROR_INVALID_NAME), which therefore does not exist.
+pub fn is_not_found(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(123)
 }
 
 /// True if this error means the reader went away (e.g. `cmd | head`).

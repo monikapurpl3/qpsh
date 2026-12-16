@@ -548,7 +548,7 @@ pub fn rm(args: &[String], ctx: &mut Ctx) -> i32 {
         let md = match fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) => {
-                if !(o.force && e.kind() == io::ErrorKind::NotFound) {
+                if !(o.force && qcore::is_not_found(&e)) {
                     common::err(io.err, "rm", format!("cannot remove {}: {}", squote(op), emsg(&e)));
                     status = 1;
                 }

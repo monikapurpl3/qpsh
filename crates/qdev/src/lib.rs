@@ -1,5 +1,7 @@
-//! Developer tools for build scripts: patch, m4 (and more).
+//! Developer tools: patch (and m4).
+
+pub mod patch;
 
 pub type Applet = fn(&[String], &mut qcore::Ctx) -> i32;
 
-pub const APPLETS: &[(&str, Applet)] = &[];
+pub const APPLETS: &[(&str, Applet)] = &[("patch", patch::patch)];

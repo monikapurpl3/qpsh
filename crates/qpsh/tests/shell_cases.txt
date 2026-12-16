@@ -136,3 +136,128 @@ complete: foo: no completion specification
 complete: nosuch: no completion specification
 compopt: not currently executing completion function
 [exit 0]
+
+=== patch-gnu-behaviour
+--- script
+seq 1 30 > f.txt; seq 1 30 | sed 's/^15$/fifteen/' > f2.txt
+diff -u f.txt f2.txt > p1.diff; sed -i 's/^--- f.txt.*/--- a\/f.txt/; s/^+++ f2.txt.*/+++ b\/f.txt/' p1.diff
+echo "== apply -p1"; cp f.txt f.bak; patch -p1 < p1.diff; echo "st=$?"
+echo "== again (reversed)"; patch -p1 < p1.diff; echo "st=$?"; ls; rm -f f.txt.rej f.txt.orig
+echo "== -N"; patch -N -p1 < p1.diff; echo "st=$?"; ls; rm -f *.rej *.orig
+echo "== -R"; patch -R -p1 < p1.diff; echo "st=$?"; cmp f.txt f.bak && echo restored
+echo "== offset"; (echo extra1; echo extra2; cat f.bak) > f.txt; patch -p1 < p1.diff; echo "st=$?"; ls f.txt*; rm -f f.txt.orig
+echo "== fuzz"; cp f.bak f.txt; sed -i 's/^13$/thirteen/' f.txt; patch -p1 < p1.diff; echo "st=$?"; rm -f f.txt.orig
+echo "== fail"; cp f.bak f.txt; sed -i 's/^1[3-7]$/X/' f.txt; patch -p1 < p1.diff; echo "st=$?"; cat f.txt.rej; rm -f f.txt.rej f.txt.orig
+echo "== dry"; cp f.bak f.txt; patch --dry-run -p1 < p1.diff; echo "st=$?"; cmp f.txt f.bak && echo unchanged
+echo "== new file"; printf 'line1\nline2\n' > new.txt; diff -u /dev/null new.txt > p2.diff; rm new.txt; patch < p2.diff; echo "st=$?"; cat new.txt
+echo "== delete"; diff -u new.txt /dev/null > p3.diff; patch < p3.diff; echo "st=$?"; ls new.txt 2>&1
+echo "== no -p"; mkdir -p sub; cp f.bak sub/f.txt; sed 's/a\/f.txt/a\/sub\/f.txt/; s/b\/f.txt/b\/sub\/f.txt/' p1.diff > p4.diff; patch < p4.diff; echo "st=$?"; patch -p1 < p4.diff; echo "st=$?"
+echo "== missing"; patch -p1 -i p1.diff -d sub2 2>&1; echo "st=$?"; sed 's/f.txt/nofile.txt/g' p1.diff > p5.diff; patch -p1 < p5.diff; echo "st=$?"
+echo "== git rename"; cp f.bak g.txt; printf 'diff --git a/g.txt b/h.txt\nsimilarity index 100%%\nrename from g.txt\nrename to h.txt\n' > p6.diff; patch -p1 < p6.diff; echo "st=$?"; ls g.txt h.txt 2>&1
+echo "== context"; cp f.bak f.txt; diff -c f.bak f2.txt > p7.diff; patch f.txt < p7.diff; echo "st=$?"; grep -c fifteen f.txt; rm -f f.txt.orig
+echo "== normal"; cp f.bak f.txt; diff f.bak f2.txt > p8.diff; patch f.txt < p8.diff; echo "st=$?"; grep -c fifteen f.txt
+--- expect
+== apply -p1
+patching file f.txt
+st=0
+== again (reversed)
+patching file f.txt
+Reversed (or previously applied) patch detected!  Assume -R? [n] 
+Apply anyway? [n] 
+Skipping patch.
+1 out of 1 hunk ignored -- saving rejects to file f.txt.rej
+st=1
+case.sh
+f.bak
+f.txt
+f.txt.rej
+f2.txt
+p1.diff
+== -N
+patching file f.txt
+Reversed (or previously applied) patch detected!  Skipping patch.
+1 out of 1 hunk ignored -- saving rejects to file f.txt.rej
+st=1
+case.sh
+f.bak
+f.txt
+f.txt.rej
+f2.txt
+p1.diff
+== -R
+patching file f.txt
+st=0
+restored
+== offset
+patching file f.txt
+Hunk #1 succeeded at 14 (offset 2 lines).
+st=0
+f.txt
+f.txt.orig
+== fuzz
+patching file f.txt
+Hunk #1 succeeded at 12 with fuzz 2.
+st=0
+== fail
+patching file f.txt
+Hunk #1 FAILED at 12.
+1 out of 1 hunk FAILED -- saving rejects to file f.txt.rej
+st=1
+--- f.txt
++++ f.txt
+@@ -12,7 +12,7 @@
+ 12
+ 13
+ 14
+-15
++fifteen
+ 16
+ 17
+ 18
+== dry
+checking file f.txt
+st=0
+unchanged
+== new file
+patching file new.txt
+st=0
+line1
+line2
+== delete
+patching file new.txt
+st=0
+ls: cannot access 'new.txt': No such file or directory
+== no -p
+patching file f.txt
+st=0
+patching file sub/f.txt
+st=0
+== missing
+patch: **** Can't change to directory sub2 : No such file or directory
+st=2
+can't find file to patch at input line 3
+Perhaps you used the wrong -p or --strip option?
+The text leading up to this was:
+--------------------------
+|--- a/nofile.txt
+|+++ b/nofile.txt
+--------------------------
+File to patch: 
+Skip this patch? [y] 
+Skipping patch.
+1 out of 1 hunk ignored
+st=1
+== git rename
+patching file h.txt (renamed from g.txt)
+st=0
+ls: cannot access 'g.txt': No such file or directory
+h.txt
+== context
+patching file f.txt
+st=0
+1
+== normal
+patching file f.txt
+st=0
+1
+[exit 0]
