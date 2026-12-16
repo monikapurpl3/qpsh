@@ -6,8 +6,7 @@
 //! `pkg-config`, and the prefix detection qpsh uses to set PATH, INCLUDE,
 //! LIB, PKG_CONFIG_PATH and CMAKE_PREFIX_PATH when you enter a project.
 
-pub mod archive;
-pub mod bzip2;
+pub use qarchive::{archive, bzip2, zstd};
 pub mod conda;
 pub mod install;
 pub mod net;
@@ -15,7 +14,6 @@ pub mod pc;
 pub mod prefix;
 pub mod project;
 pub mod value;
-pub mod zstd;
 
 pub use prefix::{detect, entries, prepend, remove, Kind, Prefix};
 

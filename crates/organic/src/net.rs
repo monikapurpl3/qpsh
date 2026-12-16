@@ -21,12 +21,6 @@ unsafe extern "system" {
     fn WinHttpSetTimeouts(h: H, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
 }
 
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptOpenAlgorithmProvider(alg: *mut H, id: *const u16, imp: *const u16, flags: u32) -> i32;
-    fn BCryptHash(alg: H, secret: *const u8, slen: u32, input: *const u8, ilen: u32, out: *mut u8, olen: u32) -> i32;
-}
-
 unsafe extern "system" {
     fn GetLastError() -> u32;
 }
@@ -186,27 +180,7 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(r.body)
 }
 
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    static ALG: OnceLock<usize> = OnceLock::new();
-    let alg = *ALG.get_or_init(|| unsafe {
-        let mut h: H = std::ptr::null_mut();
-        BCryptOpenAlgorithmProvider(&mut h, wide("SHA256").as_ptr(), std::ptr::null(), 0);
-        h as usize
-    });
-    let mut out = [0u8; 32];
-    unsafe {
-        BCryptHash(alg as H, std::ptr::null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32);
-    }
-    out
-}
-
-pub fn hex(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
-}
+pub use qcore::hash::{hex, sha256};
 
 #[cfg(test)]
 mod tests {
