@@ -305,23 +305,48 @@ fn parse_opts(args: &[String]) -> Opts {
     o
 }
 
+/// Installation paths from the Visual Studio installer's instance records
+/// (`ProgramData\Microsoft\VisualStudio\Packages\_Instances\*\state.json`).
+pub fn vs_instance_records(program_data: &Path) -> Vec<PathBuf> {
+    let dir = program_data.join(r"Microsoft\VisualStudio\Packages\_Instances");
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return out };
+    for e in rd.flatten() {
+        let Ok(json) = std::fs::read_to_string(e.path().join("state.json")) else { continue };
+        let Some(i) = json.find("\"installationPath\"") else { continue };
+        let rest = &json[i + 18..];
+        let Some(q) = rest.find('"') else { continue };
+        let mut val = String::new();
+        let mut esc = false;
+        for c in rest[q + 1..].chars() {
+            match (esc, c) {
+                (true, c) => {
+                    val.push(c);
+                    esc = false;
+                }
+                (false, '\\') => esc = true,
+                (false, '"') => break,
+                (false, c) => val.push(c),
+            }
+        }
+        let p = PathBuf::from(val);
+        if p.is_dir() {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Every installed Visual Studio instance root, newest version first.
 fn vs_roots(sh: &Shell) -> Vec<PathBuf> {
     let mut roots: Vec<(String, PathBuf)> = Vec::new();
-    // vswhere knows about all instances, including Build Tools.
+    // The installer's instance records (what vswhere itself reads; vswhere
+    // is not used: it is unreliable). They cover any install location.
+    let pdata = sh.get("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
     let pf86 = sh.get("ProgramFiles(x86)").unwrap_or_else(|| r"C:\Program Files (x86)".into());
-    let vswhere = Path::new(&pf86).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
-    if vswhere.is_file() {
-        if let Ok(o) = std::process::Command::new(&vswhere)
-            .args(["-all", "-prerelease", "-products", "*", "-format", "value", "-property", "installationPath"])
-            .output()
-        {
-            for l in String::from_utf8_lossy(&o.stdout).lines() {
-                let p = PathBuf::from(l.trim());
-                if !l.trim().is_empty() && p.is_dir() {
-                    roots.push((String::new(), p));
-                }
-            }
+    for p in vs_instance_records(Path::new(&pdata)) {
+        if !roots.iter().any(|(_, r)| r == &p) {
+            roots.push((String::new(), p));
         }
     }
     // Fallback scan: <ProgramFiles>\Microsoft Visual Studio\<ver>\<edition>.
