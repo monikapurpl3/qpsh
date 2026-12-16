@@ -69,7 +69,7 @@ fn xz_decode_matches_reference() {
             args.extend_from_slice(o);
             let comp = compress_with(&xz, &args, &data);
             let got = if o.contains(&"--format=lzma") {
-                crate::lzma::decode_alone(&comp).unwrap_or_else(|e| panic!("{name} {o:?}: {e}"))
+                crate::xz::decode_alone(&comp).unwrap_or_else(|e| panic!("{name} {o:?}: {e}"))
             } else {
                 crate::xz::decode(&comp, true).unwrap_or_else(|e| panic!("{name} {o:?}: {e}")).0
             };
@@ -93,7 +93,7 @@ fn xz_decode_matches_reference() {
 }
 
 fn xz_opts(level: u32, check: u8, threads: usize) -> crate::xz::EncodeOptions {
-    crate::xz::EncodeOptions { lzma: crate::lzma_enc::Options::preset(level, false), check, threads, block_size: None, filters: Vec::new() }
+    crate::xz::EncodeOptions { lzma: crate::xz::LzmaOptions::preset(level, false), check, threads, block_size: None, filters: Vec::new() }
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn xz_encode_roundtrip_and_reference() {
         o.filters = vec![(crate::xz::FILTER_X86, Vec::new())];
         let c = crate::xz::encode(&data, &o);
         assert!(crate::xz::decode(&c, true).unwrap().0 == data, "{name} x86");
-        let a = crate::xz::encode_alone(&data, &crate::lzma_enc::Options::preset(6, false));
-        assert!(crate::lzma::decode_alone(&a).unwrap() == data, "{name} lzma alone");
+        let a = crate::xz::encode_alone(&data, &crate::xz::LzmaOptions::preset(6, false));
+        assert!(crate::xz::decode_alone(&a).unwrap() == data, "{name} lzma alone");
         if let Some(xz) = &xz {
             assert!(compress_with(xz, &["-dc", "--format=lzma"], &a) == data, "{name}: xz -d --format=lzma differs");
         }
@@ -175,16 +175,6 @@ fn bench_decode() {
     println!("decode: {} MB, best {best:.3}s = {:.0} MB/s", n >> 20, n as f64 / best / 1e6);
 }
 
-#[test]
-fn crc64_combine_matches() {
-    let data: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-    assert_eq!(crate::xz::crc64_parallel(&data), crate::xz::crc64(&data));
-    for split in [0usize, 1, 7, 1000, 19_999_999] {
-        let (a, b) = data.split_at(split);
-        assert_eq!(crate::xz::crc64_combine(crate::xz::crc64(a), crate::xz::crc64(b), b.len() as u64), crate::xz::crc64(&data));
-    }
-    assert_eq!(crate::xz::crc64(b"123456789"), 0x995D_C9BB_DF19_39FA);
-}
 
 #[test]
 fn bzip2_roundtrip_and_reference() {
@@ -210,7 +200,6 @@ fn bzip2_roundtrip_and_reference() {
 #[test]
 fn zstd_roundtrip_and_reference() {
     let zs = tool("zstd");
-    assert_eq!(crate::zstd_enc::xxh64(b""), 0xEF46_DB37_51D8_E999);
     for (name, data) in samples() {
         for level in [1i32, 3, 19] {
             let c = crate::zstd::compress(&data, level);
@@ -272,10 +261,11 @@ fn zstd_parallel_jobs() {
         data.extend_from_slice(format!("record {} value {} tag{}\n", x % 100_000, x >> 20, x % 7).as_bytes());
     }
     for level in [1, 6] {
-        let c = crate::zstd_enc::compress_threads(&data, level, 8);
+        let c = crate::zstd::compress_threads(&data, level, 8);
         assert!(crate::zstd::decompress(&c).unwrap() == data, "level {level}");
         if let Some(zs) = tool("zstd") {
             assert!(compress_with(&zs, &["-dcq"], &c) == data, "level {level}: zstd -d");
         }
     }
 }
+

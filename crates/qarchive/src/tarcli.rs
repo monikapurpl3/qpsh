@@ -615,10 +615,10 @@ pub fn compress(data: &[u8], c: Comp) -> Result<Vec<u8>, String> {
         Comp::None => data.to_vec(),
         Comp::Gzip => qcore::gzip::compress(data, 6, None, 0, threads),
         Comp::Xz => {
-            let o = crate::xz::EncodeOptions { lzma: crate::lzma_enc::Options::preset(6, false), check: crate::xz::CHECK_CRC64, threads, block_size: None, filters: Vec::new() };
+            let o = crate::xz::EncodeOptions { lzma: crate::xz::LzmaOptions::preset(6, false), check: crate::xz::CHECK_CRC64, threads, block_size: None, filters: Vec::new() };
             crate::xz::encode(data, &o)
         }
-        Comp::Lzma => crate::xz::encode_alone(data, &crate::lzma_enc::Options::preset(6, false)),
+        Comp::Lzma => crate::xz::encode_alone(data, &crate::xz::LzmaOptions::preset(6, false)),
         Comp::Bzip2 => crate::bzip2::compress(data, 9),
         Comp::Zstd => crate::zstd::compress(data, 3),
     })
@@ -645,8 +645,8 @@ pub fn decompress_auto(data: Vec<u8>) -> Result<(Vec<u8>, Comp), String> {
     if data.len() >= 512 && tar::read(&data[..512]).is_ok() {
         return Ok((data, Comp::None));
     }
-    if crate::lzma::is_lzma_alone(&data) {
-        if let Ok(d) = crate::lzma::decode_alone(&data) {
+    if crate::xz::is_lzma_alone(&data) {
+        if let Ok(d) = crate::xz::decode_alone(&data) {
             return Ok((d, Comp::Lzma));
         }
     }

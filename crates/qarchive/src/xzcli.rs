@@ -2,7 +2,7 @@
 //! compatible messages and exit codes).
 
 use crate::cli::{self, InputKind, Status};
-use crate::lzma_enc::Options;
+use crate::xz::LzmaOptions as Options;
 use crate::xz;
 use qcore::Ctx;
 
@@ -320,23 +320,18 @@ fn lzma_options(o: &Opts) -> Result<Options, String> {
                     let n: u32 = v.trim_end_matches('e').parse().map_err(|_| format!("{v}: Invalid compression preset"))?;
                     lz = Options::preset(n, e);
                 }
-                "dict" => lz.dict = cli::parse_size(v).ok_or(format!("{v}: Invalid multiplier suffix"))?.clamp(4096, 1 << 30) as usize,
-                "lc" => lz.lc = num()?.min(4),
-                "lp" => lz.lp = num()?.min(4),
-                "pb" => lz.pb = num()?.min(4),
-                "nice" => lz.nice = (num()? as usize).clamp(2, crate::lzma_enc::MATCH_LEN_MAX),
-                "depth" => {
-                    let d = num()?;
-                    if d > 0 {
-                        lz.depth = d;
-                    }
-                }
-                "mode" => lz.normal = v == "normal",
+                "dict" => lz.dict = Some(cli::parse_size(v).ok_or(format!("{v}: Invalid multiplier suffix"))?.clamp(4096, 1536 << 20) as u32),
+                "lc" => lz.lc = Some(num()?.min(4)),
+                "lp" => lz.lp = Some(num()?.min(4)),
+                "pb" => lz.pb = Some(num()?.min(4)),
+                "nice" => lz.nice = Some(num()?.clamp(2, 273)),
+                "depth" => lz.depth = Some(num()?),
+                "mode" => lz.normal = Some(v == "normal"),
                 "mf" => {}
                 _ => return Err(format!("{k}: Invalid option name")),
             }
         }
-        if lz.lc + lz.lp > 4 {
+        if lz.lc.unwrap_or(3) + lz.lp.unwrap_or(0) > 4 {
             return Err("The sum of lc and lp must not exceed 4".into());
         }
     }
@@ -365,13 +360,13 @@ fn decompress(data: &[u8], o: &Opts) -> Result<Vec<u8>, (Vec<u8>, String)> {
         }
     };
     let r = match o.format {
-        Format::Lzma => crate::lzma::decode_alone(data).map_err(|e| (Vec::new(), e)),
+        Format::Lzma => xz::decode_alone(data).map_err(|e| (Vec::new(), e)),
         Format::Xz => xz_partial(data),
         Format::Auto => {
             if xz::is_xz(data) {
                 xz_partial(data)
-            } else if crate::lzma::is_lzma_alone(data) {
-                crate::lzma::decode_alone(data).map_err(|e| (Vec::new(), e))
+            } else if xz::is_lzma_alone(data) {
+                xz::decode_alone(data).map_err(|e| (Vec::new(), e))
             } else {
                 Err((Vec::new(), "file format not recognized".into()))
             }
@@ -488,8 +483,8 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
                 // xz looks at the data first: not compressed data is an error.
                 let known = match o.format {
                     Format::Xz => xz::is_xz(&data),
-                    Format::Lzma => crate::lzma::is_lzma_alone(&data),
-                    Format::Auto => xz::is_xz(&data) || crate::lzma::is_lzma_alone(&data),
+                    Format::Lzma => xz::is_lzma_alone(&data),
+                    Format::Auto => xz::is_xz(&data) || xz::is_lzma_alone(&data),
                 };
                 if known {
                     warn(ctx, st, format!("{name}: Filename has an unknown suffix, skipping"));
@@ -579,8 +574,8 @@ fn list(ctx: &mut Ctx, prog: &str, files: &[String], o: &Opts) -> i32 {
             let _ = writeln!(ctx.stderr, "{prog}: {name}: File format not recognized");
             continue;
         }
-        let infos = match xz::decode(&data, false) {
-            Ok((_, i)) => i,
+        let infos = match xz::list_info(&data) {
+            Ok(i) => i,
             Err(e) => {
                 st.error();
                 let _ = writeln!(ctx.stderr, "{prog}: {name}: {}", xz_message(&e));

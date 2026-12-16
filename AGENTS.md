@@ -7,21 +7,33 @@
 
 ## The project
 
-qpsh is a native POSIX environment for Windows: shell, GNU make,
-coreutils, grep/sed/awk, gzip, pkg-config, and organic for libraries.
-It's written in Rust against `std` and the Win32 API only. **Don't add
-third-party crates**: HTTP goes through WinHTTP, hashing through CNG, and
-compression (DEFLATE, zstd, bzip2) is implemented in-tree.
+qpsh (qpsh posix shell) is a native POSIX environment for Windows:
+shell, GNU make, coreutils, grep/sed/awk, tar and compressors, patch,
+pkg-config, and organic for libraries. It's written in Rust against `std`
+and the Win32 API. **Don't add third-party crates**: HTTP goes through
+WinHTTP, hashing through CNG, DEFLATE/gzip and bzip2 are in-tree.
+
+**Never ship a tool that is slower or worse than the one it replaces.**
+Where our own implementation can't match the reference, vendor the
+reference library's C sources instead (FOSS licence compatible with
+EUPL-1.2) and compile them from `build.rs`: liblzma (xz, 0BSD) and zstd
+(BSD) live in `crates/qarchive/vendor`. Copy only the library sources,
+never run upstream build scripts, and keep the version in the vendor
+README. `build.rs` uses `$CC`, else clang-cl, else MSVC's cl.exe, and
+finds Visual Studio through the installer's instance records (vswhere is
+not used: it is unreliable).
 
 | crate | contents |
 |---|---|
 | `crates/qpsh` | shell (parser, expansion, executor, builtins), Win32 layer, line editor, make host, installer |
-| `crates/qcore` | applet API (`Ctx`, `Host`), paths, glob, DEFLATE/CRC-32 |
+| `crates/qcore` | applet API (`Ctx`, `Host`), paths, glob, DEFLATE/CRC-32, gzip framing, SHA-256 |
 | `crates/qmake` | GNU make |
-| `crates/qutils` | coreutils, gzip |
+| `crates/qutils` | coreutils, gzip, everyday tools (less, file, tree, iconv...) |
 | `crates/qtext` | grep, sed |
 | `crates/qregex` | POSIX regex engine |
 | `crates/qawk` | awk |
+| `crates/qarchive` | tar, xz/lzma (liblzma), zstd (libzstd), bzip2 |
+| `crates/qdev` | patch (m4 next) |
 | `crates/organic` | prefixes, pkg-config, conda-forge client, vcpkg/pixi backends |
 
 Applets are `fn(&[String], &mut qcore::Ctx) -> i32`. Use `Ctx` for stdio,

@@ -517,7 +517,7 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
                 let _ = writeln!(ctx.stderr, "{shown:<20}: {} bytes ", out.len());
             }
         } else {
-            let c = crate::zstd_enc::compress_threads(&data, level.min(22), threads);
+            let c = crate::zstd::compress_threads(&data, level.min(22), threads);
             let out_name = output.clone().unwrap_or_else(|| format!("{name}.zst"));
             if to_stdout {
                 if let Err(e) = cli::write_stdout(ctx, &c) {
