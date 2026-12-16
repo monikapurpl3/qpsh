@@ -457,23 +457,23 @@ pub fn time_zone() -> (TIME_ZONE_INFORMATION, u32) {
 
 #[repr(C)]
 #[derive(Default)]
-struct ConsoleScreenBufferInfo {
-    size_x: i16,
-    size_y: i16,
-    cursor_x: i16,
-    cursor_y: i16,
-    attrs: u16,
-    left: i16,
-    top: i16,
-    right: i16,
-    bottom: i16,
-    max_x: i16,
-    max_y: i16,
+pub(crate) struct ConsoleScreenBufferInfo {
+    pub size_x: i16,
+    pub size_y: i16,
+    pub cursor_x: i16,
+    pub cursor_y: i16,
+    pub attrs: u16,
+    pub left: i16,
+    pub top: i16,
+    pub right: i16,
+    pub bottom: i16,
+    pub max_x: i16,
+    pub max_y: i16,
 }
 
 unsafe extern "system" {
     fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
-    fn GetConsoleScreenBufferInfo(h: *mut core::ffi::c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
+    pub(crate) fn GetConsoleScreenBufferInfo(h: *mut core::ffi::c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
 }
 
 /// Visible width of the console window behind stdout (or stderr).

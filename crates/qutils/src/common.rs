@@ -473,14 +473,7 @@ pub fn special_output(name: &str) -> Option<qcore::Dev> {
 
 /// Create/truncate (or append to) a named output file.
 pub fn create_output(cwd: &Path, name: &str, append: bool) -> io::Result<File> {
-    let p = qcore::resolve(cwd, name);
-    let mut o = std::fs::OpenOptions::new();
-    if append {
-        o.append(true).create(true);
-    } else {
-        o.write(true).create(true).truncate(true);
-    }
-    o.open(p)
+    qcore::create_file(&qcore::resolve(cwd, name), append)
 }
 
 // ---------------------------------------------------------------------------

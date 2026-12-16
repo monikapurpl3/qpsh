@@ -4,11 +4,11 @@
 use crate::lineedit::{Completer, Editor, ReadResult};
 use crate::shell::exec::{global, Ctl, Shell};
 use crate::shell::parser::Parser;
+use crate::shell::histexp::Expanded;
 use crate::shell::{ast, lookup};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
 
 const DEFAULT_PS1: &str = "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\] \\[\\e[1;34m\\]\\w\\[\\e[0;36m\\]\\G\\[\\e[0m\\]\\n\\$ ";
 
@@ -16,6 +16,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
     sh.interactive = true;
     sh.opts.expand_aliases = true;
     sh.opts.monitor = true;
+    sh.opts.histexpand = true;
     if sh.get("PS1").is_none() {
         let _ = sh.set("PS1", DEFAULT_PS1);
     }
@@ -38,7 +39,9 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
     let histfile = sh.get("HISTFILE").filter(|s| !s.is_empty()).map(PathBuf::from);
     if let Some(h) = &histfile {
         ed.history = load_history(h);
+        *global().history.lock().unwrap() = ed.history.clone();
     }
+    let mut last_subst: Option<(String, String)> = None;
     let _ = toplevel;
     let mut last_status_line = 0u64;
     loop {
@@ -56,7 +59,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
         let complete = loop {
             let p = if first { prompt.clone() } else { expand_prompt(sh, &sh.get("PS2").unwrap_or_else(|| "> ".into())) };
             let r = {
-                let mut comp = ShellCompleter { sh };
+                let mut comp = ShellCompleter { sh, nospace: false };
                 ed.read_line(&p, &mut comp)
             };
             match r {
@@ -97,15 +100,36 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
                 }
             }
         };
-        let Some(src) = complete else { continue };
+        let Some(mut src) = complete else { continue };
         if src.trim().is_empty() {
             continue;
+        }
+        if sh.opts.histexpand {
+            let hist = global().history.lock().unwrap().clone();
+            match crate::shell::histexp::expand(&src, &hist, &mut last_subst) {
+                Ok(Expanded::Unchanged) => {}
+                Ok(Expanded::Line { text, print_only }) => {
+                    // bash shows the expanded command before running it.
+                    let _ = writeln!(sh.stdout(), "{text}");
+                    if print_only {
+                        add_history(&mut ed, histfile.as_deref(), &text);
+                        continue;
+                    }
+                    src = text;
+                }
+                Err(e) => {
+                    let _ = writeln!(sh.stderr(), "qpsh: {e}");
+                    sh.status = 1;
+                    continue;
+                }
+            }
         }
         add_history(&mut ed, histfile.as_deref(), &src);
         qcore::INTERRUPTED.store(false, Ordering::SeqCst);
         let t0 = std::time::Instant::now();
         let r = sh.eval_string(&src);
         crate::shell::exec::flush_pending_io();
+        sync_history(&mut ed, histfile.as_deref());
         match r {
             Ok(s) => sh.status = s,
             Err(Ctl::Exit(s)) => {
@@ -206,6 +230,25 @@ fn load_history(p: &Path) -> Vec<String> {
         let _ = std::fs::write(p, out);
     }
     v
+}
+
+/// `fc`, `history -c/-d/-s` change the shared list: bring the editor's
+/// copy (and the history file, for added entries) up to date.
+fn sync_history(ed: &mut Editor, file: Option<&Path>) {
+    let g = global().history.lock().unwrap();
+    if *g == ed.history {
+        return;
+    }
+    let added: Vec<String> = if g.len() > ed.history.len() && g[..ed.history.len()] == ed.history[..] { g[ed.history.len()..].to_vec() } else { Vec::new() };
+    ed.history = g.clone();
+    drop(g);
+    if let Some(f) = file {
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            for l in added {
+                let _ = writeln!(fh, "{}", escape_hist(&l));
+            }
+        }
+    }
 }
 
 fn escape_hist(e: &str) -> String {
@@ -396,6 +439,75 @@ fn local_time() -> (u16, usize, u16, u16, u16, u16, usize) {
 
 struct ShellCompleter<'a> {
     sh: &'a mut Shell,
+    nospace: bool,
+}
+
+impl ShellCompleter<'_> {
+    /// `complete` specs: the command's own, `-D`, or `-E`/`-I` in
+    /// command position. None when no spec applies (or it fell back to
+    /// default completion).
+    fn programmable(&mut self, line: &str, word_start: usize, word: &str, first: bool) -> Option<Vec<String>> {
+        use crate::shell::complete::{self as c, Context};
+        let sh = &mut *self.sh;
+        if sh.compspecs.is_empty() {
+            return None;
+        }
+        let before = &line[..word_start];
+        let all = crate::shell::histexp::words(before);
+        let start = all.iter().rposition(|w| matches!(w.as_str(), "|" | "||" | "&&" | ";" | "&" | "(" | "|&" | ";;")).map(|i| i + 1).unwrap_or(0);
+        let mut cmd_words: Vec<String> = all[start..].to_vec();
+        while cmd_words.first().is_some_and(|w| w.split_once('=').is_some_and(|(n, _)| crate::shell::parser::is_name(n))) {
+            cmd_words.remove(0);
+        }
+        let raw = unescape_word(word);
+        let mut spec = if first || cmd_words.is_empty() {
+            let key = if line.trim().is_empty() { c::EMPTY_SPEC } else { c::INITIAL_SPEC };
+            sh.compspecs.get(key).cloned()?
+        } else {
+            c::lookup(&sh.compspecs, &cmd_words[0])?
+        };
+        let cmd = cmd_words.first().cloned().unwrap_or_default();
+        let mut words = cmd_words;
+        words.push(word.to_string());
+        let ctx = Context { cmd, cword: words.len() - 1, words, line: line.to_string(), point: line[..word_start].chars().count() + word.chars().count() };
+        let (mut v, mut opts) = c::generate(sh, &spec, &raw, &ctx);
+        // A function returning 124 loaded a new spec: try once more.
+        if v.is_empty() && opts & c::O_RETRY != 0 {
+            if let Some(s2) = c::lookup(&sh.compspecs, &ctx.cmd).filter(|s| *s != spec) {
+                spec = s2;
+                (v, opts) = c::generate(sh, &spec, &raw, &ctx);
+            }
+        }
+        if v.is_empty() && opts & c::O_DIRNAMES != 0 {
+            v = c::action(sh, "directory", &raw);
+            opts |= c::O_FILENAMES;
+        }
+        if v.is_empty() {
+            if opts & (c::O_DEFAULT | c::O_BASHDEFAULT) != 0 {
+                return None;
+            }
+            return Some(Vec::new());
+        }
+        self.nospace = opts & c::O_NOSPACE != 0;
+        if opts & c::O_NOSORT == 0 {
+            v.sort();
+        }
+        v.dedup();
+        if opts & c::O_FILENAMES != 0 {
+            v = v
+                .into_iter()
+                .map(|m| {
+                    let dir = qcore::resolve(&sh.cwd, &m).is_dir();
+                    let mut s = if opts & c::O_NOQUOTE != 0 { m } else { escape_word(&m) };
+                    if dir && !s.ends_with('/') {
+                        s.push('/');
+                    }
+                    s
+                })
+                .collect();
+        }
+        Some(v)
+    }
 }
 
 fn escape_word(s: &str) -> String {
@@ -437,40 +549,16 @@ fn starts_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-/// Executable names on PATH (cached per PATH value).
-fn path_commands(sh: &Shell) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<(String, Vec<String>)>> = OnceLock::new();
-    let path = sh.get("PATH").unwrap_or_default();
-    let c = CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new())));
-    let mut g = c.lock().unwrap();
-    if g.0 == path && !g.1.is_empty() {
-        return g.1.clone();
-    }
-    let exts: Vec<String> = lookup::pathext_list(sh).iter().map(|e| e.to_ascii_lowercase()).collect();
-    let mut names: Vec<String> = Vec::new();
-    for d in lookup::split_path_list(&path) {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            let l = n.to_ascii_lowercase();
-            if let Some(dot) = l.rfind('.') {
-                let ext = &l[dot..];
-                if exts.iter().any(|x| x == ext) {
-                    names.push(n[..dot].to_string());
-                }
-            } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                names.push(n);
-            }
-        }
-    }
-    names.sort_unstable_by_key(|a| a.to_ascii_lowercase());
-    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    *g = (path, names.clone());
-    names
-}
-
 impl Completer for ShellCompleter<'_> {
+    fn no_space(&self) -> bool {
+        self.nospace
+    }
+
     fn complete(&mut self, line: &str, word_start: usize, word: &str, first: bool) -> Vec<String> {
+        self.nospace = false;
+        if let Some(v) = self.programmable(line, word_start, word, first) {
+            return v;
+        }
         let sh = &mut *self.sh;
         // Variables.
         if let Some(v) = word.strip_prefix("${").or_else(|| word.strip_prefix('$')) {
@@ -507,7 +595,7 @@ impl Completer for ShellCompleter<'_> {
                     c.push(kw.to_string());
                 }
             }
-            for n in path_commands(sh) {
+            for n in lookup::path_commands(sh) {
                 if starts_ci(&n, &raw) {
                     c.push(n);
                 }
@@ -555,5 +643,31 @@ impl Completer for ShellCompleter<'_> {
         }
         c.sort_unstable_by_key(|a| a.to_ascii_lowercase());
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programmable_completion() {
+        let mut sh = Shell::new();
+        sh.eval_string("_svc() { COMPREPLY=( $(compgen -W 'start stop status' -- \"$2\") ); [ \"$3\" = svc ] || COMPREPLY=(); }; complete -F _svc svc").unwrap();
+        sh.eval_string("_t() { compopt -o nospace; COMPREPLY=(--prefix= --enable-x); }; complete -F _t tool").unwrap();
+        sh.eval_string("complete -W 'debug release' -o nospace build").unwrap();
+        let mut c = ShellCompleter { sh: &mut sh, nospace: false };
+        assert_eq!(c.complete("svc st", 4, "st", false), ["start", "status", "stop"]);
+        assert!(!c.no_space());
+        assert_eq!(c.complete("FOO=1 svc sta", 10, "sta", false), ["start", "status"]);
+        assert_eq!(c.complete("echo x | svc s", 13, "s", false), ["start", "status", "stop"]);
+        // Words after the first argument: the function sees $3 != svc.
+        assert!(c.complete("svc start s", 10, "s", false).is_empty());
+        assert_eq!(c.complete("tool --", 5, "--", false), ["--enable-x", "--prefix="]);
+        assert!(c.no_space());
+        assert_eq!(c.complete("build d", 6, "d", false), ["debug"]);
+        assert!(c.no_space());
+        // The COMP_ variables do not leak.
+        assert!(c.sh.get("COMP_WORDS").is_none() && c.sh.get("COMPREPLY").is_none());
     }
 }

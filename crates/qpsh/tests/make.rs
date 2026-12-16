@@ -66,7 +66,10 @@ fn parse(text: &str) -> Vec<Case> {
 
 fn render(cases: &[Case]) -> String {
     let mut s = String::new();
-    for c in cases {
+    for (i, c) in cases.iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
         s.push_str(&format!("=== {}\n", c.name));
         if c.cmd != "make" {
             s.push_str(&format!("cmd: {}\n", c.cmd));

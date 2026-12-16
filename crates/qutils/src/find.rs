@@ -300,7 +300,7 @@ impl Parser<'_, '_> {
             _ => {}
         }
         let p = if matches!(qcore::special_dev(&name), Some(qcore::Dev::Null)) { PathBuf::from(qcore::NULL_DEVICE) } else { qcore::resolve(self.cwd, &name) };
-        match File::create(&p) {
+        match qcore::create_file(&p, false) {
             Ok(f) => {
                 self.files.push(BufWriter::with_capacity(common::BUF, f));
                 Ok(Some(self.files.len() - 1))

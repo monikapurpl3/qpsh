@@ -1,0 +1,138 @@
+=== procsub-read
+--- script
+grep -c . <(seq 10)
+diff <(printf 'a\nb\n') <(printf 'a\nc\n'); echo "diff=$?"
+paste <(seq 3) <(seq 4 6)
+sort -m <(printf '1\n3\n') <(printf '2\n4\n')
+echo "empty=[$(cat <(true))]"
+wc -c < <(head -c 300000 /dev/zero)
+while read -r l; do echo "line $l"; done < <(printf 'x\ny\n')
+--- expect
+10
+2c2
+< b
+---
+> c
+diff=1
+1	4
+2	5
+3	6
+1
+2
+3
+4
+empty=[]
+300000
+line x
+line y
+[exit 0]
+
+=== procsub-write
+--- script
+echo hi > >(cat > o1)
+{ echo a; echo b; } > >(wc -l > o2)
+seq 5 | tee >(wc -l > o3) >(tail -n 1 > o4) > /dev/null
+: > >(cat > o5)
+sleep 1
+for f in o1 o2 o3 o4 o5; do echo "$f=[$(cat $f)]"; done
+--- expect
+o1=[hi]
+o2=[2]
+o3=[5]
+o4=[5]
+o5=[]
+[exit 0]
+
+=== history-fc
+--- script
+history -s "echo one"
+history -s "echo two"
+history -s "true"
+history
+fc -l
+fc -ln -2
+fc -l echo
+fc -s echo
+fc -s one=uno 1
+history -d 2
+history
+history -d 9; echo "st=$?"
+--- expect
+    1  echo one
+    2  echo two
+    3  true
+1	 echo one
+2	 echo two
+3	 true
+	 echo two
+	 true
+2	 echo two
+3	 true
+echo two
+two
+echo uno
+uno
+    1  echo one
+    2  echo uno
+case.sh: line 12: history: 9: history position out of range
+st=1
+[exit 0]
+
+=== compgen-complete
+--- script
+compgen -W "alpha beta 'gam ma'" -- b
+compgen -W "one two three" -- t
+compgen -W "one two three" -X '!t*' --
+compgen -W "one two three" -X 'o*' -P '<' -S '>' --
+compgen -W "b a b" --
+mkdir -p tdir; touch tfile
+compgen -d -- t
+compgen -f -- tf
+myfunc() { :; }
+compgen -A function -- my
+MYVAR=1; compgen -v -- MYV
+compgen -k -- whi
+compgen -b -- comp
+echo "st=$(compgen -W "a b" -- z; echo $?)"
+complete -F myfunc svc
+complete -o nospace -W "x y" foo bar
+complete -d -o default mycd
+complete -D -F myfunc
+complete -p svc foo mycd
+complete -p | sort
+complete -r foo
+complete -p foo 2>&1 | sed 's/^[^:]*: line [0-9]*: //'
+complete -r nosuch 2>&1 | sed 's/^[^:]*: line [0-9]*: //'
+compopt -o nospace 2>&1 | sed 's/^[^:]*: line [0-9]*: //'
+--- expect
+beta
+two
+three
+two
+three
+<two>
+<three>
+b
+a
+b
+tdir
+tfile
+myfunc
+MYVAR
+while
+compgen
+complete
+compopt
+st=1
+complete -F myfunc svc
+complete -o nospace -W 'x y' foo
+complete -o default -d mycd
+complete -F myfunc -D
+complete -F myfunc svc
+complete -o default -d mycd
+complete -o nospace -W 'x y' bar
+complete -o nospace -W 'x y' foo
+complete: foo: no completion specification
+complete: nosuch: no completion specification
+compopt: not currently executing completion function
+[exit 0]

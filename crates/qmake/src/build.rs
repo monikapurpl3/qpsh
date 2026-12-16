@@ -51,6 +51,9 @@ struct Node {
     vmtime: Option<i128>,
     /// One rule of a double-colon target (its own node, run in order).
     dc_rule: bool,
+    /// For a double-colon rule node: the target's mtime before any of its
+    /// rules ran in this make (GNU compares every rule against that).
+    dc_mtime: Option<Option<i128>>,
     /// A double-colon target whose rules are `dc_rule` sub-nodes.
     dc_parent: bool,
 }
@@ -349,6 +352,7 @@ impl Make {
             forced: false,
             vmtime: None,
             dc_rule: false,
+            dc_mtime: None,
             dc_parent: false,
         });
         g.index.insert(key, id);
@@ -526,6 +530,7 @@ impl Make {
         let mut dc = Vec::new();
         if g.nodes[id].dc_parent {
             let mut prev: Option<usize> = None;
+            let t0 = if phony { None } else { self.mtime(&g.nodes[id].file) };
             for (i, (d, r)) in dcolon_rules.into_iter().enumerate() {
                 let sid = self.new_node(g, name, format!("{key}\u{1}{i}"));
                 let (file, scope) = (g.nodes[id].file.clone(), g.nodes[id].scope.clone());
@@ -534,6 +539,7 @@ impl Make {
                 sn.scope = scope;
                 sn.phony = phony;
                 sn.dc_rule = true;
+                sn.dc_mtime = Some(t0);
                 sn.recipe = r;
                 sn.parents.push(id);
                 let (ids, names) = resolve_deps(g, &d, 0, sid);
@@ -610,7 +616,11 @@ impl Make {
     /// Does `id` need its recipe run? Returns (needed, newer deps).
     fn out_of_date(&self, g: &Graph, id: usize, deps: &[usize]) -> (bool, Vec<String>) {
         let n = &g.nodes[id];
-        let t = if n.phony { None } else { self.mtime(&n.file) };
+        let t = match n.dc_mtime {
+            _ if n.phony => None,
+            Some(t0) => t0,
+            None => self.mtime(&n.file),
+        };
         let mut newer = Vec::new();
         for &d in deps {
             if self.dep_newer(g, d, t) {

@@ -49,6 +49,7 @@ pub struct Opts {
     pub posix: bool,
     pub emacs: bool,
     pub hashall: bool,
+    pub histexpand: bool,
     // shopt
     pub nullglob: bool,
     pub failglob: bool,
@@ -79,6 +80,7 @@ impl Default for Opts {
             posix: false,
             emacs: true,
             hashall: true,
+            histexpand: false,
             nullglob: false,
             failglob: false,
             dotglob: false,
@@ -232,6 +234,10 @@ pub struct Shell {
     pub is_bash: bool,
     pub script_name: String,
     pub hashed: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// `complete` specs, and the options of the completion in progress
+    /// (for `compopt`).
+    pub compspecs: Arc<HashMap<String, super::complete::CompSpec>>,
+    pub comp_cur: Option<u16>,
 }
 
 impl Shell {
@@ -278,6 +284,8 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            compspecs: Arc::new(HashMap::new()),
+            comp_cur: None,
         }
     }
 
@@ -337,6 +345,8 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            compspecs: Arc::new(HashMap::new()),
+            comp_cur: None,
         }
     }
 

@@ -333,11 +333,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                 (_, Some(qcore::Dev::Stderr)) | (_, Some(qcore::Dev::Fd(2))) => Sink::Stderr,
                 _ => {
                     let path = self.ctx.path(&n);
-                    let r = if kind == RedirKind::Append {
-                        std::fs::OpenOptions::new().append(true).create(true).open(&path)
-                    } else {
-                        std::fs::File::create(&path)
-                    };
+                    let r = qcore::create_file(&path, kind == RedirKind::Append);
                     match r {
                         Ok(f) => Sink::File(f),
                         Err(e) => return self.fatal(format!("can't redirect to `{n}' ({})", qcore::strerror(&e))),

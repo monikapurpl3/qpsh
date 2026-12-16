@@ -555,3 +555,35 @@ mod tests {
         assert_eq!(convert_arg("a=/usr/x"), None);
     }
 }
+
+/// Executable names on PATH (cached per PATH value).
+pub fn path_commands(sh: &Shell) -> Vec<String> {
+    static CACHE: std::sync::OnceLock<Mutex<(String, Vec<String>)>> = std::sync::OnceLock::new();
+    let path = sh.get("PATH").unwrap_or_default();
+    let c = CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new())));
+    let mut g = c.lock().unwrap();
+    if g.0 == path && !g.1.is_empty() {
+        return g.1.clone();
+    }
+    let exts: Vec<String> = pathext_list(sh).iter().map(|e| e.to_ascii_lowercase()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for d in split_path_list(&path) {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let l = n.to_ascii_lowercase();
+            if let Some(dot) = l.rfind('.') {
+                let ext = &l[dot..];
+                if exts.iter().any(|x| x == ext) {
+                    names.push(n[..dot].to_string());
+                }
+            } else if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                names.push(n);
+            }
+        }
+    }
+    names.sort_unstable_by_key(|a| a.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    *g = (path, names.clone());
+    names
+}

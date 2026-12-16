@@ -16,6 +16,11 @@ pub trait Completer {
     /// Candidates for the word `word`; `first` is true in command position.
     /// Returns (replacement candidates, whether they are final words).
     fn complete(&mut self, line: &str, word_start: usize, word: &str, first: bool) -> Vec<String>;
+    /// True when the last completion asked for no space after a unique
+    /// match (`complete -o nospace`).
+    fn no_space(&self) -> bool {
+        false
+    }
 }
 
 const ENABLE_PROCESSED_INPUT: u32 = 0x1;
@@ -568,7 +573,7 @@ impl Editor {
         let lcp = common_prefix(&cands);
         let unique = cands.len() == 1;
         let mut insert = if unique { cands[0].clone() } else { lcp.clone() };
-        if unique && !insert.ends_with('/') && !insert.ends_with('=') {
+        if unique && !insert.ends_with('/') && !insert.ends_with('=') && !comp.no_space() {
             insert.push(' ');
         }
         if insert.chars().count() > unescape(word).chars().count() || unique || !insert.eq(word) && insert.len() >= word.len() {

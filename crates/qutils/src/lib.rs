@@ -28,6 +28,7 @@ pub mod expr;
 pub mod printf;
 pub mod test;
 pub mod gzip;
+pub mod extra;
 
 pub use common::Applet;
 
@@ -52,6 +53,7 @@ pub const TABLES: &[&[(&str, Applet)]] = &[
     printf::APPLETS,
     test::APPLETS,
     gzip::APPLETS,
+    extra::APPLETS,
 ];
 
 const fn count() -> usize {

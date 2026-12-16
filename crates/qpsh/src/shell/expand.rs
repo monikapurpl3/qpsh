@@ -394,6 +394,9 @@ impl Shell {
         if self.interactive {
             s.push('i');
         }
+        if o.histexpand {
+            s.push('H');
+        }
         if o.monitor {
             s.push('m');
         }
@@ -712,21 +715,29 @@ impl Shell {
         let g = super::exec::global();
         let n = g.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!(r"\\.\pipe\qpsh-{}-{}", g.pid, n);
-        let pipe = match crate::sys::named_pipe(&name, !out) {
+        let pool = match crate::sys::ProcSubPool::new(&name) {
             Ok(p) => p,
             Err(err) => {
                 self.error(format!("process substitution: {err}"));
                 return Err(Ctl::Error(1));
             }
         };
+        // The command talks to an anonymous pipe; a relay thread serves
+        // the named pipe (tolerating clients that only probe the path).
+        let (r, w) = match crate::sys::pipe(65536) {
+            Ok(p) => p,
+            Err(err) => {
+                self.error(format!("process substitution: {err}"));
+                return Err(Ctl::Error(1));
+            }
+        };
+        let (mine, theirs) = if out { (w, r) } else { (r, w) };
+        std::thread::spawn(move || crate::sys::serve_procsub(pool, mine, !out));
         let mut sub = self.subshell();
         let cf = qcore::cancel_flag();
         std::thread::spawn(move || {
             qcore::set_cancel_flag(cf);
-            if !crate::sys::connect_named_pipe(crate::sys::raw(&pipe)) {
-                return;
-            }
-            let fd = super::io::Fd::from_handle(pipe);
+            let fd = super::io::Fd::from_handle(theirs);
             if out {
                 sub.fds.set(0, Some(fd));
             } else {
@@ -858,6 +869,7 @@ impl Shell {
             "posix" => o.posix,
             "emacs" => o.emacs,
             "hashall" => o.hashall,
+            "histexpand" => o.histexpand,
             "interactive" => self.interactive,
             _ => false,
         }

@@ -23,7 +23,6 @@ pub const APPLETS: &[(&str, crate::common::Applet)] = &[
     ("ps", ps),
     ("tty", tty),
     ("stty", stty),
-    ("clear", clear),
     ("sync", sync),
     ("sleep", sleep),
     ("usleep", usleep),
@@ -781,21 +780,6 @@ pub fn stty(args: &[String], ctx: &mut Ctx) -> i32 {
     }
 }
 
-/// `clear [-x]`
-pub fn clear(args: &[String], ctx: &mut Ctx) -> i32 {
-    let mut keep_scrollback = false;
-    for a in &args[1..] {
-        match a.as_str() {
-            "-x" => keep_scrollback = true,
-            "-V" | "--version" => return common::version(ctx.stdout, "clear"),
-            "--help" => return common::help(ctx.stdout, "Usage: clear [-x] [-T TERM]\nClear the terminal screen.\n\n  -x  do not try to clear scrollback\n"),
-            _ => {}
-        }
-    }
-    let s = if keep_scrollback { "\x1b[H\x1b[2J" } else { "\x1b[H\x1b[2J\x1b[3J" };
-    emit(ctx, "clear", s, 0)
-}
-
 /// `sync [-d|-f] [FILE]...`
 pub fn sync(args: &[String], ctx: &mut Ctx) -> i32 {
     const L: &[LongOpt] = &[lo("data", HasArg::No, 'd'), lo("file-system", HasArg::No, 'f')];
@@ -1297,8 +1281,8 @@ mod tests {
         assert_eq!(run(tty, &["tty"], b""), (1, "not a tty\n".into(), String::new()));
         assert_eq!(run(tty, &["tty", "-s"], b"").0, 1);
         assert_eq!(run(stty, &["stty", "size"], b"").0, 1);
-        assert_eq!(run(clear, &["clear"], b"").1, "\x1b[H\x1b[2J\x1b[3J");
-        assert_eq!(run(clear, &["clear", "-x"], b"").1, "\x1b[H\x1b[2J");
+        assert_eq!(run(crate::extra::clear, &["clear"], b"").1, "\x1b[H\x1b[2J\x1b[3J");
+        assert_eq!(run(crate::extra::clear, &["clear", "-x"], b"").1, "\x1b[H\x1b[2J");
         let r = run_full(printenv, &["printenv", "A", "Z"], b"", &tmp, &[("A", "1"), ("B", "2")], &qcore::NullHost);
         assert_eq!((r.code, r.out().as_str()), (1, "1\n"));
         let r = run_full(printenv, &["printenv"], b"", &tmp, &[("A", "1"), ("B", "2")], &qcore::NullHost);

@@ -805,18 +805,20 @@ pub fn pipe_available(h: HANDLE) -> Option<u32> {
     }
 }
 
-/// Create a named pipe server end for process substitution.
-pub fn named_pipe(name: &str, outbound: bool) -> io::Result<OwnedHandle> {
-    const PIPE_ACCESS_INBOUND: u32 = 1;
-    const PIPE_ACCESS_OUTBOUND: u32 = 2;
+/// Create one instance of a named pipe for process substitution. The
+/// pipe is duplex so the server can tell (PeekNamedPipe) whether its client
+/// is still there; any number of instances may exist (see `serve_procsub`).
+pub fn named_pipe(name: &str, first: bool) -> io::Result<OwnedHandle> {
+    const PIPE_ACCESS_DUPLEX: u32 = 3;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     let w = wide_str(name);
     let h = unsafe {
         CreateNamedPipeW(
             w.as_ptr(),
-            (if outbound { PIPE_ACCESS_OUTBOUND } else { PIPE_ACCESS_INBOUND }) | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
             0,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             0,
@@ -829,9 +831,163 @@ pub fn named_pipe(name: &str, outbound: bool) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
 }
 
+/// Is the client of a connected pipe instance still there?
+fn pipe_client_alive(h: HANDLE) -> bool {
+    let mut avail = 0u32;
+    unsafe { PeekNamedPipe(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) != 0 }
+}
+
+/// Listening instances of a process-substitution pipe. Clients that only
+/// probe the path take an instance each, so a few wait in advance; each
+/// connection arrives on the channel in order.
+pub struct ProcSubPool {
+    name: String,
+    tx: std::sync::mpsc::Sender<OwnedHandle>,
+    rx: std::sync::mpsc::Receiver<OwnedHandle>,
+    listening: usize,
+}
+
+const PROCSUB_SPARES: usize = 4;
+
+impl ProcSubPool {
+    /// Create the pipe (first instance plus spares) before its name is
+    /// handed out, so no client can find it missing or busy.
+    pub fn new(name: &str) -> io::Result<ProcSubPool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut p = ProcSubPool { name: name.to_string(), tx, rx, listening: 0 };
+        p.add(true)?;
+        for _ in 1..PROCSUB_SPARES {
+            let _ = p.add(false);
+        }
+        Ok(p)
+    }
+    fn add(&mut self, first: bool) -> io::Result<()> {
+        let h = named_pipe(&self.name, first)?;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if connect_named_pipe(raw(&h)) {
+                let _ = tx.send(h);
+            }
+        });
+        self.listening += 1;
+        Ok(())
+    }
+    /// The next connected client (and top up the listening instances).
+    fn next(&mut self, timeout: Option<std::time::Duration>) -> Option<OwnedHandle> {
+        let c = match timeout {
+            Some(t) => self.rx.recv_timeout(t).ok(),
+            None => self.rx.recv().ok(),
+        }?;
+        self.listening -= 1;
+        while self.listening < PROCSUB_SPARES {
+            if self.add(false).is_err() {
+                break;
+            }
+        }
+        Some(c)
+    }
+    /// Done: connect to the waiting instances ourselves so their threads
+    /// end and the name goes away.
+    fn close(self) {
+        let mut clients = Vec::new();
+        for _ in 0..self.listening {
+            clients.push(std::fs::OpenOptions::new().read(true).open(&self.name));
+        }
+        for _ in 0..self.listening {
+            let _ = self.rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+/// Serve a process substitution over the pipe `pool`. `local` is our end
+/// of an anonymous pipe to the substituted command: its stdout (read end)
+/// for `<(cmd)`, its stdin (write end) for `>(cmd)`.
+///
+/// Programs often look at a path before opening it (GetFileAttributes,
+/// `stat`); on a named pipe that connects and disconnects a client. A
+/// client that goes away without moving any data is taken for such a probe,
+/// and the next client gets the data instead.
+pub fn serve_procsub(mut pool: ProcSubPool, local: OwnedHandle, to_client: bool) {
+    let Some(mut conn) = pool.next(None) else { return };
+    let mut buf = vec![0u8; 65536];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut eof = false;
+    let copy = |from: HANDLE, to: HANDLE, buf: &mut [u8]| loop {
+        match read(from, buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if write_all(to, &buf[..n]).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    loop {
+        if to_client {
+            if pending.is_empty() && !eof {
+                match read(raw(&local), &mut buf) {
+                    Ok(0) | Err(_) => eof = true,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                }
+            }
+            // A probe opens and closes within microseconds: give it the
+            // chance to be gone before we decide.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if !pipe_client_alive(raw(&conn)) || (!pending.is_empty() && write_all(raw(&conn), &pending).is_err()) {
+                match pool.next(None) {
+                    Some(c) => conn = c,
+                    None => return,
+                }
+                continue;
+            }
+            // A live reader: it has the data so far (or end of file).
+            pool.close();
+            if !pending.is_empty() {
+                copy(raw(&local), raw(&conn), &mut buf);
+            }
+            return;
+        } else {
+            match read(raw(&conn), &mut buf) {
+                Ok(n) if n > 0 => {
+                    pool.close();
+                    if write_all(raw(&local), &buf[..n]).is_ok() {
+                        copy(raw(&conn), raw(&local), &mut buf);
+                    }
+                    return;
+                }
+                _ => {
+                    // Gone without writing: a probe, or a writer with
+                    // nothing to say. A real writer follows a probe at once.
+                    match pool.next(Some(std::time::Duration::from_millis(500))) {
+                        Some(c) => conn = c,
+                        None => {
+                            pool.close();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_all(h: HANDLE, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = write(h, data)?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// Wait for a client. True also when the client came (535) or even came,
+/// wrote and left (232) before we asked: what it wrote can still be read.
 pub fn connect_named_pipe(h: HANDLE) -> bool {
     let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-    ok != 0 || io::Error::last_os_error().raw_os_error() == Some(535) // ERROR_PIPE_CONNECTED
+    // ERROR_PIPE_CONNECTED, ERROR_NO_DATA
+    ok != 0 || matches!(io::Error::last_os_error().raw_os_error(), Some(535) | Some(232))
 }
 
 pub fn wait_any(handles: &[HANDLE], ms: u32) -> Option<usize> {

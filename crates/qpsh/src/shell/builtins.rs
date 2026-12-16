@@ -59,6 +59,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
         "let" => b_let,
         "shopt" => b_shopt,
         "history" => b_history,
+        "fc" => b_fc,
         "pushd" => b_pushd,
         "popd" => b_popd,
         "dirs" => b_dirs,
@@ -71,7 +72,10 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
         "oneapi" | "setvars" => b_oneapi,
         "batenv" => b_batenv,
         "cygpath" => b_cygpath,
-        "enable" | "complete" | "compopt" | "bind" | "suspend" | "compgen" => b_true,
+        "complete" => super::complete::b_complete,
+        "compgen" => super::complete::b_compgen,
+        "compopt" => super::complete::b_compopt,
+        "enable" | "bind" | "suspend" => b_true,
         _ => return None,
     })
 }
@@ -80,8 +84,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     ":", ".", "source", "break", "continue", "eval", "exec", "exit", "logout", "export", "readonly", "return", "set",
     "shift", "times", "trap", "unset", "true", "false", "echo", "printf", "test", "[", "cd", "pwd", "read", "alias",
     "unalias", "type", "command", "builtin", "hash", "getopts", "wait", "jobs", "fg", "bg", "disown", "kill", "umask",
-    "ulimit", "local", "declare", "typeset", "let", "shopt", "history", "pushd", "popd", "dirs", "mapfile", "readarray",
-    "help", "caller", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath",
+    "ulimit", "local", "declare", "typeset", "let", "shopt", "history", "fc", "pushd", "popd", "dirs", "mapfile", "readarray",
+    "help", "caller", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath", "complete", "compgen", "compopt",
 ];
 
 fn out(sh: &Shell, s: &str) -> i32 {
@@ -1079,14 +1083,15 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "emacs" => o.emacs = on,
         "vi" => o.emacs = !on,
         "hashall" | "h" => o.hashall = on,
-        "notify" | "b" | "B" | "braceexpand" | "histexpand" | "H" | "history" | "physical" | "P" | "privileged" | "p"
+        "histexpand" | "H" => o.histexpand = on,
+        "notify" | "b" | "B" | "braceexpand" | "history" | "physical" | "P" | "privileged" | "p"
         | "keyword" | "k" | "functrace" | "T" | "errtrace" | "E" | "interactive-comments" | "onecmd" | "t" => {}
         _ => return false,
     }
     true
 }
 
-const SET_O: &[&str] = &["allexport", "emacs", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nounset", "pipefail", "posix", "verbose", "vi", "xtrace"];
+pub const SET_O: &[&str] = &["allexport", "emacs", "errexit", "hashall", "histexpand", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nounset", "pipefail", "posix", "verbose", "vi", "xtrace"];
 
 fn b_set(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() == 1 {
@@ -1178,7 +1183,7 @@ fn shopt_ref<'a>(sh: &'a mut Shell, name: &str) -> Option<&'a mut bool> {
     })
 }
 
-const SHOPTS: &[&str] = &["dotglob", "expand_aliases", "extglob", "failglob", "globstar", "lastpipe", "nocaseglob", "nocasematch", "nullglob", "xpg_echo"];
+pub const SHOPT_NAMES: &[&str] = &["dotglob", "expand_aliases", "extglob", "failglob", "globstar", "lastpipe", "nocaseglob", "nocasematch", "nullglob", "xpg_echo"];
 
 fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
     let mut mode: Option<bool> = None;
@@ -1215,7 +1220,7 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
     }
     if names.is_empty() {
         let mut s = String::new();
-        for n in SHOPTS {
+        for n in SHOPT_NAMES {
             let v = *shopt_ref(sh, n).unwrap();
             if mode.is_none() || mode == Some(v) {
                 s.push_str(&format!("{:<20}\t{}\n", n, if v { "on" } else { "off" }));
@@ -2067,12 +2072,93 @@ fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_history(sh: &mut Shell, argv: &[String]) -> R {
-    if argv.iter().any(|a| a == "-c") {
-        global().history.lock().unwrap().clear();
-        return Ok(0);
+    let mut i = 1;
+    let mut count: Option<usize> = None;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        match a {
+            "-c" => {
+                global().history.lock().unwrap().clear();
+                return Ok(0);
+            }
+            "-d" => {
+                i += 1;
+                let Some(spec) = argv.get(i) else {
+                    sh.error("history: -d: option requires an argument");
+                    return Ok(2);
+                };
+                let mut h = global().history.lock().unwrap();
+                let len = h.len() as i64;
+                let (a, b) = match spec.split_once('-').filter(|(x, _)| !x.is_empty()) {
+                    Some((x, y)) => (x.parse::<i64>().unwrap_or(0), y.parse::<i64>().unwrap_or(0)),
+                    None => {
+                        let n = spec.parse::<i64>().unwrap_or(0);
+                        (n, n)
+                    }
+                };
+                let fix = |n: i64| if n < 0 { len + n + 1 } else { n };
+                let (a, b) = (fix(a), fix(b));
+                if a < 1 || b > len || a > b {
+                    drop(h);
+                    sh.error(format!("history: {spec}: history position out of range"));
+                    return Ok(1);
+                }
+                h.drain((a - 1) as usize..b as usize);
+                return Ok(0);
+            }
+            "-s" => {
+                let line = argv[i + 1..].join(" ");
+                let mut h = global().history.lock().unwrap();
+                // With history on, bash replaces the `history -s` line itself.
+                if sh.interactive && h.last().is_some_and(|l| l.trim_start().starts_with("history")) {
+                    h.pop();
+                }
+                h.push(line);
+                return Ok(0);
+            }
+            "-w" | "-a" | "-r" | "-n" => {
+                let file = argv.get(i + 1).cloned().or_else(|| sh.get("HISTFILE")).unwrap_or_default();
+                if file.is_empty() {
+                    return Ok(1);
+                }
+                let p = qcore::resolve(&sh.cwd, &file);
+                if a == "-r" || a == "-n" {
+                    let lines = std::fs::read_to_string(&p).unwrap_or_default();
+                    let mut h = global().history.lock().unwrap();
+                    for l in lines.lines().filter(|l| !l.is_empty()) {
+                        h.push(l.replace("\\n", "\n").replace("\\\\", "\\"));
+                    }
+                } else {
+                    let h = global().history.lock().unwrap();
+                    let mut s = String::new();
+                    for e in h.iter() {
+                        s.push_str(&e.replace('\\', "\\\\").replace('\n', "\\n"));
+                        s.push('\n');
+                    }
+                    drop(h);
+                    if let Err(e) = std::fs::write(&p, s) {
+                        sh.error(format!("history: {file}: {}", qcore::strerror(&e)));
+                        return Ok(1);
+                    }
+                }
+                return Ok(0);
+            }
+            "-p" => {
+                let s: String = argv[i + 1..].iter().map(|a| format!("{a}\n")).collect();
+                return Ok(out(sh, &s));
+            }
+            s if s.parse::<usize>().is_ok() => count = s.parse().ok(),
+            "--" => {}
+            s => {
+                sh.error(format!("history: {s}: invalid option"));
+                let _ = writeln!(sh.stderr(), "history: usage: history [-c] [-d offset] [n] or history -awrn [filename] or history -ps arg [arg...]");
+                return Ok(2);
+            }
+        }
+        i += 1;
     }
     let h = global().history.lock().unwrap();
-    let n: usize = argv.get(1).and_then(|a| a.parse().ok()).unwrap_or(h.len());
+    let n = count.unwrap_or(h.len());
     let start = h.len().saturating_sub(n);
     let mut s = String::new();
     for (i, l) in h.iter().enumerate().skip(start) {
@@ -2080,6 +2166,154 @@ fn b_history(sh: &mut Shell, argv: &[String]) -> R {
     }
     drop(h);
     Ok(out(sh, &s))
+}
+
+/// Resolve an `fc` event spec (number, negative offset or prefix) to an
+/// index into `h`.
+fn fc_event(h: &[String], spec: &str) -> Option<usize> {
+    if let Ok(n) = spec.parse::<i64>() {
+        let len = h.len() as i64;
+        let i = if n < 0 { len + n } else { n - 1 };
+        return (0..len).contains(&i).then_some(i as usize).or(if n > len { Some(h.len() - 1) } else { None });
+    }
+    h.iter().rposition(|l| l.starts_with(spec))
+}
+
+/// `fc [-e ename] [-lnr] [first] [last]`, `fc -s [pat=rep] [command]`
+fn b_fc(sh: &mut Shell, argv: &[String]) -> R {
+    let (mut list, mut nonum, mut rev, mut subst) = (false, false, false, false);
+    let mut editor: Option<String> = None;
+    let mut i = 1;
+    while i < argv.len() && argv[i].starts_with('-') && argv[i].len() > 1 && argv[i].parse::<i64>().is_err() {
+        let a = argv[i].clone();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'l' => list = true,
+                'n' => nonum = true,
+                'r' => rev = true,
+                's' => subst = true,
+                'e' => {
+                    i += 1;
+                    editor = argv.get(i).cloned();
+                }
+                _ => {
+                    sh.error(format!("fc: -{c}: invalid option"));
+                    let _ = writeln!(sh.stderr(), "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]");
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let rest = &argv[i.min(argv.len())..];
+    // The `fc` line itself is the newest entry: work on what came before.
+    let mut hist = global().history.lock().unwrap().clone();
+    if hist.last().is_some_and(|l| l.trim_start().starts_with("fc")) {
+        hist.pop();
+    }
+    if hist.is_empty() {
+        sh.error("fc: no command found");
+        return Ok(1);
+    }
+    if subst {
+        let (mut pats, mut spec) = (Vec::new(), None);
+        for r in rest {
+            match r.split_once('=') {
+                Some((a, b)) if spec.is_none() => pats.push((a.to_string(), b.to_string())),
+                _ => spec = Some(r.clone()),
+            }
+        }
+        let idx = match &spec {
+            Some(s) => fc_event(&hist, s),
+            None => Some(hist.len() - 1),
+        };
+        let Some(idx) = idx else {
+            sh.error("fc: no command found");
+            return Ok(1);
+        };
+        let mut cmd = hist[idx].clone();
+        for (a, b) in pats {
+            if !a.is_empty() {
+                cmd = cmd.replace(&a, &b);
+            }
+        }
+        let _ = writeln!(sh.stderr(), "{cmd}");
+        replace_fc_entry(&cmd);
+        return sh.eval_string(&cmd);
+    }
+    let default_first = if list { hist.len().saturating_sub(16) } else { hist.len() - 1 };
+    let first = match rest.first() {
+        Some(s) => match fc_event(&hist, s) {
+            Some(i) => i,
+            None => {
+                sh.error("fc: history specification out of range");
+                return Ok(1);
+            }
+        },
+        None => default_first,
+    };
+    let last = match rest.get(1) {
+        Some(s) => match fc_event(&hist, s) {
+            Some(i) => i,
+            None => {
+                sh.error("fc: history specification out of range");
+                return Ok(1);
+            }
+        },
+        None if list => hist.len() - 1,
+        None => first,
+    };
+    let (lo, hi) = if first <= last { (first, last) } else { (last, first) };
+    let mut idxs: Vec<usize> = (lo..=hi).collect();
+    if rev != (first > last) {
+        idxs.reverse();
+    }
+    if list {
+        let mut s = String::new();
+        for k in idxs {
+            if nonum {
+                s.push_str(&format!("\t {}\n", hist[k]));
+            } else {
+                s.push_str(&format!("{}\t {}\n", k + 1, hist[k]));
+            }
+        }
+        return Ok(out(sh, &s));
+    }
+    // Edit the commands, then run what the editor saved.
+    let ed = editor.or_else(|| sh.get("FCEDIT")).or_else(|| sh.get("EDITOR")).or_else(|| sh.get("VISUAL")).unwrap_or_else(|| "notepad".into());
+    let tmp = std::env::temp_dir().join(format!("qpsh-fc-{}-{}.sh", std::process::id(), hist.len()));
+    let body: String = idxs.iter().map(|&k| format!("{}\n", hist[k])).collect();
+    if let Err(e) = std::fs::write(&tmp, body) {
+        sh.error(format!("fc: {}: {}", tmp.display(), qcore::strerror(&e)));
+        return Ok(1);
+    }
+    let tmp_s = qcore::display_path(&tmp);
+    let st = sh.eval_string(&format!("{ed} {}", shell_quote(&tmp_s)))?;
+    let cmds = std::fs::read_to_string(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    if st != 0 || cmds.trim().is_empty() {
+        replace_fc_entry("");
+        return Ok(st);
+    }
+    let _ = write!(sh.stderr(), "{cmds}");
+    replace_fc_entry(cmds.trim_end());
+    sh.eval_string(&cmds)
+}
+
+/// bash puts the commands `fc` ran into the history in place of the `fc`
+/// line itself.
+fn replace_fc_entry(cmd: &str) {
+    let mut h = global().history.lock().unwrap();
+    // Like bash, drop the newest entry unconditionally (it is the `fc`
+    // line when history is on).
+    h.pop();
+    if !cmd.is_empty() {
+        h.push(cmd.to_string());
+    }
 }
 
 fn b_help(sh: &mut Shell, _argv: &[String]) -> R {

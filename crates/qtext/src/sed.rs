@@ -1827,7 +1827,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
     let cwd = ctx.cwd.to_path_buf();
     let mut wf = Vec::new();
     for name in &prog.wfiles {
-        match File::create(resolve(&cwd, name)) {
+        match qcore::create_file(&resolve(&cwd, name), false) {
             Ok(f) => wf.push(Some((BufWriter::new(f), false))),
             Err(e) => {
                 let _ = writeln!(ctx.stderr, "{P}: couldn't open file {name}: {}", qcore::strerror(&e));

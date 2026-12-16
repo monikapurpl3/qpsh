@@ -279,6 +279,28 @@ pub fn to_slash(s: &str) -> String {
     s.replace('\\', "/")
 }
 
+/// A named pipe path such as process substitution hands out
+/// (`//./pipe/...`, `\\.\pipe\...`).
+pub fn is_pipe_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let s = s.replace('\\', "/").to_ascii_lowercase();
+    s.starts_with("//./pipe/") || s.starts_with("//?/pipe/")
+}
+
+/// Open an output file: create/truncate it (or append). A named pipe is
+/// opened as it is (it can be neither created nor truncated).
+pub fn create_file(p: &Path, append: bool) -> io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    if is_pipe_path(p) {
+        o.write(true);
+    } else if append {
+        o.append(true).create(true);
+    } else {
+        o.write(true).create(true).truncate(true);
+    }
+    o.open(p)
+}
+
 /// Display form of a path: forward slashes, no `\\?\` prefix.
 pub fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy();

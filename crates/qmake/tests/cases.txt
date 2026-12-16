@@ -241,6 +241,49 @@ xx-two
 xx-one
 [exit 0]
 
+=== double-colon-tie
+cmd: touch -d 2020-01-01 yy zz; make xx; rm xx; touch -d 2020-01-01 yy zz; touch -d 2021-01-01 xx; make xx
+--- Makefile
+xx:: yy
+> @echo xx-one; touch xx
+xx:: zz
+> @echo xx-two; touch xx
+yy: FORCE
+> @echo yy; touch yy
+zz: FORCE
+> @echo zz; touch -r xx zz
+FORCE:
+--- expect
+yy
+xx-one
+zz
+xx-two
+yy
+xx-one
+zz
+xx-two
+[exit 0]
+
+=== double-colon-missing-target
+cmd: touch -d 2020-01-01 yy zz; make xx; echo ---; touch -d 2021-01-01 xx; make xx; echo ---; touch -d 2022-01-01 yy; make xx
+--- Makefile
+xx:: yy
+> @echo xx-one
+xx:: zz
+> @echo xx-two
+xx::
+> @echo xx-three
+--- expect
+xx-one
+xx-two
+xx-three
+---
+xx-three
+---
+xx-one
+xx-three
+[exit 0]
+
 === order-only
 cmd: make; touch d; make; echo ---; touch dep; make
 --- Makefile
@@ -522,6 +565,7 @@ hi
 make[1]: Leaving directory 'DIR'
 make: Leaving directory 'DIR'
 [exit 0]
+
 === cmdline-override
 cmd: make X=cmd Y=cmd
 --- Makefile
@@ -990,4 +1034,3 @@ cmd: make -r -f Makefile x.o 2>&1; make --no-builtin-rules x 2>&1 | head -1
 make: *** [Makefile:2: x.o] Error 3
 make: *** No rule to make target 'x'.  Stop.
 [exit 0]
-
