@@ -17,3 +17,5 @@ qtext = { path = "../qtext" }
 qawk = { path = "../qawk" }
 qutils = { path = "../qutils" }
 organic = { path = "../organic" }
+qarchive = { path = "../qarchive" }
+qdev = { path = "../qdev" }

@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qarchive"
+version = "0.1.0"
+dependencies = [
+ "qcore",
+]
+
+[[package]]
 name = "qawk"
 version = "0.1.0"
 dependencies = [
@@ -20,6 +27,13 @@ dependencies = [
 [[package]]
 name = "qcore"
 version = "0.1.0"
+
+[[package]]
+name = "qdev"
+version = "0.1.0"
+dependencies = [
+ "qcore",
+]
 
 [[package]]
 name = "qmake"
@@ -33,8 +47,10 @@ name = "qpsh"
 version = "0.1.0"
 dependencies = [
  "organic",
+ "qarchive",
  "qawk",
  "qcore",
+ "qdev",
  "qmake",
  "qregex",
  "qtext",

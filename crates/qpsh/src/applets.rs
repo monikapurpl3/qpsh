@@ -13,6 +13,8 @@ fn tables() -> Vec<Table> {
         qawk::APPLETS,
         qutils::APPLETS,
         organic::APPLETS,
+        qarchive::APPLETS,
+        qdev::APPLETS,
     ]
 }
 
