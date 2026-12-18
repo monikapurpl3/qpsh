@@ -55,6 +55,7 @@ pub(crate) struct Opts {
     pub icase: bool,
     pub newline: bool,
     pub never_nl: bool,
+    pub anchor_nl: bool,
 }
 
 pub(crate) const DUP_MAX: u32 = 32767;
@@ -178,11 +179,11 @@ impl<'a> Parser<'a> {
     }
 
     fn start_look(&self) -> Look {
-        if self.o.newline { Look::LineStart } else { Look::Start }
+        if self.o.newline || self.o.anchor_nl { Look::LineStart } else { Look::Start }
     }
 
     fn end_look(&self) -> Look {
-        if self.o.newline { Look::LineEnd } else { Look::End }
+        if self.o.newline || self.o.anchor_nl { Look::LineEnd } else { Look::End }
     }
 
     fn group(&mut self, depth: u32) -> Result<Node, Error> {

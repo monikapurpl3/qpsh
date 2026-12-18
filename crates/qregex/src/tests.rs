@@ -379,6 +379,23 @@ fn word_and_line_config() {
 }
 
 #[test]
+fn anchor_nl_only_moves_anchors() {
+    // GNU regex newline_anchor (m4): ^ and $ match at line boundaries,
+    // while . and [^x] still match a newline.
+    let cfg = Config { anchor_nl: true, ..Config::default() };
+    let r = Regex::with_config(&["^b"], &cfg).unwrap();
+    assert_eq!(r.find_at(b"a\nb", 0), Some((2, 3)));
+    let r = Regex::with_config(&["a$"], &cfg).unwrap();
+    assert_eq!(r.find_at(b"a\nb", 0), Some((0, 1)));
+    let r = Regex::with_config(&["a.b"], &cfg).unwrap();
+    assert!(r.is_match(b"a\nb"));
+    let r = Regex::with_config(&["a[^x]b"], &cfg).unwrap();
+    assert!(r.is_match(b"a\nb"));
+    let r = Regex::with_config(&["\\`b"], &cfg).unwrap();
+    assert!(!r.is_match(b"a\nb"));
+}
+
+#[test]
 fn prefix_and_required() {
     assert_eq!(re("foo[0-9]", B).literal_prefix(), b"foo");
     assert_eq!(re("[0-9]+ERROR[a-z]", E).required_literal(), b"ERROR");

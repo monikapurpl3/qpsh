@@ -61,11 +61,14 @@ pub struct Config {
     pub word: bool,
     /// Match only whole lines (grep `-x`).
     pub line: bool,
+    /// `^` and `$` also match after/before `\n`, without changing what
+    /// `.` and `[^...]` match (GNU regex `newline_anchor`, used by m4).
+    pub anchor_nl: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { syntax: Syntax::Basic, fixed: false, icase: false, newline: false, never_nl: false, word: false, line: false }
+        Config { syntax: Syntax::Basic, fixed: false, icase: false, newline: false, never_nl: false, word: false, line: false, anchor_nl: false }
     }
 }
 
@@ -133,7 +136,7 @@ impl Regex {
     /// patterns, like grep's `-e P1 -e P2`). Patterns may be arbitrary bytes.
     /// Group numbers continue across patterns.
     pub fn with_config<P: AsRef<[u8]>>(pats: &[P], cfg: &Config) -> Result<Regex, Error> {
-        let o = Opts { syntax: cfg.syntax, icase: cfg.icase, newline: cfg.newline, never_nl: cfg.never_nl };
+        let o = Opts { syntax: cfg.syntax, icase: cfg.icase, newline: cfg.newline, never_nl: cfg.never_nl, anchor_nl: cfg.anchor_nl };
         let mut branches = Vec::with_capacity(pats.len());
         let mut ngroups = 0u32;
         let mut backrefs = false;

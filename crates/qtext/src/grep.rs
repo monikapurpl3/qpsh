@@ -1375,6 +1375,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
         never_nl: nl,
         word: word && !line,
         line,
+        anchor_nl: false,
     };
     let re = match Regex::with_config(&pats, &cfg) {
         Ok(r) => r,
