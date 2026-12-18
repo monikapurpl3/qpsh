@@ -1225,3 +1225,100 @@ XXXXXXXX
 Čć
 čba
 [exit 0]
+
+=== conformance-arrays
+--- script
+a=(1 '2 3'); a=(0 "${a[@]}" '4 5'); printf '[%s]' "${a[@]}"; echo
+b=(0 1 2 3); unset 'b[-1]'; echo "len=${#b[@]}"; unset -v 'b[-9]'; echo "st=$?"
+(( s[33]=1 )); (( s[66]=2 )); (( s[99]=3 )); printf '[%s]' "${s[@]:15:2}"; echo
+c=(1 2 3 ''); test -v 'c[1]'; echo "t1=$?"; [[ -v c[3] ]]; echo "t2=$?"; [[ -v c[4] ]]; echo "t3=$?"; [[ -v c[-1] ]]; echo "t4=$?"
+foo=bar; d=('1 2' foo); echo "${!d[1]}"
+set -u; empty=(); echo "[${empty[@]}]"; set +u
+A=a B=(b b) env | grep '^B='
+( x=abc; echo "${x:1:-5}" ) 2>/dev/null; echo "substr st=$?"
+( e=(1 2); echo "${e[0][0]}"; echo no ) 2>/dev/null; echo "bad st=$?"
+( f=(); f[-1]=1; echo no ) 2>/dev/null; echo "neg st=$?"
+--- expect
+[0][1][2 3][4 5]
+len=3
+case.sh: line 2: unset: [-9]: bad array subscript
+st=1
+[1][2]
+t1=0
+t2=0
+t3=1
+t4=0
+bar
+[]
+B=(b b)
+substr st=1
+bad st=1
+neg st=1
+[exit 0]
+
+=== conformance-extglob
+--- script
+[[ --verbose == --@(help|verbose) ]] && echo T1
+[[ --oops == --@(help|verbose) ]] || echo F1
+[[ cc == '@(cc)' ]]; echo "quoted=$?"
+shopt -s extglob
+mkdir eg && cd eg && touch foo.cc bar.cc foo.h baz.h foo.hh
+echo @(*.cc|*.h); echo foo.?(cc|h); echo !(*.cc); echo *(f|o|b|a|r).cc
+x=help; pat='--@(help|no-@(long|short)-opt)'
+[[ --no-long-opt == $pat ]] && echo T2
+case abc in +(a|b|c)) echo case-ok;; esac
+v=aaab; echo "${v##*(a)}" "${v/+(a)/X}"
+shopt -s failglob; echo @(zz*); echo "not reached"
+echo "fail st=$?"
+--- expect
+T1
+F1
+quoted=1
+bar.cc baz.h foo.cc foo.h
+foo.cc foo.h
+baz.h foo.h foo.hh
+bar.cc foo.cc
+T2
+case-ok
+b Xb
+case.sh: line 11: no match: @(zz*)
+fail st=1
+[exit 0]
+
+=== conformance-nameref
+--- script
+show() { local -n arr=$1; echo "${arr[$2]} ${#arr[@]}"; arr[1]=ZZ; }
+s=(ga bu zo); show s 2; echo "${s[@]}"
+declare -A d=([k]=v); show2() { local -n m=$1; echo "${m[k]}"; }; show2 d
+caller() { local inner=(p q r); show inner 0; }; caller
+x=foo; ref=x; typeset -n ref; echo "ref=$ref !ref=${!ref}"; ref=bar; echo "x=$x"
+typeset +n ref; echo "ref=$ref"
+y=1; declare -n r2=y; unset r2; echo "y=[${y-unset}]"
+declare -n r3=z; unset -n r3; echo "r3=[${r3-unset}]"
+typeset -n bad='@'; echo "bad st=$?"
+one=1; typeset -n one; echo "one st=$? one=$one"
+set -- p q; r='@'; printf '[%s]' "${!r}"; echo
+f() { printf '[%s]' "${!1}"; echo; }; arr=(x y z); f 'arr[1+1]'; f 'arr[@]'
+z=zz; zz=; echo "${!z:=foo} ${!z:=bar} $zz"
+X=1 :; echo "colon [$X]"; X=2 exec env | grep '^X='
+--- expect
+zo 3
+ga ZZ zo
+v
+p 3
+ref=foo !ref=x
+x=bar
+ref=x
+y=[unset]
+r3=[unset]
+case.sh: line 9: typeset: `@': invalid variable name for name reference
+bad st=1
+case.sh: line 10: typeset: `1': invalid variable name for name reference
+one st=1 one=1
+[p][q]
+[z]
+[x][y][z]
+foo foo foo
+colon []
+X=2
+[exit 0]

@@ -20,7 +20,8 @@ impl FieldBuf {
     fn push_quoted(&mut self, t: &str) {
         self.s.push_str(t);
         for c in t.chars() {
-            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            // Quoted text is literal in patterns, extended groups included.
+            if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '@' | '+' | '!') {
                 self.pat.push('\\');
             }
             self.pat.push(c);
@@ -146,8 +147,8 @@ impl Shell {
             if !f.keep && f.s.is_empty() {
                 continue;
             }
-            if f.glob && split && !self.opts.noglob {
-                let opts = qcore::glob::GlobOpts { dotglob: self.opts.dotglob, nocase: self.opts.nocaseglob, globstar: self.opts.globstar };
+            if (f.glob || (self.opts.extglob && qcore::glob::has_extglob(&f.pat))) && split && !self.opts.noglob {
+                let opts = qcore::glob::GlobOpts { dotglob: self.opts.dotglob, nocase: self.opts.nocaseglob, globstar: self.opts.globstar, extglob: self.opts.extglob };
                 let m = qcore::glob::glob_with(&self.cwd, &f.pat, opts);
                 if !m.is_empty() {
                     out.extend(m);
@@ -158,7 +159,7 @@ impl Shell {
                 }
                 if self.opts.failglob {
                     self.error(format!("no match: {}", f.s));
-                    return Err(Ctl::Error(1));
+                    return Err(Ctl::CmdFail(1));
                 }
             }
             out.push(f.s);
@@ -253,6 +254,10 @@ impl Shell {
                 }
                 WordPart::Param(pe) => self.expand_param(pe, e, in_dq, ifs)?,
                 WordPart::ArrayLit(_) => {}
+                WordPart::BadSubst(text) => {
+                    self.error(format!("{text}: bad substitution"));
+                    return Err(Ctl::Error(1));
+                }
             }
         }
         Ok(())
@@ -280,6 +285,25 @@ impl Shell {
     fn param_values(&mut self, pe: &ParamExp) -> Result<(Vec<String>, bool), Ctl> {
         // Returns (values, is_list). is_list = "@"-style multi-field.
         let name = pe.name.as_str();
+        // A nameref: ${!ref} is the name it holds; anything else reads the
+        // variable it names.
+        if self.vars.get(name).is_some_and(|v| v.nameref) {
+            if pe.indirect && pe.index.is_none() {
+                let held = self.vars.get(name).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string();
+                return Ok((if held.is_empty() { vec![] } else { vec![held] }, false));
+            }
+            if !pe.indirect {
+                if let Some(t) = self.ref_target(name) {
+                    let (base, idx) = match t.split_once('[') {
+                        Some((b, k)) => (b.to_string(), pe.index.clone().or_else(|| Some(Word::lit(k.trim_end_matches(']'))))),
+                        None => (t.clone(), pe.index.clone()),
+                    };
+                    let inner = ParamExp { name: base, index: idx, indirect: false, op: ParamOp::Plain };
+                    return self.param_values(&inner);
+                }
+                return Ok((vec![], false));
+            }
+        }
         if pe.indirect {
             if name.ends_with('*') || name.ends_with('@') {
                 let prefix = &name[..name.len() - 1];
@@ -294,7 +318,9 @@ impl Shell {
                     return Ok((keys, i == "@"));
                 }
             }
-            let target = self.get(name).unwrap_or_default();
+            // ${!a[1]}: the element names the variable.
+            let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, op: ParamOp::Plain };
+            let target = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
             if target.is_empty() {
                 return Ok((vec![], false));
             }
@@ -470,11 +496,19 @@ impl Shell {
             }
             ParamOp::Plain => {
                 let (vals, is_list) = self.param_values(pe)?;
-                if vals.is_empty() && self.opts.nounset && !matches!(pe.name.as_str(), "@" | "*" | "!") && !self.param_is_set(pe)? {
+                // bash 5.2: ${name[@]} is never "unbound", set or not.
+                let all_elems = pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
+                if vals.is_empty() && self.opts.nounset && !all_elems && !matches!(pe.name.as_str(), "@" | "*" | "!") && !self.param_is_set(pe)? {
                     self.error(format!("{}: unbound variable", pe.name));
                     return Err(Ctl::Error(1));
                 }
-                let multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) || (pe.indirect && (pe.name.ends_with('@') || pe.name.ends_with('*')));
+                let mut multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) || (pe.indirect && (pe.name.ends_with('@') || pe.name.ends_with('*')));
+                // ${!ref} where ref holds @, * or name[@]: a list too.
+                if pe.indirect && pe.index.is_none() && !multi {
+                    let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+                    let t = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
+                    multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
+                }
                 if multi {
                     self.push_list(e, &vals, is_list, in_dq, ifs, &star_sep(&ifs_var));
                 } else if let Some(v) = vals.first() {
@@ -516,6 +550,15 @@ impl Shell {
                 if need {
                     let v = self.expand_word_str(w)?;
                     let r = match &pe.index {
+                        // ${!ref:=x}: the variable ref names.
+                        None if pe.indirect => {
+                            let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+                            let target = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
+                            match target.split_once('[') {
+                                Some((b, k)) => self.set_elem(b, k.trim_end_matches(']'), v.clone(), false),
+                                None => self.set(&target, v.clone()),
+                            }
+                        }
                         Some(iw) => {
                             let k = self.expand_word_str(iw)?;
                             self.set_elem(&pe.name, &k, v.clone(), false)
@@ -550,7 +593,8 @@ impl Shell {
             ParamOp::TrimPrefix(long, w) | ParamOp::TrimSuffix(long, w) => {
                 let pat = self.expand_pattern(w)?;
                 let prefix = matches!(pe.op, ParamOp::TrimPrefix(..));
-                let res: Vec<String> = vals.iter().map(|v| trim_match(v, &pat, prefix, *long)).collect();
+                let ext = self.opts.extglob;
+                let res: Vec<String> = vals.iter().map(|v| trim_match_ext(v, &pat, prefix, *long, ext)).collect();
                 self.push_results(e, res, multi, is_list, in_dq, ifs, &star_sep(&ifs_var));
             }
             ParamOp::Replace(all, anchor, pw, rw) => {
@@ -559,7 +603,8 @@ impl Shell {
                     Some(r) => self.expand_word_str(r)?,
                     None => String::new(),
                 };
-                let res: Vec<String> = vals.iter().map(|v| replace_match(v, &pat, &rep, *all, *anchor)).collect();
+                let ext = self.opts.extglob;
+                let res: Vec<String> = vals.iter().map(|v| replace_match_ext(v, &pat, &rep, *all, *anchor, ext)).collect();
                 self.push_results(e, res, multi, is_list, in_dq, ifs, &star_sep(&ifs_var));
             }
             ParamOp::Substr(ow, lw) => {
@@ -571,9 +616,11 @@ impl Shell {
                         return Err(Ctl::Error(1));
                     }
                 };
+                let mut len_text = String::new();
                 let len = match lw {
                     Some(w) => {
                         let ls = self.expand_word_str(w)?;
+                        len_text = ls.clone();
                         match self.arith(&ls) {
                             Ok(v) => Some(v),
                             Err(m) => {
@@ -585,25 +632,64 @@ impl Shell {
                     None => None,
                 };
                 if multi {
-                    // array slice
-                    let mut items: Vec<String> = vals.clone();
-                    if pe.name == "@" || pe.name == "*" {
-                        items.insert(0, self.arg0.clone());
+                    if len.is_some_and(|l| l < 0) {
+                        self.error(format!("{len_text}: substring expression < 0"));
+                        return Err(Ctl::Error(1));
                     }
-                    let n = items.len() as i64;
-                    let start = if off < 0 { (n + off).max(0) } else { off.min(n) } as usize;
-                    let end = match len {
-                        Some(l) if l < 0 => ((n + l).max(start as i64)) as usize,
-                        Some(l) => (start + l as usize).min(items.len()),
-                        None => items.len(),
+                    // A named array is sliced by index: from the first
+                    // element whose index is at least the offset.
+                    let keyed: Option<Vec<(i64, String)>> = if pe.name == "@" || pe.name == "*" || pe.indirect {
+                        None
+                    } else {
+                        match self.var(&pe.name).and_then(|v| v.value.as_ref()) {
+                            Some(Value::Arr(m)) => Some(m.iter().map(|(k, v)| (*k, v.clone())).collect()),
+                            _ => None,
+                        }
                     };
-                    let slice = items[start..end].to_vec();
+                    let slice: Vec<String> = match keyed {
+                        Some(kv) => {
+                            let end_key = kv.last().map(|(k, _)| k + 1).unwrap_or(0);
+                            let from = if off < 0 { end_key + off } else { off };
+                            if from < 0 {
+                                Vec::new()
+                            } else {
+                                let it = kv.into_iter().filter(|(k, _)| *k >= from).map(|(_, v)| v);
+                                match len {
+                                    Some(l) => it.take(l as usize).collect(),
+                                    None => it.collect(),
+                                }
+                            }
+                        }
+                        None => {
+                            let mut items: Vec<String> = vals.clone();
+                            if pe.name == "@" || pe.name == "*" {
+                                items.insert(0, self.arg0.clone());
+                            }
+                            let n = items.len() as i64;
+                            if off < 0 && n + off < 0 {
+                                Vec::new()
+                            } else {
+                                let start = if off < 0 { n + off } else { off.min(n) } as usize;
+                                let end = match len {
+                                    Some(l) => (start + l as usize).min(items.len()),
+                                    None => items.len(),
+                                };
+                                items[start..end].to_vec()
+                            }
+                        }
+                    };
                     self.push_list(e, &slice, is_list, in_dq, ifs, &star_sep(&ifs_var));
                 } else {
                     let v = vals.first().cloned().unwrap_or_default();
                     let chars: Vec<char> = v.chars().collect();
                     let n = chars.len() as i64;
                     let start = if off < 0 { (n + off).max(0) } else { off.min(n) } as usize;
+                    if let Some(l) = len {
+                        if l < 0 && n + l < start as i64 {
+                            self.error(format!("{len_text}: substring expression < 0"));
+                            return Err(Ctl::Error(1));
+                        }
+                    }
                     let end = match len {
                         Some(l) if l < 0 => ((n + l).max(start as i64)) as usize,
                         Some(l) => (start + l as usize).min(chars.len()),
@@ -745,7 +831,7 @@ impl Shell {
                 Ok(match op.as_str() {
                     "-z" => v.is_empty(),
                     "-n" => !v.is_empty(),
-                    "-v" => self.is_set(&v),
+                    "-v" => self.is_set_expr(&v),
                     "-o" => self.option_on(&v),
                     "-t" => {
                         let n: usize = v.parse().unwrap_or(99);
@@ -762,7 +848,8 @@ impl Shell {
                 match op.as_str() {
                     "==" | "=" | "!=" => {
                         let pat = self.expand_pattern(b)?;
-                        let flags = qcore::FnmatchFlags { casefold: self.opts.nocasematch, ..Default::default() };
+                        // bash 5.2: [[ == ]] always has extended patterns.
+                        let flags = qcore::FnmatchFlags { casefold: self.opts.nocasematch, extglob: true, ..Default::default() };
                         let m = qcore::fnmatch(&pat, &l, flags);
                         Ok(if op == "!=" { !m } else { m })
                     }
@@ -891,9 +978,14 @@ fn case_convert(v: &str, op: char, all: bool, pat: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn trim_match(v: &str, pat: &str, prefix: bool, long: bool) -> String {
+    trim_match_ext(v, pat, prefix, long, false)
+}
+
+pub fn trim_match_ext(v: &str, pat: &str, prefix: bool, long: bool, extglob: bool) -> String {
     let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain(std::iter::once(v.len())).collect();
-    let fl = qcore::FnmatchFlags::default();
+    let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
     if prefix {
         let iter: Box<dyn Iterator<Item = &usize>> = if long { Box::new(idx.iter().rev()) } else { Box::new(idx.iter()) };
         for &i in iter {
@@ -913,8 +1005,13 @@ pub fn trim_match(v: &str, pat: &str, prefix: bool, long: bool) -> String {
 }
 
 /// ${v/pat/rep} family.
+#[cfg(test)]
 pub fn replace_match(v: &str, pat: &str, rep: &str, all: bool, anchor: u8) -> String {
-    let fl = qcore::FnmatchFlags::default();
+    replace_match_ext(v, pat, rep, all, anchor, false)
+}
+
+pub fn replace_match_ext(v: &str, pat: &str, rep: &str, all: bool, anchor: u8, extglob: bool) -> String {
+    let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
     let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain(std::iter::once(v.len())).collect();
     match anchor {
         1 => {

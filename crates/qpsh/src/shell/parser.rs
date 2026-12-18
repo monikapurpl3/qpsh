@@ -1329,6 +1329,11 @@ impl Parser {
                 Some(c) => c,
                 None => break,
             };
+            // bash extended pattern groups: @(a|b) ?(..) *(..) +(..) !(..).
+            // (`!(` starting a pipeline is the `!` keyword, read before.)
+            if mode == Mode::Normal && matches!(c, '@' | '?' | '*' | '+' | '!') && self.peek_at(1) == Some('(') && self.read_extglob(&mut b)? {
+                continue;
+            }
             if mode == Mode::Normal && is_meta(c) {
                 if (c == '<' || c == '>') && self.peek_at(1) == Some('(') {
                     // process substitution
@@ -1376,6 +1381,58 @@ impl Parser {
             self.bump();
         }
         Ok(b.finish())
+    }
+
+    /// An extended pattern group, kept in the word as pattern text (its
+    /// expansions and quotes work as anywhere in a word). False, with
+    /// nothing read, if it isn't closed.
+    fn read_extglob(&mut self, b: &mut WordBuilder) -> PResult<bool> {
+        let save = (self.pos, self.line);
+        let mut inner = WordBuilder::default();
+        inner.lit(self.peek().unwrap_or('@'));
+        inner.lit('(');
+        self.bump();
+        self.bump();
+        let mut depth = 1;
+        loop {
+            let Some(c) = self.peek() else {
+                self.pos = save.0;
+                self.line = save.1;
+                return Ok(false);
+            };
+            match c {
+                ')' => {
+                    inner.lit(')');
+                    self.bump();
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                '(' => {
+                    inner.lit('(');
+                    self.bump();
+                    depth += 1;
+                }
+                '\n' => {
+                    self.pos = save.0;
+                    self.line = save.1;
+                    return Ok(false);
+                }
+                _ => {
+                    if !self.read_special(&mut inner, Mode::Normal)? {
+                        inner.lit(c);
+                        self.bump();
+                    }
+                }
+            }
+        }
+        if let Some(w) = inner.finish() {
+            for p in w.parts {
+                b.part(p);
+            }
+        }
+        Ok(true)
     }
 
     /// Handle quoting/expansion characters. Returns false if `c` is plain.
@@ -1648,10 +1705,37 @@ impl Parser {
                 Ok(Some(WordPart::CmdSub(Arc::new(node))))
             }
             '{' => {
+                let start = (self.pos, self.line);
                 self.bump();
                 self.bump();
-                let p = self.read_braced_param()?;
-                Ok(Some(WordPart::Param(Box::new(p))))
+                match self.read_braced_param() {
+                    Ok(p) => Ok(Some(WordPart::Param(Box::new(p)))),
+                    Err(e) if e.msg == "bad substitution" && !e.incomplete => {
+                        // Keep the text up to the matching brace.
+                        self.pos = start.0 + 2;
+                        self.line = start.1;
+                        let mut depth = 1;
+                        while let Some(c) = self.peek() {
+                            self.bump();
+                            match c {
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if depth != 0 {
+                            return self.eof_err(" (looking for `}')");
+                        }
+                        let text: String = self.src[start.0..self.pos].iter().collect();
+                        Ok(Some(WordPart::BadSubst(text)))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             c if is_name_start(c) => {
                 self.bump();

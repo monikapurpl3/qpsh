@@ -12,9 +12,37 @@ pub struct FnmatchFlags {
     pub casefold: bool,
     /// Backslash is an ordinary character (not an escape).
     pub noescape: bool,
+    /// bash's extended patterns: `@(a|b)`, `?(..)`, `*(..)`, `+(..)`, `!(..)`.
+    pub extglob: bool,
 }
 
 /// True if `s` contains an unescaped glob metacharacter.
+/// Does the pattern use an extended group (`@(`, `?(`, `*(`, `+(`, `!(`)?
+pub fn has_extglob(s: &str) -> bool {
+    let c: Vec<char> = s.chars().collect();
+    has_extglob_chars(&c)
+}
+
+fn has_extglob_chars(c: &[char]) -> bool {
+    let mut i = 0;
+    while i + 1 < c.len() {
+        if c[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(c[i], '@' | '?' | '*' | '+' | '!') && c[i + 1] == '(' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Glob characters, and with `extglob` extended groups.
+pub fn has_glob_meta_ext(s: &str, extglob: bool) -> bool {
+    has_glob_meta(s) || (extglob && has_extglob(s))
+}
+
 pub fn has_glob_meta(s: &str) -> bool {
     let mut esc = false;
     for c in s.chars() {
@@ -123,7 +151,229 @@ fn class_match(name: &str, c: char) -> bool {
 pub fn fnmatch(pat: &str, text: &str, flags: FnmatchFlags) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    if flags.extglob && has_extglob_chars(&p) {
+        return ext::matches(&p, &t, flags);
+    }
     fnmatch_chars(&p, &t, flags)
+}
+
+/// Extended patterns. The pattern becomes a tree of nodes; matching works
+/// on the set of text positions each node can end at, which handles
+/// alternation, repetition and negation without exponential backtracking.
+mod ext {
+    use super::{fold, match_bracket, FnmatchFlags};
+
+    enum Node {
+        Lit(char),
+        Any,
+        Star,
+        Class(usize),
+        Group(char, Vec<Vec<Node>>),
+    }
+
+    /// Nodes up to `|` or `)` (in a group) or the end.
+    fn parse_seq(p: &[char], i: &mut usize, in_group: bool, flags: FnmatchFlags) -> Vec<Node> {
+        let mut v = Vec::new();
+        while *i < p.len() {
+            let c = p[*i];
+            if in_group && (c == '|' || c == ')') {
+                break;
+            }
+            if c == '\\' && !flags.noescape && *i + 1 < p.len() {
+                v.push(Node::Lit(p[*i + 1]));
+                *i += 2;
+                continue;
+            }
+            if matches!(c, '@' | '?' | '*' | '+' | '!') && p.get(*i + 1) == Some(&'(') {
+                let save = *i;
+                *i += 2;
+                let mut alts = Vec::new();
+                loop {
+                    alts.push(parse_seq(p, i, true, flags));
+                    match p.get(*i) {
+                        Some('|') => *i += 1,
+                        Some(')') => {
+                            *i += 1;
+                            break;
+                        }
+                        _ => {
+                            // Unclosed: the characters are literal.
+                            *i = save;
+                            alts.clear();
+                            break;
+                        }
+                    }
+                }
+                if !alts.is_empty() {
+                    v.push(Node::Group(c, alts));
+                    continue;
+                }
+                v.push(Node::Lit(c));
+                *i += 1;
+                continue;
+            }
+            match c {
+                '*' => v.push(Node::Star),
+                '?' => v.push(Node::Any),
+                '[' => {
+                    if let Some((_, next)) = match_bracket(p, *i, 'a', flags) {
+                        v.push(Node::Class(*i));
+                        *i = next;
+                        continue;
+                    }
+                    v.push(Node::Lit('['));
+                }
+                _ => v.push(Node::Lit(c)),
+            }
+            *i += 1;
+        }
+        v
+    }
+
+    struct M<'a> {
+        p: &'a [char],
+        t: &'a [char],
+        flags: FnmatchFlags,
+    }
+
+    impl M<'_> {
+        fn leading(&self, j: usize) -> bool {
+            self.flags.period && self.t.get(j) == Some(&'.') && (j == 0 || (self.flags.pathname && self.t[j - 1] == '/'))
+        }
+        fn slash(&self, j: usize) -> bool {
+            self.flags.pathname && self.t[j] == '/'
+        }
+
+        /// Positions where `nodes` can end, starting from any position set
+        /// in `from`.
+        fn seq(&self, nodes: &[Node], from: Vec<bool>) -> Vec<bool> {
+            let mut cur = from;
+            for n in nodes {
+                if !cur.iter().any(|&b| b) {
+                    break;
+                }
+                cur = self.node(n, &cur);
+            }
+            cur
+        }
+
+        fn node(&self, n: &Node, s: &[bool]) -> Vec<bool> {
+            let len = self.t.len();
+            let mut out = vec![false; len + 1];
+            match n {
+                Node::Lit(c) => {
+                    for j in 0..len {
+                        if s[j] && fold(*c, self.flags.casefold) == fold(self.t[j], self.flags.casefold) {
+                            out[j + 1] = true;
+                        }
+                    }
+                }
+                Node::Any => {
+                    for j in 0..len {
+                        if s[j] && !self.slash(j) && !self.leading(j) {
+                            out[j + 1] = true;
+                        }
+                    }
+                }
+                Node::Class(at) => {
+                    for j in 0..len {
+                        if s[j] && !self.slash(j) && !self.leading(j) && match_bracket(self.p, *at, self.t[j], self.flags).is_some_and(|(m, _)| m) {
+                            out[j + 1] = true;
+                        }
+                    }
+                }
+                Node::Star => {
+                    for j in 0..=len {
+                        if !s[j] {
+                            continue;
+                        }
+                        out[j] = true;
+                        if self.leading(j) {
+                            continue;
+                        }
+                        let mut k = j;
+                        while k < len && !self.slash(k) {
+                            k += 1;
+                            out[k] = true;
+                        }
+                    }
+                }
+                Node::Group(kind, alts) => {
+                    let one = |from: &[bool]| -> Vec<bool> {
+                        let mut r = vec![false; len + 1];
+                        for a in alts {
+                            for (k, b) in self.seq(a, from.to_vec()).into_iter().enumerate() {
+                                r[k] |= b;
+                            }
+                        }
+                        r
+                    };
+                    let plus = |from: &[bool]| -> Vec<bool> {
+                        let mut acc = one(from);
+                        loop {
+                            let next = one(&acc);
+                            let mut grew = false;
+                            for k in 0..=len {
+                                if next[k] && !acc[k] {
+                                    acc[k] = true;
+                                    grew = true;
+                                }
+                            }
+                            if !grew {
+                                return acc;
+                            }
+                        }
+                    };
+                    match kind {
+                        '@' => out = one(s),
+                        '?' => {
+                            out = one(s);
+                            for k in 0..=len {
+                                out[k] |= s[k];
+                            }
+                        }
+                        '+' => out = plus(s),
+                        '*' => {
+                            out = plus(s);
+                            for k in 0..=len {
+                                out[k] |= s[k];
+                            }
+                        }
+                        _ => {
+                            // !(..): any span the alternatives don't match.
+                            for j in 0..=len {
+                                if !s[j] {
+                                    continue;
+                                }
+                                let mut start = vec![false; len + 1];
+                                start[j] = true;
+                                let hit = one(&start);
+                                let mut end = j;
+                                while end < len && !self.slash(end) {
+                                    end += 1;
+                                }
+                                for k in j..=end {
+                                    if !hit[k] && !(k > j && self.leading(j)) {
+                                        out[k] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    pub fn matches(p: &[char], t: &[char], flags: FnmatchFlags) -> bool {
+        let mut i = 0;
+        let nodes = parse_seq(p, &mut i, false, flags);
+        let m = M { p, t, flags };
+        let mut from = vec![false; t.len() + 1];
+        from[0] = true;
+        m.seq(&nodes, from)[t.len()]
+    }
 }
 
 fn fnmatch_chars(p: &[char], t: &[char], flags: FnmatchFlags) -> bool {
@@ -219,6 +469,8 @@ pub struct GlobOpts {
     pub nocase: bool,
     /// `**` matches any number of directories (bash `globstar`).
     pub globstar: bool,
+    /// Extended groups (bash `extglob`).
+    pub extglob: bool,
 }
 
 fn unescape(s: &str) -> String {
@@ -244,7 +496,7 @@ pub fn glob(cwd: &Path, pattern: &str) -> Vec<String> {
 }
 
 pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
-    if !has_glob_meta(pattern) {
+    if !has_glob_meta_ext(pattern, opts.extglob) {
         return Vec::new();
     }
     let pat = pattern;
@@ -284,7 +536,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
             cur = next;
             continue;
         }
-        if !has_glob_meta(comp) {
+        if !has_glob_meta_ext(comp, opts.extglob) {
             let lit = unescape(comp);
             for (disp, fs) in &cur {
                 let p = fs.join(&lit);
@@ -300,7 +552,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
             cur = next;
             continue;
         }
-        let flags = FnmatchFlags { pathname: true, period: !opts.dotglob, casefold: opts.nocase, noescape: false };
+        let flags = FnmatchFlags { pathname: true, period: !opts.dotglob, casefold: opts.nocase, noescape: false, extglob: opts.extglob };
         for (disp, fs) in &cur {
             let rd = match std::fs::read_dir(fs) {
                 Ok(r) => r,

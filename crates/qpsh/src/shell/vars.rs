@@ -52,11 +52,17 @@ pub struct Var {
     pub integer: bool,
     /// Some(true) = uppercase on assignment, Some(false) = lowercase.
     pub case: Option<bool>,
+    /// `declare -n`: the value names another variable (or `arr[i]`).
+    pub nameref: bool,
 }
 
 impl Var {
     pub fn new(v: impl Into<String>) -> Var {
-        Var { value: Some(Value::Str(v.into())), exported: false, readonly: false, integer: false, case: None }
+        Var { value: Some(Value::Str(v.into())), exported: false, readonly: false, integer: false, case: None, nameref: false }
+    }
+    /// A declared variable without a value.
+    pub fn none() -> Var {
+        Var { value: None, exported: false, readonly: false, integer: false, case: None, nameref: false }
     }
     pub fn exported(v: impl Into<String>) -> Var {
         Var { exported: true, ..Var::new(v) }

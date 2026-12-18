@@ -19,6 +19,9 @@ pub enum WordPart {
     ProcSub(Arc<Node>, bool),
     /// Array literal in a declaration builtin argument: `declare a=(x y)`.
     ArrayLit(Vec<(Option<Word>, Word)>),
+    /// A `${...}` qpsh can't parse: as in bash, an error when it is
+    /// expanded ("bad substitution", status 1), not when it is read.
+    BadSubst(String),
 }
 
 #[derive(Debug, Clone, Default)]
