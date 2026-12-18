@@ -280,6 +280,9 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     // alone may hold organic's prefix directories).
     let lib_unset = sh.get("VCToolsInstallDir").is_none_or(|v| v.trim().is_empty());
     let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname");
+    // Build tools that look for the compiler on PATH themselves (CMake's
+    // Makefile and Ninja generators, Meson, Ninja running cl).
+    let finds_compiler = matches!(base.as_str(), "cmake" | "meson" | "ninja") && path.is_some();
     let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++")
         && path.is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
@@ -293,7 +296,7 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
         let s = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
         s.contains("\\microsoft visual studio\\") || s.contains("\\vc\\tools\\msvc\\")
     });
-    if ((msvc_tool && (path.is_none() || in_vs)) || clang_native) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
+    if ((msvc_tool && (path.is_none() || in_vs)) || clang_native || finds_compiler) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
         let st = vsenv(sh, &["-q".to_string()]);
         if st != 0 {
             VS_FAILED.store(true, Ordering::Relaxed);
