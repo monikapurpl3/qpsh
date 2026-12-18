@@ -519,7 +519,7 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
     ];
     let prog = "cut";
     let mut list: Option<(char, String)> = None;
-    let mut delim: Option<u8> = None;
+    let mut delim: Option<Vec<u8>> = None;
     let mut odelim: Option<Vec<u8>> = None;
     let mut only_delim = false;
     let mut compl = false;
@@ -532,15 +532,15 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
                     usage_err(ctx.stderr, prog, "only one list may be specified");
                     return 1;
                 }
-                list = Some((if c == 'f' { 'f' } else { 'b' }, v));
+                list = Some((c, v));
             }
             'd' => {
-                let b = v.as_bytes();
-                if b.len() > 1 {
+                // One character, which may take several bytes in UTF-8.
+                if v.chars().count() > 1 {
                     usage_err(ctx.stderr, prog, "the delimiter must be a single character");
                     return 1;
                 }
-                delim = Some(if b.is_empty() { 0 } else { b[0] });
+                delim = Some(if v.is_empty() { vec![0] } else { v.into_bytes() });
             }
             's' => only_delim = true,
             'z' => eol = 0,
@@ -557,6 +557,9 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     };
     let fields = mode == 'f';
+    // -c counts characters (POSIX; GNU coreutils counts bytes, which cuts
+    // UTF-8 characters apart).
+    let chars = mode == 'c';
     if !fields && delim.is_some() {
         usage_err(ctx.stderr, prog, "an input delimiter may be specified only when operating on fields");
         return 1;
@@ -575,8 +578,22 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
     if compl {
         ranges = complement_ranges(&ranges);
     }
-    let delim = delim.unwrap_or(b'\t');
-    let odelim_v = odelim.clone().unwrap_or_else(|| vec![delim]);
+    let delim = delim.unwrap_or_else(|| vec![b'\t']);
+    let odelim_v = odelim.clone().unwrap_or_else(|| delim.clone());
+    let find = |hay: &[u8]| -> Option<usize> {
+        if delim.len() == 1 {
+            return common::memchr(delim[0], hay);
+        }
+        let mut from = 0;
+        while let Some(k) = common::memchr(delim[0], &hay[from..]) {
+            if hay[from + k..].starts_with(&delim) {
+                return Some(from + k);
+            }
+            from += k + 1;
+        }
+        None
+    };
+    let mut starts: Vec<usize> = Vec::new();
     let mut files = g.operands();
     if files.is_empty() {
         files.push("-".into());
@@ -609,9 +626,22 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
                     return Err(Fail::Code(130));
                 }
                 if !fields {
+                    // Character mode on a non-ASCII line: positions are
+                    // character starts (an invalid byte is one character).
+                    let by_char = chars && !line.is_ascii();
+                    if by_char {
+                        starts.clear();
+                        let mut i = 0;
+                        while i < line.len() {
+                            starts.push(i);
+                            i += utf8_len(&line[i..]);
+                        }
+                        starts.push(line.len());
+                    }
+                    let n = if by_char { starts.len() - 1 } else { line.len() };
                     let mut first = true;
                     for &(lo, hi) in &ranges {
-                        if lo > line.len() {
+                        if lo > n {
                             break;
                         }
                         if !first {
@@ -619,13 +649,14 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
                                 out.write_all(od)?;
                             }
                         }
-                        out.write_all(&line[lo - 1..hi.min(line.len())])?;
+                        let (a, b) = if by_char { (starts[lo - 1], starts[hi.min(n)]) } else { (lo - 1, hi.min(n)) };
+                        out.write_all(&line[a..b])?;
                         first = false;
                     }
                     out.write_all(&[eol])?;
                     continue;
                 }
-                if common::memchr(delim, line).is_none() {
+                if find(line).is_none() {
                     if !only_delim {
                         out.write_all(line)?;
                         out.write_all(&[eol])?;
@@ -638,7 +669,7 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
                 let mut s = 0usize;
                 loop {
                     fno += 1;
-                    let e = common::memchr(delim, &line[s..]).map(|k| s + k);
+                    let e = find(&line[s..]).map(|k| s + k);
                     while ri < ranges.len() && ranges[ri].1 < fno {
                         ri += 1;
                     }
@@ -654,7 +685,7 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
                         first = false;
                     }
                     match e {
-                        Some(k) => s = k + 1,
+                        Some(k) => s = k + delim.len(),
                         None => break,
                     }
                 }
@@ -672,6 +703,17 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
         return write_failed(ctx.stderr, prog, &e);
     }
     status
+}
+
+/// Length of the UTF-8 character starting `b`; an invalid byte is one.
+fn utf8_len(b: &[u8]) -> usize {
+    let n = match b[0] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 1,
+    };
+    if b.len() >= n && std::str::from_utf8(&b[..n]).is_ok() { n } else { 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,10 +1400,10 @@ STRINGs support \\NNN, \\\\, \\a \\b \\f \\n \\r \\t \\v, CHAR1-CHAR2, [CHAR*],
 
 #[derive(Clone, Debug)]
 enum TrEl {
-    Ch(u8),
-    Range(u8, u8),
+    Ch(u32),
+    Range(u32, u32),
     Class(&'static str),
-    Repeat(u8, Option<usize>),
+    Repeat(u32, Option<usize>),
 }
 
 fn tr_class(name: &str) -> Option<&'static str> {
@@ -1387,16 +1429,31 @@ fn class_has(name: &str, c: u8) -> bool {
     }
 }
 
-/// Read one (possibly escaped) character at `s[*i]`.
-fn tr_char(s: &[u8], i: &mut usize) -> u8 {
+/// Read one (possibly escaped) character at `s[*i]`: a code point (octal
+/// escapes give 0-255).
+fn tr_char(s: &[u8], i: &mut usize) -> u32 {
     let c = s[*i];
+    if c >= 0x80 {
+        // A whole UTF-8 character (the operands are valid UTF-8).
+        let n = utf8_len(&s[*i..]);
+        let ch = if n > 1 { std::str::from_utf8(&s[*i..*i + n]).ok().and_then(|t| t.chars().next()) } else { None };
+        if let Some(ch) = ch {
+            *i += ch.len_utf8();
+            return ch as u32;
+        }
+        *i += 1;
+        return c as u32;
+    }
     *i += 1;
     if c != b'\\' || *i >= s.len() {
-        return c;
+        return c as u32;
     }
     let e = s[*i];
+    if e >= 0x80 {
+        return tr_char(s, i);
+    }
     *i += 1;
-    match e {
+    (match e {
         b'a' => 7,
         b'b' => 8,
         b'f' => 12,
@@ -1419,7 +1476,7 @@ fn tr_char(s: &[u8], i: &mut usize) -> u8 {
             v as u8
         }
         other => other,
-    }
+    }) as u32
 }
 
 fn tr_parse(s: &str) -> Result<Vec<TrEl>, String> {
@@ -1496,10 +1553,8 @@ fn tr_parse(s: &str) -> Result<Vec<TrEl>, String> {
             let mut j = i + 1;
             let d = tr_char(b, &mut j);
             if d < c {
-                return Err(format!(
-                    "range-endpoints of '{}-{}' are in reverse collating sequence order",
-                    c as char, d as char
-                ));
+                let ch = |x: u32| char::from_u32(x).unwrap_or('?');
+                return Err(format!("range-endpoints of '{}-{}' are in reverse collating sequence order", ch(c), ch(d)));
             }
             v.push(TrEl::Range(c, d));
             i = j;
@@ -1510,12 +1565,12 @@ fn tr_parse(s: &str) -> Result<Vec<TrEl>, String> {
     Ok(v)
 }
 
-fn tr_expand(els: &[TrEl], fill_to: Option<usize>) -> Vec<u8> {
+fn tr_expand(els: &[TrEl], fill_to: Option<usize>) -> Vec<u32> {
     let fixed: usize = els
         .iter()
         .map(|e| match e {
             TrEl::Ch(_) => 1,
-            TrEl::Range(a, b) => (*b - *a) as usize + 1,
+            TrEl::Range(a, b) => ((*b - *a) as usize + 1).min(1 << 20),
             TrEl::Class(c) => (0..=255u8).filter(|&x| class_has(c, x)).count(),
             TrEl::Repeat(_, Some(n)) => *n,
             TrEl::Repeat(_, None) => 0,
@@ -1525,8 +1580,8 @@ fn tr_expand(els: &[TrEl], fill_to: Option<usize>) -> Vec<u8> {
     for e in els {
         match e {
             TrEl::Ch(c) => out.push(*c),
-            TrEl::Range(a, b) => out.extend(*a..=*b),
-            TrEl::Class(c) => out.extend((0..=255u8).filter(|&x| class_has(c, x))),
+            TrEl::Range(a, b) => out.extend((*a..=*b).take(1 << 20)),
+            TrEl::Class(c) => out.extend((0..=255u8).filter(|&x| class_has(c, x)).map(u32::from)),
             TrEl::Repeat(c, Some(n)) => out.extend(std::iter::repeat_n(*c, (*n).min(1 << 20))),
             TrEl::Repeat(c, None) => {
                 let n = fill_to.map(|f| f.saturating_sub(fixed)).unwrap_or(0);
@@ -1593,15 +1648,20 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
         err(ctx.stderr, prog, "the [c*] repeat construct may not appear in string1");
         return 1;
     }
-    let mut set1 = tr_expand(&e1, None);
-    if compl {
+    // Operands with non-ASCII characters: work on characters (POSIX; GNU
+    // tr works on bytes and garbles UTF-8 then). ASCII operands can't
+    // match UTF-8 bytes, so the byte tables below handle them exactly.
+    let by_char = ops.iter().any(|o| !o.is_ascii());
+    let set1_full = tr_expand(&e1, None);
+    let mut set1: Vec<u32> = set1_full.clone();
+    if compl && !by_char {
         let mut inset = [false; 256];
         for &c in &set1 {
             inset[c as usize] = true;
         }
-        set1 = (0..=255u8).filter(|&c| !inset[c as usize]).collect();
+        set1 = (0..=255u32).filter(|&c| !inset[c as usize]).collect();
     }
-    let mut set2: Vec<u8> = Vec::new();
+    let mut set2: Vec<u32> = Vec::new();
     if ops.len() >= 2 {
         let e2 = match tr_parse(&ops[1]) {
             Ok(v) => v,
@@ -1622,6 +1682,16 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
         }
         set2 = tr_expand(&e2, Some(set1.len()));
     }
+    if by_char {
+        if translating && set2.is_empty() && !set1.is_empty() {
+            err(ctx.stderr, prog, "when not truncating set1, string2 must be non-empty");
+            return 1;
+        }
+        let r = tr_chars(ctx, &set1, &set2, compl, del, sq, trunc, translating);
+        return finish(r, ctx.stderr, prog, 0);
+    }
+    let set1: Vec<u8> = set1.iter().map(|&c| c as u8).collect();
+    let set2: Vec<u8> = set2.iter().map(|&c| c as u8).collect();
     // Build tables.
     let mut map = [0u8; 256];
     for (i, m) in map.iter_mut().enumerate() {
@@ -1703,6 +1773,91 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
     })();
     let r = r.and_then(|_| out.flush().map_err(Fail::W));
     finish(r, ctx.stderr, prog, 0)
+}
+
+/// tr on characters, for operands with non-ASCII characters. With -c the
+/// complement is every character not in set1; translated, they all become
+/// set2's last character.
+#[allow(clippy::too_many_arguments)]
+fn tr_chars(ctx: &mut Ctx, set1: &[u32], set2: &[u32], compl: bool, del: bool, sq: bool, trunc: bool, translating: bool) -> Result<(), Fail> {
+    use std::collections::{HashMap, HashSet};
+    let in1: HashSet<u32> = set1.iter().copied().collect();
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut compl_to: Option<u32> = None;
+    if translating {
+        if compl {
+            compl_to = set2.last().copied();
+        } else {
+            let n = if trunc { set1.len().min(set2.len()) } else { set1.len() };
+            for i in 0..n {
+                let to = if i < set2.len() { set2[i] } else { *set2.last().unwrap_or(&set1[i]) };
+                map.insert(set1[i], to);
+            }
+        }
+    }
+    let sq_set: HashSet<u32> = if !sq {
+        HashSet::new()
+    } else if translating || del {
+        set2.iter().copied().collect()
+    } else {
+        set1.iter().copied().collect()
+    };
+    // -s without translating or deleting squeezes set1 (or its complement).
+    let sq_compl = sq && compl && !translating && !del;
+    let selected = |c: u32| in1.contains(&c) != compl;
+    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut data = Vec::new();
+    loop {
+        if qcore::interrupted() {
+            return Err(Fail::Code(130));
+        }
+        let mut buf = vec![0u8; BUF];
+        match ctx.stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                err(ctx.stderr, "tr", format!("read error: {}", qcore::strerror(&e)));
+                return Err(Fail::Code(1));
+            }
+        }
+    }
+    let mut last: Option<u32> = None;
+    let mut i = 0;
+    let mut tmp = [0u8; 4];
+    while i < data.len() {
+        let n = utf8_len(&data[i..]);
+        let ch = if n == 1 && data[i] >= 0x80 { None } else { std::str::from_utf8(&data[i..i + n]).ok().and_then(|t| t.chars().next()) };
+        let Some(ch) = ch else {
+            // Not UTF-8: passed through as it is.
+            out.write_all(&data[i..i + 1])?;
+            last = None;
+            i += 1;
+            continue;
+        };
+        i += n;
+        let c = ch as u32;
+        if del && selected(c) {
+            continue;
+        }
+        let m = if translating {
+            if compl {
+                if selected(c) { compl_to.unwrap_or(c) } else { c }
+            } else {
+                map.get(&c).copied().unwrap_or(c)
+            }
+        } else {
+            c
+        };
+        let squeezable = if sq_compl { !in1.contains(&m) } else { sq_set.contains(&m) };
+        if sq && squeezable && last == Some(m) {
+            continue;
+        }
+        last = Some(m);
+        let mc = char::from_u32(m).unwrap_or(ch);
+        out.write_all(mc.encode_utf8(&mut tmp).as_bytes())?;
+    }
+    out.flush().map_err(Fail::W)
 }
 
 // ---------------------------------------------------------------------------
@@ -3597,6 +3752,25 @@ mod tests {
         let r = run_in(uniq, &["uniq", "in", "out"], b"", t.path());
         assert_eq!(r.code, 0);
         assert_eq!(t.read("out"), b"1\n2\n");
+    }
+
+    #[test]
+    fn multibyte_characters() {
+        // cut -c counts characters; -b bytes; a delimiter may be multibyte.
+        assert_eq!(ok(cut, &["cut", "-c2-3"], "čćž\nab\n"), "ćž\nb\n");
+        assert_eq!(ok(cut, &["cut", "-c1,3"], "日本語x\n"), "日語\n");
+        assert_eq!(ok(cut, &["cut", "-dž", "-f2"], "ažbžc\n"), "b\n");
+        // tr with non-ASCII operands works on characters (GNU garbles them).
+        assert_eq!(ok(tr, &["tr", "čć", "cC"], "čćžšđ\n"), "cCžšđ\n");
+        assert_eq!(ok(tr, &["tr", "a-c", "αβγ"], "abcd\n"), "αβγd\n");
+        assert_eq!(ok(tr, &["tr", "-d", "ž"], "ažbž\n"), "ab\n");
+        assert_eq!(ok(tr, &["tr", "-s", "ž"], "ažžžb\n"), "ažb\n");
+        assert_eq!(ok(tr, &["tr", "-cd", "čć\n"], "xčyćz\n"), "čć\n");
+        assert_eq!(ok(tr, &["tr", "-c", "a-zž\n", "_"], "ažb-c日\n"), "ažb_c_\n");
+        // ASCII operands keep the byte tables: UTF-8 passes through.
+        assert_eq!(ok(tr, &["tr", "a-z", "A-Z"], "ažb\n"), "AžB\n");
+        // Bytes that aren't UTF-8 pass through untouched.
+        assert_eq!(run_in(tr, &["tr", "č", "c"], b"\xff\xc4\x8d\n", &std::env::temp_dir()).out, b"\xffc\n");
     }
 
     #[test]

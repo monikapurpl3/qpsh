@@ -211,6 +211,8 @@ unsafe extern "system" {
     fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
     fn GetStdHandle(n: u32) -> HANDLE;
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, n: u32) -> u32;
+    fn MultiByteToWideChar(cp: u32, flags: u32, s: *const u8, n: i32, w: *mut u16, wn: i32) -> i32;
     fn SetStdHandle(n: u32, h: HANDLE) -> BOOL;
     fn CreateEventW(sa: *const SECURITY_ATTRIBUTES, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
     fn SetEvent(h: HANDLE) -> BOOL;
@@ -287,6 +289,36 @@ pub fn std_handle(which: u32) -> Option<OwnedHandle> {
 
 pub fn raw_std_handle(which: u32) -> HANDLE {
     unsafe { GetStdHandle(which) }
+}
+
+/// A new process's working directory, NUL-terminated. Windows keeps it
+/// in a MAX_PATH buffer, so a longer directory is given by its 8.3 short
+/// name when the drive has them, else refused with an error saying so.
+fn child_cwd(dir: &str) -> io::Result<Vec<u16>> {
+    let w = wide_str(dir);
+    // Room for the trailing backslash Windows adds.
+    if w.len() < 259 {
+        return Ok(w);
+    }
+    let long = qcore::wide_path(Path::new(dir));
+    let mut buf = vec![0u16; long.len() + 1];
+    // SAFETY: NUL-terminated input, buffer of the given size.
+    let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let len = dir.chars().count();
+    let mut why = "and this drive has no 8.3 short names".to_string();
+    if n > 0 && n < buf.len() {
+        buf.truncate(n);
+        let s = String::from_utf16_lossy(&buf);
+        let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+        let short = s.encode_utf16().count();
+        if short < 258 {
+            return Ok(wide_str(&s));
+        }
+        if short < len {
+            why = format!("even its 8.3 short name has {short}");
+        }
+    }
+    Err(io::Error::other(format!("can't start a program in this directory: it has {len} characters, Windows allows a program's working directory 258 ({why})")))
 }
 
 pub fn set_std_handle(which: u32, h: HANDLE) {
@@ -439,13 +471,51 @@ pub fn console_size(h: HANDLE) -> Option<(usize, usize)> {
     Some((r, w))
 }
 
+/// Bytes in the ANSI code page as UTF-16.
+pub fn ansi_to_wide(b: &[u8]) -> Vec<u16> {
+    let mut w = vec![0u16; b.len()];
+    // SAFETY: valid buffers; CP_ACP (0) maps every byte to one UTF-16 unit
+    // or fails (then each byte is shown as U+FFFD).
+    let n = unsafe { MultiByteToWideChar(0, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), w.len() as i32) };
+    if n <= 0 {
+        return vec![0xFFFD; b.len()];
+    }
+    w.truncate(n as usize);
+    w
+}
+
+/// The console's code pages before qpsh set UTF-8 (input << 32 | output),
+/// 0 when untouched.
+static SAVED_CP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Switch the console to UTF-8 (as `chcp 65001`) while qpsh runs, so
+/// native programs that convert text through the console code page (cmd,
+/// C programs) produce UTF-8, in pipes too, like every qpsh tool.
+/// QPSH_UTF8_CONSOLE=0 leaves the code page alone.
 pub fn set_utf8_console() {
+    if std::env::var_os("QPSH_UTF8_CONSOLE").is_some_and(|v| v == "0") {
+        return;
+    }
+    // SAFETY: plain calls; 0 means there is no console.
     unsafe {
-        if GetConsoleOutputCP() != 65001 {
-            SetConsoleOutputCP(65001);
+        let (i, o) = (GetConsoleCP(), GetConsoleOutputCP());
+        if o == 0 || (i == 65001 && o == 65001) {
+            return;
         }
-        if GetConsoleCP() != 65001 {
-            SetConsoleCP(65001);
+        SAVED_CP.store(((i as u64) << 32) | o as u64, std::sync::atomic::Ordering::SeqCst);
+        SetConsoleOutputCP(65001);
+        SetConsoleCP(65001);
+    }
+}
+
+/// Put back the code pages [`set_utf8_console`] replaced.
+pub fn restore_console_cp() {
+    let v = SAVED_CP.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if v != 0 {
+        // SAFETY: plain calls.
+        unsafe {
+            SetConsoleCP((v >> 32) as u32);
+            SetConsoleOutputCP(v as u32);
         }
     }
 }
@@ -483,7 +553,7 @@ pub fn exe_path() -> std::path::PathBuf {
 
 /// Fast existence/attribute check. Returns None if missing.
 pub fn file_attributes(p: &Path) -> Option<u32> {
-    let w = wide(p.as_os_str());
+    let w = qcore::wide_path(p);
     let a = unsafe { GetFileAttributesW(w.as_ptr()) };
     if a == 0xFFFF_FFFF { None } else { Some(a) }
 }
@@ -554,6 +624,7 @@ unsafe extern "system" fn crash_filter(info: *mut ExceptionPointers) -> i32 {
         )
     };
     let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
+    restore_console_cp();
     1 // EXCEPTION_EXECUTE_HANDLER: end the process with the exception code
 }
 
@@ -819,7 +890,7 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
     let app_w = wide(req.app.as_os_str());
     let mut cmd_w: Vec<u16> = req.cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     let cwd_s = req.cwd.to_string_lossy().replace('/', "\\");
-    let cwd_w = wide_str(&cwd_s);
+    let cwd_w = child_cwd(&cwd_s)?;
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
     if req.new_group {
         flags |= CREATE_NEW_PROCESS_GROUP;

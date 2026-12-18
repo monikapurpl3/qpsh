@@ -1073,13 +1073,11 @@ struct Exec<'p> {
 }
 
 fn to_upper(c: char) -> char {
-    let mut u = c.to_uppercase();
-    if u.len() == 1 { u.next().unwrap_or(c) } else { c }
+    qcore::upper_char(c)
 }
 
 fn to_lower(c: char) -> char {
-    let mut u = c.to_lowercase();
-    if u.len() == 1 { u.next().unwrap_or(c) } else { c }
+    qcore::lower_char(c)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1775,6 +1773,10 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                             }
                             b'f' => match crate::common::read_operand(ctx, &v) {
                                 Ok(mut d) => {
+                                    // A UTF-8 byte order mark (Windows editors) isn't a command.
+                                    if d.starts_with(b"\xEF\xBB\xBF") {
+                                        d.drain(..3);
+                                    }
                                     if d.last() == Some(&b'\n') {
                                         d.pop();
                                     }

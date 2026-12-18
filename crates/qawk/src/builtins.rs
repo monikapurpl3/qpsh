@@ -236,7 +236,7 @@ impl Interp<'_, '_, '_> {
                     if up { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() }
                 } else {
                     let st = std::str::from_utf8(&s).unwrap_or("");
-                    if up { st.to_uppercase().into_bytes() } else { st.to_lowercase().into_bytes() }
+                    if up { qcore::upper(st).into_bytes() } else { qcore::lower(st).into_bytes() }
                 };
                 Ok(Value::Str(Rc::from(out)))
             }

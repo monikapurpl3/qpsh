@@ -1372,7 +1372,7 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
         found.unwrap_or_else(|| qcore::resolve(&sh.cwd, &file))
     };
     let src = match std::fs::read(&path) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => crate::shell::exec::decode_script(b),
         Err(e) => {
             sh.error(format!("{file}: {}", qcore::strerror(&e)));
             return if sh.interactive { Ok(1) } else { Err(Ctl::Error(1)) };

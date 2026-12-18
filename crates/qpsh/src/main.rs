@@ -41,6 +41,7 @@ fn main() {
         Ok(h) => h.join().unwrap_or(70),
         Err(_) => 70,
     };
+    sys::restore_console_cp();
     std::process::exit(code);
 }
 
@@ -66,6 +67,7 @@ fn real_main(args: Vec<String>) -> i32 {
         sys::set_isolated();
         return makeworker::worker_main();
     }
+    sys::set_utf8_console();
     let mut sh = Shell::new();
     import_env(&mut sh, &name);
     envimport::organic_refresh(&mut sh);
@@ -373,7 +375,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
             }
         };
         let src = match std::fs::read(&path) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(b) => shell::exec::decode_script(b),
             Err(e) => {
                 sh.error(format!("{name}: {}", qcore::strerror(&e)));
                 return 126;
@@ -428,7 +430,7 @@ fn find_script(sh: &Shell, name: &str) -> Option<PathBuf> {
 /// Source a file into the shell, ignoring errors (startup files).
 pub fn source_file(sh: &mut Shell, p: &Path) {
     if let Ok(b) = std::fs::read(p) {
-        let src = String::from_utf8_lossy(&b).into_owned();
+        let src = shell::exec::decode_script(b);
         let saved = std::mem::replace(&mut sh.script_name, qcore::display_path(p));
         let saved_line = sh.lineno;
         sh.lineno = 1;

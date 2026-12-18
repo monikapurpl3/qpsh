@@ -401,8 +401,7 @@ fn filetime_ns(ft: [u32; 2]) -> i128 {
 }
 
 fn wide(p: &std::path::Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    qcore::wide_path(p)
 }
 
 fn read_dir_times(dir: &std::path::Path) -> HashMap<String, i128> {

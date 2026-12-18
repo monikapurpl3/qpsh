@@ -337,7 +337,8 @@ fn parse_float(s: &str, errs: &mut Vec<String>) -> f64 {
 
 fn pad(spec: &Spec, body: &[u8], out: &mut Vec<u8>) {
     let w = spec.width.unwrap_or(0);
-    let len = String::from_utf8_lossy(body).chars().count();
+    // Bytes, as bash's printf and coreutils' (printf(3) counts bytes).
+    let len = body.len();
     if len >= w {
         out.extend_from_slice(body);
     } else if spec.minus {

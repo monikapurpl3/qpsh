@@ -613,24 +613,9 @@ impl Shell {
                     if in_dq { e.cur.push_quoted(&t) } else { e.push_split(&t, ifs) }
                 }
             }
-            ParamOp::Case(upper, all) => {
-                let res: Vec<String> = vals
-                    .iter()
-                    .map(|v| {
-                        if *all {
-                            if *upper { v.to_uppercase() } else { v.to_lowercase() }
-                        } else {
-                            let mut c = v.chars();
-                            match c.next() {
-                                Some(f) => {
-                                    let f: String = if *upper { f.to_uppercase().collect() } else { f.to_lowercase().collect() };
-                                    f + c.as_str()
-                                }
-                                None => String::new(),
-                            }
-                        }
-                    })
-                    .collect();
+            ParamOp::Case(op, all, pw) => {
+                let pat = self.expand_pattern(pw)?;
+                let res: Vec<String> = vals.iter().map(|v| case_convert(v, *op, *all, &pat)).collect();
                 self.push_results(e, res, multi, is_list, in_dq, ifs, &star_sep(&ifs_var));
             }
             ParamOp::Transform(t) => {
@@ -638,12 +623,9 @@ impl Shell {
                     .iter()
                     .map(|v| match t {
                         'Q' => format!("'{}'", v.replace('\'', "'\\''")),
-                        'U' => v.to_uppercase(),
-                        'L' => v.to_lowercase(),
-                        'u' => {
-                            let mut c = v.chars();
-                            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-                        }
+                        'U' => qcore::upper(v),
+                        'L' => qcore::lower(v),
+                        'u' => case_convert(v, '^', false, ""),
                         'E' => unescape_ansi(v),
                         'a' => {
                             let mut a = String::new();
@@ -883,6 +865,32 @@ fn is_at_expansion(pe: &ParamExp) -> bool {
 }
 
 /// Remove the shortest/longest prefix/suffix matching `pat`.
+/// ${v^p} family: change the case of the first character (or of every
+/// one, `all`) that matches `p` (empty: any), character by character as
+/// bash does with towupper/towlower.
+fn case_convert(v: &str, op: char, all: bool, pat: &str) -> String {
+    let fl = qcore::FnmatchFlags::default();
+    let mut out = String::with_capacity(v.len());
+    let mut buf = [0u8; 4];
+    for (i, c) in v.chars().enumerate() {
+        if i > 0 && !all {
+            out.push(c);
+            continue;
+        }
+        if !pat.is_empty() && !qcore::fnmatch(pat, c.encode_utf8(&mut buf), fl) {
+            out.push(c);
+            continue;
+        }
+        out.push(match op {
+            '^' => qcore::upper_char(c),
+            ',' => qcore::lower_char(c),
+            _ if c.is_lowercase() => qcore::upper_char(c),
+            _ => qcore::lower_char(c),
+        });
+    }
+    out
+}
+
 pub fn trim_match(v: &str, pat: &str, prefix: bool, long: bool) -> String {
     let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain(std::iter::once(v.len())).collect();
     let fl = qcore::FnmatchFlags::default();

@@ -49,6 +49,9 @@ native way. That makes it much faster:
   tool is missing, it tells you what you have installed instead.
 * **No toolchain setup:** run `cl`, `link` or clang and qpsh loads the
   Visual Studio environment by itself; the same goes for Intel oneAPI.
+* **Windows text and paths handled:** UTF-8 throughout (accented and CJK
+  file names, a UTF-8 console code page for native programs), and paths
+  over 260 characters.
 * **Libraries without hunting:** `organic add zlib` installs prebuilt
   libraries from conda-forge, or builds them with vcpkg. Compilers, CMake,
   `./configure` and `pkg-config` find them as soon as you `cd` into the

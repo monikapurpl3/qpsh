@@ -196,8 +196,9 @@ fn paint(name: &str, code: Option<String>) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Columns a name takes on the terminal (CJK and emoji take two).
 fn width_of(s: &str) -> usize {
-    s.chars().count()
+    qcore::width::str_width(s)
 }
 
 fn quote_name(name: &str, q: Quote) -> String {

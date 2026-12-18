@@ -177,7 +177,8 @@ pub fn awk_main(args: &[String], ctx: &mut Ctx) -> i32 {
         };
         match r {
             Ok(v) => {
-                src.extend_from_slice(&v);
+                // A UTF-8 byte order mark (Windows editors) isn't program text.
+                src.extend_from_slice(v.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&v));
                 src.push(b'\n');
             }
             Err(e) => {

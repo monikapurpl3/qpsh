@@ -131,8 +131,15 @@ pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
     };
     let cut = utf8_complete_prefix(&data);
     let (done, rest) = data.split_at(cut);
-    let s = String::from_utf8_lossy(done);
-    let w: Vec<u16> = s.encode_utf16().collect();
+    // Text that isn't UTF-8 comes from a program writing in the ANSI code
+    // page: show it as that rather than as U+FFFD.
+    let mut w: Vec<u16> = Vec::with_capacity(done.len());
+    for chunk in done.utf8_chunks() {
+        w.extend(chunk.valid().encode_utf16());
+        if !chunk.invalid().is_empty() {
+            w.extend(sys::ansi_to_wide(chunk.invalid()));
+        }
+    }
     sys::write_console_w(h.raw(), &w)?;
     carry.extend_from_slice(rest);
     Ok(())

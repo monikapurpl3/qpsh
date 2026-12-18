@@ -217,8 +217,10 @@ pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
 
 fn is_script_file(p: &Path) -> bool {
     use std::io::Read;
-    let mut b = [0u8; 2];
-    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"#!"
+    let mut b = [0u8; 5];
+    let Ok(n) = std::fs::File::open(p).and_then(|mut f| f.read(&mut b)) else { return false };
+    let head = &b[..n];
+    head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head).starts_with(b"#!")
 }
 
 /// Native tools to try when a POSIX tool name is not on PATH.
@@ -419,6 +421,8 @@ pub fn classify_file(p: &Path) -> FileKind {
     if head.starts_with(b"MZ") {
         return FileKind::Native;
     }
+    // A UTF-8 byte order mark before #! (Windows editors).
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
     if head.starts_with(b"#!") {
         let end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
         let line = String::from_utf8_lossy(&head[2..end]).trim().trim_end_matches('\r').to_string();
@@ -442,7 +446,11 @@ pub fn classify_file(p: &Path) -> FileKind {
         }
         return FileKind::Script(Some((interp, args)));
     }
-    let probe = &head[..n.min(80)];
+    // UTF-16 text (Windows PowerShell 5's `>`) is a shell script too.
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return FileKind::Script(None);
+    }
+    let probe = &head[..head.len().min(80)];
     if probe.contains(&0) {
         return FileKind::Unreadable;
     }

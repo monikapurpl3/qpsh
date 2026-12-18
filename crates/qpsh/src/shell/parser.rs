@@ -1827,15 +1827,13 @@ impl Parser {
                 };
                 ParamOp::Replace(all, anchor, pat, rep)
             }
-            '^' | ',' => {
+            '^' | ',' | '~' => {
                 self.bump();
                 let all = self.peek() == Some(c);
                 if all {
                     self.bump();
                 }
-                // optional pattern (ignored)
-                let _ = self.read_until(&['}'])?;
-                ParamOp::Case(c == '^', all)
+                ParamOp::Case(c, all, self.read_until(&['}'])?)
             }
             '@' => {
                 self.bump();

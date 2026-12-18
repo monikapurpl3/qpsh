@@ -148,6 +148,25 @@ impl Job {
     }
 }
 
+/// A script file's text. Windows editors may save UTF-8 with a byte order
+/// mark, which would otherwise be part of the first command, and Windows
+/// PowerShell 5's `>` writes UTF-16: both are read as the text they are.
+pub fn decode_script(b: Vec<u8>) -> String {
+    let utf16 = |b: &[u8], le: bool| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b.as_slice() {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        _ => match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        },
+    }
+}
+
 /// See [`Shell::child_std`].
 pub struct ChildStd {
     pub handles: [Option<sys::HANDLE>; 3],
@@ -516,8 +535,8 @@ impl Shell {
                 value = self.arith(&value)?.to_string();
             }
             match case {
-                Some(true) => value = value.to_uppercase(),
-                Some(false) => value = value.to_lowercase(),
+                Some(true) => value = qcore::upper(&value),
+                Some(false) => value = qcore::lower(&value),
                 None => {}
             }
         }
@@ -1893,6 +1912,7 @@ impl Shell {
                 self.error(format!("{name}: The requested operation requires elevation"));
                 126
             }
+
             _ => {
                 self.error(format!("{name}: {}", qcore::strerror(e)));
                 126
@@ -1931,7 +1951,7 @@ impl Shell {
         let base = base.trim_end_matches(".exe").to_string();
         if matches!(base.as_str(), "sh" | "bash" | "dash" | "ash" | "ksh" | "qpsh" | "mksh" | "posh") {
             let src = match std::fs::read(path) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Ok(b) => decode_script(b),
                 Err(e) => {
                     self.error(format!("{}: {}", argv[0], qcore::strerror(&e)));
                     return 126;

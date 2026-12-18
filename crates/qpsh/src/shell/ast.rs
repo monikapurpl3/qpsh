@@ -90,8 +90,9 @@ pub enum ParamOp {
     Replace(bool, u8, Word, Option<Word>),
     /// ${x:off} / ${x:off:len} (arithmetic expressions)
     Substr(Word, Option<Word>),
-    /// ${x^} ${x^^} ${x,} ${x,,}: (upper, all)
-    Case(bool, bool),
+    /// ${x^p} ${x^^p} ${x,p} ${x,,p} ${x~p} ${x~~p}: (op '^' ',' '~', all,
+    /// pattern each changed character must match; empty = any)
+    Case(char, bool, Word),
     /// ${x@Q} etc.
     Transform(char),
 }

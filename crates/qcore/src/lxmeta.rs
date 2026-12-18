@@ -15,7 +15,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 type Handle = *mut c_void;
@@ -109,7 +108,7 @@ pub const STATUS_EAS_NOT_SUPPORTED: i32 = 0xC000_004Fu32 as i32;
 const EA_NAME: &[u8] = b"$LXMOD";
 
 fn wide(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    crate::wide_path(p)
 }
 
 /// What one by-name query tells about a file (links followed).

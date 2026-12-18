@@ -51,28 +51,7 @@ const SHIFT: u32 = 0x10;
 
 /// Display width of a char in a terminal cell grid.
 pub fn char_width(c: char) -> usize {
-    let u = c as u32;
-    if u < 0x20 || (0x7f..0xa0).contains(&u) {
-        return 0;
-    }
-    // Combining marks and zero-width.
-    if (0x300..0x370).contains(&u) || (0x200b..0x2010).contains(&u) || (0xfe00..0xfe10).contains(&u) || u == 0x200d {
-        return 0;
-    }
-    if (0x1100..=0x115f).contains(&u)
-        || (0x2e80..=0xa4cf).contains(&u) && u != 0x303f
-        || (0xac00..=0xd7a3).contains(&u)
-        || (0xf900..=0xfaff).contains(&u)
-        || (0xfe30..=0xfe4f).contains(&u)
-        || (0xff00..=0xff60).contains(&u)
-        || (0xffe0..=0xffe6).contains(&u)
-        || (0x1f300..=0x1f64f).contains(&u)
-        || (0x1f900..=0x1f9ff).contains(&u)
-        || (0x20000..=0x3fffd).contains(&u)
-    {
-        return 2;
-    }
-    1
+    qcore::width::char_width(c)
 }
 
 /// Width of a prompt, skipping ANSI escapes and \x01..\x02 markers.

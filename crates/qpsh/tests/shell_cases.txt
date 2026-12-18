@@ -1150,3 +1150,78 @@ status 0
 case.sh: line 3: h: maximum function nesting level exceeded (3)
 status 1
 [exit 0]
+
+=== utf8-shell-strings
+--- script
+x='čćžšđ日本😀'
+echo "${#x} [${x:2:3}] [${x: -2}] [${x#č}] [${x%😀}] [${x/ž/Z}]"
+s=straße; echo "${s^^} ${s^} ${s~~} ${s~}"
+y='ŽELJKO Ćiro'; echo "${y,,} ${y,} ${y~~}"
+z=čabža; echo "${z^^[čž]} ${z^[č]} ${z^^a}"
+declare -u up=žena; declare -l lo=ŽENA; echo "$up $lo"
+echo "${x@U}" "${s@u}"
+printf '[%-6s] [%6s] [%.2s]\n' čć žš đ日本
+case 日 in ?) echo "one char";; esac
+set -- čćž; echo "${1#?}" "${1%?}"
+read -r a b <<< 'čć žš'; echo "[$a][$b]"
+IFS=ž read -r a b <<< 'xžy'; echo "[$a][$b]"
+printf '\u010d \U0001F600\n'; echo $'\u017e'
+printf '%d\n' "'č"
+--- expect
+8 [žšđ] [本😀] [ćžšđ日本😀] [čćžšđ日本] [čćZšđ日本😀]
+STRAßE Straße STRAßE Straße
+željko ćiro žELJKO Ćiro željko ćIRO
+ČabŽa Čabža čAbžA
+ŽENA žena
+ČĆŽŠĐ日本😀 Straße
+[čć  ] [  žš] [đ]
+one char
+ćž čć
+[čć][žš]
+[x][y]
+č 😀
+ž
+269
+[exit 0]
+
+=== utf8-tools
+--- script
+x='čćžšđ日本😀'
+printf '%s\n' "$x" | wc -m
+printf '%s\n' "$x" | wc -c
+printf '日本語\nab\n' | wc -L
+printf '%s\n' "$x" | cut -c2-4
+printf 'čćž\n' | cut -b2-3 | od -An -tx1
+printf 'ažbžc\n' | cut -dž -f2,3
+printf 'a日b\n' | fold -w 2
+printf 'čćžšđ\n' | fold -w 2
+printf '%s\n' "$x" | awk '{print length($0), substr($0,2,3), toupper($0), index($0,"日")}'
+printf 'straße žena\n' | awk '{print toupper($0)}'
+printf 'čć\n' | awk '{printf "[%-5s] [%.1s] [%5s]\n", $0, $0, $0}'
+printf 'Straße čć\n' | sed 's/.*/\U&/'
+printf '%s\n' "$x" | sed 's/./X/g'
+printf '%s\n' "$x" | grep -o . | wc -l
+printf 'Čć\n' | grep -i 'čĆ'
+printf 'abč\n' | rev
+--- expect
+9
+21
+6
+ćžš
+ 8d c4 0a
+bžc
+a
+日
+b
+čć
+žš
+đ
+8 ćžš ČĆŽŠĐ日本😀 6
+STRAßE ŽENA
+[čć   ] [č] [   čć]
+STRAßE ČĆ
+XXXXXXXX
+8
+Čć
+čba
+[exit 0]

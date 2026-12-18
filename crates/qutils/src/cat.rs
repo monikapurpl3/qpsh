@@ -1381,6 +1381,8 @@ fn wc_count(src: &mut Input, w: Want) -> FR<Counts> {
     }
     let mut in_word = false;
     let mut linepos = 0u64;
+    // A character split between reads (for -L's display width).
+    let mut pend: Vec<u8> = Vec::with_capacity(4);
     loop {
         if qcore::interrupted() {
             return Err(Fail::Int);
@@ -1410,6 +1412,26 @@ fn wc_count(src: &mut Input, w: Want) -> FR<Counts> {
         }
         if w.maxlen {
             for &b in chunk {
+                if !pend.is_empty() {
+                    if b & 0xC0 == 0x80 {
+                        pend.push(b);
+                        let need = match pend[0] {
+                            0xE0..=0xEF => 3,
+                            0xF0..=0xF7 => 4,
+                            _ => 2,
+                        };
+                        if pend.len() < need {
+                            continue;
+                        }
+                        let cw = std::str::from_utf8(&pend).ok().and_then(|s| s.chars().next()).map_or(1, qcore::width::char_width);
+                        linepos += cw as u64;
+                        pend.clear();
+                        continue;
+                    }
+                    // Truncated sequence: one column, as an invalid byte.
+                    linepos += 1;
+                    pend.clear();
+                }
                 match b {
                     b'\n' | b'\r' | b'\x0c' => {
                         c.maxlen = c.maxlen.max(linepos);
@@ -1417,11 +1439,14 @@ fn wc_count(src: &mut Input, w: Want) -> FR<Counts> {
                     }
                     b'\t' => linepos = (linepos / 8 + 1) * 8,
                     0x20..=0x7e => linepos += 1,
-                    0xC0..=0xFF => linepos += 1,
+                    0xC2..=0xF4 => pend.push(b),
                     _ => {}
                 }
             }
         }
+    }
+    if !pend.is_empty() {
+        linepos += 1;
     }
     c.maxlen = c.maxlen.max(linepos);
     Ok(c)
@@ -1897,16 +1922,29 @@ fn legacy_num_to(args: &[String], opt: &str) -> Vec<String> {
     v
 }
 
-fn fold_adjust(col: usize, c: u8, bytes: bool) -> usize {
+/// Length of the character starting `b` (an invalid byte counts as one).
+fn utf8_unit(b: &[u8]) -> usize {
+    let n = match b[0] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 1,
+    };
+    if b.len() >= n && std::str::from_utf8(&b[..n]).is_ok() { n } else { 1 }
+}
+
+/// Column after the character `u` (POSIX: fold counts display columns;
+/// with -b, bytes).
+fn fold_adjust(col: usize, u: &[u8], bytes: bool) -> usize {
     if bytes {
-        return col + 1;
+        return col + u.len();
     }
-    match c {
+    match u[0] {
         b'\x08' => col.saturating_sub(1),
         b'\r' => 0,
         b'\t' => col + 8 - col % 8,
-        0x80..=0xBF => col, // UTF-8 continuation
-        _ => col + 1,
+        _ if u.len() == 1 => col + 1,
+        _ => col + std::str::from_utf8(u).ok().and_then(|s| s.chars().next()).map_or(1, qcore::width::char_width),
     }
 }
 
@@ -1914,26 +1952,30 @@ fn fold_line(body: &[u8], width: usize, bytes: bool, spaces: bool, out: &mut dyn
     buf.clear();
     let mut col = 0usize;
     let mut i = 0;
+    let unit = |b: &[u8]| if bytes { 1 } else { utf8_unit(b) };
     while i < body.len() {
-        let c = body[i];
-        let ncol = fold_adjust(col, c, bytes);
-        if ncol > width && !(c & 0xC0 == 0x80 && !bytes) {
+        let u = &body[i..i + unit(&body[i..])];
+        let ncol = fold_adjust(col, u, bytes);
+        if ncol > width {
             if spaces {
                 if let Some(p) = buf.iter().rposition(|&b| b == b' ' || b == b'\t') {
                     out.write_all(&buf[..=p])?;
                     out.write_all(b"\n")?;
                     buf.drain(..=p);
                     col = 0;
-                    for &b in buf.iter() {
-                        col = fold_adjust(col, b, bytes);
+                    let mut j = 0;
+                    while j < buf.len() {
+                        let n = unit(&buf[j..]);
+                        col = fold_adjust(col, &buf[j..j + n], bytes);
+                        j += n;
                     }
                     continue;
                 }
             }
             if buf.is_empty() {
-                buf.push(c);
+                buf.extend_from_slice(u);
                 col = ncol;
-                i += 1;
+                i += u.len();
                 continue;
             }
             out.write_all(buf)?;
@@ -1942,9 +1984,9 @@ fn fold_line(body: &[u8], width: usize, bytes: bool, spaces: bool, out: &mut dyn
             col = 0;
             continue;
         }
-        buf.push(c);
+        buf.extend_from_slice(u);
         col = ncol;
-        i += 1;
+        i += u.len();
     }
     out.write_all(buf)
 }

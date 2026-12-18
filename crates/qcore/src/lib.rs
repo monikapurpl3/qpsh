@@ -17,6 +17,7 @@ pub mod glob;
 pub mod gzip;
 pub mod hash;
 pub mod lxmeta;
+pub mod width;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 
 /// Set by the console Ctrl-C handler. Long-running loops in applets should
@@ -31,6 +32,81 @@ thread_local! {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: *mut *mut u16) -> u32;
+}
+
+/// Uppercase of one character as towupper(3) gives it: characters whose
+/// uppercase is several characters (ß, ŉ) stay as they are.
+pub fn upper_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
+    let mut u = c.to_uppercase();
+    match (u.next(), u.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
+/// Lowercase of one character as towlower(3) gives it (İ becomes i).
+pub fn lower_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// [`upper_char`] over a string: what bash's `${x^^}`, awk's toupper and
+/// sed's `\U` give, character by character (no ß -> SS, no final sigma).
+pub fn upper(s: &str) -> String {
+    s.chars().map(upper_char).collect()
+}
+
+pub fn lower(s: &str) -> String {
+    s.chars().map(lower_char).collect()
+}
+
+/// A path as a NUL-terminated UTF-16 string for a Win32 file function.
+/// Paths of MAX_PATH or more get the `\\?\` prefix (as Rust's std does),
+/// since without it Win32 refuses them unless long paths are enabled for
+/// the whole system.
+pub fn wide_path(p: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = p.as_os_str().encode_wide().collect();
+    // 248: CreateDirectory's limit (room for an 8.3 name).
+    let verbatim = w.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16]) || w.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16]);
+    if w.len() < 248 || verbatim {
+        let mut w = w;
+        w.push(0);
+        return w;
+    }
+    let mut src = w.clone();
+    src.push(0);
+    let mut buf = vec![0u16; w.len() + 512];
+    loop {
+        // SAFETY: NUL-terminated input, buffer of the given size.
+        let n = unsafe { GetFullPathNameW(src.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        if n == 0 {
+            return src;
+        }
+        if n > buf.len() {
+            buf.resize(n, 0);
+            continue;
+        }
+        buf.truncate(n);
+        break;
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(buf.len() + 8);
+    if buf.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        // \\server\share -> \\?\UNC\server\share
+        out.extend("\\\\?\\UNC\\".encode_utf16());
+        out.extend_from_slice(&buf[2..]);
+    } else {
+        out.extend("\\\\?\\".encode_utf16());
+        out.extend_from_slice(&buf);
+    }
+    out.push(0);
+    out
 }
 
 /// Is this thread's stack nearly used up? Recursive code (shell functions,

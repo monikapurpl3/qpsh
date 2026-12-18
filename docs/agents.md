@@ -72,6 +72,42 @@ status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
   (`C:/Windows/System32;…`), and `PATH_SEPARATOR` is `;`. Native programs
   get the usual Windows form.
 
+## Text, file names and long paths
+
+* Text is UTF-8: file names, arguments, variables, and what the tools
+  read and write. Names like `čćž.txt`, `日本語.c` or emoji work in globs,
+  `ls`, `find`, `tar`, `make` and with native programs.
+* Text operations count characters: `${#x}`, `${x:1:2}`, `cut -c`, awk's
+  `length` and `substr`, `.` in sed and grep. `fold`, `wc -L` and `ls`
+  columns count display width (CJK and emoji take two columns).
+  `printf '%5s'` pads by bytes, as in bash. `${x^^}`, awk's `toupper` and
+  sed's `\U` convert character by character, so `ß` stays `ß`. `tr čć cC`
+  works on characters (GNU tr works on bytes and garbles them); `tr`'s
+  classes such as `[:upper:]` are ASCII, as in GNU.
+* While qpsh runs, the console uses the UTF-8 code page (`chcp 65001`);
+  the previous one is restored when qpsh exits. Native programs that
+  write through the console code page (cmd, C programs) then produce
+  UTF-8, in pipes too. `QPSH_UTF8_CONSOLE=0` leaves the code page alone.
+  Text sent to the console that isn't UTF-8 is shown as the ANSI code
+  page (`é` from an older program, not `�`).
+* Programs that read their command line in the ANSI code page (findstr,
+  some older tools) get characters outside it replaced (`č` becomes `c`
+  in code page 1252): Windows converts it for them. Programs that read
+  the Unicode command line (cmd, MSVC, most current tools) get it intact.
+* Scripts saved with a UTF-8 byte order mark, or as UTF-16 (the `>` of
+  Windows PowerShell 5), run as written. Makefiles and the files given to
+  `awk -f` and `sed -f` may have the mark too.
+* Paths over 260 characters work in qpsh and its tools (make, tar, find,
+  cp, chmod…). Windows keeps a program's working directory in at most 258
+  characters, so qpsh starts a native program in a longer directory by
+  its 8.3 short name; on a drive without short names (the default except
+  on the system drive) it says so instead of running the program. Whether
+  a native program can open long paths itself depends on the program and
+  on Windows' `LongPathsEnabled` setting.
+* File names that aren't valid Unicode (an unpaired UTF-16 surrogate,
+  which NTFS allows but normal programs don't create) show as `�` and
+  can't be opened by name; `rm -r` on their directory removes them.
+
 ## Commands
 
 Coreutils, grep/egrep/fgrep, sed, awk, make, tar, gzip/gunzip/zcat,

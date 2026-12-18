@@ -276,7 +276,7 @@ pub fn file_basic_info(path: &Path, follow: bool) -> io::Result<FILE_BASIC_INFO>
 /// Create a symbolic link (unprivileged create allowed in developer mode).
 /// `target` is stored as given (caller converts separators).
 pub fn create_symlink(link: &Path, target: &OsStr, dir: bool) -> io::Result<()> {
-    let l = wide(link.as_os_str());
+    let l = qcore::wide_path(link);
     let t = wide(target);
     let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
     if dir {
