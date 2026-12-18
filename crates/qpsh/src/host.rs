@@ -83,8 +83,12 @@ pub struct AppletHost<'a> {
 }
 
 impl AppletHost<'_> {
+    /// The shell an applet's `system()`, `popen()` or `run()` uses: like
+    /// `sh -c`, a new shell that sees only the exported environment (no
+    /// functions, unexported variables, options or traps), with `$0` set
+    /// to `sh`, the same umask and file descriptors.
     fn sub(&self) -> Shell {
-        self.base.subshell()
+        self.base.sh_c_child()
     }
 }
 

@@ -647,3 +647,23 @@ esys
 val
 
 [exit 0]
+
+=== applet-system-is-sh-c
+--- script
+x=unexported; export y=exported; f() { echo func; }
+awk 'BEGIN { system("echo [$x] [$y] [$0]; f 2>/dev/null || echo nofunc") }'
+awk 'BEGIN { "echo [$x] [$y]" | getline v; print v }'
+printf '%s\n' 'esyscmd(`echo [$x] [$y]; nosuchcmd_q'"'"')' | m4 2>&1
+set -e
+awk 'BEGIN { system("false; echo still running") }'
+echo "after"
+--- expect
+[] [exported] [sh]
+nofunc
+[] [exported]
+sh: line 1: nosuchcmd_q: command not found
+[] [exported]
+
+still running
+after
+[exit 0]

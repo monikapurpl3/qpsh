@@ -363,6 +363,29 @@ impl Shell {
         sh
     }
 
+    /// The shell `sh -c` started from this one would be: the exported
+    /// variables only (no functions, unexported variables, options or
+    /// traps), `$0` = `sh`, same directory, umask and file descriptors.
+    /// Used for applets' `system()`/`popen()` (awk, m4, find -exec...).
+    pub fn sh_c_child(&self) -> Shell {
+        let mut sh = Shell::new_bare();
+        let vars = Arc::make_mut(&mut sh.vars);
+        for (k, v) in self.vars.iter() {
+            if v.exported {
+                if let Some(val) = v.value.as_ref().and_then(|x| x.scalar()) {
+                    vars.insert(k.clone(), Var::exported(val.to_string()));
+                }
+            }
+        }
+        sh.cwd = self.cwd.clone();
+        sh.fds = self.fds.clone();
+        sh.umask = self.umask;
+        sh.arg0 = "sh".into();
+        sh.script_name = "sh".into();
+        sh.set_shell_vars();
+        sh
+    }
+
     /// Non-exported shell variables every instance has.
     pub fn set_shell_vars(&mut self) {
         let cwd = qcore::display_path(&self.cwd);
