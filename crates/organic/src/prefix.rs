@@ -53,8 +53,19 @@ impl Prefix {
     fn existing(&self, rel: &[&str]) -> Vec<PathBuf> {
         rel.iter().map(|r| self.root.join(r)).filter(|p| p.is_dir()).collect()
     }
+    /// Directories for PATH. A conda environment (root `<env>/Library`)
+    /// gets what `conda activate` adds, in its order: programs that are not
+    /// C libraries (perl, Python tools) live in `<env>/bin` and
+    /// `<env>/Scripts`, and the runtime DLLs in `<env>`.
     pub fn bin_dirs(&self) -> Vec<PathBuf> {
-        self.existing(&["bin"])
+        let conda_like = matches!(self.kind, Kind::Conda | Kind::Pixi | Kind::Organic | Kind::Global);
+        match self.root.parent() {
+            Some(env) if conda_like && self.root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Library")) => {
+                let lib = &self.root;
+                [env.to_path_buf(), lib.join("mingw-w64/bin"), lib.join("usr/bin"), lib.join("bin"), env.join("Scripts"), env.join("bin")].into_iter().filter(|p| p.is_dir()).collect()
+            }
+            _ => self.existing(&["bin"]),
+        }
     }
     pub fn include_dirs(&self) -> Vec<PathBuf> {
         self.existing(&["include"])

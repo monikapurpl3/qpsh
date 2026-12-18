@@ -394,6 +394,11 @@ impl Shell {
         vars.entry("PS2".into()).or_insert_with(|| Var::new("> "));
         vars.entry("PS4".into()).or_insert_with(|| Var::new("+ "));
         vars.entry("OPTIND".into()).or_insert_with(|| Var::new("1"));
+        // PATH is a Windows list here. Autoconf's probe for the separator
+        // can't tell (qpsh runs `sh` whatever PATH says) and picks `:`;
+        // it honours a preset value. Not exported: MSYS2 programs started
+        // from qpsh have a `:` PATH.
+        vars.entry("PATH_SEPARATOR".into()).or_insert_with(|| Var::new(";"));
         let pwd = vars.entry("PWD".into()).or_insert_with(|| Var::exported(cwd.clone()));
         pwd.value = Some(Value::Str(cwd));
         pwd.exported = true;

@@ -9,7 +9,8 @@ qpsh is one executable that gives you:
 * a GNU-compatible `make`
 * coreutils, `grep`, `sed` and `awk`
 * the build tools configure scripts expect: `tar`, `gzip`, `xz`,
-  `bzip2`, `zstd`, `patch` and `m4` (autoconf runs on it)
+  `bzip2`, `zstd`, `patch` and `m4` (autoconf runs on it), and `perl`
+  from conda-forge on first use when it isn't installed
 * **organic**, which gets libraries for your projects
 
 It works with the tools you already have: Visual Studio, clang, Intel

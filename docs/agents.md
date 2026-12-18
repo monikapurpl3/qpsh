@@ -68,6 +68,9 @@ status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
 * The file system is case-insensitive. Quote paths that contain spaces
   (`"C:/Program Files/…"`).
 * `$(…)` removes the CR from CRLF output of native programs.
+* `$PATH` is a `;`-separated list of Windows paths with forward slashes
+  (`C:/Windows/System32;…`), and `PATH_SEPARATOR` is `;`. Native programs
+  get the usual Windows form.
 
 ## Commands
 
@@ -81,6 +84,14 @@ inspect what exists:
 
 Everything else comes from `PATH` as usual: python, git, cmake, ninja,
 node, cargo. `.bat`, `.cmd` and `.ps1` files run directly.
+
+`perl` is used if it is installed. If not, its first use gets perl from
+conda-forge into organic's global environment, with one line on stderr
+(`QPSH_AUTO_ENV=0` disables this); `qpsh --install` links a `perl.exe`
+stand-in, so configure scripts that look for perl find it. Perl's
+`system()`, backticks and pipes run in qpsh when the command has a
+redirection or a pipe (`PERL5SHELL`); without one, Windows perl splits
+the command at spaces itself.
 
 Inside qpsh, `find`, `sort` and `timeout` are the POSIX versions, not
 Windows' own. `link` is MSVC's linker once Visual Studio is loaded.
@@ -145,9 +156,10 @@ pkg-config --cflags --libs libpng zlib
   prints.
 * CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
   `-G Ninja`.
-* Autotools-style `./configure` scripts run in qpsh. FFmpeg's configure
-  and build both work; see `examples/build-ffmpeg.sh` in the qpsh
-  repository.
+* Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
+  `MINGW64_NT-…` (as Git Bash does), so `config.guess` answers
+  `x86_64-pc-mingw64`: native Windows. FFmpeg's configure and build both
+  work; see `examples/build-ffmpeg.sh` in the qpsh repository.
 
 ## Differences from bash on Linux
 

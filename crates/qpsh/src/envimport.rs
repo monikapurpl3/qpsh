@@ -125,7 +125,7 @@ fn apply(sh: &mut Shell, d: &[(String, Option<String>)]) {
     for (k, v) in d {
         match v {
             Some(v) => {
-                let val = if k == "PATH" { crate::shell::lookup::native_path_list(v) } else { v.clone() };
+                let val = if k == "PATH" { crate::shell::lookup::shell_path_list(v) } else { v.clone() };
                 let _ = sh.set_exported(k, val);
             }
             None => {
@@ -231,6 +231,37 @@ pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh:
     0
 }
 
+/// Programs organic gets from conda-forge when nothing provides them
+/// (command, conda package). `qpsh --install` links a stand-in for each,
+/// so configure scripts that look for them on PATH find one.
+pub const PROVIDED_TOOLS: &[(&str, &str)] = &[("perl", "perl")];
+
+/// Packages already fetched (or tried) by this process.
+static PROVISIONED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Get a missing tool from conda-forge into organic's global environment
+/// (once per process; parallel jobs wait for the first). Returns true if
+/// `tool` now resolves in `sh`.
+pub fn provision(sh: &mut Shell, tool: &str) -> bool {
+    let Some(&(_, pkg)) = PROVIDED_TOOLS.iter().find(|(c, _)| *c == tool) else { return false };
+    if sh.get("QPSH_AUTO_ENV").as_deref() == Some("0") {
+        return false;
+    }
+    let mut done = PROVISIONED.lock().unwrap_or_else(|e| e.into_inner());
+    if !done.iter().any(|p| p == pkg) {
+        done.push(pkg.to_string());
+        let _ = writeln!(sh.stderr(), "qpsh: {tool} is not installed; getting {pkg} from conda-forge into organic's global environment (once; set QPSH_AUTO_ENV=0 to disable)");
+        let Some((f, canon)) = crate::applets::find("organic") else { return false };
+        let argv: Vec<String> = ["organic", "add", "-g", pkg].iter().map(|s| s.to_string()).collect();
+        if crate::host::run_applet(sh, f, canon, &argv) != 0 {
+            return false;
+        }
+    }
+    drop(done);
+    organic_refresh(sh);
+    !matches!(sh.resolve(tool), crate::shell::lookup::Resolved::NotFound)
+}
+
 static VS_FAILED: AtomicBool = AtomicBool::new(false);
 static ONEAPI_FAILED: AtomicBool = AtomicBool::new(false);
 static NOTED_VS: AtomicBool = AtomicBool::new(false);
@@ -272,6 +303,9 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
             let _ = writeln!(sh.stderr(), "qpsh: loaded the MSVC x64 environment for '{base}' (set QPSH_AUTO_ENV=0 to disable)");
         }
         return true;
+    }
+    if path.is_none() && PROVIDED_TOOLS.iter().any(|(c, _)| *c == base) {
+        return provision(sh, &base);
     }
     if intel && !ONEAPI_FAILED.load(Ordering::Relaxed) {
         let st = oneapi(sh, &["-q".to_string()]);
@@ -478,6 +512,7 @@ pub fn organic_refresh(sh: &mut Shell) {
         if add.is_empty() {
             continue;
         }
+        let add: Vec<String> = if var == "PATH" { add.iter().map(|e| e.replace('\\', "/")).collect() } else { add };
         let (v, added) = organic::prepend(sh.get(var).as_deref(), &add);
         if added.is_empty() {
             continue;

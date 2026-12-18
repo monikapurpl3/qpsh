@@ -132,3 +132,30 @@ fn prefix_activation_follows_cd() {
         PKG=none\nINC=none\nCMAKE=none\n";
     assert_eq!(out, want);
 }
+
+/// A conda-layout environment puts on PATH what `conda activate` does:
+/// programs that are not C libraries (perl, Python tools) live in
+/// `<env>/bin` and `<env>/Scripts`. Inside qpsh PATH uses forward slashes
+/// (configure scripts put PATH entries into sed and make) and
+/// PATH_SEPARATOR says it is a `;` list; Windows perl gets a POSIX shell.
+#[test]
+fn conda_env_path_and_shell_variables() {
+    let root = tmp("organic-path");
+    let env = root.join("proj/.organic/env");
+    for d in ["Library/bin", "Library/include", "bin", "Scripts"] {
+        std::fs::create_dir_all(env.join(d)).unwrap();
+    }
+    std::fs::write(root.join("proj/organic.toml"), "[dependencies]\n").unwrap();
+    let script = "cd proj\n\
+        IFS=';'; for d in $PATH; do case $d in *proj*) echo \"$d\";; esac; done; unset IFS\n\
+        case $PATH in *\\\\*) echo backslash;; *) echo no-backslash;; esac\n\
+        echo \"sep=$PATH_SEPARATOR\"\n\
+        case $PERL5SHELL in *' -c') echo perl5shell-ok;; *) echo \"perl5shell=$PERL5SHELL\";; esac\n";
+    let out = qpsh(script, &root).replace(&slash(&root), "<ROOT>");
+    let want = "<ROOT>/proj/.organic/env\n\
+        <ROOT>/proj/.organic/env/Library/bin\n\
+        <ROOT>/proj/.organic/env/Scripts\n\
+        <ROOT>/proj/.organic/env/bin\n\
+        no-backslash\nsep=;\nperl5shell-ok\n";
+    assert_eq!(out, want);
+}

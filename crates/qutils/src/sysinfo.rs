@@ -106,7 +106,10 @@ pub fn uname(args: &[String], ctx: &mut Ctx) -> i32 {
             continue;
         }
         parts.push(match c {
-            's' => "Windows_NT".to_string(),
+            // What Git Bash and MSYS2's MINGW64 shell report: config.guess
+            // and configure scripts know it as native Windows (x86_64-pc-
+            // mingw64); they don't know "Windows_NT".
+            's' => format!("MINGW64_NT-{maj}.{min}-{build}"),
             'n' => win::computer_name(1),
             'r' => format!("{maj}.{min}.{build}"),
             'v' => format!("#{build}"),
@@ -1256,9 +1259,10 @@ mod tests {
     #[test]
     fn info_applets() {
         let (c, o, _) = run(uname, &["uname"], b"");
-        assert_eq!((c, o.as_str()), (0, "Windows_NT\n"));
+        assert_eq!(c, 0);
+        assert!(o.starts_with("MINGW64_NT-") && o.ends_with('\n'), "{o}");
         let (_, o, _) = run(uname, &["uname", "-a"], b"");
-        assert!(o.starts_with("Windows_NT ") && o.trim_end().ends_with(" Windows"), "{o}");
+        assert!(o.starts_with("MINGW64_NT-") && o.trim_end().ends_with(" Windows"), "{o}");
         assert_eq!(run(uname, &["uname", "-m"], b"").1, "x86_64\n");
         assert_eq!(run(arch, &["arch"], b"").1, "x86_64\n");
         let user = win::user_name();

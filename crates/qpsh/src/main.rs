@@ -71,6 +71,7 @@ fn real_main(args: Vec<String>) -> i32 {
             shell::exec::flush_pending_io();
             st
         }
+        n if envimport::PROVIDED_TOOLS.iter().any(|(c, _)| *c == n) => provided_tool(&mut sh, n, &args),
         "make" | "gmake" | "mingw32-make" => {
             let mut a = args.clone();
             a[0] = "make".into();
@@ -95,6 +96,56 @@ fn real_main(args: Vec<String>) -> i32 {
                 sh.set_shell_vars();
                 run_shell_args(&mut sh, &args, true)
             }
+        }
+    }
+}
+
+/// qpsh linked as a tool organic can supply (`perl.exe`, made by
+/// `qpsh --install`): run that tool from PATH, other than this stand-in,
+/// getting it from conda-forge first if there is none.
+fn provided_tool(sh: &mut Shell, name: &str, args: &[String]) -> i32 {
+    let g = shell::exec::global();
+    let own_len = std::fs::metadata(&g.exe).map(|m| m.len()).ok();
+    let is_qpsh = |p: &Path| -> bool {
+        // A link or copy of qpsh (another install): same size and start.
+        let Ok(m) = std::fs::metadata(p) else { return false };
+        if Some(m.len()) != own_len {
+            return false;
+        }
+        let head = |p: &Path| std::fs::File::open(p).ok().map(|f| std::io::Read::bytes(f).take(8192).flatten().collect::<Vec<u8>>());
+        head(p) == head(&g.exe)
+    };
+    let find = |sh: &Shell| -> Option<PathBuf> {
+        let path = sh.get("PATH").unwrap_or_default();
+        shell::lookup::split_path_list(&path).into_iter().find_map(|d| {
+            let dir = PathBuf::from(qcore::posix_to_windows(&d).unwrap_or(d));
+            let c = dir.join(format!("{name}.exe"));
+            (c.is_file() && !is_qpsh(&c)).then_some(c)
+        })
+    };
+    let exe = match find(sh) {
+        Some(p) => p,
+        None => {
+            if !envimport::provision(sh, name) {
+                let _ = writeln!(sh.stderr(), "qpsh: {name}: command not found");
+                return 127;
+            }
+            match find(sh) {
+                Some(p) => p,
+                None => {
+                    let _ = writeln!(sh.stderr(), "qpsh: {name}: command not found");
+                    return 127;
+                }
+            }
+        }
+    };
+    // Windows has no exec: run it and pass its status on.
+    let env = sh.env_pairs();
+    match std::process::Command::new(&exe).args(&args[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            let _ = writeln!(sh.stderr(), "qpsh: {}: {}", qcore::display_path(&exe), qcore::strerror(&e));
+            126
         }
     }
 }
@@ -127,7 +178,7 @@ fn import_env(sh: &mut Shell, prog: &str) {
     if !present && !bin.is_empty() {
         p = if p.is_empty() { bin.replace('/', "\\") } else { format!("{};{}", bin.replace('/', "\\"), p) };
     }
-    let _ = sh.set_exported("PATH", p);
+    let _ = sh.set_exported("PATH", shell::lookup::shell_path_list(&p));
     let get = |sh: &Shell, k: &str| sh.get(k).filter(|v| !v.is_empty());
     if get(sh, "HOME").is_none() {
         if let Some(up) = get(sh, "USERPROFILE") {
@@ -159,6 +210,14 @@ fn import_env(sh: &mut Shell, prog: &str) {
     }
     if get(sh, "TERM").is_none() {
         let _ = sh.set_exported("TERM", "xterm-256color");
+    }
+    if get(sh, "PERL5SHELL").is_none() {
+        // Windows perl runs system(), backticks and pipes through
+        // cmd.exe; scripts run from a POSIX shell (autom4te, automake,
+        // build helpers) are written for sh. Perl splits this value at
+        // spaces, so spaces in the path are escaped.
+        let exe = qcore::display_path(&g.exe).replace(' ', "\\ ");
+        let _ = sh.set_exported("PERL5SHELL", format!("{exe} -c"));
     }
     let lvl: i64 = get(sh, "SHLVL").and_then(|s| s.parse().ok()).unwrap_or(0);
     let _ = sh.set_exported("SHLVL", (lvl + 1).to_string());
@@ -415,6 +474,7 @@ fn install(args: &[String]) -> i32 {
     let sys32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
     let mut names: Vec<&str> = vec!["sh", "bash", "make", "gmake"];
     names.extend(applets::names());
+    names.extend(envimport::PROVIDED_TOOLS.iter().map(|(c, _)| *c));
     let (mut linked, mut skipped) = (0, Vec::new());
     for n in names {
         // link.exe would shadow MSVC's linker for CMake, meson, ...

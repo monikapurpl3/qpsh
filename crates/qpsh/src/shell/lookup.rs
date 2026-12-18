@@ -103,6 +103,18 @@ pub fn split_path_list(s: &str) -> Vec<String> {
 }
 
 /// PATH as native Windows children expect it.
+/// PATH as qpsh keeps it: a `;` list of Windows paths with forward
+/// slashes. Backslashes are escapes in shell code, sed and make, and
+/// configure scripts put PATH entries into all three (AC_PATH_PROG gives
+/// `$dir/m4`). Native programs get native_path_list.
+pub fn shell_path_list(s: &str) -> String {
+    let parts: Vec<String> = split_path_list(s)
+        .into_iter()
+        .map(|p| qcore::posix_to_windows(&p).unwrap_or(p).replace('\\', "/"))
+        .collect();
+    parts.join(";")
+}
+
 pub fn native_path_list(s: &str) -> String {
     let parts: Vec<String> = split_path_list(s)
         .into_iter()
