@@ -1132,3 +1132,21 @@ drwxr-sr-x
 600 -rw------- tool
 755 drwxr-xr-x d
 [exit 0]
+
+=== funcnest
+--- script
+( f() { f; }; FUNCNEST=20 f; echo "not reached" ); echo "subshell status $?"
+( g() { [ "$1" -lt 5 ] && g $(( $1 + 1 )); echo "depth $1"; }; FUNCNEST=6 g 1 ); echo "status $?"
+( h() { h; }; FUNCNEST=3; h ) 2>&1; echo "status $?"
+--- expect
+case.sh: line 1: f: maximum function nesting level exceeded (20)
+subshell status 1
+depth 5
+depth 4
+depth 3
+depth 2
+depth 1
+status 0
+case.sh: line 3: h: maximum function nesting level exceeded (3)
+status 1
+[exit 0]

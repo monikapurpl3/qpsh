@@ -469,6 +469,70 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
     }
 }
 
+#[repr(C)]
+struct ExceptionRecord {
+    code: u32,
+    flags: u32,
+    record: *mut ExceptionRecord,
+    address: *mut core::ffi::c_void,
+    nparams: u32,
+    info: [usize; 15],
+}
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut ExceptionRecord,
+    context: *mut core::ffi::c_void,
+}
+
+type TopFilter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetUnhandledExceptionFilter(f: Option<TopFilter>) -> Option<TopFilter>;
+    fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
+}
+
+/// A crash qpsh can't contain (an access violation in unsafe code or a
+/// vendored C library) ends the process with every shell and job in it:
+/// say so plainly, then exit with the exception code (no error dialog).
+unsafe extern "system" fn crash_filter(info: *mut ExceptionPointers) -> i32 {
+    // SAFETY: Windows passes valid exception pointers.
+    let (code, addr) = unsafe { ((*(*info).record).code, (*(*info).record).address as usize) };
+    let what = match code {
+        0xC000_0005 => "access violation",
+        0xC000_001D => "illegal instruction",
+        0xC000_0094 => "integer division by zero",
+        0xC000_00FD => "stack overflow",
+        0xC000_0374 => "heap corruption",
+        _ => "fatal exception",
+    };
+    let v = env!("CARGO_PKG_VERSION");
+    let msg = if std::env::var_os("QPSH_ISOLATED").is_some() {
+        // A make recipe run in its own process: only it has ended.
+        format!("\nqpsh {v}: the recipe's shell crashed ({what}, code 0x{code:08X} at 0x{addr:X}).\nPlease report it: https://github.com/monikapurpl3/qpsh/issues\n")
+    } else {
+        format!(
+            "\nqpsh {v}: crashed ({what}, code 0x{code:08X} at 0x{addr:X}); every shell and job in this qpsh process has ended.\n\
+             With make -j, QMAKE_ISOLATE=1 runs each recipe in its own process, so a crash ends only that recipe.\n\
+             Please report it: https://github.com/monikapurpl3/qpsh/issues\n"
+        )
+    };
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
+    1 // EXCEPTION_EXECUTE_HANDLER: end the process with the exception code
+}
+
+pub fn install_crash_filter() {
+    // SAFETY: a plain filter function for the whole process.
+    unsafe { SetUnhandledExceptionFilter(Some(crash_filter)) };
+}
+
+/// For tests: a real access violation exception.
+pub fn raise_access_violation() {
+    // SAFETY: raising an exception is defined; it is not handled.
+    unsafe { RaiseException(0xC000_0005, 0, 0, std::ptr::null()) };
+}
+
 pub fn install_ctrl_handler() {
     CTRL_HANDLER.get_or_init(|| unsafe {
         SetConsoleCtrlHandler(Some(ctrl_handler), 1);

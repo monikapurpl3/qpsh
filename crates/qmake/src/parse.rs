@@ -185,6 +185,9 @@ impl Make {
         };
         let mut d = VarDef::new(val, recursive, origin);
         d.export = export;
+        if matches!(origin, Origin::File | Origin::Override) {
+            d.at = Some(self.pos.clone());
+        }
         self.vars.insert(name.to_string(), d);
         match name {
             ".DEFAULT_GOAL" => {}

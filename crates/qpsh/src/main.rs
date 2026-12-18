@@ -51,6 +51,7 @@ fn prog_name(a0: &str) -> String {
 
 fn real_main(args: Vec<String>) -> i32 {
     sys::install_ctrl_handler();
+    sys::install_crash_filter();
     let name = prog_name(args.first().map(|s| s.as_str()).unwrap_or("qpsh"));
     if name == "qpsh" && args.get(1).is_some_and(|a| a == "--agent-guide") {
         // How AI agents should drive qpsh, matching this build.

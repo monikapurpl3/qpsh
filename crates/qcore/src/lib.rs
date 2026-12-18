@@ -28,6 +28,32 @@ thread_local! {
     static CANCEL: std::cell::RefCell<Option<std::sync::Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+}
+
+/// Is this thread's stack nearly used up? Recursive code (shell functions,
+/// `source`, `eval`, make expansion) checks it to fail with an error
+/// instead of overflowing, which would end the whole process with every
+/// shell and make job in it. The reserve left for reporting the error and
+/// unwinding is a quarter of the stack, at most 2 MB.
+#[inline]
+pub fn stack_low() -> bool {
+    thread_local!(static LIMITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) });
+    let (low, reserve) = LIMITS.with(|l| {
+        if l.get().0 == 0 {
+            let (mut lo, mut hi) = (0usize, 0usize);
+            // SAFETY: two valid out pointers.
+            unsafe { GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+            l.set((lo.max(1), (hi.saturating_sub(lo) / 4).min(2 << 20)));
+        }
+        l.get()
+    });
+    let here = 0u8;
+    (&here as *const u8 as usize).saturating_sub(low) < reserve
+}
+
 /// Ctrl-C, or this thread's job was killed.
 #[inline]
 pub fn interrupted() -> bool {

@@ -119,6 +119,19 @@ enum Ev {
     Token,
 }
 
+/// run_job, with a panic in it (a bug in the shell running the recipe)
+/// turned into a failed recipe: other jobs go on, as when a recipe's
+/// process crashes under GNU make.
+fn run_job_contained(host: &dyn MakeHost, job: Job) -> JobResult {
+    let (line, command) = job.lines.first().map(|l| (l.lineno, l.text.clone())).unwrap_or_default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(host, job))).unwrap_or_else(|_| JobResult {
+        status: 70,
+        failed_line: line,
+        command,
+        output: b"make: internal error while running the recipe (a qpsh bug; please report it)\n".to_vec(),
+    })
+}
+
 fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
     let mut out: Vec<u8> = Vec::new();
     let emit = |host: &dyn MakeHost, out: &mut Vec<u8>, s: &[u8], sync: bool| {
@@ -1079,6 +1092,16 @@ impl Make {
                 for (recipe, deps, names, newer) in work {
                     lines.extend(self.recipe_lines(g, id, &recipe, &deps, &names, newer));
                 }
+                // An error while expanding the recipe (a variable that
+                // references itself): GNU make stops here.
+                if let Some(f) = self.fatal.take() {
+                    self.err(&f);
+                    g.nodes[id].failed = true;
+                    status = 2;
+                    stop = true;
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
                 if lines.is_empty() {
                     // Empty recipe: the target counts as updated, nothing runs.
                     g.nodes[id].rebuilt = true;
@@ -1137,7 +1160,7 @@ impl Make {
                 let host = self.host.clone();
                 let tx2 = tx.clone();
                 let spawn = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
-                    let r = run_job(&*host, job);
+                    let r = run_job_contained(&*host, job);
                     let _ = tx2.send(Ev::Done(id, r));
                 });
                 if spawn.is_err() {

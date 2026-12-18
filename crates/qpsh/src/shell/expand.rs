@@ -735,7 +735,8 @@ impl Shell {
         std::thread::spawn(move || crate::sys::serve_procsub(pool, mine, !out));
         let mut sub = self.subshell();
         let cf = qcore::cancel_flag();
-        std::thread::spawn(move || {
+        // Shell code: the stack pipeline stages get.
+        let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
             qcore::set_cancel_flag(cf);
             let fd = super::io::Fd::from_handle(theirs);
             if out {

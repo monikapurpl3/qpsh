@@ -154,8 +154,15 @@ pkg-config --cflags --libs libpng zlib
 * A failed recipe with a missing tool prints a hint naming installed
   alternatives. `QMAKE_HINTS=0` keeps the output to exactly what GNU make
   prints.
+* `QMAKE_ISOLATE=1` runs each recipe in its own qpsh process, so a crash
+  fails only that recipe (`Error 139`) and the other jobs finish. It costs
+  a process per recipe line: +3% for x264, +14% for FFmpeg, +42% for a
+  CMake-generated build (curl), so it is off by default.
 * CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
-  `-G Ninja`.
+  `-G Ninja`; running `cmake`, `meson` or `ninja` loads the MSVC
+  environment like `cl` does. CMake picks the first compiler it finds
+  (`cc`, then gcc, then `cl`): set `CC=cl` (or `clang-cl`) when MinGW is on
+  `PATH`.
 * Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
   `MINGW64_NT-…` (as Git Bash does), so `config.guess` answers
   `x86_64-pc-mingw64`: native Windows. FFmpeg's configure and build both
@@ -166,6 +173,14 @@ pkg-config --cflags --libs libpng zlib
 * There is no `fork`. Subshells are copies inside the same process, so
   `$$` and `$BASHPID` don't change in them. `&`, `wait`, `jobs` and `kill`
   work normally; a killed job ends with status 143.
+* One process also means one crash could end everything, so qpsh contains
+  what it can: runaway recursion (a script sourcing itself, `eval` loops)
+  stops with `maximum nesting level exceeded`, functions stop at
+  `FUNCNEST` (default 4000), and an internal error in a pipeline stage,
+  background job, make recipe or interactive command fails only that
+  command (status 70). A real crash (an access violation) ends the qpsh
+  process with a message saying so; for make, `QMAKE_ISOLATE=1` contains
+  even that (see below).
 * File modes: a file without a stored mode is shown as directories 755,
   files 644, read-only files without w, and `.exe`/`.bat`/`#!` scripts
   with x. `chmod` stores a mode the way WSL does (the extended attribute

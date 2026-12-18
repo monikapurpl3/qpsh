@@ -126,7 +126,7 @@ impl Job {
             }
             JobKind::Thread(h, _) => {
                 if h.as_ref().is_some_and(|h| h.is_finished()) {
-                    let st = h.take().unwrap().join().unwrap_or(1);
+                    let st = h.take().unwrap().join().unwrap_or(70);
                     self.status = Some(st);
                 }
             }
@@ -141,7 +141,7 @@ impl Job {
         }
         let st = match &mut self.kind {
             JobKind::Proc(c) => sys::map_exit_code(c.wait()).0,
-            JobKind::Thread(h, _) => h.take().map(|h| h.join().unwrap_or(1)).unwrap_or(1),
+            JobKind::Thread(h, _) => h.take().map(|h| h.join().unwrap_or(70)).unwrap_or(1),
         };
         self.status = Some(st);
         st
@@ -814,6 +814,12 @@ impl Shell {
         if qcore::interrupted() {
             self.check_interrupt()?;
         }
+        // Deep recursion (a script sourcing itself, eval loops): an error
+        // instead of a stack overflow, which would end the whole process.
+        if qcore::stack_low() {
+            self.error("maximum nesting level exceeded (stack nearly full)");
+            return Err(Ctl::Error(2));
+        }
         match n {
             Node::Simple { assigns, words, redirs, line } => self.run_simple(assigns, words, redirs, *line),
             Node::Pipeline { cmds, bang, timed, stderr_pipe } => self.run_pipeline(cmds, *bang, *timed, stderr_pipe),
@@ -1372,7 +1378,8 @@ impl Shell {
             })
         };
         self.fds.set(0, saved0);
-        let mut statuses: Vec<i32> = threads.into_iter().map(|h| h.join().unwrap_or(1)).collect();
+        // A stage that panicked (a qpsh bug, already reported): status 70.
+        let mut statuses: Vec<i32> = threads.into_iter().map(|h| h.join().unwrap_or(70)).collect();
         let last_st = match last {
             Ok(s) => s,
             Err(Ctl::Interrupt) => return Err(Ctl::Interrupt),
@@ -1719,9 +1726,37 @@ impl Shell {
         self.env_gen = next_gen();
     }
 
+    /// Run a command line, containing a panic (a qpsh bug): the panic hook
+    /// has reported it; the shell gets back the file descriptors, function
+    /// and loop state it had, and the command's status is 70.
+    pub fn eval_contained(&mut self, src: &str) -> R {
+        let fds = self.fds.clone();
+        let (positional, depth, loops, frames, names) = (self.positional.clone(), self.func_depth, self.loop_depth, self.locals.len(), self.funcnames.len());
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_string(src))) {
+            Ok(r) => r,
+            Err(_) => {
+                while self.locals.len() > frames {
+                    if let Some(frame) = self.locals.pop() {
+                        self.restore_vars(frame);
+                    }
+                }
+                self.funcnames.truncate(names);
+                self.fds = fds;
+                self.positional = positional;
+                self.func_depth = depth;
+                self.loop_depth = loops;
+                let _ = writeln!(self.stderr(), "qpsh: that command hit an internal error (a qpsh bug; please report it); the shell keeps running");
+                Ok(70)
+            }
+        }
+    }
+
     pub fn call_function(&mut self, name: &str, body: &Arc<Node>, argv: &[String]) -> R {
-        if self.func_depth >= 4000 {
-            self.error(format!("{name}: maximum function nesting level exceeded (4000)"));
+        // FUNCNEST as in bash; without it 4000 (bash has no limit and
+        // crashes).
+        let limit = self.get("FUNCNEST").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(4000);
+        if self.func_depth >= limit {
+            self.error(format!("{name}: maximum function nesting level exceeded ({limit})"));
             return Err(Ctl::Error(1));
         }
         let saved_pos = std::mem::replace(&mut self.positional, argv[1..].to_vec());

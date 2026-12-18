@@ -125,6 +125,14 @@ impl Make {
     }
 
     pub fn expand_into(&mut self, s: &str, out: &mut String) {
+        // A function that never stops calling itself: an error, not a
+        // stack overflow (GNU make crashes).
+        if qcore::stack_low() {
+            if self.fatal.is_none() {
+                self.fatal = Some(format!("{}: *** Recursion too deep while expanding (a function or variable that keeps calling itself).  Stop.", self.here()));
+            }
+            return;
+        }
         let b = s.as_bytes();
         let mut i = 0;
         while i < b.len() {
@@ -283,7 +291,9 @@ impl Make {
         }
         if self.expanding.iter().any(|e| e == name) {
             if self.fatal.is_none() {
-                self.fatal = Some(format!("{}: *** Recursive variable '{name}' references itself (eventually).  Stop.", self.here()));
+                // GNU names the variable's definition.
+                let at = self.vars.get(name).and_then(|d| d.at.clone()).map(|(f, l)| format!("{f}:{l}")).unwrap_or_else(|| self.here());
+                self.fatal = Some(format!("{at}: *** Recursive variable '{name}' references itself (eventually).  Stop."));
             }
             return;
         }

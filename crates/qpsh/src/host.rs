@@ -147,6 +147,34 @@ impl qcore::Host for AppletHost<'_> {
                 }
             }
         }
+        if let Some(t) = opts.timeout {
+            // A builtin, applet, function or script runs in this process:
+            // run it on its own thread and cancel it when time is up (shell
+            // loops and applets check the flag), as GNU timeout would kill it.
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (flag2, argv2) = (flag.clone(), argv.to_vec());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+                qcore::set_cancel_flag(Some(flag2));
+                let r = s.exec_argv(&argv2, &[], &[]);
+                let st = status_of(r, &s);
+                drop(s);
+                flush_pending_io();
+                let _ = tx.send(st);
+            });
+            let Ok(h) = h else { return 126 };
+            return match rx.recv_timeout(t) {
+                Ok(st) => {
+                    let _ = h.join();
+                    st
+                }
+                Err(_) => {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = h.join();
+                    124
+                }
+            };
+        }
         let r = s.exec_argv(argv, &[], &[]);
         let st = status_of(r, &s);
         drop(s);
@@ -318,7 +346,25 @@ impl QMakeHost {
     fn run_in(&self, script: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str, fds: FdTable) -> i32 {
         let kind = shell_kind(shell);
         let mut sh = Shell::from_env(env, cwd, fds);
+        // QMAKE_ISOLATE=1: each recipe in its own qpsh process, so a crash
+        // (anything qpsh can't contain in-process) ends only that recipe.
+        let isolate = env.iter().rev().find(|(k, _)| k == "QMAKE_ISOLATE").is_some_and(|(_, v)| v == "1");
         let st = match kind {
+            ShellKind::Posix { .. } if isolate => {
+                let exe = crate::shell::exec::global().exe.clone();
+                let mut argv: Vec<String> = vec![qcore::display_path(&exe)];
+                argv.extend(shellflags.split_whitespace().map(|s| s.to_string()));
+                argv.push(script.to_string());
+                argv.push("sh".into());
+                let _ = sh.set_exported("QPSH_ISOLATED", "1");
+                match sh.spawn_external(&exe, &argv) {
+                    Ok(c) => sh.wait_child(&c, "sh"),
+                    Err(e) => {
+                        sh.error(format!("{}: {}", qcore::display_path(&exe), qcore::strerror(&e)));
+                        127
+                    }
+                }
+            }
             ShellKind::Posix { bash } => {
                 if bash {
                     sh.is_bash = true;

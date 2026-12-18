@@ -12,6 +12,8 @@ making b after a
 all: a b
 [exit 0]
 
+
+
 === flavors
 --- Makefile
 X = 1
@@ -34,6 +36,8 @@ all:
 recursive simple undefined file default environment automatic
 [exit 0]
 
+
+
 === shell-assign
 --- Makefile
 S != echo hello world
@@ -43,6 +47,8 @@ all:
 --- expect
 [hello world] [one two] 0
 [exit 0]
+
+
 
 === functions
 --- Makefile
@@ -71,6 +77,8 @@ lt|eq|
 foo.c bar.c baz.h  qux.c|y/z|0
 [exit 0]
 
+
+
 === call-eval
 --- Makefile
 reverse = $(2) $(1)
@@ -87,6 +95,8 @@ all: $(TARGETS)
 --- expect
 rule for one
 [exit 0]
+
+
 
 === conditionals
 --- Makefile
@@ -120,6 +130,8 @@ all:
 1 ok def undef e
 [exit 0]
 
+
+
 === target-vars
 --- Makefile
 CFLAGS = -O2
@@ -139,6 +151,8 @@ c: -O2 -g from-a
 a: -O2 -g from-a
 b: -O0
 [exit 0]
+
+
 
 === target-vars-2
 cmd: make all x.o
@@ -162,6 +176,8 @@ b: -O0
 x.o: -O2 -pat
 [exit 0]
 
+
+
 === automatic
 --- Makefile
 all: out/x.o
@@ -177,6 +193,8 @@ src/a.c src/b.c:
 D=out F=x.o <D=src <F=a.c ^D=src src
 [exit 0]
 
+
+
 === pattern-stem
 --- Makefile
 all: lib/foo.x
@@ -190,6 +208,8 @@ make foo.y stem=foo
 lib/foo.x from foo.y stem=foo
 done
 [exit 0]
+
+
 
 === static-pattern
 --- Makefile
@@ -208,6 +228,8 @@ compile b.c to b.o stem b
 linked
 [exit 0]
 
+
+
 === double-colon
 --- Makefile
 all:: ; @echo first
@@ -222,6 +244,8 @@ yy zz:
 first
 second
 [exit 0]
+
+
 
 === double-colon-2
 cmd: make xx; sleep 0.1; touch zz; make xx; touch -d 2099-01-01 yy; make xx 2>&1 | grep -v Warn | grep -v skew
@@ -240,6 +264,8 @@ xx-two
 xx-two
 xx-one
 [exit 0]
+
+
 
 === double-colon-tie
 cmd: touch -d 2020-01-01 yy zz; make xx; rm xx; touch -d 2020-01-01 yy zz; touch -d 2021-01-01 xx; make xx
@@ -264,6 +290,8 @@ zz
 xx-two
 [exit 0]
 
+
+
 === double-colon-missing-target
 cmd: touch -d 2020-01-01 yy zz; make xx; echo ---; touch -d 2021-01-01 xx; make xx; echo ---; touch -d 2022-01-01 yy; make xx
 --- Makefile
@@ -284,6 +312,8 @@ xx-one
 xx-three
 [exit 0]
 
+
+
 === order-only
 cmd: make; touch d; make; echo ---; touch dep; make
 --- Makefile
@@ -299,6 +329,8 @@ make: 't' is up to date.
 ---
 build t
 [exit 0]
+
+
 
 === implicit-chain
 cmd: make; make
@@ -316,6 +348,8 @@ prog.mid -> prog.out
 rm prog.mid
 make: Nothing to be done for 'all'.
 [exit 0]
+
+
 
 === intermediate-secondary
 cmd: make; ls *.mid 2>/dev/null; echo end
@@ -336,6 +370,8 @@ b.mid
 end
 [exit 0]
 
+
+
 === suffix-rules
 cmd: make -r
 --- Makefile
@@ -349,6 +385,8 @@ all: x.out
 suffix x.in -> x.out
 [exit 0]
 
+
+
 === vpath
 --- Makefile
 vpath %.h inc
@@ -361,6 +399,8 @@ main.o: main.c defs.h
 --- expect
 main.o: src/main.c inc/defs.h
 [exit 0]
+
+
 
 === phony-uptodate
 cmd: touch clean all; make clean; make all; make nothing
@@ -377,6 +417,8 @@ make: 'all' is up to date.
 make: Nothing to be done for 'nothing'.
 [exit 0]
 
+
+
 === nothing-to-be-done
 cmd: touch f; make f; make g; make
 --- Makefile
@@ -390,6 +432,8 @@ make: Nothing to be done for 'g'.
 make: Nothing to be done for 'h'.
 [exit 0]
 
+
+
 === missing-prereq
 --- Makefile
 all: main.o
@@ -400,6 +444,8 @@ main.o: main.c nothere.h
 make: *** No rule to make target 'nothere.h', needed by 'main.o'.  Stop.
 [exit 2]
 
+
+
 === missing-target
 cmd: make nope
 --- Makefile
@@ -408,6 +454,8 @@ all:
 --- expect
 make: *** No rule to make target 'nope'.  Stop.
 [exit 2]
+
+
 
 === keep-going
 cmd: make -k
@@ -426,6 +474,8 @@ b
 make: Target 'all' not remade because of errors.
 [exit 2]
 
+
+
 === error-exit
 --- Makefile
 all: a b
@@ -437,6 +487,8 @@ b:
 make: *** [Makefile:3: a] Error 1
 [exit 2]
 
+
+
 === ignore-errors
 --- Makefile
 all:
@@ -446,6 +498,8 @@ all:
 make: [Makefile:2: all] Error 2 (ignored)
 after
 [exit 0]
+
+
 
 === ignore-errors-flag
 cmd: make -i
@@ -457,6 +511,8 @@ all:
 make: [Makefile:2: all] Error 2 (ignored)
 after
 [exit 0]
+
+
 
 === dry-run
 cmd: make -n
@@ -475,6 +531,8 @@ echo all
 echo silent-but-shown
 [exit 0]
 
+
+
 === silent
 cmd: make -s
 --- Makefile
@@ -485,6 +543,8 @@ all:
 one
 two
 [exit 0]
+
+
 
 === special-silent
 --- Makefile
@@ -500,6 +560,8 @@ echo b
 b
 [exit 0]
 
+
+
 === touch-question
 cmd: make -q; echo "q=$?"; make -t; make -q; echo "q=$?"
 --- Makefile
@@ -514,6 +576,8 @@ touch t
 q=0
 [exit 0]
 
+
+
 === always-make
 cmd: touch t; make; make -B
 --- Makefile
@@ -524,6 +588,8 @@ make: 't' is up to date.
 rebuilt t
 [exit 0]
 
+
+
 === directory
 cmd: make -C sub --no-print-directory
 --- sub/Makefile
@@ -532,6 +598,8 @@ all:
 --- expect
 in sub sub
 [exit 0]
+
+
 
 === recursive
 cmd: make --no-print-directory
@@ -547,6 +615,8 @@ all:
 sub level=1 FOO=bar X=1 origin=command line
 level 0
 [exit 0]
+
+
 
 === recursive-print
 cmd: make -s; make -w 2>&1 | sed "s|'.*'|'DIR'|"
@@ -566,6 +636,8 @@ make[1]: Leaving directory 'DIR'
 make: Leaving directory 'DIR'
 [exit 0]
 
+
+
 === cmdline-override
 cmd: make X=cmd Y=cmd
 --- Makefile
@@ -577,6 +649,8 @@ all:
 cmd file-override command line override
 [exit 0]
 
+
+
 === env-vars
 cmd: FOO=env BAR=env make; FOO=env make -e
 --- Makefile
@@ -587,6 +661,8 @@ all:
 file env file environment
 env environment override undefined
 [exit 0]
+
+
 
 === export
 --- Makefile
@@ -600,6 +676,8 @@ all:
 --- expect
 A=1 B=2 C=
 [exit 0]
+
+
 
 === define-canned
 --- Makefile
@@ -620,6 +698,8 @@ line two all
 2
 [exit 0]
 
+
+
 === include
 cmd: make; echo ---; make
 --- Makefile
@@ -636,6 +716,8 @@ VAR=generated
 VAR=generated
 [exit 0]
 
+
+
 === include-optional
 --- Makefile
 -include nothere.mk
@@ -646,6 +728,8 @@ all:
 ok
 [exit 0]
 
+
+
 === include-missing
 --- Makefile
 include nothere.mk
@@ -655,6 +739,8 @@ all:
 Makefile:1: nothere.mk: No such file or directory
 make: *** No rule to make target 'nothere.mk'.  Stop.
 [exit 2]
+
+
 
 === oneshell
 --- Makefile
@@ -668,6 +754,8 @@ x=1
 nosub
 [exit 0]
 
+
+
 === delete-on-error
 cmd: make; ls
 --- Makefile
@@ -677,6 +765,8 @@ out:
 --- expect
 Makefile
 [exit 0]
+
+
 
 === multiline-recipe
 --- Makefile
@@ -693,6 +783,8 @@ i=1
 i=2
 [exit 0]
 
+
+
 === comments-escapes
 --- Makefile
 # comment
@@ -702,6 +794,8 @@ all: ; @echo '$(X) $(Y)'   # comment after recipe? no, part of it
 --- expect
 a#b  $HOME-literal
 [exit 0]
+
+
 
 === default-goal
 --- Makefile
@@ -714,6 +808,8 @@ second:
 second
 [exit 0]
 
+
+
 === makecmdgoals
 cmd: make a b
 --- Makefile
@@ -724,12 +820,16 @@ a goals=a b
 b goals=a b
 [exit 0]
 
+
+
 === no-targets
 --- Makefile
 X = 1
 --- expect
 make: *** No targets.  Stop.
 [exit 2]
+
+
 
 === no-makefile
 cmd: rm Makefile; make
@@ -738,6 +838,8 @@ cmd: rm Makefile; make
 make: *** No targets specified and no makefile found.  Stop.
 [exit 2]
 
+
+
 === missing-separator
 --- Makefile
 all:
@@ -745,6 +847,8 @@ all:
 --- expect
 Makefile:2: *** missing separator (did you mean TAB instead of 8 spaces?).  Stop.
 [exit 2]
+
+
 
 === circular
 --- Makefile
@@ -758,6 +862,8 @@ b
 a
 [exit 0]
 
+
+
 === rule-merge
 --- Makefile
 all: x
@@ -770,6 +876,8 @@ a b:
 x from b a
 [exit 0]
 
+
+
 === override-recipe
 --- Makefile
 all:
@@ -781,6 +889,8 @@ Makefile:4: warning: overriding recipe for target 'all'
 Makefile:2: warning: ignoring old recipe for target 'all'
 second
 [exit 0]
+
+
 
 === error-function
 --- Makefile
@@ -797,12 +907,16 @@ info 1
 Makefile:5: *** stop here.  Stop.
 [exit 2]
 
+
+
 === exe-suffix
 cmd: touch prog.exe prog.c; touch -d 2000-01-01 prog.c; make prog
 --- Makefile
 --- expect
 make: 'prog' is up to date.
 [exit 0]
+
+
 
 === builtin-cc
 cmd: make -n CC=mycc foo.o bar
@@ -813,6 +927,8 @@ cmd: make -n CC=mycc foo.o bar
 mycc    -c -o foo.o foo.c
 mycc     bar.c   -o bar
 [exit 0]
+
+
 
 === file-function
 cmd: make; cat out.txt
@@ -827,6 +943,8 @@ first
 second
 [exit 0]
 
+
+
 === secondexpansion
 --- Makefile
 .SECONDEXPANSION:
@@ -838,6 +956,8 @@ x y:
 --- expect
 a: x y
 [exit 0]
+
+
 
 === notparallel-j
 cmd: make -j4
@@ -851,6 +971,8 @@ a
 b
 c
 [exit 0]
+
+
 
 === parallel-deps
 cmd: make -j8 2>&1 | sort
@@ -873,6 +995,8 @@ t8
 t9
 [exit 0]
 
+
+
 === makeflags
 cmd: make -k -s X=1 --no-print-directory
 --- Makefile
@@ -881,6 +1005,8 @@ all:
 --- expect
 MAKEFLAGS=ks --no-print-directory -- X=1
 [exit 0]
+
+
 
 === undefine
 --- Makefile
@@ -891,6 +1017,8 @@ all:
 --- expect
 [] undefined
 [exit 0]
+
+
 
 === computed-names
 --- Makefile
@@ -904,12 +1032,16 @@ all:
 nested nested
 [exit 0]
 
+
+
 === crlf-makefile
 cmd: printf 'X = 1\r\nall:\r\n\t@echo X=$(X)\r\n' > Makefile; make
 --- Makefile
 --- expect
 X=1
 [exit 0]
+
+
 
 === prereq-newer
 cmd: touch a; touch t; make; touch -d '2099-01-01' a; make 2>&1 | sed 's/time [0-9.]* s/time N s/'
@@ -923,6 +1055,8 @@ rebuild t
 make: warning:  Clock skew detected.  Your build may be incomplete.
 [exit 0]
 
+
+
 === empty-recipe
 cmd: make; echo st=$?
 --- Makefile
@@ -933,6 +1067,8 @@ make: Nothing to be done for 'all'.
 st=0
 [exit 0]
 
+
+
 === recipe-prefix
 --- Makefile
 .RECIPEPREFIX = +
@@ -942,6 +1078,8 @@ all:
 plus prefix
 [exit 0]
 
+
+
 === percent-in-vars
 --- Makefile
 P = %.c
@@ -950,6 +1088,8 @@ all:
 --- expect
 a.o b.o x.c
 [exit 0]
+
+
 
 === question-uptodate
 cmd: touch t; make -q t; echo $?; make -q u; echo $?
@@ -963,6 +1103,8 @@ u:
 1
 [exit 0]
 
+
+
 === remake-no-match-anything
 --- Makefile
 all: ; @echo all
@@ -970,6 +1112,8 @@ all: ; @echo all
 --- expect
 all
 [exit 0]
+
+
 
 === intermediate-rebuild
 cmd: make; touch -d 2000-01-01 x.src; touch -d 2001-01-01 x.out; touch extra; make; echo ---; make
@@ -990,6 +1134,8 @@ out from x.mid extra
 make: 'x.out' is up to date.
 [exit 0]
 
+
+
 === precious-pattern
 cmd: make; ls *.mid
 --- Makefile
@@ -1003,6 +1149,8 @@ all: a.out
 a.mid
 [exit 0]
 
+
+
 === trailing-space
 --- Makefile
 X = abc   
@@ -1011,6 +1159,8 @@ all: ; @echo "[$(X)][$(Y)]"
 --- expect
 [abc   ][def   ]
 [exit 0]
+
+
 
 === merge-recipe-deps
 --- Makefile
@@ -1024,6 +1174,8 @@ b a c
 all
 [exit 0]
 
+
+
 === builtin-error-loc
 cmd: make -r -f Makefile x.o 2>&1; make --no-builtin-rules x 2>&1 | head -1
 --- Makefile
@@ -1033,4 +1185,23 @@ cmd: make -r -f Makefile x.o 2>&1; make --no-builtin-rules x 2>&1 | head -1
 --- expect
 make: *** [Makefile:2: x.o] Error 3
 make: *** No rule to make target 'x'.  Stop.
+[exit 0]
+
+
+
+=== recursive-variable-in-recipe
+cmd: make -f Makefile loop 2>&1; echo "status $?"; make -f Makefile ok 2>&1
+--- Makefile
+x = $(x)
+y = a
+y += $(y)
+loop:
+> @echo "[$(x)]"
+> @echo not reached
+ok:
+> @echo ok
+--- expect
+Makefile:1: *** Recursive variable 'x' references itself (eventually).  Stop.
+status 2
+ok
 [exit 0]

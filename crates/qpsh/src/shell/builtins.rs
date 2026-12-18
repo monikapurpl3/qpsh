@@ -33,6 +33,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
     Some(match name {
         "true" => b_true,
         "false" => b_false,
+        "__qpsh_test_panic" => b_test_panic,
         "echo" => b_echo,
         "printf" => b_printf,
         "test" | "[" => b_test,
@@ -253,6 +254,15 @@ impl Shell {
     pub fn run_test(&mut self, argv: &[String]) -> i32 {
         applet(self, "test", argv)
     }
+}
+
+/// Hidden: panics on purpose, to test that a panic stays contained
+/// (`access-violation`: a real crash, for the crash message).
+fn b_test_panic(_sh: &mut Shell, argv: &[String]) -> R {
+    if argv.get(1).map(|s| s.as_str()) == Some("access-violation") {
+        crate::sys::raise_access_violation();
+    }
+    panic!("test panic ({})", argv.get(1).map(|s| s.as_str()).unwrap_or("no reason"));
 }
 
 fn b_test(sh: &mut Shell, argv: &[String]) -> R {

@@ -127,7 +127,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
         add_history(&mut ed, histfile.as_deref(), &src);
         qcore::INTERRUPTED.store(false, Ordering::SeqCst);
         let t0 = std::time::Instant::now();
-        let r = sh.eval_string(&src);
+        let r = sh.eval_contained(&src);
         crate::shell::exec::flush_pending_io();
         sync_history(&mut ed, histfile.as_deref());
         match r {
@@ -175,7 +175,7 @@ fn run_dumb(sh: &mut Shell) -> i32 {
             }
         }
         let s = std::mem::take(&mut src);
-        match sh.eval_string(&s) {
+        match sh.eval_contained(&s) {
             Ok(st) => sh.status = st,
             Err(Ctl::Exit(st)) => {
                 sh.status = st;

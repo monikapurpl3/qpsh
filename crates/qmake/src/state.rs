@@ -41,11 +41,13 @@ pub struct VarDef {
     pub append: bool,
     /// Target-specific `?=`: only if not set further up.
     pub cond: bool,
+    /// Where a makefile defined it (GNU names it in errors).
+    pub at: Option<(Arc<str>, usize)>,
 }
 
 impl VarDef {
     pub fn new(value: String, recursive: bool, origin: Origin) -> VarDef {
-        VarDef { value, recursive, origin, export: None, append: false, cond: false }
+        VarDef { value, recursive, origin, export: None, append: false, cond: false, at: None }
     }
 }
 
