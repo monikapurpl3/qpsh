@@ -286,8 +286,17 @@ fn b_test(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() < 2 || (argv[1] == "-v" && argv.len() < 4) {
+        sh.error("printf: usage: printf [-v var] format [arguments]");
+        return Ok(2);
+    }
     if argv.len() >= 3 && argv[1] == "-v" {
         let var = argv[2].clone();
+        let base = var.split('[').next().unwrap_or("");
+        if !is_name(base) || (var.contains('[') && !var.ends_with(']')) {
+            sh.error(format!("printf: `{var}': not a valid identifier"));
+            return Ok(2);
+        }
         let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
         let saved = sh.fds.get(1).cloned();
         sh.fds.set(1, Some(Fd::Buffer(buf.clone())));
@@ -460,10 +469,14 @@ fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
 
 // ------------------------------------------------------------ read / mapfile
 
-fn split_read(line: &str, ifs: &str, nvars: usize) -> Vec<String> {
-    let is_ws = |c: char| (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
-    let is_sep = |c: char| ifs.contains(c);
-    let chars: Vec<char> = line.chars().collect();
+/// Split a line read by `read` (chars with their "escaped" flag: an
+/// escaped char never separates or gets trimmed). The last of `nvars`
+/// variables gets the rest of the line, trailing IFS whitespace removed,
+/// and a single trailing IFS delimiter too when it is the only one left.
+fn split_read(chars: &[(char, bool)], ifs: &str, nvars: usize) -> Vec<String> {
+    let is_ws = |(c, e): (char, bool)| !e && (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
+    let is_sep = |(c, e): (char, bool)| !e && ifs.contains(c);
+    let text = |s: &[(char, bool)]| s.iter().map(|(c, _)| *c).collect::<String>();
     let mut i = 0;
     while i < chars.len() && is_ws(chars[i]) {
         i += 1;
@@ -471,21 +484,25 @@ fn split_read(line: &str, ifs: &str, nvars: usize) -> Vec<String> {
     let mut fields = Vec::new();
     while i < chars.len() {
         if fields.len() + 1 == nvars {
-            // remainder, trailing IFS whitespace stripped
             let mut end = chars.len();
             while end > i && is_ws(chars[end - 1]) {
                 end -= 1;
             }
-            let rest: String = chars[i..end].iter().collect();
-            fields.push(rest);
+            if end > i && is_sep(chars[end - 1]) && !is_ws(chars[end - 1]) && !chars[i..end - 1].iter().any(|&c| is_sep(c) && !is_ws(c)) {
+                end -= 1;
+                while end > i && is_ws(chars[end - 1]) {
+                    end -= 1;
+                }
+            }
+            fields.push(text(&chars[i..end]));
             return fields;
         }
         let st = i;
         while i < chars.len() && !is_sep(chars[i]) {
             i += 1;
         }
-        fields.push(chars[st..i].iter().collect());
-        // consume separator: ws* [other] ws*
+        fields.push(text(&chars[st..i]));
+        // The separator: whitespace, at most one other delimiter, whitespace.
         while i < chars.len() && is_ws(chars[i]) {
             i += 1;
         }
@@ -508,6 +525,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
     let mut array: Option<String> = None;
     let mut fdn = 0usize;
     let mut silent = false;
+    let mut timeout_zero = false;
     let mut i = 1;
     while i < argv.len() {
         let a = &argv[i];
@@ -542,7 +560,10 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                 }
                 'a' => array = val(),
                 'u' => fdn = val().and_then(|s| s.parse().ok()).unwrap_or(0),
-                't' | 'i' => {
+                't' => {
+                    timeout_zero = val().and_then(|v| v.parse::<f64>().ok()) == Some(0.0);
+                }
+                'i' => {
                     let _ = val();
                 }
                 _ => {
@@ -573,67 +594,114 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
     } else {
         None
     };
-    let mut line: Vec<u8> = Vec::new();
-    let mut got_any = false;
-    let eff_delim = if exact { 0xFFu8 } else { delim };
-    loop {
-        let rec = match read_record(fd.as_ref(), eff_delim, nchars.map(|n| n.saturating_sub(line.len()))) {
-            Ok(r) => r,
-            Err(e) => {
-                sh.error(format!("read: {}", qcore::strerror(&e)));
-                return Ok(1);
+    // -t 0: is input there? (without reading it)
+    if timeout_zero {
+        if let Some((h, m)) = console_mode {
+            crate::sys::set_console_mode(h, m);
+        }
+        return Ok(if fd.is_some() { 0 } else { 1 });
+    }
+    // Read a byte at a time: backslash-newline continues the line (with any
+    // delimiter), an escaped byte is literal, -n/-N count characters.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut esc: Vec<bool> = Vec::new();
+    let mut eof = false;
+    let mut count = 0usize;
+    let mut reader = crate::shell::io::ByteReader::new(fd.as_ref());
+    let res: std::io::Result<()> = (|| {
+        loop {
+            if nchars.is_some_and(|n| count >= n) {
+                break;
             }
-        };
-        match rec {
-            None => break,
-            Some(mut r) => {
-                got_any = true;
-                if delim == b'\n' && r.last() == Some(&b'\r') {
-                    r.pop();
-                }
-                if !raw && r.last() == Some(&b'\\') && nchars.is_none() {
-                    let bs = r.iter().rev().take_while(|&&b| b == b'\\').count();
-                    if bs % 2 == 1 {
-                        r.pop();
-                        line.extend_from_slice(&r);
+            let Some(b) = reader.next()? else {
+                eof = true;
+                break;
+            };
+            if !raw && b == b'\\' {
+                match reader.next()? {
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                    Some(b'\n') => continue,
+                    Some(n) => {
+                        bytes.push(n);
+                        esc.push(true);
+                        if n & 0xC0 != 0x80 {
+                            count += 1;
+                        }
+                        // The rest of a multibyte character.
+                        let need = match n {
+                            0xC0..=0xDF => 1,
+                            0xE0..=0xEF => 2,
+                            0xF0..=0xF7 => 3,
+                            _ => 0,
+                        };
+                        for _ in 0..need {
+                            match reader.next()? {
+                                Some(c) => {
+                                    bytes.push(c);
+                                    esc.push(true);
+                                }
+                                None => break,
+                            }
+                        }
                         continue;
                     }
                 }
-                line.extend_from_slice(&r);
+            }
+            if !exact && b == delim {
                 break;
             }
+            bytes.push(b);
+            esc.push(false);
+            if b & 0xC0 != 0x80 {
+                count += 1;
+            }
         }
-    }
+        Ok(())
+    })();
+    reader.finish();
     if let Some((h, m)) = console_mode {
         crate::sys::set_console_mode(h, m);
         let _ = sh.stderr().write_all(b"\n");
     }
-    let mut s = String::from_utf8_lossy(&line).into_owned();
-    if !raw {
-        let mut t = String::with_capacity(s.len());
-        let mut it = s.chars();
-        while let Some(c) = it.next() {
-            if c == '\\' {
-                if let Some(n) = it.next() {
-                    t.push(n);
-                }
-            } else {
-                t.push(c);
-            }
-        }
-        s = t;
+    if let Err(e) = res {
+        sh.error(format!("read: {}", qcore::strerror(&e)));
+        return Ok(1);
     }
+    if delim == b'\n' && bytes.last() == Some(&b'\r') && esc.last() == Some(&false) {
+        bytes.pop();
+        esc.pop();
+    }
+    let got_any = !(eof && bytes.is_empty());
+    // Characters with the escaped flag of their first byte.
+    let mut chars: Vec<(char, bool)> = Vec::with_capacity(bytes.len());
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        if text.len() == bytes.len() {
+            let mut at = 0;
+            for c in text.chars() {
+                chars.push((c, esc[at]));
+                at += c.len_utf8();
+            }
+        } else {
+            chars = text.chars().map(|c| (c, false)).collect();
+        }
+    }
+    let s: String = chars.iter().map(|(c, _)| *c).collect();
     let ifs = match sh.var("IFS") {
         Some(v) => v.value.as_ref().and_then(|v| v.scalar()).unwrap_or("").to_string(),
         None => " \t\n".into(),
     };
     let set_res = if let Some(arr) = array {
-        let fields = split_read(&s, &ifs, usize::MAX);
+        let fields = split_read(&chars, &ifs, usize::MAX);
         sh.set_array(&arr, fields)
     } else if names.is_empty() {
         sh.set("REPLY", s)
     } else {
-        let fields = split_read(&s, &ifs, names.len());
+        // -N doesn't split.
+        let fields = if exact { vec![s.clone()] } else { split_read(&chars, &ifs, names.len()) };
         let mut r = Ok(());
         for (k, n) in names.iter().enumerate() {
             if let Err(e) = sh.set(n, fields.get(k).cloned().unwrap_or_default()) {
@@ -646,7 +714,8 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         sh.error(format!("read: {e}"));
         return Ok(1);
     }
-    Ok(if got_any { 0 } else { 1 })
+    // 1 when the input ended before the delimiter (the variables are set).
+    Ok(if got_any && (!eof || nchars.is_some_and(|n| count >= n)) { 0 } else { 1 })
 }
 
 fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
@@ -1538,12 +1607,17 @@ fn b_times(sh: &mut Shell, _argv: &[String]) -> R {
 
 // ------------------------------------------------------------ aliases / type / command
 
+/// bash prints alias values in single quotes, always.
+fn alias_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
-    let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "-p").collect();
+    let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "-p" && a.as_str() != "--").collect();
     if args.is_empty() {
         let mut keys: Vec<&String> = sh.aliases.keys().collect();
         keys.sort();
-        let s: String = keys.iter().map(|k| format!("alias {}={}\n", k, shell_quote(&sh.aliases[*k]))).collect();
+        let s: String = keys.iter().map(|k| format!("alias {}={}\n", k, alias_quote(&sh.aliases[*k]))).collect();
         return Ok(out(sh, &s));
     }
     let mut st = 0;
@@ -1554,7 +1628,7 @@ fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
             }
             None => match sh.aliases.get(a.as_str()) {
                 Some(v) => {
-                    let line = format!("alias {}={}\n", a, shell_quote(v));
+                    let line = format!("alias {}={}\n", a, alias_quote(v));
                     out(sh, &line);
                 }
                 None => {
@@ -1570,6 +1644,9 @@ fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
 fn b_unalias(sh: &mut Shell, argv: &[String]) -> R {
     let mut st = 0;
     for a in &argv[1..] {
+        if a == "--" {
+            continue;
+        }
         if a == "-a" {
             Arc::make_mut(&mut sh.aliases).clear();
         } else if Arc::make_mut(&mut sh.aliases).remove(a.as_str()).is_none() {
@@ -2508,11 +2585,15 @@ fn b_cygpath(sh: &mut Shell, argv: &[String]) -> R {
 mod tests {
     use super::*;
 
+    fn plain(s: &str) -> Vec<(char, bool)> {
+        s.chars().map(|c| (c, false)).collect()
+    }
+
     #[test]
     fn read_split() {
-        assert_eq!(split_read("  a b  c  ", " \t\n", 2), vec!["a", "b  c"]);
-        assert_eq!(split_read("a:b::c", ":", 10), vec!["a", "b", "", "c"]);
-        assert_eq!(split_read("a b", " \t\n", 3), vec!["a", "b"]);
-        assert_eq!(split_read("  x  ", " \t\n", 1), vec!["x"]);
+        assert_eq!(split_read(&plain("  a b  c  "), " \t\n", 2), vec!["a", "b  c"]);
+        assert_eq!(split_read(&plain("a:b::c"), ":", 10), vec!["a", "b", "", "c"]);
+        assert_eq!(split_read(&plain("a b"), " \t\n", 3), vec!["a", "b"]);
+        assert_eq!(split_read(&plain("  x  "), " \t\n", 1), vec!["x"]);
     }
 }

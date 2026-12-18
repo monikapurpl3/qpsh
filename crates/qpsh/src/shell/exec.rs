@@ -50,6 +50,8 @@ pub struct Opts {
     pub monitor: bool,
     pub ignoreeof: bool,
     pub posix: bool,
+    /// How the shell was started, for $-: 'c' (-c) or 's' (stdin).
+    pub invoked: Option<char>,
     pub emacs: bool,
     pub hashall: bool,
     pub histexpand: bool,
@@ -81,6 +83,7 @@ impl Default for Opts {
             monitor: false,
             ignoreeof: false,
             posix: false,
+            invoked: None,
             emacs: true,
             hashall: true,
             histexpand: false,
@@ -1755,15 +1758,15 @@ impl Shell {
                 let is_assoc = matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
                 // Expand every element first: `a=(0 "${a[@]}")` reads the
                 // old array.
-                let mut items: Vec<(Option<String>, Vec<String>)> = Vec::with_capacity(elems.len());
-                for (k, w) in elems {
-                    match k {
+                let mut items: Vec<(Option<String>, Vec<String>, bool)> = Vec::with_capacity(elems.len());
+                for el in elems {
+                    match &el.key {
                         Some(kw) => {
                             let key = self.expand_word_str(kw).map_err(|_| None)?;
-                            let val = self.expand_word_str(w).map_err(|_| None)?;
-                            items.push((Some(key), vec![val]));
+                            let val = self.expand_word_str(&el.value).map_err(|_| None)?;
+                            items.push((Some(key), vec![val], el.append));
                         }
-                        None => items.push((None, self.expand_words(std::slice::from_ref(w)).map_err(|_| None)?)),
+                        None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|_| None)?, false)),
                     }
                 }
                 if !a.append {
@@ -1780,7 +1783,7 @@ impl Shell {
                     Some(Value::Arr(m)) => m.keys().next_back().map(|k| k + 1).unwrap_or(0),
                     _ => 0,
                 };
-                for (k, vals) in items {
+                for (k, vals, append) in items {
                     match k {
                         Some(key) => {
                             if !is_assoc {
@@ -1789,7 +1792,7 @@ impl Shell {
                                 }
                             }
                             let val = vals.into_iter().next().unwrap_or_default();
-                            self.set_elem(&a.name, &key, val, false).map_err(Some)?;
+                            self.set_elem(&a.name, &key, val, append).map_err(Some)?;
                         }
                         None => {
                             for v in vals {
@@ -1866,8 +1869,8 @@ impl Shell {
                 AssignValue::Array(elems) if a.index.is_none() => {
                     let mut parts = Vec::with_capacity(elems.len());
                     let mut failed = false;
-                    for (k, w) in elems {
-                        let (Ok(v), key) = (self.expand_word_str(w), k.as_ref().map(|kw| self.expand_word_str(kw))) else {
+                    for el in elems {
+                        let (Ok(v), key) = (self.expand_word_str(&el.value), el.key.as_ref().map(|kw| self.expand_word_str(kw))) else {
                             failed = true;
                             break;
                         };

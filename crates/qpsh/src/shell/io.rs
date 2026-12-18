@@ -325,6 +325,86 @@ unsafe extern "system" {
     fn SetFilePointerEx(h: sys::HANDLE, dist: i64, newpos: *mut i64, method: u32) -> i32;
 }
 
+/// Bytes from an fd one at a time, never consuming more than asked for:
+/// a seekable file is read in blocks and the unused part given back by
+/// [`ByteReader::finish`]; pipes and consoles are read a byte at a time.
+pub struct ByteReader<'a> {
+    fd: Option<&'a Fd>,
+    buf: Vec<u8>,
+    pos: usize,
+    seekable: bool,
+    /// Fd::Data: where reading started and how much was taken.
+    data_used: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    pub fn new(fd: Option<&'a Fd>) -> ByteReader<'a> {
+        let seekable = match fd {
+            Some(Fd::Handle(h)) if !h.console && !sys::is_pipe(h.raw()) => {
+                let mut cur: i64 = 0;
+                // SAFETY: a valid handle; a query that moves nothing.
+                unsafe { SetFilePointerEx(h.raw(), 0, &mut cur, 1) != 0 }
+            }
+            _ => false,
+        };
+        ByteReader { fd, buf: Vec::new(), pos: 0, seekable, data_used: 0 }
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<u8>> {
+        match self.fd {
+            None => Err(io::Error::other("Bad file descriptor")),
+            Some(Fd::Null) | Some(Fd::Buffer(_)) => Ok(None),
+            Some(Fd::Data(d)) => {
+                let pos = *d.pos.lock().unwrap();
+                let at = pos + self.data_used;
+                match d.data.get(at) {
+                    Some(&b) => {
+                        self.data_used += 1;
+                        Ok(Some(b))
+                    }
+                    None => Ok(None),
+                }
+            }
+            Some(Fd::Handle(h)) => {
+                if self.pos < self.buf.len() {
+                    self.pos += 1;
+                    return Ok(Some(self.buf[self.pos - 1]));
+                }
+                if self.seekable {
+                    self.buf.resize(8192, 0);
+                    let n = sys::read(h.raw(), &mut self.buf)?;
+                    self.buf.truncate(n);
+                    self.pos = 0;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    self.pos = 1;
+                    return Ok(Some(self.buf[0]));
+                }
+                let mut b = [0u8; 1];
+                let n = if h.console { read_console(h, &mut b)? } else { sys::read(h.raw(), &mut b)? };
+                Ok(if n == 0 { None } else { Some(b[0]) })
+            }
+        }
+    }
+
+    /// Give back what was read ahead.
+    pub fn finish(self) {
+        match self.fd {
+            Some(Fd::Data(d)) => {
+                let mut pos = d.pos.lock().unwrap();
+                *pos = (*pos + self.data_used).min(d.data.len());
+            }
+            Some(Fd::Handle(h)) if self.seekable && self.pos < self.buf.len() => {
+                let unused = (self.buf.len() - self.pos) as i64;
+                // SAFETY: a valid handle; moves back over unread bytes.
+                unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Returns Ok(None) if the handle is not seekable.
 fn read_record_seekable(h: &HandleFd, delim: u8, limit: usize) -> io::Result<Option<Option<Vec<u8>>>> {
     let mut cur: i64 = 0;

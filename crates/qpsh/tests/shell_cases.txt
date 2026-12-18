@@ -1322,3 +1322,83 @@ foo foo foo
 colon []
 X=2
 [exit 0]
+
+=== conformance-read
+--- script
+pr() { printf '[%s]' "$@"; echo; }
+echo -n ZZZ | { read x; echo "status=$? x=$x"; }
+echo 'a b c' > rn.txt; read -N 5 A B C < rn.txt; pr "$A" "$B" "$C"; read -n 4 A B C < rn.txt; pr "$A" "$B" "$C"
+read -a arr <<< 'a b c\ d'; pr "${arr[@]}"
+echo 'a\b\c\d\e\f' | (read -n 5; pr "$REPLY")
+printf '%s\n' 'a b\' 'c d' | (read -d ,; pr "$REPLY")
+printf '%s\n' 'a b\,c d' | (read -d ,; pr "$REPLY")
+IFS='x '; for t in x xx xxx xax xaxx 'x \ ' 'x\ '; do echo "$t" | (read a b; pr "$a" "$b"); done; IFS=' '
+echo 'Aa b \ a\ b' | (read a b c d; pr "$a" "$b" "$c" "$d")
+IFS=:; printf '%s\n' '  \\a :b\: c:d\' '  e' | (read a b c d; pr "$a" "$b" "$c" "$d"); IFS=' '
+read -t 0 < /dev/null; echo "t0=$?"
+{ read -d : part; echo "$part $?"; read -d : part; echo "[$part] $?"; } <<< 'foo:bar'
+printf 'l1\nl2\nl3' > lines.txt; while read l || [ -n "$l" ]; do echo "<$l>"; done < lines.txt
+--- expect
+status=1 x=ZZZ
+[a b c][][]
+[a][b][]
+[a][b][c d]
+[abcde]
+[a bc d
+]
+[a b,c d
+]
+[][]
+[][]
+[][xx]
+[][a]
+[][axx]
+[][ ]
+[][ ]
+[Aa][b][ a b][]
+[  \a ][b: c][d  e][]
+t0=0
+foo 0
+[bar
+] 1
+<l1>
+<l2>
+<l3>
+[exit 0]
+
+=== conformance-expansion
+--- script
+pr() { printf '[%s]' "$@"; echo "($#)"; }
+pr 1 ${u:-"2 3" "4 5"} 6
+pr 1${u:-"2 3" "4 5"}6
+pr ${u:-a b c} "${u:-'b'}"
+echo "${var-a\nb}" "${var-\}}" "${var-'}'}" "${var-"}"}"
+foo='a b c d'; pr "${foo%'c d'}" "${foo//'c d'/zzz}"
+v=hello; IFS=5; echo ${#v}; IFS=' '
+empty=(); pr "${empty[@]+plus}"; pr "${empty[@]-minus}"; echo "[${empty+plus}]"
+set -- '' ''; echo argv=${@-minus} argv=${@+plus} argv=${@:-minus} argv=${@:+plus}; set --
+HOME=/home/user; a=([2]=~ [4]=~:~); echo "${a[2]} ${a[4]}"
+declare -A b=(['home']=x ["hello"]=y); echo "${b[home]} ${b[hello]}"
+hello=100; c=([hello]=1 [hello]+=2); pr "${!c[@]}" "${c[@]}"
+echo $-; alias e=echo ll='ls -l'; alias e ll
+printf -v 'a[' %s x; echo "printf st=$?"
+--- expect
+[1][2 3][4 5][6](4)
+[12 3][4 56](2)
+[a][b][c]['b'](4)
+a\nb } '}' }
+[a b ][a b zzz](2)
+
+[](0)
+[minus](1)
+[]
+argv= argv=plus argv= argv=plus
+/home/user /home/user:/home/user
+x y
+[100][12](2)
+hB
+alias e='echo'
+alias ll='ls -l'
+case.sh: line 14: printf: `a[': not a valid identifier
+printf st=2
+[exit 0]

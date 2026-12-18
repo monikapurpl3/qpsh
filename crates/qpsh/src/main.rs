@@ -362,6 +362,10 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     }
     if let Some(cmd) = command {
         sh.script_name = sh.arg0.clone();
+        sh.opts.invoked = Some('c');
+        if force_interactive {
+            sh.interactive = true;
+        }
         return sh.run_script(&cmd);
     }
     if !read_stdin && !rest.is_empty() {
@@ -391,6 +395,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     if read_stdin {
         sh.positional = rest.to_vec();
     }
+    sh.opts.invoked = Some('s');
     let stdin_console = sh.fds.get(0).is_some_and(|f| f.is_console());
     let stdout_console = sh.fds.get(2).is_some_and(|f| f.is_console());
     if force_interactive || (stdin_console && stdout_console) {

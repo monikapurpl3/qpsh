@@ -58,6 +58,8 @@ fn is_meta(c: char) -> bool {
 pub struct Parser {
     src: Vec<char>,
     pos: usize,
+    /// Inside "..." (the word of ${v-word} follows double-quote rules).
+    dq_depth: u32,
     pub line: u32,
     aliases: Option<Arc<HashMap<String, String>>>,
     /// (alias name, end position of its expansion) — prevents recursion.
@@ -82,6 +84,7 @@ impl Parser {
         Parser {
             src,
             pos: 0,
+            dq_depth: 0,
             line,
             aliases: None,
             alias_guard: Vec::new(),
@@ -1123,7 +1126,7 @@ impl Parser {
         Ok(Some(Assign { name, index, append, value: AssignValue::Scalar(value) }))
     }
 
-    fn parse_array_elems(&mut self) -> PResult<Vec<(Option<Word>, Word)>> {
+    fn parse_array_elems(&mut self) -> PResult<Vec<ArrayElem>> {
         let mut elems = Vec::new();
         loop {
             self.skip_ws_nl();
@@ -1139,23 +1142,12 @@ impl Parser {
                 Some(w) => w,
                 None => return self.unexpected(),
             };
-            // [key]=value ?
-            if let Some(WordPart::Lit(s)) = w.parts.first() {
-                if s.starts_with('[') {
-                    if let Some(close) = s.find("]=") {
-                        let key = Word::lit(&s[1..close]);
-                        let mut vparts = Vec::new();
-                        let rest = &s[close + 2..];
-                        if !rest.is_empty() {
-                            vparts.push(WordPart::Lit(rest.to_string()));
-                        }
-                        vparts.extend(w.parts[1..].iter().cloned());
-                        elems.push((Some(key), Word { parts: vparts }));
-                        continue;
-                    }
-                }
+            // [key]=value or [key]+=value (the key may be quoted or expanded).
+            if let Some(el) = split_keyed_elem(&w) {
+                elems.push(el);
+                continue;
             }
-            elems.push((None, w));
+            elems.push(ArrayElem { key: None, value: w, append: false });
         }
         Ok(elems)
     }
@@ -1515,6 +1507,13 @@ impl Parser {
     }
 
     fn read_dquote(&mut self) -> PResult<Vec<WordPart>> {
+        self.dq_depth += 1;
+        let r = self.read_dquote_inner();
+        self.dq_depth -= 1;
+        r
+    }
+
+    fn read_dquote_inner(&mut self) -> PResult<Vec<WordPart>> {
         let mut b = WordBuilder::default();
         loop {
             let c = match self.peek() {
@@ -1827,19 +1826,19 @@ impl Parser {
                 match self.peek() {
                     Some('-') => {
                         self.bump();
-                        ParamOp::Default(true, self.read_until(&['}'])?)
+                        ParamOp::Default(true, self.read_value_word()?)
                     }
                     Some('=') => {
                         self.bump();
-                        ParamOp::Assign(true, self.read_until(&['}'])?)
+                        ParamOp::Assign(true, self.read_value_word()?)
                     }
                     Some('?') => {
                         self.bump();
-                        ParamOp::Error(true, self.read_until(&['}'])?)
+                        ParamOp::Error(true, self.read_value_word()?)
                     }
                     Some('+') => {
                         self.bump();
-                        ParamOp::Alt(true, self.read_until(&['}'])?)
+                        ParamOp::Alt(true, self.read_value_word()?)
                     }
                     _ => {
                         let off = self.read_until(&[':', '}'])?;
@@ -1855,19 +1854,19 @@ impl Parser {
             }
             '-' => {
                 self.bump();
-                ParamOp::Default(false, self.read_until(&['}'])?)
+                ParamOp::Default(false, self.read_value_word()?)
             }
             '=' => {
                 self.bump();
-                ParamOp::Assign(false, self.read_until(&['}'])?)
+                ParamOp::Assign(false, self.read_value_word()?)
             }
             '?' => {
                 self.bump();
-                ParamOp::Error(false, self.read_until(&['}'])?)
+                ParamOp::Error(false, self.read_value_word()?)
             }
             '+' => {
                 self.bump();
-                ParamOp::Alt(false, self.read_until(&['}'])?)
+                ParamOp::Alt(false, self.read_value_word()?)
             }
             '#' => {
                 self.bump();
@@ -1934,6 +1933,76 @@ impl Parser {
     }
 
     /// Read an embedded word until one of `stops` (unquoted, not nested).
+    /// The word of ${v-word}, ${v=word}, ${v?word}, ${v+word}: inside
+    /// "..." it follows double-quote rules (' is literal, \ escapes only
+    /// $ ` " \ } and newline), as in bash.
+    fn read_value_word(&mut self) -> PResult<Word> {
+        if self.dq_depth == 0 {
+            return self.read_until(&['}']);
+        }
+        let mut b = WordBuilder::default();
+        let mut depth = 0i32;
+        loop {
+            let c = match self.peek() {
+                Some(c) => c,
+                None => return self.eof_err(" (looking for `}')"),
+            };
+            if depth == 0 && c == '}' {
+                break;
+            }
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if c == '\'' {
+                // Literal quotes, but a } between them doesn't end the word.
+                b.quoted('\'');
+                self.bump();
+                while let Some(q) = self.peek() {
+                    self.bump();
+                    b.quoted(q);
+                    if q == '\'' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\\' {
+                match self.peek_at(1) {
+                    Some('\n') => {
+                        self.bump();
+                        self.bump();
+                    }
+                    Some(n) if matches!(n, '$' | '`' | '"' | '\\' | '}') => {
+                        self.bump();
+                        self.bump();
+                        b.quoted(n);
+                    }
+                    _ => {
+                        self.bump();
+                        b.quoted('\\');
+                    }
+                }
+                continue;
+            }
+            if c == '"' {
+                // A nested "..." quotes its contents.
+                self.bump();
+                for p in self.read_dquote()? {
+                    b.part(p);
+                }
+                continue;
+            }
+            if self.read_special(&mut b, Mode::Embedded)? {
+                continue;
+            }
+            b.quoted(c);
+            self.bump();
+        }
+        Ok(b.finish().unwrap_or_default())
+    }
+
     fn read_until(&mut self, stops: &[char]) -> PResult<Word> {
         let mut b = WordBuilder::default();
         let mut depth = 0i32;
@@ -2261,4 +2330,44 @@ mod tests {
             panic!();
         }
     }
+}
+
+/// `[key]=value` / `[key]+=value` in an array literal: the key is
+/// everything between the leading `[` and the `]=` in an unquoted part.
+fn split_keyed_elem(w: &Word) -> Option<ArrayElem> {
+    let WordPart::Lit(first) = w.parts.first()? else { return None };
+    if !first.starts_with('[') {
+        return None;
+    }
+    let mut key: Vec<WordPart> = Vec::new();
+    for (pi, p) in w.parts.iter().enumerate() {
+        let WordPart::Lit(s) = p else {
+            if pi == 0 {
+                return None;
+            }
+            key.push(p.clone());
+            continue;
+        };
+        let text = if pi == 0 { &s[1..] } else { &s[..] };
+        let found = text.find("]=").map(|i| (i, i + 2, false)).into_iter().chain(text.find("]+=").map(|i| (i, i + 3, true))).min_by_key(|x| x.0);
+        match found {
+            Some((close, after, append)) => {
+                if close > 0 {
+                    key.push(WordPart::Lit(text[..close].to_string()));
+                }
+                let mut vparts = Vec::new();
+                if after < text.len() {
+                    vparts.push(WordPart::Lit(text[after..].to_string()));
+                }
+                vparts.extend(w.parts[pi + 1..].iter().cloned());
+                return Some(ArrayElem { key: Some(Word { parts: key }), value: Word { parts: tilde_in_assignment(vparts) }, append });
+            }
+            None => {
+                if !text.is_empty() {
+                    key.push(WordPart::Lit(text.to_string()));
+                }
+            }
+        }
+    }
+    None
 }

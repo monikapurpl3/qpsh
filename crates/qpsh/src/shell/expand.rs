@@ -402,44 +402,31 @@ impl Shell {
         Ok((self.get(name).map(|v| vec![v]).unwrap_or_default(), false))
     }
 
+    /// $-: the letters in bash's order, then c (-c) or s (stdin).
     pub fn flags_string(&self) -> String {
-        let mut s = String::new();
         let o = &self.opts;
-        if o.allexport {
-            s.push('a');
+        let mut s = String::new();
+        for (on, c) in [
+            (o.allexport, 'a'),
+            (o.errexit, 'e'),
+            (o.noglob, 'f'),
+            (o.hashall, 'h'),
+            (self.interactive, 'i'),
+            (o.monitor, 'm'),
+            (o.noexec, 'n'),
+            (o.nounset, 'u'),
+            (o.verbose, 'v'),
+            (o.xtrace, 'x'),
+            (true, 'B'),
+            (o.noclobber, 'C'),
+            (o.histexpand, 'H'),
+        ] {
+            if on {
+                s.push(c);
+            }
         }
-        if o.errexit {
-            s.push('e');
-        }
-        if o.noglob {
-            s.push('f');
-        }
-        if o.hashall {
-            s.push('h');
-        }
-        if self.interactive {
-            s.push('i');
-        }
-        if o.histexpand {
-            s.push('H');
-        }
-        if o.monitor {
-            s.push('m');
-        }
-        if o.noexec {
-            s.push('n');
-        }
-        if o.nounset {
-            s.push('u');
-        }
-        if o.verbose {
-            s.push('v');
-        }
-        if o.xtrace {
-            s.push('x');
-        }
-        if o.noclobber {
-            s.push('C');
+        if let Some(c) = o.invoked {
+            s.push(c);
         }
         s
     }
@@ -463,7 +450,12 @@ impl Shell {
                     let (v, _) = self.param_values(pe)?;
                     !v.is_empty()
                 } else {
-                    self.is_set(name)
+                    // An array without a subscript is its element 0.
+                    match self.var(name).and_then(|v| v.value.as_ref()) {
+                        Some(Value::Arr(m)) => m.contains_key(&0),
+                        Some(Value::Assoc(m)) => m.contains_key("0"),
+                        _ => self.is_set(name),
+                    }
                 }
             }
         })
@@ -491,7 +483,8 @@ impl Shell {
                     vals.first().map(|s| s.chars().count()).unwrap_or(0)
                 };
                 let t = n.to_string();
-                e.cur.push_quoted(&t);
+                // Unquoted, the length splits like any expansion (IFS=5).
+                if in_dq { e.cur.push_quoted(&t) } else { e.push_split(&t, ifs) }
                 return Ok(());
             }
             ParamOp::Plain => {
@@ -522,18 +515,26 @@ impl Shell {
         let (vals, is_list) = self.param_values(pe)?;
         let multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
         let joined = vals.join(&star_sep(&ifs_var));
-        let null = vals.iter().all(|v| v.is_empty());
+        // For $@ / a[@], "null" is about the joined "$*": ("" "") isn't null.
+        let null = if multi { joined.is_empty() } else { vals.iter().all(|v| v.is_empty()) };
         match &pe.op {
             ParamOp::Default(colon, w) | ParamOp::Alt(colon, w) => {
                 let use_word_default = if *colon { !set || null } else { !set };
                 let is_alt = matches!(pe.op, ParamOp::Alt(..));
                 let take_word = if is_alt { !use_word_default } else { use_word_default };
                 if take_word {
-                    // Expand word in the same quoting context.
+                    // Expand word in the same quoting context. Unquoted, its
+                    // literal text splits like an expansion result:
+                    // ${x:-a "b c"} gives two fields.
                     if in_dq {
                         self.expand_parts(&w.parts, e, true, ifs)?;
                     } else {
-                        self.expand_parts(&w.parts, e, false, ifs)?;
+                        for p in &w.parts {
+                            match p {
+                                WordPart::Lit(s) => e.push_split(s, ifs),
+                                _ => self.expand_parts(std::slice::from_ref(p), e, false, ifs)?,
+                            }
+                        }
                     }
                 } else if !is_alt {
                     if multi {
@@ -946,8 +947,10 @@ impl Shell {
     }
 }
 
+/// "$@"-like: with no elements, the quoted word disappears ("${a[@]+x}",
+/// "${a[@]:1}", "${a[@]#p}" included).
 fn is_at_expansion(pe: &ParamExp) -> bool {
-    matches!(pe.op, ParamOp::Plain)
+    !matches!(pe.op, ParamOp::Length | ParamOp::Assign(..) | ParamOp::Error(..))
         && (pe.name == "@" || pe.index.as_ref().is_some_and(|w| w.as_plain().as_deref() == Some("@")))
 }
 

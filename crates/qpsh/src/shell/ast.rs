@@ -18,10 +18,18 @@ pub enum WordPart {
     /// `<(cmd)` (false) or `>(cmd)` (true).
     ProcSub(Arc<Node>, bool),
     /// Array literal in a declaration builtin argument: `declare a=(x y)`.
-    ArrayLit(Vec<(Option<Word>, Word)>),
+    ArrayLit(Vec<ArrayElem>),
     /// A `${...}` qpsh can't parse: as in bash, an error when it is
     /// expanded ("bad substitution", status 1), not when it is read.
     BadSubst(String),
+}
+
+/// An element of an array literal: `value`, `[key]=value`, `[key]+=value`.
+#[derive(Debug, Clone)]
+pub struct ArrayElem {
+    pub key: Option<Word>,
+    pub value: Word,
+    pub append: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,7 +155,7 @@ pub struct Assign {
 pub enum AssignValue {
     Scalar(Word),
     /// name=(a b [k]=v)
-    Array(Vec<(Option<Word>, Word)>),
+    Array(Vec<ArrayElem>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
