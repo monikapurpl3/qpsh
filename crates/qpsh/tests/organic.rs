@@ -13,8 +13,10 @@ fn organic_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../organic/tests")
 }
 
+/// A fresh directory outside the source tree: an organic project in a
+/// parent directory (the repository itself may have one) would activate.
 fn tmp(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let d = std::env::temp_dir().join("qpsh-organic-tests").join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
