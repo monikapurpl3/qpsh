@@ -439,6 +439,44 @@ struct Env<'a> {
 }
 
 /// Entry point: `args[0]` is the program name.
+/// A makefile read from standard input, stored in the temp folder.
+struct TempMakefile {
+    path: std::path::PathBuf,
+    name: String,
+}
+
+impl TempMakefile {
+    fn create(data: &[u8]) -> std::io::Result<TempMakefile> {
+        let dir = qcore::temp_dir();
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ ((std::process::id() as u64) << 20);
+        let chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        loop {
+            let mut n = String::from("Gm");
+            for _ in 0..6 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                n.push(chars[(seed % chars.len() as u64) as usize] as char);
+            }
+            let path = dir.join(&n);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    std::io::Write::write_all(&mut f, data)?;
+                    return Ok(TempMakefile { name: qcore::display_path(&path), path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for TempMakefile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg: &MakeConfig) -> i32 {
     let prog = args.first().map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s).trim_end_matches(".exe").to_string()).unwrap_or_else(|| "make".into());
     let make_cmd = args.first().cloned().unwrap_or_else(|| "make".into());
@@ -455,7 +493,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
         Ok(c) => c,
         Err(_) => Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false },
     };
-    let cli = match parse_cli(&args[1.min(args.len())..], &mut opts, false) {
+    let mut cli = match parse_cli(&args[1.min(args.len())..], &mut opts, false) {
         Ok(c) => c,
         Err(e) => {
             say_err(&e);
@@ -467,6 +505,26 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
         host.write_out(help_text(&prog).as_bytes());
         return 0;
     }
+    // `-f -`: like GNU make, copy standard input to a temporary makefile
+    // (its name shows in messages and MAKEFILE_LIST), removed at the end.
+    let _stdin_makefile = if cli.makefiles.iter().any(|f| f == "-") {
+        let mut data = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut ctx.stdin, &mut data);
+        match TempMakefile::create(&data) {
+            Ok(t) => {
+                for f in cli.makefiles.iter_mut().filter(|f| *f == "-") {
+                    *f = t.name.clone();
+                }
+                Some(t)
+            }
+            Err(e) => {
+                say_err(&format!("cannot store makefile from stdin to a temporary file: {e}"));
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     if cli.version {
         host.write_out(format!("GNU Make {VERSION} (qmake, native Windows build)\nBuilt for x86_64-pc-windows-msvc\nLicense: EUPL-1.2\n").as_bytes());
         return 0;

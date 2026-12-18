@@ -1048,3 +1048,17 @@ sh: line 1: nosuchcmd_q: command not found
 still running
 after
 [exit 0]
+
+=== make-makefile-from-stdin
+--- script
+printf '%s\n' 'TRUE=$(BAR$(V))' 'BAR0=false' 'BAR1=true' 'V=1' 'am__doit:' '	@$(TRUE)' '.PHONY: am__doit' | make -f -; echo "nested st=$?"
+printf 'X:=$(words $(MAKEFILE_LIST))\nall:\n\t@echo "[$(X)] stdin makefile"; false\n' | make -f - 2>&1 | sed 's,[^ []*Gm[A-Za-z0-9]*,TMP,g'
+printf 'a:\n\t@echo a from file\n' > mk1
+printf 'b: a\n\t@echo b from stdin\n' | make -f mk1 -f - b
+--- expect
+nested st=0
+[1] stdin makefile
+make: *** [TMP:3: all] Error 1
+a from file
+b from stdin
+[exit 0]
