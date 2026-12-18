@@ -9,6 +9,7 @@ mod envimport;
 mod host;
 mod interactive;
 mod lineedit;
+mod makeworker;
 mod shell;
 mod sys;
 
@@ -60,6 +61,10 @@ fn real_main(args: Vec<String>) -> i32 {
     }
     if name == "qpsh" && args.get(1).is_some_and(|a| a == "--install") {
         return install(&args[2..]);
+    }
+    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--make-worker") {
+        sys::set_isolated();
+        return makeworker::worker_main();
     }
     let mut sh = Shell::new();
     import_env(&mut sh, &name);

@@ -154,10 +154,10 @@ pkg-config --cflags --libs libpng zlib
 * A failed recipe with a missing tool prints a hint naming installed
   alternatives. `QMAKE_HINTS=0` keeps the output to exactly what GNU make
   prints.
-* `QMAKE_ISOLATE=1` runs each recipe in its own qpsh process, so a crash
-  fails only that recipe (`Error 139`) and the other jobs finish. It costs
-  a process per recipe line: +3% for x264, +14% for FFmpeg, +42% for a
-  CMake-generated build (curl), so it is off by default.
+* `QMAKE_ISOLATE=1` runs recipes in qpsh worker processes (one per job,
+  reused), so a crash fails only that recipe (`Error 139`) and the other
+  jobs finish. Builds take 1-3% longer (x264, curl's CMake makefiles,
+  FFmpeg); it is off by default.
 * CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
   `-G Ninja`; running `cmake`, `meson` or `ninja` loads the MSVC
   environment like `cl` does. CMake picks the first compiler it finds

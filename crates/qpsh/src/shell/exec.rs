@@ -148,6 +148,13 @@ impl Job {
     }
 }
 
+/// See [`Shell::child_std`].
+pub struct ChildStd {
+    pub handles: [Option<sys::HANDLE>; 3],
+    pub keep: Vec<std::os::windows::io::OwnedHandle>,
+    pub threads: Vec<std::thread::JoinHandle<()>>,
+}
+
 pub struct Global {
     pub start: Instant,
     pub exe: PathBuf,
@@ -2011,6 +2018,49 @@ impl Shell {
     /// Spawn with this shell's fds, cwd and environment.
     pub fn spawn_raw(&mut self, app: &Path, cmdline: &str) -> std::io::Result<sys::Child> {
         let env = self.env_block();
+        let ChildStd { handles, keep, threads } = self.child_std()?;
+        let req = sys::SpawnReq {
+            app,
+            cmdline,
+            env: Some(&env),
+            cwd: &self.cwd,
+            stdin: handles[0],
+            stdout: handles[1],
+            stderr: handles[2],
+            new_group: false,
+        };
+        let r = sys::spawn(&req);
+        drop(keep); // close our pipe ends so EOF propagates
+        if threads.is_empty() {
+            return r;
+        }
+        match r {
+            Ok(child) => {
+                // Tie the I/O threads to the child: wait in a guard.
+                let h = sys::dup(sys::raw(&child.handle))?;
+                let waiter = std::thread::spawn(move || {
+                    let c = sys::Child { handle: h, pid: 0 };
+                    c.wait();
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                });
+                PENDING_IO.with(|p| p.borrow_mut().push(waiter));
+                Ok(child)
+            }
+            Err(e) => {
+                for t in threads {
+                    let _ = t.join();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Handles for another process's fds 0-2: real handles as they are,
+    /// memory buffers and data through pipes served by threads. `keep`
+    /// holds our ends of those pipes until the process has its copies.
+    pub fn child_std(&self) -> std::io::Result<ChildStd> {
         let mut keep: Vec<std::os::windows::io::OwnedHandle> = Vec::new();
         let mut threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let mut handles: [Option<sys::HANDLE>; 3] = [None, None, None];
@@ -2065,42 +2115,7 @@ impl Shell {
                 }
             }
         }
-        let req = sys::SpawnReq {
-            app,
-            cmdline,
-            env: Some(&env),
-            cwd: &self.cwd,
-            stdin: handles[0],
-            stdout: handles[1],
-            stderr: handles[2],
-            new_group: false,
-        };
-        let r = sys::spawn(&req);
-        drop(keep); // close our pipe ends so EOF propagates
-        if threads.is_empty() {
-            return r;
-        }
-        match r {
-            Ok(child) => {
-                // Tie the I/O threads to the child: wait in a guard.
-                let h = sys::dup(sys::raw(&child.handle))?;
-                let waiter = std::thread::spawn(move || {
-                    let c = sys::Child { handle: h, pid: 0 };
-                    c.wait();
-                    for t in threads {
-                        let _ = t.join();
-                    }
-                });
-                PENDING_IO.with(|p| p.borrow_mut().push(waiter));
-                Ok(child)
-            }
-            Err(e) => {
-                for t in threads {
-                    let _ = t.join();
-                }
-                Err(e)
-            }
-        }
+        Ok(ChildStd { handles, keep, threads })
     }
 
     // ------------------------------------------------------------ substitution

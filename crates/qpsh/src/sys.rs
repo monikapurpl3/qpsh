@@ -211,6 +211,9 @@ unsafe extern "system" {
     fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
     fn GetStdHandle(n: u32) -> HANDLE;
+    fn SetStdHandle(n: u32, h: HANDLE) -> BOOL;
+    fn CreateEventW(sa: *const SECURITY_ATTRIBUTES, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
+    fn SetEvent(h: HANDLE) -> BOOL;
     fn GetConsoleMode(h: HANDLE, mode: *mut u32) -> BOOL;
     fn SetConsoleMode(h: HANDLE, mode: u32) -> BOOL;
     fn GetFileType(h: HANDLE) -> u32;
@@ -234,7 +237,7 @@ unsafe extern "system" {
     fn GetModuleFileNameW(m: HANDLE, buf: *mut u16, n: u32) -> u32;
     fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, max: u32, outb: u32, inb: u32, timeout: u32, sa: *const SECURITY_ATTRIBUTES) -> HANDLE;
     fn ConnectNamedPipe(h: HANDLE, ov: *mut c_void) -> BOOL;
-    fn GetSystemTimeAsFileTime(ft: *mut FILETIME);
+    fn GetSystemTimePreciseAsFileTime(ft: *mut FILETIME);
     fn GetEnvironmentStringsW() -> *mut u16;
     fn FreeEnvironmentStringsW(p: *mut u16) -> BOOL;
     fn GetTickCount64() -> u64;
@@ -285,6 +288,38 @@ pub fn std_handle(which: u32) -> Option<OwnedHandle> {
 pub fn raw_std_handle(which: u32) -> HANDLE {
     unsafe { GetStdHandle(which) }
 }
+
+pub fn set_std_handle(which: u32, h: HANDLE) {
+    // SAFETY: plain value; a stale handle is the caller's concern.
+    unsafe { SetStdHandle(which, h) };
+}
+
+/// Duplicate a handle into another process; the value is valid there.
+pub fn dup_to(process: HANDLE, h: HANDLE) -> io::Result<usize> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid handles and out pointer.
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), h, process, &mut out, 0, 0, DUPLICATE_SAME_ACCESS) };
+    if ok == 0 {
+        return Err(last_err());
+    }
+    Ok(out as usize)
+}
+
+/// An unnamed auto-reset event.
+pub fn event() -> io::Result<OwnedHandle> {
+    // SAFETY: no attributes, no name.
+    let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if h.is_null() {
+        return Err(last_err());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
+}
+
+pub fn set_event(h: HANDLE) {
+    // SAFETY: a handle value; failure is harmless.
+    unsafe { SetEvent(h) };
+}
+
 
 /// Anonymous pipe (read end, write end), both non-inheritable.
 pub fn pipe(size: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
@@ -430,7 +465,7 @@ pub fn tick_ms() -> u64 {
 
 pub fn now_filetime() -> u64 {
     let mut ft = FILETIME::default();
-    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
     ft.as_u64()
 }
 
@@ -508,18 +543,29 @@ unsafe extern "system" fn crash_filter(info: *mut ExceptionPointers) -> i32 {
         _ => "fatal exception",
     };
     let v = env!("CARGO_PKG_VERSION");
-    let msg = if std::env::var_os("QPSH_ISOLATED").is_some() {
+    let msg = if ISOLATED.load(std::sync::atomic::Ordering::Relaxed) {
         // A make recipe run in its own process: only it has ended.
         format!("\nqpsh {v}: the recipe's shell crashed ({what}, code 0x{code:08X} at 0x{addr:X}).\nPlease report it: https://github.com/monikapurpl3/qpsh/issues\n")
     } else {
         format!(
             "\nqpsh {v}: crashed ({what}, code 0x{code:08X} at 0x{addr:X}); every shell and job in this qpsh process has ended.\n\
-             With make -j, QMAKE_ISOLATE=1 runs each recipe in its own process, so a crash ends only that recipe.\n\
+             With make -j, QMAKE_ISOLATE=1 runs recipes in separate processes, so a crash ends only that recipe.\n\
              Please report it: https://github.com/monikapurpl3/qpsh/issues\n"
         )
     };
     let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
     1 // EXCEPTION_EXECUTE_HANDLER: end the process with the exception code
+}
+
+static ISOLATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process is a make worker: a crash ends only the recipe it runs.
+pub fn set_isolated() {
+    ISOLATED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_isolated() -> bool {
+    ISOLATED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn install_crash_filter() {

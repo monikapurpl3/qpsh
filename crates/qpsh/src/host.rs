@@ -318,7 +318,7 @@ fn shell_kind(shell: &str) -> ShellKind {
 }
 
 /// Apply `.SHELLFLAGS` like `-ec`, `-o pipefail -c`, `-eu -o pipefail -c`.
-fn apply_shellflags(sh: &mut Shell, flags: &str) {
+pub(crate) fn apply_shellflags(sh: &mut Shell, flags: &str) {
     let mut it = flags.split_whitespace();
     while let Some(f) = it.next() {
         if f == "-o" || f == "+o" {
@@ -340,31 +340,19 @@ fn apply_shellflags(sh: &mut Shell, flags: &str) {
 
 pub struct QMakeHost {
     fds: FdTable,
+    /// Worker processes for QMAKE_ISOLATE=1.
+    workers: crate::makeworker::PoolUse,
 }
 
 impl QMakeHost {
     fn run_in(&self, script: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str, fds: FdTable) -> i32 {
         let kind = shell_kind(shell);
         let mut sh = Shell::from_env(env, cwd, fds);
-        // QMAKE_ISOLATE=1: each recipe in its own qpsh process, so a crash
+        // QMAKE_ISOLATE=1: each recipe in a worker process, so a crash
         // (anything qpsh can't contain in-process) ends only that recipe.
         let isolate = env.iter().rev().find(|(k, _)| k == "QMAKE_ISOLATE").is_some_and(|(_, v)| v == "1");
         let st = match kind {
-            ShellKind::Posix { .. } if isolate => {
-                let exe = crate::shell::exec::global().exe.clone();
-                let mut argv: Vec<String> = vec![qcore::display_path(&exe)];
-                argv.extend(shellflags.split_whitespace().map(|s| s.to_string()));
-                argv.push(script.to_string());
-                argv.push("sh".into());
-                let _ = sh.set_exported("QPSH_ISOLATED", "1");
-                match sh.spawn_external(&exe, &argv) {
-                    Ok(c) => sh.wait_child(&c, "sh"),
-                    Err(e) => {
-                        sh.error(format!("{}: {}", qcore::display_path(&exe), qcore::strerror(&e)));
-                        127
-                    }
-                }
-            }
+            ShellKind::Posix { bash } if isolate => self.workers.pool().run(&mut sh, script, env, bash, shellflags),
             ShellKind::Posix { bash } => {
                 if bash {
                     sh.is_bash = true;
@@ -472,7 +460,7 @@ fn make_config(sh: &Shell) -> qmake::MakeConfig {
 
 /// `make` builtin: GNU make, in-process, with recipes run by qpsh.
 pub fn run_make(sh: &mut Shell, argv: &[String]) -> i32 {
-    let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone() });
+    let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone(), workers: crate::makeworker::PoolUse::new() });
     let cfg = make_config(sh);
     with_ctx(sh, "make", argv, |a, ctx| qmake::main(a, ctx, host.clone(), &cfg))
 }
