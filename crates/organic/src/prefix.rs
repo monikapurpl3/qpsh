@@ -86,7 +86,7 @@ fn getenv<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 /// Triplets in order of preference for this machine.
-fn preferred_triplets(env: &[(String, String)]) -> Vec<String> {
+pub(crate) fn preferred_triplets(env: &[(String, String)]) -> Vec<String> {
     let mut v = Vec::new();
     for k in ["VCPKG_TARGET_TRIPLET", "VCPKG_DEFAULT_TRIPLET"] {
         if let Some(t) = getenv(env, k) {
@@ -222,6 +222,10 @@ pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
             if lib.is_dir() {
                 push(Prefix { kind: Kind::Organic, root: lib, detail: String::new(), source: qcore::display_path(&dir) });
             }
+            // Its [vcpkg] libraries.
+            if let Some((root, t)) = pick_triplet(&dir.join(".organic").join("vcpkg").join("vcpkg_installed"), env) {
+                push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
+            }
         }
         if found {
             break;
@@ -242,6 +246,9 @@ pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
     let global = crate::conda::cache_root().join("global").join("env").join("Library");
     if global.is_dir() {
         push(Prefix { kind: Kind::Global, root: global, detail: String::new(), source: "organic add -g".into() });
+    }
+    if let Some((root, t)) = pick_triplet(&crate::conda::cache_root().join("global").join("vcpkg").join("vcpkg_installed"), env) {
+        push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: "organic add -g".into() });
     }
     out
 }

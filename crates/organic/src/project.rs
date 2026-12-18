@@ -64,19 +64,29 @@ impl Project {
     pub fn env_dir(&self) -> PathBuf {
         if self.global { self.root.join("env") } else { self.root.join(".organic").join("env") }
     }
-    fn lock(&self) -> PathBuf {
+    /// Where the `[vcpkg]` libraries are built: a generated vcpkg manifest
+    /// project whose vcpkg_installed/<triplet> is one of the prefixes.
+    pub fn vcpkg_dir(&self) -> PathBuf {
+        if self.global { self.root.join("vcpkg") } else { self.root.join(".organic").join("vcpkg") }
+    }
+    pub fn lock(&self) -> PathBuf {
         self.root.join(LOCK)
     }
 }
 
 // ------------------------------------------------------------ organic.toml
 
-/// `[dependencies]` entries and the channel, in file order.
+/// `[dependencies]` (conda-forge) and `[vcpkg]` entries and the channel,
+/// in file order.
 pub struct Manifest {
     pub deps: Vec<(String, String)>,
+    pub vcpkg: Vec<(String, String)>,
     pub channel: String,
     text: String,
 }
+
+pub const DEPS: &str = "dependencies";
+pub const VCPKG: &str = "vcpkg";
 
 fn unquote(v: &str) -> String {
     let v = v.trim();
@@ -87,7 +97,7 @@ fn unquote(v: &str) -> String {
 impl Manifest {
     pub fn read(path: &Path) -> Manifest {
         let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
-        let mut m = Manifest { deps: Vec::new(), channel: DEFAULT_CHANNEL.into(), text: text.clone() };
+        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), channel: DEFAULT_CHANNEL.into(), text: text.clone() };
         let mut section = String::new();
         for line in text.lines() {
             let t = line.trim();
@@ -101,7 +111,8 @@ impl Manifest {
             let Some((k, v)) = t.split_once('=') else { continue };
             let (k, v) = (unquote(k), unquote(v));
             match section.as_str() {
-                "dependencies" => m.deps.push((k, v)),
+                DEPS => m.deps.push((k, v)),
+                VCPKG => m.vcpkg.push((k, v)),
                 "organic" if k == "channel" => m.channel = v,
                 _ => {}
             }
@@ -116,10 +127,21 @@ impl Manifest {
             .to_string()
     }
 
-    /// Set (or add) a dependency, keeping the rest of the file as it is.
+    /// Set (or add) a conda-forge dependency, keeping the rest of the file
+    /// as it is.
     pub fn set(&mut self, name: &str, spec: &str) {
+        self.set_in(DEPS, name, spec);
+    }
+
+    /// Set (or add) an entry of `[dependencies]` or `[vcpkg]`; a name lives
+    /// in one of them only.
+    pub fn set_in(&mut self, which: &str, name: &str, spec: &str) {
         if self.text.trim().is_empty() {
             self.text = Manifest::new_text();
+        }
+        let other = if which == DEPS { VCPKG } else { DEPS };
+        if self.list(other).iter().any(|(k, _)| k == name) {
+            self.remove_from(other, name);
         }
         let line = format!("{name} = \"{spec}\"");
         let mut lines: Vec<String> = self.text.lines().map(|l| l.to_string()).collect();
@@ -130,12 +152,12 @@ impl Manifest {
             let t = l.trim().to_string();
             if t.starts_with('[') {
                 section = t.trim_matches(['[', ']']).trim().to_string();
-                if section == "dependencies" {
+                if section == which {
                     header = Some(i);
                 }
                 continue;
             }
-            if section == "dependencies" && !t.is_empty() && !t.starts_with('#') {
+            if section == which && !t.is_empty() && !t.starts_with('#') {
                 last_entry = Some(i);
                 if t.split_once('=').is_some_and(|(k, _)| unquote(k) == name) {
                     *l = line.clone();
@@ -150,21 +172,39 @@ impl Manifest {
                     if !lines.last().is_some_and(|l| l.is_empty()) {
                         lines.push(String::new());
                     }
-                    lines.push("[dependencies]".into());
+                    if which == VCPKG {
+                        lines.push("# Libraries conda-forge doesn't have, built from source by vcpkg".into());
+                        lines.push("# into .organic/vcpkg. Versions come from vcpkg's baseline (organic.lock).".into());
+                    }
+                    lines.push(format!("[{which}]"));
                     lines.push(line);
                 }
             }
         }
         self.text = lines.join("\n") + "\n";
-        match self.deps.iter_mut().find(|(k, _)| k == name) {
+        let list = if which == DEPS { &mut self.deps } else { &mut self.vcpkg };
+        match list.iter_mut().find(|(k, _)| k == name) {
             Some(d) => d.1 = spec.to_string(),
-            None => self.deps.push((name.to_string(), spec.to_string())),
+            None => list.push((name.to_string(), spec.to_string())),
         }
     }
 
+    fn list(&self, which: &str) -> &[(String, String)] {
+        if which == DEPS { &self.deps } else { &self.vcpkg }
+    }
+
+    /// Remove a library from whichever section has it.
     pub fn remove(&mut self, name: &str) -> bool {
-        let before = self.deps.len();
-        self.deps.retain(|(k, _)| k != name);
+        let a = self.remove_from(DEPS, name);
+        let b = self.remove_from(VCPKG, name);
+        a || b
+    }
+
+    fn remove_from(&mut self, which: &str, name: &str) -> bool {
+        let list = if which == DEPS { &mut self.deps } else { &mut self.vcpkg };
+        let before = list.len();
+        list.retain(|(k, _)| k != name);
+        let removed = before != list.len();
         let mut section = String::new();
         let kept: Vec<&str> = self
             .text
@@ -175,11 +215,11 @@ impl Manifest {
                     section = t.trim_matches(['[', ']']).trim().to_string();
                     return true;
                 }
-                !(section == "dependencies" && t.split_once('=').is_some_and(|(k, _)| unquote(k) == name))
+                !(section == which && t.split_once('=').is_some_and(|(k, _)| unquote(k) == name))
             })
             .collect();
         self.text = kept.join("\n") + "\n";
-        before != self.deps.len()
+        removed
     }
 
     pub fn write(&self, path: &Path) -> Result<(), String> {
@@ -221,9 +261,39 @@ pub fn read_lock(path: &Path) -> Option<(String, Vec<Pin>)> {
     Some((hash, pins))
 }
 
+const BASELINE: &str = "# vcpkg baseline: ";
+
+/// The vcpkg registry commit the `[vcpkg]` libraries were built from.
+pub fn lock_baseline(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|l| l.strip_prefix(BASELINE)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Record (or drop) the vcpkg baseline in organic.lock, keeping the rest.
+pub fn set_lock_baseline(path: &Path, baseline: Option<&str>) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    if text.is_empty() && baseline.is_none() {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = text.lines().filter(|l| !l.starts_with(BASELINE)).map(|l| l.to_string()).collect();
+    if lines.is_empty() {
+        lines.push("# organic.lock: exact packages for organic.toml. Commit it; `organic sync`".into());
+        lines.push("# installs exactly these. Regenerate with `organic update`.".into());
+    }
+    if let Some(b) = baseline {
+        let at = lines.iter().position(|l| !l.starts_with('#')).unwrap_or(lines.len());
+        lines.insert(at, format!("{BASELINE}{b}"));
+    }
+    std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn write_lock(path: &Path, hash: &str, pins: &[Pin]) -> Result<(), String> {
+    let baseline = lock_baseline(path);
     let mut s = String::from("# organic.lock: exact packages for organic.toml. Commit it; `organic sync`\n# installs exactly these. Regenerate with `organic update`.\n");
     s.push_str(&format!("# inputs: {hash}\n"));
+    if let Some(b) = baseline {
+        s.push_str(&format!("{BASELINE}{b}\n"));
+    }
     let mut p = pins.to_vec();
     p.sort_by(|a, b| a.name.cmp(&b.name));
     for x in p {
@@ -473,6 +543,106 @@ pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[Strin
     Ok(())
 }
 
+/// The triplet `[vcpkg]` libraries are built for: VCPKG_TARGET_TRIPLET or
+/// VCPKG_DEFAULT_TRIPLET, else x64-windows (arm64-windows on ARM64), which
+/// like conda-forge gives DLLs and the dynamic CRT.
+pub fn build_triplet(env: &[(String, String)]) -> String {
+    crate::prefix::preferred_triplets(env).into_iter().next().unwrap_or_else(|| "x64-windows".into())
+}
+
+fn sq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The registry baseline of a vcpkg manifest project.
+fn read_baseline(dir: &Path) -> Option<String> {
+    let cfg = std::fs::read_to_string(dir.join("vcpkg-configuration.json")).ok().and_then(|t| parse_json(&t).ok());
+    if let Some(b) = cfg.as_ref().and_then(|c| c.get("default-registry")).map(|r| r.s("baseline").to_string()).filter(|b| !b.is_empty()) {
+        return Some(b);
+    }
+    let man = std::fs::read_to_string(dir.join("vcpkg.json")).ok().and_then(|t| parse_json(&t).ok())?;
+    Some(man.s("builtin-baseline").to_string()).filter(|b| !b.is_empty())
+}
+
+/// Build the `[vcpkg]` libraries of an organic project into
+/// .organic/vcpkg/vcpkg_installed/<triplet> (or remove them when the
+/// section is empty). The registry baseline is kept in organic.lock, so
+/// `organic sync` elsewhere builds the same versions; `update` moves it to
+/// the registry's newest commit.
+pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool) -> Result<(), String> {
+    let dir = p.vcpkg_dir();
+    let lock = p.lock();
+    if m.vcpkg.is_empty() {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
+            let _ = writeln!(ctx.stderr, "organic: removed the libraries built by vcpkg");
+        }
+        return set_lock_baseline(&lock, None);
+    }
+    let exe = find_vcpkg(ctx.env).ok_or("vcpkg not found: install it (or the Visual Studio 'vcpkg' component) or set VCPKG_ROOT")?;
+    let exe_s = exe.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
+    let cfg = dir.join("vcpkg-configuration.json");
+    let man = dir.join("vcpkg.json");
+    match (lock_baseline(&lock), update) {
+        (Some(b), false) => {
+            let c = format!("{{\n  \"default-registry\": {{\n    \"kind\": \"git\",\n    \"baseline\": \"{b}\",\n    \"repository\": \"https://github.com/microsoft/vcpkg\"\n  }}\n}}\n");
+            std::fs::write(&cfg, c).map_err(|e| e.to_string())?;
+        }
+        _ if !cfg.is_file() => {
+            // vcpkg's own defaults (for the copy in Visual Studio, the
+            // baseline that release was made with).
+            let _ = std::fs::remove_file(&man);
+            let env = vcpkg_env(ctx, &exe);
+            if run_env(ctx, &[exe_s.clone(), "new".into(), "--application".into()], &dir, Some(env)) != 0 {
+                return Err("vcpkg new failed".into());
+            }
+        }
+        _ => {}
+    }
+    let deps: Vec<String> = m.vcpkg.iter().map(|(n, _)| format!("    \"{n}\"")).collect();
+    std::fs::write(&man, format!("{{\n  \"dependencies\": [\n{}\n  ]\n}}\n", deps.join(",\n"))).map_err(|e| e.to_string())?;
+    if update {
+        let env = vcpkg_env(ctx, &exe);
+        if run_env(ctx, &[exe_s.clone(), "x-update-baseline".into()], &dir, Some(env)) != 0 {
+            return Err("vcpkg x-update-baseline failed".into());
+        }
+    }
+    let triplet = build_triplet(ctx.env);
+    // A dry run first: a name vcpkg doesn't know fails before anything is
+    // built, with a message about the name rather than vcpkg's plan.
+    let root = exe.parent().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+    let cmd = format!("cd {} && VCPKG_ROOT={} {} install --dry-run --triplet {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), sq(&triplet));
+    let _ = ctx.stdout.flush();
+    let (out, st) = match ctx.host.popen_read(&cmd) {
+        Ok(mut r) => {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut b);
+            (String::from_utf8_lossy(&b).into_owned(), r.wait())
+        }
+        Err(e) => return Err(format!("vcpkg: {e}")),
+    };
+    if let Some(i) = out.find("does not contain an entry for port ") {
+        let port = out[i + 35..].split_whitespace().next().unwrap_or("").to_string();
+        return Err(format!("{port}: neither conda-forge nor vcpkg has a package of that name (try `organic search {port}`)"));
+    }
+    if st != 0 {
+        let tail: Vec<&str> = out.lines().rev().take(15).collect();
+        return Err(format!("vcpkg could not plan the build:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+    }
+    let names: Vec<&str> = m.vcpkg.iter().map(|(n, _)| n.as_str()).collect();
+    let _ = writeln!(ctx.stderr, "organic: building {} with vcpkg ({triplet}, from source; packages built before come from vcpkg's cache)", names.join(", "));
+    let env = vcpkg_env(ctx, &exe);
+    let argv = [exe_s, "install".into(), "--triplet".into(), triplet, "--no-print-usage".into(), "--x-wait-for-lock".into()];
+    if run_env(ctx, &argv, &dir, Some(env)) != 0 {
+        return Err("vcpkg install failed".into());
+    }
+    if !p.global {
+        let _ = std::fs::write(p.root.join(".organic").join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
+    }
+    set_lock_baseline(&lock, read_baseline(&dir).as_deref())
+}
+
 pub fn pixi_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
     let mut argv = vec!["pixi".to_string()];
     match action {
@@ -486,5 +656,40 @@ pub fn pixi_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String
         0 => Ok(()),
         127 => Err("this is a pixi project but pixi is not installed (see https://pixi.sh)".into()),
         st => Err(format!("pixi exited with status {st}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcpkg_section() {
+        let mut m = Manifest::read(Path::new("does-not-exist"));
+        m.set("zlib", "*");
+        m.set_in(VCPKG, "fdk-aac", "*");
+        assert!(m.text.contains("[dependencies]\nzlib = \"*\"") && m.text.contains("[vcpkg]\nfdk-aac = \"*\""), "{}", m.text);
+        // Moving a library between sections.
+        m.set("fdk-aac", ">=2");
+        assert!(m.vcpkg.is_empty() && m.deps.iter().any(|(k, v)| k == "fdk-aac" && v == ">=2"));
+        m.set_in(VCPKG, "fdk-aac", "*");
+        assert!(m.deps.iter().all(|(k, _)| k != "fdk-aac") && m.vcpkg.len() == 1);
+        // Read back what was written.
+        let dir = std::env::temp_dir().join(format!("organic-manifest-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(MANIFEST);
+        m.write(&path).unwrap();
+        let r = Manifest::read(&path);
+        assert_eq!((r.deps.len(), r.vcpkg.len()), (1, 1));
+        let mut r = r;
+        assert!(r.remove("fdk-aac") && !r.remove("fdk-aac") && r.vcpkg.is_empty());
+        // The baseline line survives a rewrite of the lock.
+        let lock = dir.join(LOCK);
+        set_lock_baseline(&lock, Some("abc123")).unwrap();
+        write_lock(&lock, "h", &[]).unwrap();
+        assert_eq!(lock_baseline(&lock).as_deref(), Some("abc123"));
+        set_lock_baseline(&lock, None).unwrap();
+        assert_eq!(lock_baseline(&lock), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

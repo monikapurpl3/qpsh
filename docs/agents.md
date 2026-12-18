@@ -151,11 +151,21 @@ load explicitly, use `vsenv` (MSVC, x64 by default) or `oneapi`.
 Run organic from the project root:
 
 ```sh
+organic scan                        # what the project's build files ask for
 organic search png                  # what exists (conda-forge, and vcpkg if installed)
 organic add zlib libpng "openssl>=3"
 organic                             # which library prefixes are active here
 pkg-config --cflags --libs libpng zlib
 ```
+
+* `organic scan [DIR]` reads the build files (CMakeLists.txt and
+  `*.cmake`, meson.build, configure.ac, a hand-written configure, and
+  makefiles when there is no other build system) without running them.
+  It lists each library with whether it is required or behind an option
+  (`[--enable-libx264]`, `[-Dglib=enabled]`, `[WITH_OPUS]`), whether it
+  is already here, and the package `organic add` would install. `organic
+  scan --add` installs the missing required ones. Unix-only libraries
+  (ALSA, X11...) and programs the build looks for are listed apart.
 
 * `organic add` writes `organic.toml` and `organic.lock`; commit both.
   Packages go into `.organic/env`, which ignores itself in git. `organic
@@ -173,9 +183,15 @@ pkg-config --cflags --libs libpng zlib
   qpsh -c "organic env --cmd" > "%TEMP%\oenv.bat" && call "%TEMP%\oenv.bat"
   ```
 
-* In a project with `vcpkg.json`, `organic add` uses vcpkg, which builds
-  from source and takes longer. In a project with `pixi.toml`, it uses
-  pixi.
+* A library conda-forge doesn't have (fdk-aac, for example) goes in
+  the `[vcpkg]` section of `organic.toml`, if vcpkg is installed (Visual
+  Studio's copy counts). vcpkg builds it from source into
+  `.organic/vcpkg`, and the result is part of the project's environment
+  like the rest. `organic add --vcpkg NAME` chooses vcpkg on purpose.
+  The vcpkg baseline is recorded in `organic.lock`, so `organic sync`
+  builds the same versions; `organic update` moves to vcpkg's newest.
+* In a project with `vcpkg.json`, `organic add` uses vcpkg alone. In a
+  project with `pixi.toml`, it uses pixi.
 * Tools go global: `organic add -g ninja nasm`.
 * Python packages are refused: use pip or uv.
 * organic adds the `-devel` package by itself when a library ships its

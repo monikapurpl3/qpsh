@@ -13,6 +13,7 @@ pub mod net;
 pub mod pc;
 pub mod prefix;
 pub mod project;
+pub mod scan;
 pub mod value;
 
 pub use prefix::{detect, entries, prepend, remove, Kind, Prefix};
@@ -39,6 +40,10 @@ Usage: organic [COMMAND]
   organic update [NAME...]    re-resolve to the newest allowed versions
   organic search TERM         find packages (conda-forge, and vcpkg if present)
   organic info NAME           versions and dependencies of a package
+  organic scan [DIR] [--add]  read the project's build files (CMake, Meson,
+                              configure, makefiles): the libraries it uses,
+                              which are here, and what to add for the rest;
+                              --add installs the missing required ones
       -g, --global            use the global environment instead of the project's
       --vcpkg, --pixi, --conda  choose the backend (default: the project's)
       --refresh               re-download the package index now
@@ -55,8 +60,10 @@ Usage: organic [COMMAND]
   organic clean        empty the package cache
 
 Projects: a directory with organic.toml uses conda-forge (prebuilt, MSVC
-compatible) installed into .organic/env; with vcpkg.json, `organic add`
-runs vcpkg; with pixi.toml, pixi. A new project gets an organic.toml.
+compatible) installed into .organic/env; libraries conda-forge doesn't
+have (or added with --vcpkg) go in its [vcpkg] section and are built by
+vcpkg into .organic/vcpkg. With vcpkg.json, `organic add` runs vcpkg; with
+pixi.toml, pixi. A new project gets an organic.toml.
 
 Prefixes come from, nearest project first: organic.toml + .organic/env,
 .pixi/envs/<env>, vcpkg.json with vcpkg_installed/<triplet>, then
@@ -230,6 +237,7 @@ pub fn organic_main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         "__decompress" | "__msgpack" | "__get" => debug(cmd, &args[2..], ctx),
         "add" | "remove" | "rm" | "uninstall" | "sync" | "install" | "update" | "upgrade" => manage(cmd, &args[2..], ctx),
         "search" => search(&args[2..], ctx),
+        "scan" => scan_cmd(&args[2..], ctx),
         "info" | "show" => info(&args[2..], ctx),
         "clean" => clean(ctx),
         other => {
@@ -313,7 +321,11 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     }
     let cwd = ctx.cwd.to_path_buf();
     let env = ctx.env.to_vec();
-    let p = project::find(&cwd, global, force);
+    // In an organic project, --vcpkg means "this library from vcpkg": it
+    // goes in organic.toml's [vcpkg] section.
+    let natural = project::find(&cwd, global, None);
+    let vcpkg_flag = force == Some(Backend::Vcpkg) && natural.backend == Backend::Conda;
+    let p = if vcpkg_flag { natural } else { project::find(&cwd, global, force) };
     let res = match p.backend {
         Backend::Vcpkg => project::vcpkg_cmd(ctx, &p, action, &names),
         Backend::Pixi => project::pixi_cmd(ctx, &p, action, &names),
@@ -322,6 +334,8 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let mut m = Manifest::read(&mpath);
             let original = std::fs::read(&mpath).ok();
             let mut changed = false;
+            let have_vcpkg = project::find_vcpkg(&env).is_some();
+            let mut on_conda_forge: Option<Vec<String>> = None;
             for n in &names {
                 match action {
                     "add" => {
@@ -337,7 +351,25 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                         if let Some(b) = &ms.build {
                             spec = format!("{} {b}", if spec.is_empty() { "*" } else { &spec });
                         }
-                        m.set(&ms.name, if spec.is_empty() { "*" } else { &spec });
+                        // conda-forge first (prebuilt); vcpkg builds what it
+                        // doesn't have.
+                        let from_vcpkg = vcpkg_flag
+                            || m.vcpkg.iter().any(|(k, _)| *k == ms.name)
+                            || (have_vcpkg && !m.deps.iter().any(|(k, _)| *k == ms.name) && {
+                                let all = on_conda_forge.get_or_insert_with(|| conda::Channel::new(&m.channel, refresh).all_names().unwrap_or_default());
+                                !all.is_empty() && all.binary_search(&ms.name).is_err()
+                            });
+                        if from_vcpkg {
+                            if !vcpkg_flag && !m.vcpkg.iter().any(|(k, _)| *k == ms.name) {
+                                let _ = writeln!(ctx.stderr, "organic: {} isn't on {}; trying vcpkg, which builds from source", ms.name, m.channel);
+                            }
+                            if !spec.is_empty() && spec != "*" {
+                                let _ = writeln!(ctx.stderr, "organic: note: vcpkg versions come from its baseline (organic.lock); ignoring '{spec}' for {}", ms.name);
+                            }
+                            m.set_in(project::VCPKG, &ms.name, "*");
+                        } else {
+                            m.set(&ms.name, if spec.is_empty() { "*" } else { &spec });
+                        }
                         changed = true;
                     }
                     "remove" => {
@@ -369,21 +401,30 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                 "update" => Some(names.clone()),
                 _ => None,
             };
-            let o = project::CondaOpts { refresh, update, command: format!("organic {}", args.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")) };
-            let ui = project::Ui { err: std::sync::Mutex::new(&mut *ctx.stderr) };
-            let mut r = project::conda_sync(&p, &m, &env, &cwd, &o, &ui);
-            if r.is_ok() && action == "add" {
-                // A package without headers or import libraries (dav1d,
-                // libdav1d on conda-forge) usually has a -devel companion.
-                let added: Vec<String> = names.iter().map(|n| conda::MatchSpec::parse(n).name).collect();
-                let companions = project::dev_companions(&p, &m, &added);
-                if !companions.is_empty() {
-                    for (pkg, dev) in &companions {
-                        ui.say(&format!("{pkg} has no headers or libraries to build against; adding {dev}, which has them"));
-                        m.set(dev, "*");
+            // The conda-forge environment, unless the project has none.
+            let conda_needed = !m.deps.is_empty() || p.env_dir().exists() || project::read_lock(&p.lock()).is_some_and(|(_, pins)| !pins.is_empty());
+            let mut r = Ok(());
+            if conda_needed {
+                let o = project::CondaOpts { refresh, update: update.clone(), command: format!("organic {}", args.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")) };
+                let ui = project::Ui { err: std::sync::Mutex::new(&mut *ctx.stderr) };
+                r = project::conda_sync(&p, &m, &env, &cwd, &o, &ui);
+                if r.is_ok() && action == "add" {
+                    // A package without headers or import libraries (dav1d,
+                    // libdav1d on conda-forge) usually has a -devel companion.
+                    let added: Vec<String> = names.iter().map(|n| conda::MatchSpec::parse(n).name).collect();
+                    let companions = project::dev_companions(&p, &m, &added);
+                    if !companions.is_empty() {
+                        for (pkg, dev) in &companions {
+                            ui.say(&format!("{pkg} has no headers or libraries to build against; adding {dev}, which has them"));
+                            m.set(dev, "*");
+                        }
+                        r = m.write(&mpath).and_then(|_| project::conda_sync(&p, &m, &env, &cwd, &o, &ui));
                     }
-                    r = m.write(&mpath).and_then(|_| project::conda_sync(&p, &m, &env, &cwd, &o, &ui));
                 }
+            }
+            if r.is_ok() {
+                let update_vcpkg = update.as_ref().is_some_and(|u| u.is_empty() || u.iter().any(|n| m.vcpkg.iter().any(|(k, _)| k == n)));
+                r = project::vcpkg_sync(ctx, &p, &m, update_vcpkg);
             }
             if r.is_err() && action == "add" {
                 // Don't leave a manifest that cannot be solved.
@@ -406,6 +447,113 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             1
         }
     }
+}
+
+fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
+    let (mut dir, mut add) = (None, false);
+    for a in args {
+        match a.as_str() {
+            "--add" => add = true,
+            x if x.starts_with('-') => {
+                let _ = writeln!(ctx.stderr, "organic: scan: unknown option {x}");
+                return 2;
+            }
+            _ => dir = Some(a.clone()),
+        }
+    }
+    let root = dir.as_deref().map(|d| ctx.path(d)).unwrap_or_else(|| ctx.cwd.to_path_buf());
+    if !root.is_dir() {
+        let _ = writeln!(ctx.stderr, "organic: scan: {}: not a directory", qcore::display_path(&root));
+        return 2;
+    }
+    let s = scan::scan(&root);
+    let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
+    if s.wants.is_empty() {
+        let _ = writeln!(out, "No libraries found in the build files of {}.", qcore::display_path(&root));
+        let _ = writeln!(out, "organic scan reads CMakeLists.txt, *.cmake, meson.build, configure.ac, configure and makefiles.");
+        return 0;
+    }
+    let p = project::find(&root, false, None);
+    let m = project::Manifest::read(&p.root.join(project::MANIFEST));
+    let chan = conda::Channel::new(&m.channel, false);
+    let conda_names = chan.all_names().unwrap_or_default();
+    let python = scan::python_packages(&chan, &scan::conda_candidates(&s.wants, &conda_names));
+    // vcpkg's port list only when vcpkg is there and conda-forge lacks some.
+    let need_vcpkg = project::find_vcpkg(ctx.env).is_some() && s.wants.iter().any(|w| scan::resolve(w, &conda_names, &[], &python).is_none());
+    let ports = if need_vcpkg { scan::vcpkg_ports(ctx.env) } else { Vec::new() };
+    let have = scan::have(&root, ctx.env);
+    let rows = scan::rows(&s, &conda_names, &ports, &python, &have);
+    let rel: Vec<String> = s.files.iter().map(|f| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/")).collect();
+    let shown = if rel.len() > 4 { format!("{} and {} more", rel[..4].join(", "), rel.len() - 4) } else { rel.join(", ") };
+    let _ = writeln!(out, "Read {shown}.");
+    let _ = writeln!(out);
+    let w = rows.iter().map(|r| r.name.len()).max().unwrap_or(8).clamp(8, 24);
+    let any_required = rows.iter().any(|r| r.required);
+    let _ = writeln!(out, "  {}{:<w$}  {:<10} {:<12} asked for by", if any_required { "  " } else { "" }, "library", "here", "organic add");
+    for r in &rows {
+        let here = match &r.have {
+            Some(v) if !v.is_empty() => v.clone(),
+            Some(_) => "yes".into(),
+            None => "missing".into(),
+        };
+        let from = match (&r.have, &r.source) {
+            (Some(_), _) => "",
+            (None, Some(scan::Source::CondaForge)) => "conda-forge",
+            (None, Some(scan::Source::Vcpkg)) => "vcpkg",
+            (None, None) => "?",
+        };
+        let mut asked = r.asked.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        if r.asked.len() > 2 {
+            asked.push_str(", ...");
+        }
+        if !r.options.is_empty() {
+            asked.push_str(&format!("  [{}]", r.options.iter().take(2).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        let mark = if !any_required { "" } else if r.required { "* " } else { "  " };
+        let _ = writeln!(out, "  {mark}{:<w$}  {here:<10} {from:<12} {asked}", r.name);
+    }
+    let unix = scan::unix_only_names(&s);
+    if !s.tools.is_empty() || !unix.is_empty() {
+        let _ = writeln!(out);
+    }
+    if !s.tools.is_empty() {
+        let _ = writeln!(out, "Programs it looks for: {}", s.tools.join(", "));
+    }
+    if !unix.is_empty() {
+        let _ = writeln!(out, "Unix-only, not for a Windows build: {}", unix.join(", "));
+    }
+    let missing = |req: bool| rows.iter().filter(|r| r.have.is_none() && r.source.is_some() && r.required == req).map(|r| r.name.clone()).collect::<Vec<_>>();
+    let (req, opt) = (missing(true), missing(false));
+    let unknown: Vec<String> = rows.iter().filter(|r| r.have.is_none() && r.source.is_none()).map(|r| r.name.clone()).collect();
+    let _ = writeln!(out);
+    if any_required {
+        let _ = writeln!(out, "* = required (the others are optional or behind an option).");
+    }
+    if !req.is_empty() {
+        let _ = writeln!(out, "Missing and required: organic add {}", req.join(" "));
+    } else if any_required {
+        let _ = writeln!(out, "Everything required is here.");
+    }
+    if !opt.is_empty() {
+        let _ = writeln!(out, "Optional, not here ({}): organic add NAME... for the ones you want.", opt.len());
+    }
+    if !unknown.is_empty() {
+        let _ = writeln!(out, "No conda-forge package{} found for: {}", if need_vcpkg { " or vcpkg port" } else { "" }, unknown.join(", "));
+    }
+    let _ = out.flush();
+    drop(out);
+    if add {
+        if req.is_empty() {
+            let _ = writeln!(ctx.stderr, "organic: nothing required is missing");
+            return 0;
+        }
+        if !qcore::display_path(&root).eq_ignore_ascii_case(&qcore::display_path(ctx.cwd)) {
+            let _ = writeln!(ctx.stderr, "organic: scan --add adds to the project in the current directory: cd to {} first", qcore::display_path(&root));
+            return 2;
+        }
+        return manage("add", &req, ctx);
+    }
+    0
 }
 
 fn channel_for(ctx: &qcore::Ctx) -> conda::Channel {

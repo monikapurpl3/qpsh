@@ -52,10 +52,11 @@ native way. That makes it much faster:
 * **Windows text and paths handled:** UTF-8 throughout (accented and CJK
   file names, a UTF-8 console code page for native programs), and paths
   over 260 characters.
-* **Libraries without hunting:** `organic add zlib` installs prebuilt
-  libraries from conda-forge, or builds them with vcpkg. Compilers, CMake,
-  `./configure` and `pkg-config` find them as soon as you `cd` into the
-  project.
+* **Libraries without hunting:** `organic scan` reads a project's build
+  files and says which libraries it needs; `organic add zlib` installs
+  prebuilt libraries from conda-forge, and has vcpkg build the ones
+  conda-forge lacks. Compilers, CMake, `./configure` and `pkg-config` find
+  them as soon as you `cd` into the project.
 
 For a real-world check, [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh)
 builds FFmpeg 9.1 with MSVC or clang from a clean checkout in a few
