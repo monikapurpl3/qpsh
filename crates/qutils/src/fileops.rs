@@ -635,7 +635,8 @@ struct CpOpts {
     symlink: bool,
     remove_dest: bool,
     /// install: always replace the destination and set this read-only state.
-    install_mode: Option<bool>,
+    /// install: the mode to give each file.
+    install_mode: Option<u32>,
 }
 
 struct Job {
@@ -714,8 +715,15 @@ impl Copier<'_> {
             }
             return Err(format!("cannot create regular file {}: {}", squote(&j.dd), emsg(&e)));
         }
-        if let Some(ro) = o.install_mode {
-            let _ = meta::set_readonly(&j.dst, ro);
+        // Modes: install's, else the source's stored mode for a new file
+        // (as GNU cp gives a new file the source's mode) or with -p.
+        let mode = o.install_mode.or_else(|| if dmd.is_none() || o.preserve { meta::stored_mode(&j.src) } else { None });
+        if let Some(m) = mode {
+            if let Ok(dm) = fs::metadata(&j.dst) {
+                if let Err(e) = meta::set_mode(&j.dst, &dm, m) {
+                    return Err(format!("cannot change permissions of {}: {}", squote(&j.dd), emsg(&e)));
+                }
+            }
         }
         if !small {
             let _ = if o.preserve {
@@ -1351,8 +1359,12 @@ fn prefixes(s: &str) -> Vec<String> {
     v
 }
 
+/// An octal mode: any number of digits (leading zeros: `00755`) up to 07777.
 fn parse_octal_mode(m: &str) -> Option<u32> {
-    if !m.is_empty() && m.len() <= 4 && m.bytes().all(|c| (b'0'..=b'7').contains(&c)) { u32::from_str_radix(m, 8).ok() } else { None }
+    if m.is_empty() || !m.bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+        return None;
+    }
+    u32::from_str_radix(m.trim_start_matches('0'), 8).ok().or(Some(0)).filter(|&v| v <= 0o7777)
 }
 
 /// `mkdir [-p] [-v] [-m MODE] DIR...`
@@ -1383,7 +1395,6 @@ pub fn mkdir(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         }
     }
-    let _ = mode;
     let ops = g.operands();
     if ops.is_empty() {
         common::usage_err(ctx.stderr, "mkdir", "missing operand");
@@ -1409,6 +1420,10 @@ pub fn mkdir(args: &[String], ctx: &mut Ctx) -> i32 {
                         if verbose {
                             let _ = writeln!(out, "mkdir: created directory {}", squote(&pre));
                         }
+                        // -m applies to the directory named, not its parents.
+                        if let (Some(m), true, Ok(md)) = (mode, pre.trim_end_matches(['/', '\\']) == op.trim_end_matches(['/', '\\']), fs::metadata(&p)) {
+                            let _ = meta::set_mode(&p, &md, m);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists && p.is_dir() => {}
                     Err(e) => {
@@ -1424,6 +1439,12 @@ pub fn mkdir(args: &[String], ctx: &mut Ctx) -> i32 {
                 Ok(()) => {
                     if verbose {
                         let _ = writeln!(out, "mkdir: created directory {}", squote(op));
+                    }
+                    if let (Some(m), Ok(md)) = (mode, fs::metadata(&p)) {
+                        if let Err(e) = meta::set_mode(&p, &md, m) {
+                            common::err(ctx.stderr, "mkdir", format!("cannot set permissions of {}: {}", squote(op), emsg(&e)));
+                            status = 1;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1915,7 +1936,10 @@ pub fn unlink(args: &[String], ctx: &mut Ctx) -> i32 {
 /// Apply an octal or symbolic mode to `cur` (permission bits only).
 pub fn apply_mode(spec: &str, cur: u32, is_dir: bool) -> Option<u32> {
     if let Some(m) = parse_octal_mode(spec) {
-        return Some(m & 0o7777);
+        // GNU: a directory keeps its setuid/setgid bits unless the number
+        // has five or more digits (00755) or sets them.
+        let keep = if is_dir && spec.trim_start_matches('+').len() < 5 { cur & 0o6000 } else { 0 };
+        return Some((m & 0o7777) | keep);
     }
     let mut mode = cur & 0o7777;
     for clause in spec.split(',') {
@@ -2001,15 +2025,13 @@ fn chmod_one(p: &Path, disp: &str, spec: &str, verbose: bool, changes: bool, qui
             return false;
         }
     };
-    let old = meta::mode_of(p, &md, meta::ExecCheck::Heuristic) & 0o7777;
+    let old = meta::mode_of(p, &md, meta::ExecCheck::Full) & 0o7777;
     let Some(new) = apply_mode(spec, old, md.is_dir()) else { return false };
-    if !md.is_dir() {
-        if let Err(e) = meta::set_readonly(p, new & 0o200 == 0) {
-            if !quiet {
-                common::err(err, "chmod", format!("changing permissions of {}: {}", squote(disp), emsg(&e)));
-            }
-            return false;
+    if let Err(e) = meta::set_mode(p, &md, new) {
+        if !quiet {
+            common::err(err, "chmod", format!("changing permissions of {}: {}", squote(disp), emsg(&e)));
         }
+        return false;
     }
     let s = |m: u32| format!("{:04o} ({})", m, &meta::mode_string(m)[1..]);
     if old != new && (verbose || changes) {
@@ -2081,7 +2103,7 @@ pub fn chmod(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut ops = g.operands();
     let spec = if let Some(r) = reference {
         match fs::metadata(qcore::resolve(ctx.cwd, &r)) {
-            Ok(m) => format!("{:o}", meta::mode_of(&qcore::resolve(ctx.cwd, &r), &m, meta::ExecCheck::Heuristic) & 0o7777),
+            Ok(m) => format!("{:o}", meta::mode_of(&qcore::resolve(ctx.cwd, &r), &m, meta::ExecCheck::Full) & 0o7777),
             Err(e) => {
                 common::err(ctx.stderr, "chmod", format!("failed to get attributes of {}: {}", squote(&r), emsg(&e)));
                 return 1;
@@ -2096,7 +2118,7 @@ pub fn chmod(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     };
     if apply_mode(&spec, 0o644, false).is_none() {
-        common::err(ctx.stderr, "chmod", format!("invalid mode: {}", squote(&spec)));
+        common::usage_err(ctx.stderr, "chmod", format!("invalid mode: {}", squote(&spec)));
         return 1;
     }
     if ops.is_empty() {
@@ -2271,6 +2293,14 @@ pub fn install(args: &[String], ctx: &mut Ctx) -> i32 {
         for op in &ops {
             if !mkdirs(op, &mut out, ctx.stderr) {
                 status = 1;
+                continue;
+            }
+            let p = qcore::resolve(cwd, op);
+            if let Ok(md) = fs::metadata(&p) {
+                if let Err(e) = meta::set_mode(&p, &md, mode) {
+                    common::err(ctx.stderr, "install", format!("cannot change permissions of {}: {}", squote(op), emsg(&e)));
+                    status = 1;
+                }
             }
         }
         let _ = out.flush();
@@ -2308,7 +2338,7 @@ pub fn install(args: &[String], ctx: &mut Ctx) -> i32 {
         link: false,
         symlink: false,
         remove_dest: true,
-        install_mode: Some(mode & 0o200 == 0),
+        install_mode: Some(mode),
     };
     for (sd, dst, dd) in plan {
         let src = qcore::resolve(cwd, &sd);

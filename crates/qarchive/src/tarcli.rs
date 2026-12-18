@@ -50,6 +50,8 @@ struct Opts {
     to_stdout: bool,
     old: Old,
     touch: bool,
+    /// -p: modes as in the archive (else the umask, 022, is applied).
+    same_perms: bool,
     strip: usize,
     excludes: Vec<String>,
     exclude_vcs: bool,
@@ -142,6 +144,7 @@ pub fn tar(args: &[String], ctx: &mut Ctx) -> i32 {
         to_stdout: false,
         old: Old::Overwrite,
         touch: false,
+        same_perms: false,
         strip: 0,
         excludes: Vec::new(),
         exclude_vcs: false,
@@ -316,6 +319,8 @@ fn parse_args(args: &[String], ctx: &mut Ctx, o: &mut Opts) -> Result<(), i32> {
                 "overwrite" | "overwrite-dir" | "recursive-unlink" => o.old = Old::Overwrite,
                 "unlink-first" => o.unlink_first = true,
                 "touch" => o.touch = true,
+                "same-permissions" | "preserve-permissions" | "preserve" => o.same_perms = true,
+                "no-same-permissions" => o.same_perms = false,
                 "strip-components" => match v.parse() {
                     Ok(n) => o.strip = n,
                     Err(_) => return Err(usage(ctx, format!("{v}: Invalid number of elements"))),
@@ -381,7 +386,7 @@ fn parse_args(args: &[String], ctx: &mut Ctx, o: &mut Opts) -> Result<(), i32> {
                     return Err(0);
                 }
                 // Accepted and ignored (no effect on Windows or here).
-                "same-owner" | "no-same-owner" | "same-permissions" | "preserve-permissions" | "no-same-permissions" | "preserve" | "same-order" | "preserve-order" | "one-file-system" | "sparse" | "acls" | "no-acls" | "xattrs" | "no-xattrs" | "selinux" | "no-selinux" | "check-links" | "no-check-device" | "check-device" | "delay-directory-restore" | "no-delay-directory-restore" | "ignore-failed-read" | "ignore-command-error" | "block-number" | "show-defaults" | "show-omitted-dirs" | "show-transformed-names" | "show-stored-names" | "utc" | "full-time" | "interactive" | "confirmation" | "seek" | "no-seek" | "verify" | "force-local" | "no-null" | "anchored" | "no-anchored" | "ignore-case" | "no-ignore-case" | "wildcards-match-slash" | "no-wildcards-match-slash" | "unquote" | "no-unquote" | "clamp-mtime" | "warning" | "blocking-factor" | "record-size" | "checkpoint" | "checkpoint-action" | "mode" | "label" | "atime-preserve" | "level" | "hole-detection" | "quoting-style" | "occurrence" | "suffix" | "backup" | "pax-option" | "newer" | "after-date" | "newer-mtime" | "exclude-caches" | "exclude-caches-all" | "exclude-caches-under" | "exclude-backups" | "exclude-tag" | "exclude-tag-all" | "exclude-tag-under" | "no-overwrite-dir" | "keep-directory-symlink" | "restrict" | "posix" | "old-archive" | "portability" | "read-full-records" | "lzip" | "lzop" | "compress" | "uncompress" => {
+                "same-owner" | "no-same-owner" | "same-order" | "preserve-order" | "one-file-system" | "sparse" | "acls" | "no-acls" | "xattrs" | "no-xattrs" | "selinux" | "no-selinux" | "check-links" | "no-check-device" | "check-device" | "delay-directory-restore" | "no-delay-directory-restore" | "ignore-failed-read" | "ignore-command-error" | "block-number" | "show-defaults" | "show-omitted-dirs" | "show-transformed-names" | "show-stored-names" | "utc" | "full-time" | "interactive" | "confirmation" | "seek" | "no-seek" | "verify" | "force-local" | "no-null" | "anchored" | "no-anchored" | "ignore-case" | "no-ignore-case" | "wildcards-match-slash" | "no-wildcards-match-slash" | "unquote" | "no-unquote" | "clamp-mtime" | "warning" | "blocking-factor" | "record-size" | "checkpoint" | "checkpoint-action" | "mode" | "label" | "atime-preserve" | "level" | "hole-detection" | "quoting-style" | "occurrence" | "suffix" | "backup" | "pax-option" | "newer" | "after-date" | "newer-mtime" | "exclude-caches" | "exclude-caches-all" | "exclude-caches-under" | "exclude-backups" | "exclude-tag" | "exclude-tag-all" | "exclude-tag-under" | "no-overwrite-dir" | "keep-directory-symlink" | "restrict" | "posix" | "old-archive" | "portability" | "read-full-records" | "lzip" | "lzop" | "compress" | "uncompress" => {
                     if matches!(name.as_str(), "lzip" | "lzop" | "compress" | "uncompress") {
                         return Err(usage(ctx, format!("--{name}: this compression is not supported (use -I PROGRAM)")));
                     }
@@ -452,7 +457,8 @@ fn parse_args(args: &[String], ctx: &mut Ctx, o: &mut Opts) -> Result<(), i32> {
                 'h' => o.deref = true,
                 'P' => o.absolute = true,
                 'i' => o.ignore_zeros = true,
-                'p' | 'o' | 's' | 'S' | 'U' | 'W' | 'w' | 'R' | 'B' | 'M' | 'l' => {}
+                'p' => o.same_perms = true,
+                'o' | 's' | 'S' | 'U' | 'W' | 'w' | 'R' | 'B' | 'M' | 'l' => {}
                 '?' => {
                     let _ = ctx.stdout.write_all(HELP.as_bytes());
                     return Err(0);
@@ -1072,6 +1078,9 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
         let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let touch = o.touch;
         let unlink = o.unlink_first || o.old == Old::Overwrite;
+        // Without -p, as GNU tar for ordinary users: the umask (022), and no
+        // setuid/setgid/sticky bits.
+        let umask = if o.same_perms { 0o7777 } else { 0o755 };
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| loop {
@@ -1080,7 +1089,7 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                         break;
                     }
                     let j = &jobs[k];
-                    if let Err(e) = write_file(&j.path, &data[j.range.clone()], j.mode, if touch { None } else { Some(j.mtime) }, unlink) {
+                    if let Err(e) = write_file(&j.path, &data[j.range.clone()], j.mode & umask, if touch { None } else { Some(j.mtime) }, unlink) {
                         errors.lock().unwrap().push(format!("{}: Cannot open: {}", qcore::display_path(&j.path), cli::os_msg(&e)));
                     }
                 });
@@ -1109,6 +1118,14 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                 prog_err(ctx, format!("{shown}: Cannot create symlink to '{link}': {}", cli::os_msg(&e)));
             }
             status = 2;
+        }
+    }
+    // Directory modes other than the derived 755 are stored (see write_file).
+    let umask = if o.same_perms { 0o7777 } else { 0o755 };
+    for (p, _, m) in &dirs {
+        let m = m & umask & 0o7777;
+        if m != 0o755 {
+            let _ = qcore::lxmeta::set_mode(p, Some(0o040000 | m));
         }
     }
     // Directory times last (deepest first), so contents don't touch them.
@@ -1174,6 +1191,22 @@ fn write_file(p: &Path, data: &[u8], mode: u32, mtime: Option<i64>, unlink: bool
         Err(e) => return Err(e),
     };
     f.write_all(data)?;
+    // The archive's mode is stored (WSL's $LXMOD, as chmod does) only when
+    // qpsh would derive another one, decided from the name and data in hand:
+    // a source tarball's 644 files and 755 `#!` scripts get no EAs.
+    let m = mode & 0o7777;
+    let (w, x) = (m & 0o200 != 0, m & 0o100 != 0);
+    let base = match (w, x) {
+        (true, false) => 0o644,
+        (true, true) => 0o755,
+        (false, false) => 0o444,
+        (false, true) => 0o555,
+    };
+    let x_ext = qutils::meta::is_exec_ext(&p.to_string_lossy());
+    let x_derived = x_ext || data.starts_with(b"#!");
+    if !(m == base && x_ext == x && x_derived == x) {
+        let _ = qcore::lxmeta::set_mode(p, Some(0o100000 | m));
+    }
     if let Some(t) = mtime {
         let st = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.max(0) as u64);
         let _ = f.set_times(std::fs::FileTimes::new().set_modified(st).set_accessed(st));
@@ -1251,6 +1284,14 @@ fn unix_time(t: std::io::Result<std::time::SystemTime>) -> i64 {
 }
 
 fn guess_mode(p: &Path, m: &std::fs::Metadata) -> u32 {
+    // A mode chmod stored (WSL's $LXMOD) wins.
+    if let Some(sm) = qcore::lxmeta::get_mode(p) {
+        let mut mode = sm & 0o7777;
+        if !m.is_dir() && m.permissions().readonly() {
+            mode &= !0o222;
+        }
+        return mode;
+    }
     if m.is_dir() {
         return 0o755;
     }

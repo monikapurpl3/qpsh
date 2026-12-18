@@ -166,7 +166,15 @@ pkg-config --cflags --libs libpng zlib
 * There is no `fork`. Subshells are copies inside the same process, so
   `$$` and `$BASHPID` don't change in them. `&`, `wait`, `jobs` and `kill`
   work normally; a killed job ends with status 143.
-* Files have no Unix permissions. `chmod` succeeds and does nothing, and
+* File modes: a file without a stored mode is shown as directories 755,
+  files 644, read-only files without w, and `.exe`/`.bat`/`#!` scripts
+  with x. `chmod` stores a mode the way WSL does (the extended attribute
+  `$LXMOD`), only when it differs from that, and sets the Windows
+  read-only attribute from the owner's w bit. `ls -l`, `stat`, `test`,
+  `find -perm`, `cp`, `install`, `mkdir -m` and `tar` use stored modes,
+  and a file whose stored mode has no x bit can't be run (`Permission
+  denied`), as on Unix. Volumes without extended attributes (FAT, exFAT)
+  keep only the read-only attribute. Owners (`chown`) are not stored.
   `test -x foo` also accepts `foo.exe`.
 * Symlinks are rare on Windows; packages and tools don't rely on them.
 * Command lines over 32 KB are passed through response files

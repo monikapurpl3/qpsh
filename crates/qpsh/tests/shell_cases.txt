@@ -1062,3 +1062,73 @@ make: *** [TMP:3: all] Error 1
 a from file
 b from stdin
 [exit 0]
+
+=== chmod-modes
+--- script
+echo text > a.txt; printf '#!/bin/sh\necho hi\n' > s.sh; printf 'echo tool\n' > tool; mkdir d
+chmod 644 a.txt s.sh tool; chmod 755 d
+show() { for f in "$@"; do stat -c '%a %A %n' "$f"; done; }
+chmod 600 a.txt; show a.txt
+chmod g+r,o+r a.txt; show a.txt
+chmod +x a.txt; show a.txt; test -x a.txt && echo "a.txt: test -x"
+chmod a-w a.txt; show a.txt; test -w a.txt || echo "a.txt: not writable"
+chmod u+w,go-rx a.txt; show a.txt
+chmod 755 s.sh; ./s.sh; chmod -x s.sh; show s.sh; ./s.sh; echo "st=$?"; sh s.sh
+chmod u=rwx,g=rx,o= tool; show tool; ./tool
+chmod 700 d; show d; chmod 1777 d; show d; chmod 2755 d; show d; chmod 755 d
+chmod 4755 tool; show tool; chmod 644 tool; chmod u+s tool; show tool; chmod 644 tool
+chmod 640 a.txt; cp a.txt b.txt; cp -p a.txt c.txt; show b.txt c.txt
+chmod 750 a.txt; cp a.txt e.txt; show e.txt
+install -m 640 a.txt i1; install a.txt i2; install -d -m 700 idir; show i1 i2 idir
+mkdir -m 750 m1; mkdir -p -m 700 mp/a/b; show m1 mp/a mp/a/b
+find . -perm -u+x -type f | sort
+find . -perm 640 | sort
+chmod --reference=a.txt tool; show tool
+chmod -v 644 tool; chmod -c 644 tool; chmod -c 600 tool
+tar cf t.tar a.txt d tool; tar tvf t.tar | cut -c1-10
+mkdir x; cd x; tar xf ../t.tar; show a.txt tool d
+--- expect
+600 -rw------- a.txt
+644 -rw-r--r-- a.txt
+755 -rwxr-xr-x a.txt
+a.txt: test -x
+555 -r-xr-xr-x a.txt
+a.txt: not writable
+700 -rwx------ a.txt
+hi
+644 -rw-r--r-- s.sh
+case.sh: line 9: ./s.sh: Permission denied
+st=126
+hi
+750 -rwxr-x--- tool
+tool
+700 drwx------ d
+1777 drwxrwxrwt d
+2755 drwxr-sr-x d
+4755 -rwsr-xr-x tool
+4644 -rwSr--r-- tool
+640 -rw-r----- b.txt
+640 -rw-r----- c.txt
+750 -rwxr-x--- e.txt
+640 -rw-r----- i1
+755 -rwxr-xr-x i2
+700 drwx------ idir
+750 drwxr-x--- m1
+755 drwxr-xr-x mp/a
+700 drwx------ mp/a/b
+./a.txt
+./e.txt
+./i2
+./b.txt
+./c.txt
+./i1
+750 -rwxr-x--- tool
+mode of 'tool' changed from 0750 (rwxr-x---) to 0644 (rw-r--r--)
+mode of 'tool' changed from 0644 (rw-r--r--) to 0600 (rw-------)
+-rwxr-x---
+drwxr-sr-x
+-rw-------
+750 -rwxr-x--- a.txt
+600 -rw------- tool
+755 drwxr-xr-x d
+[exit 0]

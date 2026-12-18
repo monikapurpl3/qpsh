@@ -1771,6 +1771,12 @@ impl Shell {
         if imported {
             lookup::clear_cache();
         }
+        // A mode stored by chmod without any x bit: not runnable, as on
+        // Unix (files without a stored mode run as Windows allows).
+        if qcore::lxmeta::get_mode(path).is_some_and(|m| m & 0o111 == 0) {
+            self.error(format!("{}: Permission denied", argv[0]));
+            return 126;
+        }
         match lookup::classify_file(path) {
             lookup::FileKind::Native => match self.spawn_external(path, argv) {
                 Ok(child) => self.wait_child(&child, &argv[0]),

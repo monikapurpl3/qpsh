@@ -384,6 +384,7 @@ struct Lister<'a> {
     status: i32,
     need_mode: bool,
     need_target: bool,
+    hints: std::cell::RefCell<meta::EaHints>,
 }
 
 impl Lister<'_> {
@@ -399,7 +400,7 @@ impl Lister<'_> {
                 }
             }
             if self.need_mode {
-                e.mode = meta::mode_of(&e.path, m, ExecCheck::Heuristic);
+                e.mode = meta::mode_of_hinted(&e.path, m, ExecCheck::Heuristic, &mut self.hints.borrow_mut());
             }
         }
         e
@@ -996,6 +997,7 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
         status: 0,
         need_mode,
         need_target,
+        hints: Default::default(),
     };
     let mut files: Vec<Ent> = Vec::new();
     let mut dirs: Vec<Ent> = Vec::new();

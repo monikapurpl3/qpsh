@@ -227,6 +227,42 @@ impl<'a> Tester<'a, '_, '_> {
         if op == "-h" || op == "-L" {
             return Ok(std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false));
         }
+        // Common tests in one by-name query (attributes, size, stored mode)
+        // instead of opening the file; configure scripts run thousands.
+        if matches!(op, "-e" | "-a" | "-f" | "-d" | "-s" | "-x" | "-w") {
+            use qcore::lxmeta::{stat, StatError};
+            let mut st = stat(&p);
+            // As on Cygwin/MSYS: `foo` also means `foo.exe`.
+            if matches!(st, Err(StatError::NotFound)) && p.extension().is_none() && op != "-d" && op != "-w" {
+                let mut q = p.clone().into_os_string();
+                q.push(".exe");
+                let q = std::path::PathBuf::from(q);
+                if let Ok(s2) = stat(&q) {
+                    if s2.attrs & 0x10 == 0 {
+                        p = q;
+                        st = Ok(s2);
+                    }
+                }
+            }
+            match st {
+                Ok(s) => {
+                    let dir = s.attrs & 0x10 != 0;
+                    return Ok(match op {
+                        "-e" | "-a" => true,
+                        "-f" => !dir && s.attrs & 0x40 == 0,
+                        "-d" => dir,
+                        "-s" => dir || s.size > 0,
+                        "-w" => dir || s.attrs & 0x1 == 0,
+                        _ => match s.mode {
+                            Some(m) => m & 0o111 != 0,
+                            None => dir || meta::is_exec_ext(&p.to_string_lossy()) || (s.size >= 2 && meta::has_shebang(&p)),
+                        },
+                    });
+                }
+                Err(StatError::NotFound) | Err(StatError::Other) => return Ok(false),
+                Err(StatError::Unsupported) => {}
+            }
+        }
         // As on Cygwin/MSYS: `foo` also means `foo.exe` (`test -x "$dir/link"`).
         if !p.exists() && p.extension().is_none() && matches!(op, "-e" | "-a" | "-f" | "-x" | "-s" | "-r") {
             let mut q = p.clone().into_os_string();

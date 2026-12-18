@@ -810,6 +810,7 @@ struct Finder<'a> {
     zone: Zone,
     cfg: Cfg,
     write_err: Option<std::io::Error>,
+    hints: std::cell::RefCell<meta::EaHints>,
 }
 
 const BATCH_LIMIT: usize = 30000;
@@ -836,7 +837,7 @@ impl Finder<'_> {
 
     fn mode(&self, n: &Node) -> u32 {
         match n.md() {
-            Some(m) => meta::mode_of(&n.path, m, ExecCheck::Heuristic),
+            Some(m) => meta::mode_of_hinted(&n.path, m, ExecCheck::Heuristic, &mut self.hints.borrow_mut()),
             None => 0,
         }
     }
@@ -1395,6 +1396,7 @@ pub fn find(args: &[String], ctx: &mut Ctx) -> i32 {
         zone,
         cfg,
         write_err: None,
+        hints: Default::default(),
     };
     for s in &starts {
         if f.quit {

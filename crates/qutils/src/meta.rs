@@ -86,9 +86,66 @@ pub fn is_hidden_system(md: &Metadata) -> bool {
     a & (win::FILE_ATTRIBUTE_HIDDEN | win::FILE_ATTRIBUTE_SYSTEM) == (win::FILE_ATTRIBUTE_HIDDEN | win::FILE_ATTRIBUTE_SYSTEM)
 }
 
-/// Synthesize `st_mode` for a path. `md` should come from
-/// `symlink_metadata` (to report links) or `metadata` (to follow them).
+/// `st_mode` of a path: the mode `chmod` stored on it (WSL's `$LXMOD`), or
+/// else the one qpsh derives. `md` should come from `symlink_metadata` (to
+/// report links) or `metadata` (to follow them).
 pub fn mode_of(path: &Path, md: &Metadata, check: ExecCheck) -> u32 {
+    if md.file_type().is_symlink() {
+        return S_IFLNK | 0o777;
+    }
+    let derived = derived_mode(path, md, check);
+    match stored_mode(path) {
+        Some(m) => {
+            let mut mode = (derived & S_IFMT) | (m & 0o7777);
+            // A Windows tool may have made it read-only since.
+            if md.is_file() && is_readonly_attr(md) {
+                mode &= !0o222;
+            }
+            mode
+        }
+        None => derived,
+    }
+}
+
+/// For listings: which entries of each directory have extended
+/// attributes, learned from one scan per directory (its EaSize field), so
+/// files without them (nearly all) need no mode query. Lives for one
+/// command.
+#[derive(Default)]
+pub struct EaHints {
+    dirs: std::collections::HashMap<std::path::PathBuf, Option<std::collections::HashSet<String>>>,
+}
+
+impl EaHints {
+    /// False when the directory listing shows `path` has no EAs.
+    pub fn may_have_mode(&mut self, path: &Path) -> bool {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return true };
+        let set = self.dirs.entry(dir.to_path_buf()).or_insert_with(|| qcore::lxmeta::names_with_eas(dir));
+        match set {
+            Some(s) => s.contains(&name.to_string_lossy().to_lowercase()),
+            None => true,
+        }
+    }
+}
+
+/// mode_of for listings: asks for a stored mode only where `hints` says
+/// the file has EAs.
+pub fn mode_of_hinted(path: &Path, md: &Metadata, check: ExecCheck, hints: &mut EaHints) -> u32 {
+    if md.file_type().is_symlink() || hints.may_have_mode(path) {
+        return mode_of(path, md, check);
+    }
+    derived_mode(path, md, check)
+}
+
+/// The mode `chmod` stored on a path (absolute paths only), if any.
+pub fn stored_mode(path: &Path) -> Option<u32> {
+    qcore::lxmeta::get_mode(path)
+}
+
+/// The mode qpsh derives without a stored one: directories 755, files 644,
+/// read-only files without the w bits, executables (by extension, or `#!`
+/// as far as `check` looks) with the x bits.
+pub fn derived_mode(path: &Path, md: &Metadata, check: ExecCheck) -> u32 {
     let ft = md.file_type();
     if ft.is_symlink() {
         return S_IFLNK | 0o777;
@@ -142,7 +199,15 @@ pub fn mode_string(mode: u32) -> String {
     for (b, c) in bits {
         s.push(if mode & b != 0 { c } else { '-' });
     }
-    s
+    // setuid, setgid, sticky: s/t over x, S/T without it.
+    let special = [(0o4000, 3, 's'), (0o2000, 6, 's'), (0o1000, 9, 't')];
+    let mut chars: Vec<char> = s.chars().collect();
+    for (bit, i, c) in special {
+        if mode & bit != 0 {
+            chars[i] = if chars[i] == 'x' { c } else { c.to_ascii_uppercase() };
+        }
+    }
+    chars.into_iter().collect()
 }
 
 /// File type letter used by `ls -l`.
@@ -248,9 +313,12 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Executable by the `test -x` rule: directories, PATHEXT extensions,
-/// `#!` scripts.
+/// Executable by the `test -x` rule: an x bit in the stored mode, else
+/// directories, PATHEXT extensions, `#!` scripts.
 pub fn is_executable(path: &Path, md: &Metadata) -> bool {
+    if let Some(m) = stored_mode(path) {
+        return m & 0o111 != 0;
+    }
     if md.is_dir() {
         return true;
     }
@@ -288,6 +356,49 @@ pub fn set_readonly(path: &Path, ro: bool) -> std::io::Result<()> {
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(ro);
         std::fs::set_permissions(path, p)?;
+    }
+    Ok(())
+}
+
+/// Give `path` the permission bits `perm`. The read-only attribute follows
+/// the owner's w bit (Windows tools respect it). The mode itself is stored
+/// (`$LXMOD`, as WSL does) only when qpsh would derive a different one;
+/// otherwise a stored mode is removed, so most files keep no EAs. A volume
+/// without extended attributes keeps just the read-only attribute.
+pub fn set_mode(path: &Path, md: &Metadata, perm: u32) -> std::io::Result<()> {
+    let perm = perm & 0o7777;
+    let is_dir = md.is_dir();
+    let plain = if is_dir {
+        perm == 0o755
+    } else {
+        let (w, x) = (perm & 0o200 != 0, perm & 0o100 != 0);
+        let base = match (w, x) {
+            (true, false) => 0o644,
+            (true, true) => 0o755,
+            (false, false) => 0o444,
+            (false, true) => 0o555,
+        };
+        // Every reader must agree: ls looks at `#!` only for some names.
+        perm == base && [ExecCheck::ExtOnly, ExecCheck::Full].iter().all(|&c| (derived_mode(path, md, c) & 0o100 != 0) == x)
+    };
+    let want = if plain { None } else { Some(if is_dir { S_IFDIR } else { S_IFREG } | perm) };
+    if !is_dir && perm & 0o200 != 0 {
+        set_readonly(path, false)?;
+    }
+    if stored_mode(path) != want {
+        let mut r = qcore::lxmeta::set_mode(path, want);
+        if r.is_err() && !is_dir && is_readonly_attr(md) && perm & 0o200 == 0 {
+            // Some file systems refuse EA writes on read-only files.
+            set_readonly(path, false)?;
+            r = qcore::lxmeta::set_mode(path, want);
+        }
+        match r {
+            Err(e) if !qcore::lxmeta::is_unsupported(&e) => return Err(e),
+            _ => {}
+        }
+    }
+    if !is_dir && perm & 0o200 == 0 {
+        set_readonly(path, true)?;
     }
     Ok(())
 }
