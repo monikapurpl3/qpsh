@@ -290,11 +290,12 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
                 && (s.contains("clang") || base.starts_with("clang") || base == "lld-link")
         });
     let intel = matches!(base.as_str(), "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp") && path.is_none();
-    // An MSVC tool run by its full path (FFmpeg's mslink: "$(dirname cl)/link")
-    // still needs LIB/INCLUDE; a tool of the same name elsewhere doesn't.
+    // An MSVC or Windows SDK tool run by its full path (FFmpeg's mslink:
+    // "$(dirname cl)/link"; CMake's rc and mt) still needs LIB/INCLUDE; a
+    // tool of the same name elsewhere doesn't.
     let in_vs = path.is_some_and(|p| {
         let s = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-        s.contains("\\microsoft visual studio\\") || s.contains("\\vc\\tools\\msvc\\")
+        s.contains("\\microsoft visual studio\\") || s.contains("\\vc\\tools\\msvc\\") || s.contains("\\windows kits\\")
     });
     if ((msvc_tool && (path.is_none() || in_vs)) || clang_native || finds_compiler) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
         let st = vsenv(sh, &["-q".to_string()]);
