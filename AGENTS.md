@@ -8,7 +8,7 @@
 ## The project
 
 qpsh (qpsh posix shell) is a native POSIX environment for Windows:
-shell, GNU make, coreutils, grep/sed/awk, tar and compressors, patch,
+shell, GNU make, coreutils, grep/sed/awk, tar and compressors, patch, m4,
 pkg-config, and organic for libraries. It's written in Rust against `std`
 and the Win32 API. **Don't add third-party crates**: HTTP goes through
 WinHTTP, hashing through CNG, DEFLATE/gzip and bzip2 are in-tree.
@@ -33,7 +33,7 @@ not used: it is unreliable).
 | `crates/qregex` | POSIX regex engine |
 | `crates/qawk` | awk |
 | `crates/qarchive` | tar, xz/lzma (liblzma), zstd (libzstd), bzip2 |
-| `crates/qdev` | patch (m4 next) |
+| `crates/qdev` | patch, m4 |
 | `crates/organic` | prefixes, pkg-config, conda-forge client, vcpkg/pixi backends |
 
 Applets are `fn(&[String], &mut qcore::Ctx) -> i32`. Use `Ctx` for stdio,

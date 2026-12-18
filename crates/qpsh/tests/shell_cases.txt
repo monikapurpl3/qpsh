@@ -648,6 +648,387 @@ val
 
 [exit 0]
 
+=== m4-eval-details
+--- script
+m4 <<'EOF' 2>&1; echo "st=$?"
+changequote([,])dnl
+eval([a]) eval([?]) eval([1a]) eval([1 )]) eval([)]) eval([1 +* 2]) eval([0x]) eval([0r]) eval([0r37:1]) eval([0r2:3]) eval([ 0x1G])
+eval([1 ? 2]) eval([1 , 2]) eval([1 <> 2]) eval([1 &&& 1]) eval([2 *** 2]) eval([!=1]) eval([1 !]) eval([ ])
+eval([-2**2]) eval([2**3**2]) eval([~1**2]) eval([!0**0]) eval([0 ** 0]) eval([3 ** 0]) eval([-2 ** 3])
+eval([1 + a]) eval([-a]) eval([(a)]) eval([1 && 1/0]) eval([0 || 1/0]) eval([0 && 1%0]) eval([1 || 1%0]) eval([0 && (1/0)]) eval([0 && 2**-1])
+eval([1 + + 2]) eval([4294967296]) eval([4294967297 + 1]) eval([0x100000000]) eval([1==1=1]) eval([0r1:1111]) eval([0r1:0]) eval([0r36:Zz]) eval([0R2:101])
+eval([1 / 0 + a]) eval([1 2 3]) eval([(1 2)]) eval([5], 1) eval([10], 2, 8) eval([-10], 16) eval([1], 37) eval(1, 10, -1)
+EOF
+printf 'eval(1 += 2)\n' | m4 2>&1; echo "st=$?"
+printf 'eval(4 >>= 1) eval(2 **= 2)\n' | m4 2>&1; echo "st=$?"
+--- expect
+m4:stdin:2: bad expression in eval: a
+ m4:stdin:2: bad expression in eval: ?
+ m4:stdin:2: bad expression in eval (bad input): 1a
+ m4:stdin:2: bad expression in eval (excess input): 1 )
+ m4:stdin:2: bad expression in eval: )
+ m4:stdin:2: bad expression in eval: 1 +* 2
+ 0 m4:stdin:2: bad expression in eval: 0r
+ m4:stdin:2: bad expression in eval: 0r37:1
+ m4:stdin:2: bad expression in eval (excess input): 0r2:3
+ m4:stdin:2: bad expression in eval (bad input):  0x1G
+
+m4:stdin:3: bad expression in eval (bad input): 1 ? 2
+ m4:stdin:3: bad expression in eval (bad input): 1 , 2
+ m4:stdin:3: bad expression in eval: 1 <> 2
+ m4:stdin:3: bad expression in eval: 1 &&& 1
+ m4:stdin:3: bad expression in eval: 2 *** 2
+ m4:stdin:3: bad expression in eval: !=1
+ m4:stdin:3: bad expression in eval (excess input): 1 !
+ m4:stdin:3: bad expression in eval:  
+
+4 512 4 1 m4:stdin:4: divide by zero in eval: 0 ** 0
+ 1 -8
+m4:stdin:5: bad expression in eval (bad input): 1 + a
+ m4:stdin:5: bad expression in eval (bad input): -a
+ m4:stdin:5: bad expression in eval (bad input): (a)
+ m4:stdin:5: divide by zero in eval: 1 && 1/0
+ m4:stdin:5: divide by zero in eval: 0 || 1/0
+ 0 1 m4:stdin:5: bad expression in eval (excess input): 0 && (1/0)
+ 0
+3 0 2 0 m4:stdin:6: Warning: recommend ==, not =, for equality operator
+1 4 0 1295 5
+m4:stdin:7: divide by zero in eval: 1 / 0 + a
+ m4:stdin:7: bad expression in eval (excess input): 1 2 3
+ m4:stdin:7: bad expression in eval (missing right parenthesis): (1 2)
+ 11111 00001010 -a m4:stdin:7: radix 37 in builtin `eval' out of range
+ m4:stdin:7: negative width to builtin `eval'
+
+st=0
+m4:stdin:1: invalid operator in eval: 1 += 2
+
+st=1
+m4:stdin:1: invalid operator in eval: 4 >>= 1
+ m4:stdin:1: bad expression in eval: 2 **= 2
+
+st=1
+[exit 0]
+
+=== m4-format-details
+--- script
+m4 <<'EOF' 2>&1; echo "st=$?"
+changequote([,])dnl
+format([%ld %hd %lld], 5, 6, 7)
+format([%'d], 1234567) format([%q]) format([abc%]) format([%5]) format([%1$s]) format([%%%d%%], 5)
+format([%d], [4294967297]) format([%x], [4294967297]) format([%u], [-1]) format([%o], [-1])
+format([%c%c], [65], [321]) format([%.3d|%3.1d|%-3c|], 5, 7, 66) format([a%cb], [0]) format([%c], [abc])
+format([%e|%E|%10.4f|%-10g|%G], 1.5, 2.5e-10, 3.14159, 100000, 1e20)
+format([%f], [1e400]) format([%f], [ 2]) format([%f], [2x]) format([%g], [0x10])
+format([%a|%A|%.2a], 1.5, 255, 1) format([%#g %#.3g %g %g], 1, 2, 123456789, 0.000012345)
+format([%s %s %s], a) format([%*s|%.*s|], [-5], x, [2], abcd) format([%0-5d|% 05d|%+ d], 1, 2, 3)
+format([%.0e %.0g %#.0f], 5, 5, 5) format([%i], [010]) format([%d], [-0]) format([%d], [])
+EOF
+--- expect
+m4:stdin:2: Warning: unrecognized specifier in `%ld %hd %lld'
+5 6 d
+1234567 m4:stdin:3: Warning: unrecognized specifier in `%q'
+ m4:stdin:3: Warning: unrecognized specifier in `abc%'
+abc m4:stdin:3: Warning: unrecognized specifier in `%5'
+ m4:stdin:3: Warning: unrecognized specifier in `%1$s'
+s %5%
+m4:stdin:4: numeric overflow detected
+1 m4:stdin:4: numeric overflow detected
+1 4294967295 37777777777
+AA 005|  7|B  | ab m4:stdin:5: non-numeric argument abc
+
+1.500000e+00|2.500000E-10|    3.1416|100000    |1E+20
+m4:stdin:7: numeric overflow detected
+inf m4:stdin:7: leading whitespace ignored
+2.000000 m4:stdin:7: non-numeric argument 2x
+2.000000 16
+0x1.8p+0|0X1.FEP+7|0x1.00p+0 1.00000 2.00 1.23457e+08 1.2345e-05
+a   x    |ab| 1    | 0002|+3
+5e+00 5 5. 10 0 m4:stdin:10: empty string treated as 0
+0
+st=0
+[exit 0]
+
+=== m4-regexp-emacs
+--- script
+m4 <<'EOF' 2>&1; echo "st=$?"
+changequote([,])dnl
+regexp([a
+b], [a.b], [dot]) regexp([a
+b], [a[^x]b], [neg]) patsubst([a
+b], [$], [<]) regexp([ab], [\`a], [S]) regexp([ab], [b\'], [E]) regexp([b
+a], [\`a], [S2])
+patsubst([abc], [b], [\3]) patsubst([abc], [b], [x\]) patsubst([abc], [\(b\)], [\0\0]) patsubst([abc], [\(b\)], [\0])
+regexp([abc], [\w+], [w]) regexp([a b], [\s], [s]) regexp([a+], [a+], [plus]) regexp([a{2}], [a{2}], [brace]) regexp([aa], [a\{2\}], [ibrace])
+regexp([AbC], [[[:upper:]]+], [cls]) regexp([x:], [[[:]+], [colon]) regexp([a*b], [*b], [star]) regexp([^x], [\^x], [hat]) regexp([x], [x\|], [emptyalt])
+regexp([a]b-c], [[]-]+], [\&]) regexp([zz], [[z-a]], [empty]) regexp([q^], [[\^]], [\&]) regexp([abc], [[^b]+$], [\&])
+regexp([abc], [\(]) regexp([abc], [[a]) regexp([abc], [a\)])
+EOF
+--- expect
+ neg a<
+b< S E 
+m4:stdin:7: Warning: sub-expression 3 not present
+ac m4:stdin:7: Warning: trailing \ ignored in replacement
+axc m4:stdin:7: Warning: \0 will disappear, use \& instead in replacements
+abbc abc
+w s plus brace 
+ m4:stdin:9: Warning: excess arguments to builtin `regexp' ignored
+  ^ c
+m4:stdin:11: bad regular expression: `\(': Unmatched ( or \(
+ m4:stdin:11: ERROR: end of file in string
+st=1
+[exit 0]
+
+=== m4-trace-modes
+--- script
+m4 <<'EOF' 2>&1; echo "st=$?"
+define(`foo', `foo2($1, `$2')')define(`foo2', `[$*]')dnl
+traceon(`foo', `foo2')foo(a, `b')
+traceoff(`foo')foo(c)
+debugmode(`+c')foo2(x)
+debugmode(`-c')debugmode(`aeqx')foo2(y)
+debugmode(`V')foo2(z)
+debugmode()foo2(w)
+debugmode(`t')len(x)
+debugmode(`aeq')traceon(`define')define(`x', `y')
+traceon(`debugmode')debugmode(`aeq')x
+define(`a', `A')traceon(`a')a(`x', defn(`define'))
+debugmode(`z')
+EOF
+printf 'traceon\nlen(x)\ndebugmode(`aeq%s)len(y)\ntraceoff\nlen(z)\n' "'" | m4 2>&1
+printf 'traceon\ndefine(`newm%s,`N%s)newm\n' "'" "'" | m4 2>&1
+printf 'define(`a%s,`1%s)traceon(`a%s)undefine(`a%s)define(`a%s,`2%s)a\n' "'" "'" "'" "'" "'" "'" | m4 2>&1
+m4 -t foo2 -l 3 -daeq <<'EOF' 2>&1
+define(`foo2', `[$*]')foo2(`long argument', `y')
+EOF
+printf 'define(`a%s,`1%s)a\n' "'" "'" | m4 -ta -dfl --debugfile=dbg.txt 2>&1; cat dbg.txt
+--- expect
+m4trace: -1- foo
+m4trace: -1- foo2
+[a,b]
+m4trace: -1- foo2
+[c,]
+m4trace: -1- foo2 ...
+m4trace: -1- foo2 -> ???
+m4trace: -1- foo2(...)
+[x]
+m4trace: -1- id 14: foo2(`y') -> `[y]'
+[y]
+m4trace:stdin:6: -1- id 16: foo2 ...
+m4trace:stdin:6: -1- id 16: foo2(`z') -> ???
+m4trace:stdin:6: -1- id 16: foo2(...) -> `[z]'
+[z]
+m4trace:stdin:7: -1- id 17: debugmode ...
+m4trace:stdin:7: -1- id 17: debugmode(`') -> ???
+
+m4trace: -1- foo2(`w') -> `[w]'
+[w]
+m4trace: -1- len
+1
+
+m4trace: -1- define(`x', `y')
+
+
+y
+m4trace: -1- define(`a', `A')
+m4trace: -1- a(`x', `') -> `A'
+A
+m4:stdin:12: Debugmode: bad debug flags: `z'
+m4trace: -1- debugmode(`z')
+
+st=0
+
+m4trace: -1- len
+1
+
+m4trace: -1- len(`y') -> `1'
+1
+m4trace: -1- traceoff
+
+1
+
+m4trace: -1- define
+N
+m4trace: -1- a
+2
+m4trace: -1- foo2(`lon...', `y') -> `[lo...'
+[long argument,y]
+1
+m4trace:stdin:1: -1- a
+[exit 0]
+
+=== m4-exit-status
+--- script
+printf 'len(a,b)\n' | m4 2>&1; echo "st=$?"
+printf 'len(a,b)\nafter\n' | m4 -E 2>&1; echo "st=$?"
+printf 'len(a,b)\nafter\n' | m4 -E -E 2>&1; echo "st=$?"
+printf 'indir(`nosuch%s)\nafter\n' "'" | m4 2>&1; echo "st=$?"
+printf 'indir(`nosuch%s)\nafter\n' "'" | m4 -E 2>&1; echo "st=$?"
+printf 'indir(`x%s) after\n' "'" | m4 -E -E 2>&1; echo "st=$?"
+printf 'eval(1/0)\n' | m4 -E 2>&1; echo "st=$?"
+printf 'include(nosuch)\n' | m4 2>&1; echo "st=$?"
+printf 'include(nosuch) after\n' | m4 -E -E 2>&1; echo "st=$?"
+printf 'len(a,b) incr() divert(x)\n' | m4 -Q 2>&1; echo "st=$?"
+printf 'undefine(`nosuch%s)popdef(`nosuch%s)defn(`nosuch%s)x\n' "'" "'" "'" | m4 2>&1; echo "st=$?"
+printf 'incr(5x) incr(99999999999) incr(-3) incr(+4) decr(0x10) incr(2147483647) incr(` 5%s)\n' "'" | m4 2>&1
+printf 'm4exit(300)\n' | m4 2>&1; echo "st=$?"
+printf 'undivert(nosuch) after\n' | m4 2>&1; echo "st=$?"
+printf 'debugmode(z) dnl(x)\nmkstemp\n' | m4 2>&1; echo "st=$?"
+--- expect
+m4:stdin:1: Warning: excess arguments to builtin `len' ignored
+1
+st=0
+m4:stdin:1: Warning: excess arguments to builtin `len' ignored
+1
+after
+st=1
+m4:stdin:1: Warning: excess arguments to builtin `len' ignored
+st=1
+m4:stdin:1: undefined macro `nosuch'
+
+after
+st=0
+m4:stdin:1: undefined macro `nosuch'
+
+after
+st=1
+m4:stdin:1: undefined macro `x'
+st=1
+m4:stdin:1: divide by zero in eval: 1/0
+
+st=1
+m4:stdin:1: cannot open `nosuch': No such file or directory
+
+st=1
+m4:stdin:1: cannot open `nosuch': No such file or directory
+st=1
+1 m4:stdin:1: empty string treated as 0 in builtin `incr'
+1 m4:stdin:1: non-numeric argument to builtin `divert'
+
+st=0
+x
+st=0
+m4:stdin:1: non-numeric argument to builtin `incr'
+ 1215752192 -2 5 m4:stdin:1: non-numeric argument to builtin `decr'
+ -2147483648 m4:stdin:1: leading whitespace ignored in builtin `incr'
+6
+m4:stdin:1: exit status out of range: `300'
+st=1
+m4:stdin:1: cannot undivert `nosuch': No such file or directory
+ after
+st=0
+m4:stdin:1: Debugmode: bad debug flags: `z'
+ m4:stdin:1: Warning: excess arguments to builtin `dnl' ignored
+mkstemp
+st=0
+[exit 0]
+
+=== m4-frozen-wrap-order
+--- script
+printf 'divert(1)one\ndivert(2)two\ndivert(1)more\nm4exit(0)\n' | m4; echo "st=$?"
+printf 'divert(1)one\ndivert(0)m4wrap(`m4wrap(`C%s)A%s)m4wrap(`B%s)end\n' "'" "'" "'" | m4; echo "st=$?"
+printf 'm4wrap(`m4wrap(`C%s)A%s)end\n' "'" "'" | m4; echo
+printf 'define(`a%s,`b%s)define(`bc%s,`BC%s)a()c a`%sc\n' "'" "'" "'" "'" "'" | m4
+printf 'divert(1)a\ndivert(0)undivert(1)undivert(1)dnl\n' | m4 -F fz.m4f; echo "st=$?"; grep -c '^D' fz.m4f; tail -1 fz.m4f
+printf 'm4wrap(`W%s)divert(2)two\n' "'" | m4 -F fz2.m4f; echo "st=$?"; grep -a "^D" fz2.m4f
+printf 'x\n' | m4 -R fz2.m4f; echo "st=$?"
+printf 'changequote([,])changecom(<<,>>)define([q],[Q])\n' | m4 -F fz3.m4f; printf '[q] q <<q>> #q\n' | m4 -R fz3.m4f
+printf 'x' | m4 -R nosuch.m4f; echo "st=$?"
+printf 'V1\nX\n' > bad.m4f; printf 'x' | m4 -R bad.m4f; echo "st=$?"
+printf 'V2\n' > v2.m4f; printf 'x' | m4 -R v2.m4f; echo "st=$?"
+printf '# c\nT1,1\nab\n' > nov.m4f; printf 'x' | m4 -R nov.m4f; echo "st=$?"
+printf 'define(`x%s,`y%s)\n' "'" "'" | m4 -F f3.m4f -F f4.m4f; ls f3.m4f f4.m4f 2>&1
+--- expect
+st=0
+end
+Bm4wrap(C)Aone
+st=0
+end
+AC
+BC bc
+a
+st=0
+0
+# End of frozen state file
+st=0
+D2,5
+two
+Wx
+st=0
+
+q Q <<q>> #Q
+m4: cannot open nosuch.m4f: No such file or directory
+st=1
+m4:bad.m4f:2: ill-formed frozen file
+st=1
+m4:v2.m4f:1: frozen file version 2 greater than max supported of 1
+st=63
+m4:nov.m4f:2: expecting character `V' in frozen file
+st=1
+
+ls: cannot access 'f3.m4f': No such file or directory
+f4.m4f
+[exit 2]
+
+=== m4-cmdline-files
+--- script
+printf 'x\n' > a.m4; printf 'y\n' > b.m4
+m4 a.m4 - b.m4 < a.m4
+m4 -D 'v=a b' a.m4 -Dx=Q b.m4 a.m4
+m4 --define=x=1 --undefine=x a.m4
+m4 --def=x=2 a.m4
+mkdir -p inc/sub; printf 'from inc __file__\n' > inc/sub/f.m4
+m4 -I inc sub/f.m4; echo "st=$?"
+m4 -Ifoo -I bar nosuch 2>&1; echo "st=$?"
+printf 'a\ndefine(`x%s,`X\nY%s)dnl\nx\nb\n' "'" "'" > sl.m4; m4 -s sl.m4
+printf 'include(`sl.m4%s)c\n' "'" > sl2.m4; m4 -s sl2.m4
+m4 --nesting-limit=5 <<'EOF' 2>&1; echo "st=$?"
+define(`r', `len(r)')r
+EOF
+m4 -L 3 <<'EOF' 2>&1; echo "st=$?"
+define(`a', `b')define(`b', `c')define(`c', `d')define(`d', `e')a
+define(`x', `y(z(w(1)))')define(`y',`$1')define(`z',`$1')define(`w',`$1')x
+EOF
+printf 'm4_define(`x%s,`X%s)x define m4_len(ab) m4_builtin(`m4_len%s,abc) m4_builtin(`len%s,abc)\n' "'" "'" "'" "'" | m4 -P 2>&1
+printf '__unix__ __windows__ unix windows __gnu__ format(x) builtin(len)\n' | m4 -G 2>&1
+--- expect
+x
+x
+y
+x
+y
+Q
+x
+2
+from inc inc/sub/f.m4
+st=0
+m4: cannot open `nosuch': No such file or directory
+st=1
+#line 1 "sl.m4"
+a
+#line 4
+X
+#line 4
+Y
+b
+#line 1 "sl.m4"
+a
+#line 4
+X
+#line 4
+Y
+b
+#line 1 "sl2.m4"
+c
+m4:stdin:1: recursion limit of 5 exceeded, use -L<N> to change it
+st=1
+e
+1
+st=0
+X define 2 m4:stdin:1: undefined builtin `m4_len'
+ 3
+__unix__ __windows__  windows __gnu__ format(x) builtin(len)
+[exit 0]
+
 === applet-system-is-sh-c
 --- script
 x=unexported; export y=exported; f() { echo func; }

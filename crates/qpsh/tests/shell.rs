@@ -6,6 +6,7 @@
 //!     SHELL_BLESS=C:/msys64/usr/bin/bash.exe cargo test -p qpsh --test shell
 //!     SHELL_BLESS=ssh:user@host cargo test -p qpsh --test shell
 //! Run a single case: SHELL_CASE=name cargo test -p qpsh --test shell
+//! (or a group: SHELL_CASE='m4-*').
 //!
 //! Case file format:
 //!     === name
@@ -102,7 +103,8 @@ fn shell_cases() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell-cases");
     let mut failed = Vec::new();
     for c in cases.iter_mut() {
-        if only.as_deref().is_some_and(|o| o != c.name) {
+        // SHELL_CASE=name, or a prefix ending in `*`.
+        if only.as_deref().is_some_and(|o| o.strip_suffix('*').map_or(o != c.name, |p| !c.name.starts_with(p))) {
             continue;
         }
         let got = run_case(c, &root, bless.as_deref());

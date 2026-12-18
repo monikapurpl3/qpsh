@@ -7,7 +7,9 @@ qpsh is one executable that gives you:
 
 * a fast `sh`/`bash`-compatible shell
 * a GNU-compatible `make`
-* coreutils, `grep`, `sed`, `awk` and `gzip`
+* coreutils, `grep`, `sed` and `awk`
+* the build tools configure scripts expect: `tar`, `gzip`, `xz`,
+  `bzip2`, `zstd`, `patch` and `m4` (autoconf runs on it)
 * **organic**, which gets libraries for your projects
 
 It works with the tools you already have: Visual Studio, clang, Intel

@@ -1,8 +1,8 @@
 # Using qpsh: a guide for AI agents
 
 qpsh is a native POSIX environment for Windows. It gives you a fast
-`sh`/`bash`-compatible shell, GNU make, coreutils, grep, sed, awk, gzip,
-pkg-config, and **organic**, which gets C/C++ libraries. It has no MSYS2
+`sh`/`bash`-compatible shell, GNU make, coreutils, grep, sed, awk, tar,
+gzip, xz, bzip2, zstd, patch, m4, pkg-config, and **organic**, which gets C/C++ libraries. It has no MSYS2
 or Cygwin underneath, and it uses the toolchains already installed (Visual
 Studio, clang, Intel oneAPI, CMake, Python, Git).
 
@@ -71,7 +71,8 @@ status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
 
 ## Commands
 
-Coreutils, grep/egrep/fgrep, sed, awk, gzip/gunzip/zcat, make,
+Coreutils, grep/egrep/fgrep, sed, awk, make, tar, gzip/gunzip/zcat,
+xz/unxz/xzcat/lzma, bzip2/bunzip2/bzcat, zstd/unzstd/zstdcat, patch, m4,
 pkg-config and organic are built in. They run inside the shell, which is
 much faster than starting processes, so prefer them in loops. Two ways to
 inspect what exists:
