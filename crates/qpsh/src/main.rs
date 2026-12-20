@@ -96,7 +96,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 let mut a = args.clone();
                 a[0] = name.clone();
                 match b(&mut sh, &a) {
-                    Ok(s) | Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+                    Ok(s) | Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
                     Err(_) => 1,
                 }
             } else {

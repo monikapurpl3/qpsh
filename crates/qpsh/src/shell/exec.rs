@@ -564,7 +564,14 @@ impl Shell {
     /// `-v NAME` or `-v NAME[SUBSCRIPT]` (an array element: the subscript
     /// is arithmetic, negative counts from the end; an associative key).
     pub fn is_set_expr(&mut self, s: &str) -> bool {
-        let Some(b) = s.find('[').filter(|_| s.ends_with(']')) else { return self.is_set(s) };
+        let Some(b) = s.find('[').filter(|_| s.ends_with(']')) else {
+            // An array without a subscript is its element 0.
+            return match self.var(s).and_then(|v| v.value.as_ref()) {
+                Some(Value::Arr(m)) => m.contains_key(&0),
+                Some(Value::Assoc(m)) => m.contains_key("0"),
+                _ => self.is_set(s),
+            };
+        };
         let (name, sub) = (&s[..b], &s[b + 1..s.len() - 1]);
         let all = sub == "@" || sub == "*";
         enum K {
@@ -603,8 +610,20 @@ impl Shell {
     }
 
     /// Set a scalar variable (respecting readonly / integer / case attrs).
+    /// getopts moving OPTIND on: its place in a cluster stays.
+    pub fn set_optind_from_getopts(&mut self, optind: usize) -> Result<(), String> {
+        let sub = self.getopts_sub;
+        let r = self.set("OPTIND", optind.to_string());
+        self.getopts_sub = sub;
+        r
+    }
+
     pub fn set(&mut self, name: &str, value: impl Into<String>) -> Result<(), String> {
         let mut value = value.into();
+        // Assigning OPTIND restarts getopts (bash).
+        if name == "OPTIND" {
+            self.getopts_sub = 0;
+        }
         if let Some(t) = self.ref_target(name) {
             return match t.split_once('[') {
                 Some((base, key)) => self.set_elem(base, key.trim_end_matches(']'), value, false),
@@ -707,6 +726,9 @@ impl Shell {
             return Err(format!("{name}: readonly variable"));
         }
         let is_assoc = matches!(self.vars.get(name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
+        if key.trim().is_empty() && !is_assoc {
+            return Err(format!("{name}[{key}]: bad array subscript"));
+        }
         let mut idx = if is_assoc { 0 } else { self.arith(key)? };
         if idx < 0 && !is_assoc {
             // From the end; before the first element is an error.
@@ -887,6 +909,7 @@ impl Shell {
         }
         let mut st = 0;
         loop {
+            p.posix = self.opts.posix;
             match p.parse_next() {
                 Ok(Some(node)) => {
                     st = self.run(&node)?;
@@ -899,7 +922,9 @@ impl Shell {
                 Err(e) => {
                     self.lineno = e.line;
                     self.error(&e.msg);
-                    return if self.interactive { Ok(2) } else { Err(Ctl::Error(2)) };
+                    // bash: a syntax error in eval fails the eval (status
+                    // 2); only POSIX mode ends the shell.
+                    return if self.interactive || !self.opts.posix { Ok(2) } else { Err(Ctl::Error(2)) };
                 }
             }
         }
@@ -914,6 +939,7 @@ impl Shell {
             if self.opts.expand_aliases {
                 p.set_aliases(Some(self.aliases.clone()));
             }
+            p.posix = self.opts.posix;
             let node = match p.parse_next() {
                 Ok(Some(n)) => n,
                 Ok(None) => break,
@@ -1116,7 +1142,7 @@ impl Shell {
                 let r = (|| -> R {
                     loop {
                         sh.check_interrupt()?;
-                        let c = if cond.parts.is_empty() { 1 } else { sh.arith_word(cond)? };
+                        let c = if cond.parts.is_empty() || cond.as_plain().is_some_and(|t| t.trim().is_empty()) { 1 } else { sh.arith_word(cond)? };
                         if c == 0 {
                             break;
                         }
@@ -1183,14 +1209,23 @@ impl Shell {
             }
             Node::Arith { expr, redirs, line } => self.with_redirs(redirs, |sh| {
                 sh.lineno = *line;
-                let v = sh.arith_word(expr)?;
-                let st = (v == 0) as i32;
+                // An arithmetic error fails this command (status 1); the
+                // script goes on, as in bash.
+                let s = sh.expand_word_str(expr)?;
+                let st = match sh.arith(&s) {
+                    Ok(v) => (v == 0) as i32,
+                    Err(e) => {
+                        sh.error(format!("((: {e}"));
+                        1
+                    }
+                };
                 sh.check_errexit(st)
             }),
             Node::Cond { expr, redirs, line } => self.with_redirs(redirs, |sh| {
                 sh.lineno = *line;
                 let st = match sh.eval_cond(expr) {
                     Ok(b) => (!b) as i32,
+                    Err(Ctl::CmdFail(s)) => s,
                     Err(Ctl::Error(s)) => {
                         if sh.interactive {
                             s
@@ -1261,8 +1296,18 @@ impl Shell {
             self.fds = saved;
             return Ok(st);
         }
+        // {name}>file outlives the command (bash).
+        let named: Vec<(usize, Option<Fd>)> = redirs
+            .iter()
+            .filter_map(|r| r.fd_var.as_ref())
+            .filter_map(|n| self.get(n).and_then(|v| v.parse::<usize>().ok()))
+            .map(|n| (n, self.fds.get(n).cloned()))
+            .collect();
         let r = f(self);
         self.fds = saved;
+        for (n, fd) in named {
+            self.fds.set(n, fd);
+        }
         r
     }
 
@@ -1348,7 +1393,20 @@ impl Shell {
             RedirOp::In | RedirOp::HereDoc | RedirOp::HereStr | RedirOp::DupIn | RedirOp::InOut => 0,
             _ => 1,
         };
-        let fd = r.fd.unwrap_or(default_fd) as usize;
+        let mut fd = r.fd.unwrap_or(default_fd) as usize;
+        if let Some(name) = &r.fd_var {
+            let closing = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut) && self.expand_word_str(&r.target).map_err(|_| String::new())? == "-";
+            if closing {
+                // {name}>&-: close the fd the variable holds.
+                let Some(n) = self.get(name).and_then(|v| v.parse::<usize>().ok()) else {
+                    return Err(format!("{name}: ambiguous redirect"));
+                };
+                self.fds.set(n, None);
+                return Ok(());
+            }
+            fd = (10..).find(|n| self.fds.get(*n).is_none()).unwrap_or(10);
+            self.set(name, fd.to_string())?;
+        }
         match r.op {
             RedirOp::HereDoc => {
                 let body = match &r.heredoc {
@@ -1487,7 +1545,7 @@ impl Shell {
                     qcore::set_cancel_flag(cf);
                     let st = match sub.run(&cmd) {
                         Ok(s) => s,
-                        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+                        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
                         Err(Ctl::Interrupt) => 130,
                         Err(_) => sub.status,
                     };
@@ -1514,7 +1572,7 @@ impl Shell {
             let r = sub.run(&cmds[n - 1]);
             Ok(match r {
                 Ok(s) => s,
-                Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+                Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
                 Err(_) => sub.status,
             })
         };
@@ -1570,7 +1628,7 @@ impl Shell {
                 qcore::set_cancel_flag(Some(flag2.clone()));
                 let st = match sub.run(&node) {
                     Ok(s) => s,
-                    Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+                    Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
                     Err(Ctl::Interrupt) => 130,
                     Err(_) => sub.status,
                 };
@@ -1627,7 +1685,7 @@ impl Shell {
                     if let Some(msg) = e {
                         self.error(msg);
                     }
-                    return if self.interactive { Ok(1) } else { Err(Ctl::Error(1)) };
+                    return if self.interactive { Ok(1) } else { Err(self.soft_err()) };
                 }
             }
             if self.opts.xtrace && !assigns.is_empty() {
@@ -1777,6 +1835,21 @@ impl Shell {
                         }
                     } else {
                         self.set_array(&a.name, Vec::new()).map_err(Some)?;
+                    }
+                } else if let Some(Value::Str(cur)) = self.var(&a.name).and_then(|v| v.value.clone()) {
+                    // s+=(x y) on a string keeps it as element 0.
+                    self.set_array(&a.name, vec![cur]).map_err(Some)?;
+                }
+                // An associative literal of plain words is key/value pairs
+                // (bash 5.1); mixed with [k]=v, the plain words are ignored.
+                if is_assoc {
+                    let all_plain = items.iter().all(|(k, _, _)| k.is_none());
+                    let words: Vec<String> = items.iter().filter(|(k, _, _)| k.is_none()).flat_map(|(_, v, _)| v.clone()).collect();
+                    items.retain(|(k, _, _)| k.is_some());
+                    if all_plain {
+                        for pair in words.chunks(2) {
+                            items.push((Some(pair[0].clone()), vec![pair.get(1).cloned().unwrap_or_default()], false));
+                        }
                     }
                 }
                 let mut next: i64 = match self.var(&a.name).and_then(|v| v.value.as_ref()) {
@@ -1954,11 +2027,27 @@ impl Shell {
         self.func_depth += 1;
         self.locals.push(Vec::new());
         self.funcnames.push(name.to_string());
+        // getopts' place inside a cluster (-xyz), kept for the caller when
+        // the function makes OPTIND local (bash 4.4+).
+        let getopts_saved = (self.getopts_sub, self.vars.get("\u{1}getopts_ind").cloned());
         let r = self.run(body);
         self.funcnames.pop();
         if let Some(frame) = self.locals.pop() {
+            let optind_local = frame.iter().any(|(k, _)| k == "OPTIND");
             if !frame.is_empty() {
                 self.restore_vars(frame);
+            }
+            if optind_local {
+                self.getopts_sub = getopts_saved.0;
+                let vars = Arc::make_mut(&mut self.vars);
+                match getopts_saved.1 {
+                    Some(v) => {
+                        vars.insert("\u{1}getopts_ind".into(), v);
+                    }
+                    None => {
+                        vars.remove("\u{1}getopts_ind");
+                    }
+                }
             }
         }
         self.func_depth -= 1;
@@ -2320,7 +2409,7 @@ impl Shell {
         let r = sub.run(node);
         let st = match r {
             Ok(s) => s,
-            Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+            Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
             Err(Ctl::Interrupt) => return Err(Ctl::Interrupt),
             Err(_) => sub.status,
         };
@@ -2394,6 +2483,9 @@ impl super::arith::ArithEnv for Shell {
     }
     fn depth(&mut self) -> &mut u32 {
         &mut self.arith_depth
+    }
+    fn nounset(&self) -> bool {
+        self.opts.nounset
     }
 }
 

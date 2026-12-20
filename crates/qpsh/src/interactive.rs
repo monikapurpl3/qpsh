@@ -141,7 +141,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
                 let _ = writeln!(sh.stderr());
                 sh.status = 130;
             }
-            Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => sh.status = s,
+            Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => sh.status = s,
             Err(_) => {}
         }
         qcore::INTERRUPTED.store(false, Ordering::SeqCst);

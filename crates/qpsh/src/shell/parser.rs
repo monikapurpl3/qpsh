@@ -60,11 +60,15 @@ pub struct Parser {
     pos: usize,
     /// Inside "..." (the word of ${v-word} follows double-quote rules).
     dq_depth: u32,
+    /// set -o posix, as the shell has it when this command is read.
+    pub posix: bool,
     pub line: u32,
     aliases: Option<Arc<HashMap<String, String>>>,
     /// (alias name, end position of its expansion) — prevents recursion.
     alias_guard: Vec<(String, usize)>,
-    alias_next: bool,
+    /// An alias ending in a blank: the next word (starting at or after
+    /// this position, the end of its expansion) is checked for aliases too.
+    alias_next: Option<usize>,
     /// Index of the newline after which pending heredoc bodies start.
     heredoc_nl: Option<usize>,
     /// Where parsing resumes after that newline (end of the last body).
@@ -85,10 +89,11 @@ impl Parser {
             src,
             pos: 0,
             dq_depth: 0,
+            posix: false,
             line,
             aliases: None,
             alias_guard: Vec::new(),
-            alias_next: false,
+            alias_next: None,
             heredoc_nl: None,
             heredoc_resume: None,
             interactive: false,
@@ -415,11 +420,13 @@ impl Parser {
             }
             self.skip_blanks();
         }
+        let mut any_bang = false;
         while self.eat_reserved("!") {
             bang = !bang;
+            any_bang = true;
             self.skip_blanks();
         }
-        if (timed || bang) && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
+        if (timed || any_bang) && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
             // `time` alone or `!` alone
             return Ok(Node::Pipeline { cmds: vec![Node::Empty], bang, timed, stderr_pipe: vec![false] });
         }
@@ -839,6 +846,9 @@ impl Parser {
         };
         if let Some(op) = op {
             self.skip_blanks();
+            if self.starts_with("]]") && p1.as_deref().is_some_and(|p| p.len() == 2 && p.starts_with('-')) {
+                return Ok(CondExpr::Unary(p1.unwrap_or_default(), Word::lit(&op)));
+            }
             let w2 = if op == "=~" { self.read_regex_word()? } else { self.read_word(Mode::Normal)? };
             let w2 = match w2 {
                 Some(w) => w,
@@ -937,9 +947,17 @@ impl Parser {
                 }
                 _ => {}
             }
-            if (words.is_empty() || self.alias_next) && self.aliases.is_some() {
-                self.alias_next = false;
+            let after_blank_alias = self.alias_next.is_some_and(|end| self.pos >= end);
+            if (words.is_empty() || after_blank_alias) && self.aliases.is_some() {
+                if after_blank_alias {
+                    self.alias_next = None;
+                }
                 if self.try_alias() {
+                    // The command's first word: parse again, so an alias can
+                    // give a keyword or `(`.
+                    if words.is_empty() && assigns.is_empty() && redirs.is_empty() {
+                        return self.parse_command();
+                    }
                     continue;
                 }
             }
@@ -1017,7 +1035,7 @@ impl Parser {
         self.heredoc_resume = self.heredoc_resume.map(|p| adj(p, at));
         self.alias_guard.push((name, self.pos + vchars.len()));
         if value.ends_with(' ') || value.ends_with('\t') {
-            self.alias_next = true;
+            self.alias_next = Some(self.pos + vchars.len());
         }
         true
     }
@@ -1155,7 +1173,29 @@ impl Parser {
     fn try_redir(&mut self) -> PResult<Option<Redir>> {
         let save = (self.pos, self.line);
         let mut fd: Option<u32> = None;
-        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+        let mut fd_var: Option<String> = None;
+        // {name}>file
+        if self.peek() == Some('{') {
+            let mut i = self.pos + 1;
+            let mut name = String::new();
+            while let Some(&c) = self.src.get(i) {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    name.push(c);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.src.get(i) == Some(&'}') && matches!(self.src.get(i + 1), Some('<') | Some('>')) && is_name(&name) {
+                while self.pos <= i {
+                    self.bump();
+                }
+                fd_var = Some(name);
+            } else {
+                return Ok(None);
+            }
+        }
+        if fd_var.is_none() && self.peek().is_some_and(|c| c.is_ascii_digit()) {
             let mut n = String::new();
             let mut i = self.pos;
             while let Some(&c) = self.src.get(i) {
@@ -1239,7 +1279,7 @@ impl Parser {
             let quoted = target.has_quotes();
             heredoc = Some(self.read_heredoc(&delim, strip, quoted)?);
         }
-        Ok(Some(Redir { fd, op, target, heredoc }))
+        Ok(Some(Redir { fd, op, target, heredoc, fd_var }))
     }
 
     fn read_heredoc(&mut self, delim: &str, strip: bool, quoted: bool) -> PResult<Word> {
@@ -1682,6 +1722,29 @@ impl Parser {
             None => return Ok(None),
         };
         match n {
+            '[' => {
+                // $[expr], the old form of $((expr)).
+                let mut depth = 0i32;
+                let mut i = self.pos + 2;
+                while let Some(&c) = self.src.get(i) {
+                    match c {
+                        '[' => depth += 1,
+                        ']' if depth == 0 => break,
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if i >= self.src.len() {
+                    return Ok(None);
+                }
+                let line = self.line;
+                let text: String = self.src[self.pos + 2..i].iter().collect();
+                while self.pos <= i {
+                    self.bump();
+                }
+                Ok(Some(WordPart::Arith(Parser::parse_arith_word(&text, line)?)))
+            }
             '(' => {
                 if self.peek_at(2) == Some('(') {
                     if let Some(end) = self.find_arith_end(self.pos + 3) {
@@ -1955,6 +2018,12 @@ impl Parser {
                 '}' => depth -= 1,
                 _ => {}
             }
+            if c == '\'' && self.posix {
+                // POSIX mode: just a character.
+                b.quoted('\'');
+                self.bump();
+                continue;
+            }
             if c == '\'' {
                 // Literal quotes, but a } between them doesn't end the word.
                 b.quoted('\'');
@@ -2006,18 +2075,24 @@ impl Parser {
     fn read_until(&mut self, stops: &[char]) -> PResult<Word> {
         let mut b = WordBuilder::default();
         let mut depth = 0i32;
+        let mut brackets = 0i32;
         loop {
             let c = match self.peek() {
                 Some(c) => c,
                 None => return self.eof_err(" (looking for `}')"),
             };
-            if depth == 0 && stops.contains(&c) {
+            if depth == 0 && brackets == 0 && stops.contains(&c) {
                 break;
             }
             if c == '{' {
                 depth += 1;
             } else if c == '}' && depth > 0 {
                 depth -= 1;
+            } else if c == '[' && stops.contains(&']') {
+                // ${a[a[0]]}: nested subscripts.
+                brackets += 1;
+            } else if c == ']' && brackets > 0 {
+                brackets -= 1;
             }
             if c == '~' && b.is_empty() {
                 // tilde at start of operator word

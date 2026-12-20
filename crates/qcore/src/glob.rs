@@ -184,7 +184,7 @@ mod ext {
                 *i += 2;
                 continue;
             }
-            if matches!(c, '@' | '?' | '*' | '+' | '!') && p.get(*i + 1) == Some(&'(') {
+            if flags.extglob && matches!(c, '@' | '?' | '*' | '+' | '!') && p.get(*i + 1) == Some(&'(') {
                 let save = *i;
                 *i += 2;
                 let mut alts = Vec::new();
@@ -374,7 +374,56 @@ mod ext {
         from[0] = true;
         m.seq(&nodes, from)[t.len()]
     }
+
+    /// A pattern compiled once, for matching at many positions.
+    pub struct Compiled {
+        p: Vec<char>,
+        nodes: Vec<Node>,
+        flags: FnmatchFlags,
+    }
+
+    impl Compiled {
+        pub fn new(pat: &str, flags: FnmatchFlags) -> Compiled {
+            let p: Vec<char> = pat.chars().collect();
+            let mut i = 0;
+            let nodes = parse_seq(&p, &mut i, false, flags);
+            Compiled { p, nodes, flags }
+        }
+
+        /// The length every match has, when the pattern has no `*` or group.
+        pub fn fixed_len(&self) -> Option<usize> {
+            self.nodes.iter().all(|n| matches!(n, Node::Lit(_) | Node::Any | Node::Class(_))).then_some(self.nodes.len())
+        }
+
+        /// The literal character every match starts with, if any.
+        pub fn first_lit(&self) -> Option<char> {
+            match self.nodes.first() {
+                Some(Node::Lit(c)) if !self.flags.casefold => Some(*c),
+                _ => None,
+            }
+        }
+
+        /// For each n in 0..=t.len(): does the pattern match t[..n]?
+        pub fn prefix_ends(&self, t: &[char]) -> Vec<bool> {
+            let m = M { p: &self.p, t, flags: self.flags };
+            let mut from = vec![false; t.len() + 1];
+            from[0] = true;
+            m.seq(&self.nodes, from)
+        }
+
+        /// Does the pattern match all of t?
+        pub fn whole(&self, t: &[char]) -> bool {
+            if let Some(n) = self.fixed_len() {
+                if n != t.len() {
+                    return false;
+                }
+            }
+            self.prefix_ends(t)[t.len()]
+        }
+    }
 }
+
+pub use ext::Compiled;
 
 fn fnmatch_chars(p: &[char], t: &[char], flags: FnmatchFlags) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);

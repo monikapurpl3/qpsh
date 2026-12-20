@@ -5,6 +5,10 @@ pub trait ArithEnv {
     fn get_var(&mut self, name: &str, index: Option<i64>) -> Option<String>;
     fn set_var(&mut self, name: &str, index: Option<i64>, value: i64) -> Result<(), String>;
     fn depth(&mut self) -> &mut u32;
+    /// set -u: an unset variable is an error.
+    fn nounset(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,7 +175,12 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 if !live {
                     return Ok(0);
                 }
-                let s = self.env.get_var(name, *idx).unwrap_or_default();
+                let Some(s) = self.env.get_var(name, *idx) else {
+                    if self.env.nounset() {
+                        return Err(format!("{name}: unbound variable"));
+                    }
+                    return Ok(0);
+                };
                 let t = s.trim();
                 if t.is_empty() {
                     return Ok(0);

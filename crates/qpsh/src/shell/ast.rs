@@ -141,6 +141,9 @@ pub struct Redir {
     pub target: Word,
     /// Heredoc body (already parsed; literal if the delimiter was quoted).
     pub heredoc: Option<Word>,
+    /// `{name}>file`: the shell picks the fd (10 and up) and stores its
+    /// number in `name`; `{name}>&-` closes the fd `name` holds.
+    pub fd_var: Option<String>,
 }
 
 #[derive(Debug, Clone)]

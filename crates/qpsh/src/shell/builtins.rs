@@ -273,6 +273,13 @@ fn b_test(sh: &mut Shell, argv: &[String]) -> R {
     let mut i = 1;
     while i + 1 < end {
         let unary_pos = i == 1 || matches!(args[i - 1].as_str(), "!" | "-a" | "-o" | "(");
+        if args[i] == "-o" && unary_pos && end - 1 > i && (i + 2 == end || matches!(args[i + 2].as_str(), "-a" | "-o" | ")")) {
+            let on = sh.option_on(&args[i + 1].clone());
+            args[i] = "-n".into();
+            args[i + 1] = if on { "1".into() } else { String::new() };
+            i += 2;
+            continue;
+        }
         if args[i] == "-v" && unary_pos && end - 1 > i {
             let set = sh.is_set_expr(&args[i + 1].clone());
             args[i] = "-n".into();
@@ -355,7 +362,7 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
     }
     let old = qcore::display_path(&sh.cwd);
     sh.cwd = std::path::PathBuf::from(&new);
-    let _ = sh.set("OLDPWD", old);
+    let _ = sh.set_exported("OLDPWD", old);
     let _ = sh.set_exported("PWD", new.clone());
     crate::envimport::organic_refresh(sh);
     if print {
@@ -407,7 +414,15 @@ fn b_pwd(sh: &mut Shell, argv: &[String]) -> R {
 
 fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
     let cur = sh.cwd.clone();
-    match argv.get(1) {
+    let mut args: Vec<String> = argv[1..].to_vec();
+    if args.first().is_some_and(|a| a == "--") {
+        args.remove(0);
+    } else if let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1 && !a[1..].chars().all(|c| c.is_ascii_digit())) {
+        sh.error(format!("pushd: {a}: invalid option"));
+        sh.error("pushd: usage: pushd [-n] [+N | -N | dir]");
+        return Ok(2);
+    }
+    match args.first() {
         None => {
             let top = match sh.dirstack.pop() {
                 Some(t) => t,
@@ -432,7 +447,17 @@ fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
     b_dirs(sh, &["dirs".into()])
 }
 
-fn b_popd(sh: &mut Shell, _argv: &[String]) -> R {
+fn b_popd(sh: &mut Shell, argv: &[String]) -> R {
+    let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "--").collect();
+    if let Some(a) = args.first() {
+        if a.starts_with('-') && a.len() > 1 && !a[1..].chars().all(|c| c.is_ascii_digit()) {
+            sh.error(format!("popd: {a}: invalid option"));
+        } else if !a.starts_with('+') && !a.starts_with('-') {
+            sh.error(format!("popd: {a}: invalid argument"));
+        }
+        sh.error("popd: usage: popd [-n] [+N | -N]");
+        return Ok(2);
+    }
     let top = match sh.dirstack.pop() {
         Some(t) => t,
         None => {
@@ -767,7 +792,7 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
             r.pop();
         }
         let mut s = String::from_utf8_lossy(&r).into_owned();
-        if !trim {
+        if !trim && delim != 0 {
             s.push(delim as char);
         }
         items.push(s);
@@ -1059,11 +1084,13 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
     }
     if names.is_empty() || print {
         let mut keys: Vec<String> = if names.is_empty() { sh.vars.keys().filter(|k| is_name(k)).cloned().collect() } else { names.clone() };
-        keys.sort();
+        if names.is_empty() {
+            keys.sort();
+        }
         let mut s = String::new();
         for k in &keys {
             if let Some(v) = sh.vars.get(k) {
-                if (!arr || matches!(v.value, Some(Value::Arr(_)))) && (!exp || v.exported) && (!ro || v.readonly) {
+                if (!arr || matches!(v.value, Some(Value::Arr(_)))) && (!assoc || matches!(v.value, Some(Value::Assoc(_)))) && (!exp || v.exported) && (!ro || v.readonly) {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
             } else if print && !names.is_empty() {
@@ -1090,6 +1117,17 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                 let vars = Arc::make_mut(&mut sh.vars);
                 vars.insert(base.clone(), Var::none());
             }
+        }
+        let kind = sh.vars.get(&base).and_then(|v| v.value.as_ref()).map(|v| match v {
+            Value::Arr(_) => 'a',
+            Value::Assoc(_) => 'A',
+            Value::Str(_) => 's',
+        });
+        if (assoc && kind == Some('a')) || (arr && kind == Some('A')) {
+            let what = if assoc { "indexed to associative" } else { "associative to indexed" };
+            sh.error(format!("{}: {base}: cannot convert {what} array", argv[0]));
+            st = 1;
+            continue;
         }
         {
             let vars = Arc::make_mut(&mut sh.vars);
@@ -1190,6 +1228,10 @@ fn b_let(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_shift(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() > 2 {
+        sh.error("shift: too many arguments");
+        return Err(Ctl::Error(1));
+    }
     let n: usize = match argv.get(1) {
         Some(a) => match a.parse() {
             Ok(n) => n,
@@ -1407,6 +1449,10 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
 // ------------------------------------------------------------ control
 
 fn b_break(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() > 2 {
+        sh.error("break: too many arguments");
+        return Err(Ctl::Error(1));
+    }
     let n: u32 = argv.get(1).and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
     if sh.loop_depth == 0 {
         sh.error("break: only meaningful in a `for', `while', or `until' loop");
@@ -1416,6 +1462,10 @@ fn b_break(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_continue(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() > 2 {
+        sh.error("continue: too many arguments");
+        return Err(Ctl::Error(1));
+    }
     let n: u32 = argv.get(1).and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
     if sh.loop_depth == 0 {
         sh.error("continue: only meaningful in a `for', `while', or `until' loop");
@@ -1642,6 +1692,10 @@ fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_unalias(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() < 2 {
+        sh.error("unalias: usage: unalias [-a] name [name ...]");
+        return Ok(2);
+    }
     let mut st = 0;
     for a in &argv[1..] {
         if a == "--" {
@@ -1881,7 +1935,7 @@ fn b_getopts(sh: &mut Shell, argv: &[String]) -> R {
     }
     let finish = |sh: &mut Shell, optind: usize| -> R {
         let _ = sh.set(&name, "?");
-        let _ = sh.set("OPTIND", optind.to_string());
+        let _ = sh.set_optind_from_getopts(optind);
         let _ = sh.unset("OPTARG");
         sh.getopts_sub = 0;
         let _ = sh.set("\u{1}getopts_ind", optind.to_string());
@@ -1944,7 +1998,7 @@ fn b_getopts(sh: &mut Shell, argv: &[String]) -> R {
         }
     }
     let _ = sh.set(&name, result_name);
-    let _ = sh.set("OPTIND", optind.to_string());
+    let _ = sh.set_optind_from_getopts(optind);
     let _ = sh.set("\u{1}getopts_ind", optind.to_string());
     Ok(0)
 }

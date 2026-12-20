@@ -202,7 +202,7 @@ impl<'a> Tester<'a, '_, '_> {
             "-z" => return Ok(arg.is_empty()),
             "-n" => return Ok(!arg.is_empty()),
             "-t" => {
-                let fd = parse_int(arg)?;
+                let Ok(fd) = parse_int(arg) else { return Ok(false) };
                 return Ok(match fd {
                     0 => self.ctx.stdin_tty,
                     1 => self.ctx.stdout_tty,

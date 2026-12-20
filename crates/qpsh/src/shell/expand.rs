@@ -131,7 +131,28 @@ impl Shell {
                 }
             }
             let ws = if needs_brace(w) { brace_expand(w) } else { vec![w.clone()] };
+            let braced = ws.len() > 1;
             for w in &ws {
+                // Brace expansion comes before tilde expansion: {a,~}/x.
+                if braced {
+                    if let Some(WordPart::Lit(s)) = w.parts.first() {
+                        if let Some(rest) = s.strip_prefix('~') {
+                            let end = rest.find('/').unwrap_or(rest.len());
+                            let user = &rest[..end];
+                            if user.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                                let mut w2 = w.clone();
+                                let mut parts = vec![WordPart::Tilde(user.to_string())];
+                                if end < rest.len() {
+                                    parts.push(WordPart::Lit(rest[end..].to_string()));
+                                }
+                                parts.extend(w.parts[1..].iter().cloned());
+                                w2.parts = parts;
+                                self.expand_one(&w2, true, &mut out)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 self.expand_one(w, true, &mut out)?;
             }
         }
@@ -205,6 +226,13 @@ impl Shell {
         Ok(s)
     }
 
+    /// An expansion error (bad arithmetic, bad substitution, a readonly
+    /// target): bash abandons the rest of the line and the script goes on;
+    /// in POSIX mode the shell exits.
+    pub fn soft_err(&self) -> Ctl {
+        if self.opts.posix { Ctl::Error(1) } else { Ctl::CmdFail(1) }
+    }
+
     fn expand_parts(&mut self, parts: &[WordPart], e: &mut Exp, in_dq: bool, ifs: &str) -> Result<(), Ctl> {
         for p in parts {
             match p {
@@ -233,8 +261,9 @@ impl Shell {
                     let v = match self.arith(&s) {
                         Ok(v) => v,
                         Err(msg) => {
+                            let fatal = msg.ends_with("unbound variable");
                             self.error(msg);
-                            return Err(Ctl::Error(1));
+                            return Err(if fatal { Ctl::Error(1) } else { self.soft_err() });
                         }
                     };
                     let t = v.to_string();
@@ -256,7 +285,7 @@ impl Shell {
                 WordPart::ArrayLit(_) => {}
                 WordPart::BadSubst(text) => {
                     self.error(format!("{text}: bad substitution"));
-                    return Err(Ctl::Error(1));
+                    return Err(self.soft_err());
                 }
             }
         }
@@ -568,7 +597,7 @@ impl Shell {
                     };
                     if let Err(msg) = r {
                         self.error(msg);
-                        return Err(Ctl::Error(1));
+                        return Err(self.soft_err());
                     }
                     if in_dq { e.cur.push_quoted(&v) } else { e.push_split(&v, ifs) }
                 } else if in_dq {
@@ -614,7 +643,7 @@ impl Shell {
                     Ok(v) => v,
                     Err(m) => {
                         self.error(m);
-                        return Err(Ctl::Error(1));
+                        return Err(self.soft_err());
                     }
                 };
                 let mut len_text = String::new();
@@ -626,7 +655,7 @@ impl Shell {
                             Ok(v) => Some(v),
                             Err(m) => {
                                 self.error(m);
-                                return Err(Ctl::Error(1));
+                                return Err(self.soft_err());
                             }
                         }
                     }
@@ -635,7 +664,7 @@ impl Shell {
                 if multi {
                     if len.is_some_and(|l| l < 0) {
                         self.error(format!("{len_text}: substring expression < 0"));
-                        return Err(Ctl::Error(1));
+                        return Err(self.soft_err());
                     }
                     // A named array is sliced by index: from the first
                     // element whose index is at least the offset.
@@ -688,7 +717,7 @@ impl Shell {
                     if let Some(l) = len {
                         if l < 0 && n + l < start as i64 {
                             self.error(format!("{len_text}: substring expression < 0"));
-                            return Err(Ctl::Error(1));
+                            return Err(self.soft_err());
                         }
                     }
                     let end = match len {
@@ -862,18 +891,20 @@ impl Shell {
                     ">" => Ok(l > self.expand_word_str(b)?),
                     "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
                         let r = self.expand_word_str(b)?;
+                        // An arithmetic error fails the [[ ]] (status 1), as
+                        // in bash, without ending the script.
                         let x = match self.arith(&l) {
                             Ok(v) => v,
                             Err(m) => {
-                                self.error(m);
-                                return Err(Ctl::Error(2));
+                                self.error(format!("[[: {m}"));
+                                return Err(Ctl::CmdFail(1));
                             }
                         };
                         let y = match self.arith(&r) {
                             Ok(v) => v,
                             Err(m) => {
-                                self.error(m);
-                                return Err(Ctl::Error(2));
+                                self.error(format!("[[: {m}"));
+                                return Err(Ctl::CmdFail(1));
                             }
                         };
                         Ok(match op.as_str() {
@@ -987,21 +1018,28 @@ pub fn trim_match(v: &str, pat: &str, prefix: bool, long: bool) -> String {
 }
 
 pub fn trim_match_ext(v: &str, pat: &str, prefix: bool, long: bool, extglob: bool) -> String {
-    let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain(std::iter::once(v.len())).collect();
     let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
+    let m = qcore::glob::Compiled::new(pat, fl);
+    let chars: Vec<char> = v.chars().collect();
+    let n = chars.len();
+    let rest = |from: usize| chars[from..].iter().collect::<String>();
+    let head = |to: usize| chars[..to].iter().collect::<String>();
     if prefix {
-        let iter: Box<dyn Iterator<Item = &usize>> = if long { Box::new(idx.iter().rev()) } else { Box::new(idx.iter()) };
-        for &i in iter {
-            if qcore::fnmatch(pat, &v[..i], fl) {
-                return v[i..].to_string();
-            }
-        }
-    } else {
-        let iter: Box<dyn Iterator<Item = &usize>> = if long { Box::new(idx.iter()) } else { Box::new(idx.iter().rev()) };
-        for &i in iter {
-            if qcore::fnmatch(pat, &v[i..], fl) {
-                return v[..i].to_string();
-            }
+        // Every prefix the pattern matches, in one pass.
+        let ends = m.prefix_ends(&chars);
+        let pick = if long { (0..=n).rev().find(|&e| ends[e]) } else { (0..=n).find(|&e| ends[e]) };
+        return match pick {
+            Some(e) => rest(e),
+            None => v.to_string(),
+        };
+    }
+    if let Some(len) = m.fixed_len() {
+        return if len <= n && m.whole(&chars[n - len..]) { head(n - len) } else { v.to_string() };
+    }
+    let starts: Box<dyn Iterator<Item = usize>> = if long { Box::new(0..=n) } else { Box::new((0..=n).rev()) };
+    for i in starts {
+        if m.whole(&chars[i..]) {
+            return head(i);
         }
     }
     v.to_string()
@@ -1015,6 +1053,9 @@ pub fn replace_match(v: &str, pat: &str, rep: &str, all: bool, anchor: u8) -> St
 
 pub fn replace_match_ext(v: &str, pat: &str, rep: &str, all: bool, anchor: u8, extglob: bool) -> String {
     let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
+    if anchor == 0 && !pat.is_empty() {
+        return replace_all_compiled(v, pat, rep, all, fl);
+    }
     let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain(std::iter::once(v.len())).collect();
     match anchor {
         1 => {
@@ -1071,6 +1112,51 @@ pub fn replace_match_ext(v: &str, pat: &str, rep: &str, all: bool, anchor: u8, e
             out
         }
     }
+}
+
+/// ${v/pat/rep} and ${v//pat/rep}: the longest match at each position,
+/// found in one pass per position (a single test for fixed-length
+/// patterns), so long strings don't take cubic time.
+fn replace_all_compiled(v: &str, pat: &str, rep: &str, all: bool, fl: qcore::FnmatchFlags) -> String {
+    let m = qcore::glob::Compiled::new(pat, fl);
+    let chars: Vec<char> = v.chars().collect();
+    let fixed = m.fixed_len();
+    let first = m.first_lit();
+    let mut out = String::with_capacity(v.len());
+    let mut k = 0;
+    let mut replaced = false;
+    while k < chars.len() {
+        if replaced && !all {
+            break;
+        }
+        if first.is_some_and(|c| chars[k] != c) {
+            out.push(chars[k]);
+            k += 1;
+            continue;
+        }
+        let found = match fixed {
+            Some(0) => None,
+            Some(n) => (k + n <= chars.len() && m.whole(&chars[k..k + n])).then_some(k + n),
+            None => {
+                let ends = m.prefix_ends(&chars[k..]);
+                // The longest non-empty match.
+                (1..ends.len()).rev().find(|&e| ends[e]).map(|e| k + e)
+            }
+        };
+        match found {
+            Some(e) => {
+                out.push_str(rep);
+                k = e;
+                replaced = true;
+            }
+            None => {
+                out.push(chars[k]);
+                k += 1;
+            }
+        }
+    }
+    out.extend(chars[k..].iter());
+    out
 }
 
 fn unescape_ansi(v: &str) -> String {

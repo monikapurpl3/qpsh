@@ -15,7 +15,7 @@ const THREAD_STACK: usize = 32 << 20;
 fn status_of(r: R, sh: &Shell) -> i32 {
     match r {
         Ok(s) => s,
-        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
+        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
         Err(Ctl::Interrupt) => 130,
         Err(_) => sh.status,
     }
