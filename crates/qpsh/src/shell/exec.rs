@@ -118,6 +118,9 @@ pub enum JobKind {
 pub struct Job {
     pub id: usize,
     pub pid: u32,
+    /// The shell that started it: wait, jobs and %N see only their own
+    /// shell's jobs (each subshell has its job table in bash).
+    pub owner: u64,
     pub cmd: String,
     pub kind: JobKind,
     pub status: Option<i32>,
@@ -146,18 +149,6 @@ impl Job {
         self.status
     }
 
-    /// Block until done.
-    pub fn wait(&mut self) -> i32 {
-        if let Some(s) = self.status {
-            return s;
-        }
-        let st = match &mut self.kind {
-            JobKind::Proc(c) => sys::map_exit_code(c.wait()).0,
-            JobKind::Thread(h, _) => h.take().map(|h| h.join().unwrap_or(70)).unwrap_or(1),
-        };
-        self.status = Some(st);
-        st
-    }
 }
 
 /// A script file's text. Windows editors may save UTF-8 with a byte order
@@ -177,6 +168,79 @@ pub fn decode_script(b: Vec<u8>) -> String {
             Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
         },
     }
+}
+
+/// Signals for the shell that owns `$$` (a script or `qpsh -c`), sent by
+/// `kill $$` from one of its subshells, which run in the same process.
+#[derive(Default)]
+pub struct TopSignal {
+    /// The signal number waiting to be handled, 0 for none.
+    pub pending: std::sync::atomic::AtomicU32,
+    /// The cancel flag of the thread that shell runs on, once it has
+    /// started background jobs: setting it stops its foreground command.
+    pub flag: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// `kill $$` set that flag.
+    pub fired: std::sync::atomic::AtomicBool,
+}
+
+/// Run an in-process child shell (a script, `bash -c`) on this thread: a
+/// `kill $$` aimed at it must not leave this thread's cancel flag set, nor
+/// a flag it created behind, for the shell that started it.
+pub fn run_child_shell(child: &mut Shell, f: impl FnOnce(&mut Shell) -> i32) -> i32 {
+    let cf = qcore::cancel_flag();
+    let st = f(child);
+    if child.top_sig.fired.load(Ordering::SeqCst) {
+        if let Some(fl) = child.top_sig.flag.lock().unwrap().as_ref() {
+            fl.store(false, Ordering::SeqCst);
+        }
+    }
+    qcore::set_cancel_flag(cf);
+    st
+}
+
+/// A signal's number (TERM and unknown names: 15).
+pub fn signal_number(name: &str) -> u32 {
+    match name {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "ABRT" => 6,
+        "KILL" => 9,
+        "USR1" => 10,
+        "USR2" => 12,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "CHLD" => 17,
+        "CONT" => 18,
+        "URG" => 23,
+        "WINCH" => 28,
+        _ => 15,
+    }
+}
+
+pub fn signal_name(n: u32) -> &'static str {
+    match n {
+        1 => "HUP",
+        2 => "INT",
+        3 => "QUIT",
+        6 => "ABRT",
+        9 => "KILL",
+        10 => "USR1",
+        12 => "USR2",
+        13 => "PIPE",
+        14 => "ALRM",
+        17 => "CHLD",
+        18 => "CONT",
+        23 => "URG",
+        28 => "WINCH",
+        _ => "TERM",
+    }
+}
+
+/// A fresh identity for a shell or subshell (see Job::owner).
+pub fn next_shell_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A function call or `source` on the call stack.
@@ -468,6 +532,20 @@ pub struct Shell {
     pub debug_done: bool,
     /// Some function is exported (BASH_FUNC_name%%): definitions refresh it.
     pub func_exports: bool,
+    /// This shell's identity in the job table (subshells get their own).
+    pub shell_id: u64,
+    /// The shell a subshell was made from: with no jobs of its own it
+    /// lists that shell's (jobs | wc -l, $(jobs -p)).
+    pub parent_shell: u64,
+    /// This shell has started background jobs.
+    pub started_jobs: bool,
+    /// Where `kill $$` from a subshell goes (shared with subshells).
+    pub top_sig: Arc<TopSignal>,
+    /// $BASHPID of a subshell (0: the process id, as $$).
+    pub bashpid: u32,
+    /// `( ... ) &`: the background subshell is that ( ), one process in
+    /// bash, so the ( ) keeps its $BASHPID (= $!).
+    pub same_bashpid: bool,
     /// While the EXIT trap runs: the status before it (a bare `exit`
     /// there keeps it).
     pub exit_trap_status: Option<i32>,
@@ -533,6 +611,12 @@ impl Shell {
             cur_cmd: String::new(),
             debug_done: false,
             func_exports: false,
+            shell_id: next_shell_id(),
+            parent_shell: 0,
+            started_jobs: false,
+            top_sig: Arc::new(TopSignal::default()),
+            bashpid: 0,
+            same_bashpid: false,
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
@@ -605,6 +689,12 @@ impl Shell {
             cur_cmd: String::new(),
             debug_done: false,
             func_exports: false,
+            shell_id: next_shell_id(),
+            parent_shell: 0,
+            started_jobs: false,
+            top_sig: Arc::new(TopSignal::default()),
+            bashpid: 0,
+            same_bashpid: false,
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
@@ -627,7 +717,7 @@ impl Shell {
         for (k, v) in env {
             vars.insert(k.clone(), Var::exported(v.clone()));
         }
-        sh.cwd = PathBuf::from(normalize_cwd(&qcore::display_path(cwd)));
+        sh.cwd = qcore::to_fs_path(PathBuf::from(normalize_cwd(&qcore::display_path(cwd))));
         sh.fds = fds;
         sh.set_shell_vars();
         sh
@@ -701,6 +791,11 @@ impl Shell {
     /// Clone for a subshell.
     pub fn subshell(&self) -> Shell {
         let mut s = self.clone();
+        // It lists the jobs of the nearest shell above it that has any.
+        s.parent_shell = if self.started_jobs || self.parent_shell == 0 { self.shell_id } else { self.parent_shell };
+        s.started_jobs = false;
+        s.shell_id = next_shell_id();
+        s.bashpid = 0x4000_0000 + global().counter.fetch_add(1, Ordering::Relaxed) as u32;
         s.subshell += 1;
         s.loop_depth = 0;
         // Traps are reset in subshells, except ignored signals.
@@ -806,6 +901,7 @@ impl Shell {
                 let secs = (ft / 10_000_000).saturating_sub(11_644_473_600);
                 format!("{}.{:06}", secs, (ft % 10_000_000) / 10)
             }
+            "BASHPID" if self.bashpid != 0 => self.bashpid.to_string(),
             "BASHPID" | "$" => g.pid.to_string(),
             "PPID" => g.ppid.to_string(),
             "BASH_COMMAND" => self.cur_cmd.clone(),
@@ -1170,8 +1266,28 @@ impl Shell {
     // ------------------------------------------------------------ running
 
     pub fn check_interrupt(&mut self) -> Result<(), Ctl> {
-        if qcore::cancelled() {
-            return Err(Ctl::Exit(143));
+        let pending = if self.subshell == 0 && self.top_sig.pending.load(Ordering::Relaxed) != 0 { self.top_sig.pending.swap(0, Ordering::SeqCst) } else { 0 };
+        if pending != 0 || qcore::cancelled() {
+            // kill of this (in-process) job, or `kill $$` from a subshell:
+            // the signal's trap runs, an empty one ignores it; otherwise
+            // the shell ends with 128+N.
+            let name = if pending != 0 { signal_name(pending) } else { "TERM" };
+            if let Some(t) = self.traps.get(name).cloned() {
+                if let Some(f) = qcore::cancel_flag() {
+                    f.store(false, Ordering::SeqCst);
+                }
+                if !t.is_empty() {
+                    self.run_trap(&t)?;
+                }
+                return Ok(());
+            }
+            if matches!(name, "CHLD" | "WINCH" | "CONT" | "URG") {
+                if let Some(f) = qcore::cancel_flag() {
+                    f.store(false, Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+            return Err(Ctl::Exit(128 + signal_number(name) as i32));
         }
         if qcore::interrupted() {
             if let Some(t) = self.traps.get("INT").cloned() {
@@ -1446,7 +1562,11 @@ impl Shell {
                 Ok(st)
             }
             Node::Subshell { body, redirs } => self.with_redirs(redirs, |sh| {
+                let same = std::mem::take(&mut sh.same_bashpid);
                 let mut sub = sh.subshell();
+                if same {
+                    sub.bashpid = sh.bashpid;
+                }
                 let st = match sub.run(body) {
                     Ok(s) | Err(Ctl::CmdFail(s)) => s,
                     Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
@@ -2062,7 +2182,22 @@ impl Shell {
     }
 
     fn run_background(&mut self, node: &Node) -> i32 {
+        // A subshell's `kill $$` must be able to stop this shell's
+        // foreground command: give its thread a cancel flag.
+        if self.subshell == 0 {
+            let mut slot = self.top_sig.flag.lock().unwrap();
+            if slot.is_none() {
+                let f = qcore::cancel_flag().unwrap_or_else(|| {
+                    let f = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    qcore::set_cancel_flag(Some(f.clone()));
+                    f
+                });
+                *slot = Some(f);
+            }
+        }
         let mut sub = self.subshell();
+        let sub_pid = sub.bashpid;
+        sub.same_bashpid = matches!(node, Node::Subshell { .. });
         if !self.interactive {
             sub.fds.set(0, Some(Fd::Null));
         }
@@ -2108,19 +2243,21 @@ impl Shell {
                 st
             })
             .expect("thread spawn");
-        let pid = 0x4000_0000 + global().counter.fetch_add(1, Ordering::Relaxed) as u32;
+        let pid = sub_pid;
         self.add_job(pid, cmdtext, JobKind::Thread(Some(h), flag));
         self.last_bg = Some(pid);
         0
     }
 
     fn add_job(&mut self, pid: u32, cmd: String, kind: JobKind) {
+        self.started_jobs = true;
         let mut jobs = global().jobs.lock().unwrap();
-        let id = jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        let owner = self.shell_id;
+        let id = jobs.iter().filter(|j| j.owner == owner).map(|j| j.id).max().unwrap_or(0) + 1;
         if self.interactive {
             let _ = writeln!(self.stderr(), "[{id}] {pid}");
         }
-        jobs.push(Job { id, pid, cmd, kind, status: None, reported: false });
+        jobs.push(Job { id, pid, owner, cmd, kind, status: None, reported: false });
     }
 
     // ------------------------------------------------------------ simple commands
@@ -2819,7 +2956,7 @@ impl Shell {
             for a in &iargs {
                 apply_shebang_opt(&mut sh, a);
             }
-            return sh.run_script(&src);
+            return run_child_shell(&mut sh, |sh| sh.run_script(&src));
         }
         // Other interpreter: builtin/applet (awk, sed...) or PATH program.
         let mut full: Vec<String> = Vec::new();

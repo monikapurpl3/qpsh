@@ -1287,6 +1287,7 @@ impl Finder<'_> {
             };
             let name = ent.file_name();
             let name = name.to_string_lossy();
+            let name = qcore::from_fs_name(&name);
             let child = Node {
                 path: ent.path(),
                 disp: format!("{}{}{}", n.disp, sep, name),

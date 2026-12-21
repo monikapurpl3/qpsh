@@ -391,7 +391,9 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
     }
     let p = cand.unwrap_or_else(|| qcore::resolve(&sh.cwd, &t));
     let new = super::exec::normalize_cwd(&qcore::display_path(&p));
-    match crate::sys::file_attributes(std::path::Path::new(&new)) {
+    // The working directory as it is on disk (a:b is a\u{F03A}b there).
+    let new_fs = qcore::to_fs_path(std::path::PathBuf::from(&new));
+    match crate::sys::file_attributes(&new_fs) {
         Some(a) if a & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0 => {}
         Some(_) => {
             sh.error(format!("cd: {target}: Not a directory"));
@@ -403,7 +405,7 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
         }
     }
     let old = qcore::display_path(&sh.cwd);
-    sh.cwd = std::path::PathBuf::from(&new);
+    sh.cwd = new_fs;
     let _ = sh.set_exported("OLDPWD", old);
     let _ = sh.set_exported("PWD", new.clone());
     crate::envimport::organic_refresh(sh);
@@ -612,7 +614,9 @@ fn split_read(chars: &[(char, bool)], ifs: &str, nvars: usize) -> Vec<String> {
             return fields;
         }
         let st = i;
-        while i < chars.len() && !is_sep(chars[i]) {
+        // A drive's colon (C:/x) is part of the field, as in expansion.
+        let drive = |i: usize| chars[i].0 == ':' && i == st + 1 && chars[st].0.is_ascii_alphabetic() && matches!(chars.get(i + 1), Some(('/', _)) | Some(('\\', _)));
+        while i < chars.len() && (!is_sep(chars[i]) || drive(i)) {
             i += 1;
         }
         fields.push(text(&chars[st..i]));
@@ -2716,22 +2720,63 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
 
 // ------------------------------------------------------------ jobs
 
-fn find_job(spec: &str) -> Option<usize> {
+/// A job of this shell by %spec or pid (`any`: a pid of any shell's job,
+/// for kill).
+fn find_job_of(sh: &Shell, spec: &str, any: bool) -> Option<usize> {
     let jobs = global().jobs.lock().unwrap();
+    let own = visible_jobs(sh, &jobs);
     if let Some(n) = spec.strip_prefix('%') {
         if n.is_empty() || n == "%" || n == "+" {
-            return jobs.len().checked_sub(1);
+            return own.last().copied();
         }
         if n == "-" {
-            return jobs.len().checked_sub(2);
+            return own.len().checked_sub(2).map(|k| own[k]);
         }
         if let Ok(id) = n.parse::<usize>() {
-            return jobs.iter().position(|j| j.id == id);
+            return own.into_iter().find(|&i| jobs[i].id == id);
         }
-        return jobs.iter().position(|j| j.cmd.starts_with(n));
+        return own.into_iter().find(|&i| jobs[i].cmd.starts_with(n));
     }
     let pid: u32 = spec.parse().ok()?;
-    jobs.iter().position(|j| j.pid == pid)
+    jobs.iter().position(|j| j.pid == pid && (any || j.owner == sh.shell_id))
+}
+
+fn find_job(sh: &Shell, spec: &str) -> Option<usize> {
+    find_job_of(sh, spec, false)
+}
+
+/// The jobs this shell lists: its own, or (a subshell without any) its
+/// parent's.
+fn visible_jobs(sh: &Shell, jobs: &[super::exec::Job]) -> Vec<usize> {
+    let own: Vec<usize> = jobs.iter().enumerate().filter(|(_, j)| j.owner == sh.shell_id).map(|(i, _)| i).collect();
+    if own.is_empty() && sh.parent_shell != 0 {
+        return jobs.iter().enumerate().filter(|(_, j)| j.owner == sh.parent_shell).map(|(i, _)| i).collect();
+    }
+    own
+}
+
+/// Wait for the job with this pid, polling it in the table (where kill can
+/// still find it), checking for interrupts and kill of this shell. The
+/// finished job leaves the table.
+fn wait_pid(sh: &mut Shell, pid: u32) -> Result<i32, Ctl> {
+    loop {
+        {
+            let mut jobs = global().jobs.lock().unwrap();
+            let Some(i) = jobs.iter().position(|j| j.pid == pid) else { return Ok(127) };
+            if let Some(s) = jobs[i].poll() {
+                jobs.remove(i);
+                return Ok(s);
+            }
+        }
+        sh.check_interrupt()?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The pid of a job of this shell, by %spec or pid.
+fn job_pid(sh: &Shell, spec: &str) -> Option<u32> {
+    let i = find_job(sh, spec)?;
+    Some(global().jobs.lock().unwrap().get(i)?.pid)
 }
 
 fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
@@ -2741,17 +2786,16 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
         if any {
             loop {
                 {
+                    // The next job of this shell to finish (or one that
+                    // finished unwaited); it leaves the table, as in bash.
+                    let owner = sh.shell_id;
                     let mut jobs = global().jobs.lock().unwrap();
-                    if jobs.iter().all(|j| j.status.is_some()) {
+                    if !jobs.iter().any(|j| j.owner == owner) {
                         return Ok(127);
                     }
-                    for j in jobs.iter_mut() {
-                        if j.status.is_none() {
-                            if let Some(s) = j.poll() {
-                                j.reported = true;
-                                return Ok(s);
-                            }
-                        }
+                    if let Some(i) = jobs.iter_mut().position(|j| j.owner == owner && j.poll().is_some()) {
+                        let s = jobs.remove(i).status.unwrap_or(0);
+                        return Ok(s);
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2760,30 +2804,24 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
         }
         let mut st = 0;
         loop {
-            let idx = {
+            let pid = {
                 let jobs = global().jobs.lock().unwrap();
-                jobs.iter().position(|j| j.status.is_none())
+                jobs.iter().find(|j| j.status.is_none() && j.owner == sh.shell_id).map(|j| j.pid)
             };
-            match idx {
-                Some(i) => {
-                    let mut job = global().jobs.lock().unwrap().remove(i);
-                    st = job.wait();
-                    job.reported = true;
-                    global().jobs.lock().unwrap().insert(i, job);
-                }
+            match pid {
+                Some(p) => st = wait_pid(sh, p)?,
                 None => break,
             }
-            sh.check_interrupt()?;
         }
-        global().jobs.lock().unwrap().retain(|j| j.status.is_none());
+        let owner = sh.shell_id;
+        global().jobs.lock().unwrap().retain(|j| j.status.is_none() || j.owner != owner);
         return Ok(if any { st } else { 0 });
     }
     let mut st = 0;
     for a in args {
-        match find_job(a) {
-            Some(i) => {
-                let mut job = global().jobs.lock().unwrap().remove(i);
-                st = job.wait();
+        match job_pid(sh, a) {
+            Some(p) => {
+                st = wait_pid(sh, p)?;
             }
             None => {
                 sh.error(format!("wait: pid {a} is not a child of this shell"));
@@ -2800,8 +2838,10 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
     let mut s = String::new();
     {
         let mut jobs = global().jobs.lock().unwrap();
-        let n = jobs.len();
-        for (i, j) in jobs.iter_mut().enumerate() {
+        let vis = visible_jobs(sh, &jobs);
+        let n = vis.len();
+        for (i, &k) in vis.iter().enumerate() {
+            let j = &mut jobs[k];
             let st = j.poll();
             if pids_only {
                 s.push_str(&format!("{}\n", j.pid));
@@ -2822,7 +2862,10 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
                 j.reported = true;
             }
         }
-        jobs.retain(|j| !(j.status.is_some() && j.reported));
+        // Reported finished jobs leave the table; a subshell listing its
+        // parent's jobs leaves them alone.
+        let owner = sh.shell_id;
+        jobs.retain(|j| !(j.status.is_some() && j.reported && j.owner == owner));
     }
     Ok(out(sh, &s))
 }
@@ -2833,11 +2876,17 @@ fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(1);
     }
     let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
-    match find_job(&spec) {
+    match find_job(sh, &spec) {
         Some(i) => {
-            let mut job = global().jobs.lock().unwrap().remove(i);
-            out(sh, &format!("{}\n", job.cmd));
-            Ok(job.wait())
+            let (pid, cmd) = {
+                let jobs = global().jobs.lock().unwrap();
+                match jobs.get(i) {
+                    Some(j) => (j.pid, j.cmd.clone()),
+                    None => return Ok(1),
+                }
+            };
+            out(sh, &format!("{cmd}\n"));
+            wait_pid(sh, pid)
         }
         None => {
             sh.error(format!("fg: {spec}: no such job"));
@@ -2919,20 +2968,21 @@ fn b_bg(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(1);
     }
     let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
-    if find_job(&spec).is_none() {
+    if find_job(sh, &spec).is_none() {
         sh.error(format!("bg: {spec}: no such job"));
         return Ok(1);
     }
     Ok(0)
 }
 
-fn b_disown(_sh: &mut Shell, argv: &[String]) -> R {
+fn b_disown(sh: &mut Shell, argv: &[String]) -> R {
     if argv.iter().any(|a| a == "-a") || argv.len() == 1 {
-        global().jobs.lock().unwrap().clear();
+        let owner = sh.shell_id;
+        global().jobs.lock().unwrap().retain(|j| j.owner != owner);
         return Ok(0);
     }
     for a in &argv[1..] {
-        if let Some(i) = find_job(a) {
+        if let Some(i) = find_job(sh, a) {
             global().jobs.lock().unwrap().remove(i);
         }
     }
@@ -2986,7 +3036,7 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         // -PID: the process group; here the process (or job) itself.
         let a = &if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) { a[1..].to_string() } else { a.clone() };
         if a.starts_with('%') {
-            match find_job(a) {
+            match find_job(sh, a) {
                 Some(idx) => {
                     let jobs = global().jobs.lock().unwrap();
                     match &jobs[idx].kind {
@@ -3018,7 +3068,7 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
             }
         };
         // Our own job table first.
-        if let Some(idx) = find_job(a) {
+        if let Some(idx) = find_job_of(sh, a, true) {
             let jobs = global().jobs.lock().unwrap();
             match &jobs[idx].kind {
                 super::exec::JobKind::Proc(c) => {
@@ -3035,10 +3085,25 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
                 }
             }
         }
-        // Our own process: the signal is for this shell (subshells run in
-        // the same process). Its trap runs; otherwise the shell ends with
-        // 128+N, as a forked bash would. Never TerminateProcess(self).
-        if pid == super::exec::global().pid {
+        // $$ from a subshell: for the shell that owns $$ (subshells run
+        // in its process): it handles it at its next command, and its
+        // foreground command is stopped.
+        if pid == super::exec::global().pid && sh.subshell > 0 && sh.bashpid != 0 {
+            if !check_only {
+                let name = sig_name(&sig).unwrap_or_else(|| "TERM".into());
+                let n = if sig.bytes().all(|b| b.is_ascii_digit()) { sig.parse().unwrap_or(15) } else { super::exec::signal_number(&name) };
+                sh.top_sig.pending.store(n, std::sync::atomic::Ordering::SeqCst);
+                if let Some(f) = sh.top_sig.flag.lock().unwrap().as_ref() {
+                    sh.top_sig.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            continue;
+        }
+        // This shell itself ($$, or a subshell's $BASHPID): its trap runs;
+        // otherwise it ends with 128+N, as a forked bash would. Never
+        // TerminateProcess(self).
+        if pid == super::exec::global().pid || (sh.bashpid != 0 && pid == sh.bashpid) {
             if check_only {
                 continue;
             }
@@ -3516,7 +3581,7 @@ fn b_sh(sh: &mut Shell, argv: &[String]) -> R {
     if child.is_bash {
         child.set_shell_vars();
     }
-    Ok(crate::run_shell_args(&mut child, argv, false))
+    Ok(super::exec::run_child_shell(&mut child, |c| crate::run_shell_args(c, argv, false)))
 }
 
 fn b_make(sh: &mut Shell, argv: &[String]) -> R {

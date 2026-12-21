@@ -33,6 +33,51 @@ thread_local! {
 unsafe extern "system" {
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
     fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: *mut *mut u16) -> u32;
+    fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut FileAttributeData) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FileAttributeData {
+    attrs: u32,
+    // FILETIMEs: low and high halves, 4-byte aligned.
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    size_high: u32,
+    size_low: u32,
+}
+
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_REPARSE_POINT: u32 = 0x400;
+
+/// A path's attributes and last-write time (FILETIME) without opening it:
+/// GetFileAttributesExW is several times cheaper than std's metadata,
+/// which opens a handle. A directory's time changes when an entry in it
+/// is created, deleted or renamed. None: it doesn't exist.
+pub fn file_attrs(p: &std::path::Path) -> Option<(u32, u64)> {
+    let w = wide_path(p);
+    let mut d = FileAttributeData::default();
+    let ok = unsafe { GetFileAttributesExW(w.as_ptr(), 0, &mut d) } != 0;
+    ok.then_some((d.attrs, (d.written[1] as u64) << 32 | d.written[0] as u64))
+}
+
+/// `p.is_dir()` without opening it (links are followed by std).
+pub fn is_dir(p: &std::path::Path) -> bool {
+    match file_attrs(p) {
+        Some((a, _)) if a & ATTR_REPARSE_POINT != 0 => p.is_dir(),
+        Some((a, _)) => a & ATTR_DIRECTORY != 0,
+        None => false,
+    }
+}
+
+/// `p.is_file()` without opening it.
+pub fn is_file(p: &std::path::Path) -> bool {
+    match file_attrs(p) {
+        Some((a, _)) if a & ATTR_REPARSE_POINT != 0 => p.is_file(),
+        Some((a, _)) => a & ATTR_DIRECTORY == 0,
+        None => false,
+    }
 }
 
 /// Uppercase of one character as towupper(3) gives it: characters whose
@@ -354,6 +399,89 @@ pub fn posix_to_windows(p: &str) -> Option<String> {
 /// absolute paths unchanged; other rooted paths (`/etc/x`) are taken on the
 /// drive of `cwd` (native Windows semantics); relative paths join `cwd`.
 pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    to_fs_path(resolve_plain(cwd, p))
+}
+
+/// Characters Windows doesn't allow in file names. As Cygwin and MSYS2
+/// do, they are stored as U+F000 plus the character (`a:b` is `a\u{F03A}b`
+/// on disk), so scripts can still make and use such files, and files
+/// made by Git Bash/MSYS2 read back the same.
+const FS_SPECIAL: &[char] = &['"', '*', ':', '<', '>', '?', '|'];
+
+/// Map FS_SPECIAL in the components after the root (drive, UNC share).
+pub fn to_fs_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    // \\?\ and \\.\ paths are for Windows as they are.
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || s.starts_with("//?/") || s.starts_with("//./") {
+        return p;
+    }
+    let root = if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        2
+    } else if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+        // //server/share
+        let mut seps = 0;
+        let mut end = b.len();
+        for (i, &c) in b.iter().enumerate().skip(2) {
+            if c == b'/' || c == b'\\' {
+                seps += 1;
+                if seps == 2 {
+                    end = i;
+                    break;
+                }
+            }
+        }
+        end
+    } else {
+        0
+    };
+    if !s[root..].contains(FS_SPECIAL) {
+        return p;
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str(&s[..root]);
+    for c in s[root..].chars() {
+        if FS_SPECIAL.contains(&c) {
+            out.push(char::from_u32(0xF000 + c as u32).unwrap_or(c));
+        } else {
+            out.push(c);
+        }
+    }
+    PathBuf::from(out)
+}
+
+/// `base` joined with a relative name as it is on disk: `a:b` is a name
+/// (Path::join would take it for drive A:), reserved characters mapped.
+pub fn join_name(base: &Path, rel: &str) -> PathBuf {
+    let b = rel.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let mut s = base.as_os_str().to_os_string();
+        if !s.is_empty() && !s.to_string_lossy().ends_with(['/', '\\']) {
+            s.push("\\");
+        }
+        s.push(rel);
+        return to_fs_path(PathBuf::from(s));
+    }
+    to_fs_path(base.join(rel))
+}
+
+/// A file name as read from disk, with the private-use stand-ins (see
+/// [`to_fs_path`]) turned back into `:`, `*`, ...
+pub fn from_fs_name(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| matches!(c as u32, 0xF022 | 0xF02A | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C)) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .map(|c| match c as u32 {
+                v @ (0xF022 | 0xF02A | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C) => char::from_u32(v - 0xF000).unwrap_or(c),
+                _ => c,
+            })
+            .collect(),
+    )
+}
+
+fn resolve_plain(cwd: &Path, p: &str) -> PathBuf {
     if p.is_empty() {
         return cwd.to_path_buf();
     }
@@ -372,9 +500,15 @@ pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
         return PathBuf::from(p);
     }
     let b = p.as_bytes();
-    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-        // Drive-relative ("C:foo"): rare; let Windows interpret it.
+    if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        // A bare drive ("D:"): that drive's current directory.
         return PathBuf::from(p);
+    }
+    // Anything else is a name: "a:b" is a file (stored as a\u{F03A}b), not
+    // Windows' drive-relative "b on drive A:", which scripts never mean
+    // (Path::join would take it as one, so join the text).
+    if b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return join_name(cwd, p);
     }
     cwd.join(p)
 }
@@ -409,6 +543,7 @@ pub fn create_file(p: &Path, append: bool) -> io::Result<std::fs::File> {
 /// Display form of a path: forward slashes, no `\\?\` prefix.
 pub fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy();
+    let s = from_fs_name(&s);
     let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| {
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
     });

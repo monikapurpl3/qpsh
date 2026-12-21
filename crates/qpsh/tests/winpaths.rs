@@ -82,3 +82,61 @@ fn scripts_with_bom_or_utf16() {
     assert_eq!(out, "bom č\nbom č\nbom č\nshebang\nutf16 č\nutf16 č\nawk x\nsed x\n");
     assert_eq!(code, 0);
 }
+
+/// Characters Windows doesn't allow in names (`:` `*` `?` `"` `<` `>` `|`)
+/// are stored as U+F000 plus the character, as Cygwin and MSYS2 do: scripts
+/// can make and use such files, and native programs see the stand-ins.
+#[test]
+fn reserved_characters_in_names() {
+    let d = tmp("reserved");
+    let script = r#"
+ts='build-10:30:00.log'
+echo hello > "$ts" && echo more >> "$ts" && wc -l < "$ts"
+[ -f "$ts" ] && echo "test ok"
+mkdir 'a:b' 'q?x' && touch 'a:b/in"side' 'q?x/p|r' 'star*' '<lt>'
+for f in *; do printf '[%s]' "$f"; done; echo
+find a:b q?x | sort | tr '\n' ' '; echo
+cp "$ts" c:1 && mv c:1 c:2 && cat c:2 | head -1 && rm c:2
+tar cf ../r.tar a:b && tar tf ../r.tar | sort | tr '\n' ' '; echo
+mkdir x && tar xf ../r.tar -C x && ls x/a:b
+(cd a:b && pwd | sed 's|.*/||' && ls)
+cmd /d /c dir /b 'a?b' | od -An -tx1 | tr -s ' \n' ' '; echo
+"#;
+    let (out, code) = qpsh(script, &d);
+    let want = "2\ntest ok\n[<lt>][a:b][build-10:30:00.log][q?x][star*]\na:b a:b/in\"side q?x q?x/p|r \nhello\na:b/ a:b/in\"side \nin\"side\na:b\nin\"side\n 61 ef 80 ba 62 0d 0a \n";
+    assert_eq!(out, want);
+    assert_eq!(code, 0);
+}
+
+/// With IFS=: a list of Windows paths splits into the paths: a drive's
+/// colon (C:/, D:\) is part of the field.
+#[test]
+fn colon_lists_keep_drives() {
+    let d = tmp("ifs");
+    let script = r#"
+l='C:/a b:D:\x:/usr/lib:c:rel'
+IFS=:; for p in $l; do printf '<%s>' "$p"; done; echo
+read -ra a <<< "$l"; printf '[%s]' "${a[@]}"; echo
+IFS=: read -r one two rest <<< 'E:/w:x:F:/v:tail'; echo "$one|$two|$rest"
+x='a:b'; for f in $x; do printf '{%s}' "$f"; done; echo
+"#;
+    let (out, code) = qpsh(script, &d);
+    let want = "<C:/a b><D:\\x></usr/lib><c><rel>\n[C:/a b][D:\\x][/usr/lib][c][rel]\nE:/w|x|F:/v:tail\n{a}{b}\n";
+    assert_eq!(out, want);
+    assert_eq!(code, 0);
+}
+
+/// MSYS2-style /c/... paths work in patterns as they do as paths, and the
+/// matches keep the pattern's spelling.
+#[test]
+fn drive_paths_in_globs() {
+    let d = tmp("driveglob");
+    let script = r#"
+a=(/c/Windows/System32/*.dll); b=(C:/Windows/System32/*.dll)
+[[ ${#a[@]} -gt 10 && ${#a[@]} == "${#b[@]}" && ${a[0]} == /c/Windows/System32/* ]] && echo same
+echo /c/Win*/System32/notepad.ex?
+"#;
+    let (out, code) = qpsh(script, &d);
+    assert_eq!(out, "same\n/c/Windows/System32/notepad.exe\n");
+    assert_eq!(code, 0);
+}

@@ -1623,3 +1623,42 @@ b
 bash vars set
 1
 [exit 0]
+
+=== scripting-signals
+--- script
+"$BASH" -c 'trap "echo \"1 trap TERM in main\"; exit 3" TERM; ( sleep 0.3; kill $$ ) & sleep 5; echo "1 not reached"'
+echo "1 status=$?"
+{ "$BASH" -c '( sleep 0.3; kill $$ ) & sleep 5; echo "2 not reached"'; } 2>/dev/null
+echo "2 status=$?"
+main=$$; ( [[ $BASHPID != "$main" && $$ == "$main" ]] && echo "3 subshell BASHPID differs" )
+[[ $BASHPID == $$ ]] && echo "3 main BASHPID == \$\$"
+{ ( kill $BASHPID; echo "4 not reached" ); } 2>/dev/null; echo "4 status=$?"
+( trap 'echo "5 sub trap"' USR1; kill -USR1 $BASHPID; echo "5 continues" )
+( echo "$BASHPID" > bp.txt; sleep 0.2 ) & p=$!; wait; [[ $(cat bp.txt) == "$p" ]] && echo "6 \$! == job BASHPID"; rm -f bp.txt
+printf '%s\n' 'trap "echo \"7 timed out after $1\"; exit 1" TERM' 'target=$$' '( ( sleep 1 ) & trap "kill \$!; exit 0" TERM; wait; trap "" TERM; kill -TERM $target ) &' 'killer=$!' 'sleep "$1"' 'kill $killer; wait $killer 2>/dev/null' 'echo "7 finished in time ($1)"' > to.sh
+"$BASH" to.sh 0.1; echo "7 status=$?"
+"$BASH" to.sh 3; echo "7 status=$?"
+rm -f to.sh
+( kill -0 $$ && echo "8 kill -0 ok" )
+( ( sleep 3 ) & wait ) & p=$!; sleep 0.2; kill $p; wait $p; echo "9 nested job killed: $?"
+for i in 1 2 3; do ( sleep 0.$i; exit $i ) & done; s=0; for j in 1 2 3; do wait -n; s=$((s+$?)); done; echo "10 wait -n sum=$s"
+sleep 2 & echo "11 jobs in \$(): $(jobs -p | wc -l)"; kill %1; wait
+--- expect
+1 trap TERM in main
+1 status=3
+2 status=143
+3 subshell BASHPID differs
+3 main BASHPID == $$
+4 status=143
+5 sub trap
+5 continues
+6 $! == job BASHPID
+7 finished in time (0.1)
+7 status=0
+7 timed out after 3
+7 status=1
+8 kill -0 ok
+9 nested job killed: 143
+10 wait -n sum=6
+11 jobs in $(): 1
+[exit 0]

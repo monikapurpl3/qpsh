@@ -493,9 +493,11 @@ pub fn batenv(sh: &mut Shell, file: &str, args: &[String]) -> i32 {
 /// startup and after every directory change; cheap when nothing changed.
 pub fn organic_refresh(sh: &mut Shell) {
     let off = sh.get("ORGANIC_AUTO").as_deref() == Some("0");
-    let env = sh.env_pairs();
-    let prefixes = if off { Vec::new() } else { organic::detect(&sh.cwd, &env) };
-    let wanted = organic::entries(&prefixes);
+    // Only the variables detection reads (building the whole environment
+    // on every cd costs more than the lookups).
+    let env: Vec<(String, String)> = organic::DETECT_VARS.iter().filter_map(|&k| sh.get(k).map(|v| (k.to_string(), v))).collect();
+    let act = if off { std::sync::Arc::new((Vec::new(), organic::entries(&[]))) } else { organic::activation(&sh.cwd, &env) };
+    let (prefixes, wanted) = (&act.0, act.1.clone());
     let key: String = wanted.iter().map(|(v, e)| format!("{v}={}", e.join(";"))).collect::<Vec<_>>().join("|");
     if key == sh.organic_key {
         return;

@@ -1,19 +1,26 @@
 # Conformance
 
-How closely qpsh's shell follows bash, measured three ways: the Oils
-project's spec tests, bash's own test suite, and release configure
-scripts. These scripts run the suites; the results below were measured on
+How closely qpsh's shell follows bash, measured four ways: the Oils
+project's spec tests, bash's own test suite, bats-core's test suite (a
+large real bash program), and release configure scripts. These scripts run the suites; the results below were measured on
 2026-12-21 against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 82.1% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 99.7% (66 scripts pass) | 76.1% (15 scripts pass) |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 83.5% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 99.7% (66 scripts pass) | 76.8% (15 scripts pass) |
+| [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 451 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |
 
 For scale: bash itself matches what the Oils spec files expect of bash in
 92.3% of the cases, so the spec files aren't an exact description of bash.
 The comparison here is with what bash 5.2.26 actually printed.
+
+bats was run per file with a 180 s limit, with one local change to a
+scratch copy: its absolute-path checks also accept `C:/` (`[[ $p == /* ]]`
+in five places). Most remaining bats failures are those path checks in
+other forms, Ctrl-C and process-group tests, and line numbers in error
+reports from `setup` and `teardown`.
 
 ### Configure scripts
 
@@ -34,21 +41,21 @@ MSYS2 sets the build triple to `x86_64-w64-mingw32` through its
 
 ## What still differs
 
-Of the 435 Oils cases that differ from bash:
+Of the 401 Oils cases that differ from bash:
 
-* 95 are interactive features: history expansion, `fc`, `bind`,
+* 90 are interactive features: history expansion, `fc`, `bind`,
   completion, prompt escapes, startup files.
-* 59 are traps and signals: `DEBUG` and `RETURN` traps (accepted but not
-  run), signal numbers and `kill -l`, jobs killed by signals.
+* 42 are traps and signals: signal numbers and `kill -l`, jobs killed by
+  signals, `trap -p` formatting.
 * 35 are `cd`, `pwd` and `dirs` showing `C:/...` where bash has
   `/tmp/...`.
 * 12 are process limits and `exec -a` (`ulimit` has no Windows
   counterpart).
 * 5 are invalid UTF-8 inside strings: qpsh's strings are UTF-8 text, so
   `$'\377'` and byte-wise `LC_ALL=C` lengths differ.
-* Others come from Windows too: file names can't contain `<>|*?"` or end
-  in a dot, there are no fifos or setuid bits, and there is no
-  `/etc/passwd`.
+* Others come from Windows too: file names can't end in a dot (`<>|*?":`
+  are stored as private-use characters, as Cygwin does), there are no
+  fifos or setuid bits, and there is no `/etc/passwd`.
 * Background jobs that run inside qpsh (builtins, functions, subshells)
   end when the shell exits; external programs keep running.
 
@@ -68,6 +75,21 @@ builds, best of three or more runs:
   10% slower: it now gives them in bash's order.
 * Arrays: reading `${a[i]}` from a 10,000-element array copied the whole
   array each time (3.6 s for 10,000 reads); it now takes 13 ms.
+* File operations (`bench3.sh`), best of three, with MSYS2's bash for
+  comparison:
+
+  | | MSYS2 bash | before | now |
+  |---|---|---|---|
+  | 20,000 `echo x > file` | 2951 ms | 2379 ms | 2326 ms |
+  | 50,000 `[ -f file ]` | 2769 ms | 1812 ms | 432 ms |
+  | 20,000 `cd dir; cd ../..` | 21276 ms | 52291 ms | 3314 ms |
+  | 20 globs of 3,582 DLLs under `/c/...` | 186 ms | no match | 109 ms |
+
+  `cd` was slower than MSYS2's: VTune showed 93% of it in organic's
+  prefix detection, a dozen path lookups per parent directory. Directory
+  markers are now cached against each directory's write time, so they stay
+  exact. `[` (not `test`) read the current directory on every call
+  because a lone `[` was taken for a glob pattern.
 * Configure scripts (`bench_cfg.py`, same MinGW gcc): xz 13.8 s vs
   13.5 s, pcre2 8.1 vs 8.1, make 17.1 vs 17.3, expat 8.4 vs 8.2; parsing
   them alone (`qpsh -n`) is within 3 ms of before.
@@ -140,6 +162,20 @@ from a download with `python -I`.
 
    Record `bash.json` the same way with bash on Linux (helpers built with
    gcc) to compare.
+
+### bats-core
+
+bats-core 1.14.0 from its GitHub release archive
+(`v1.14.0.tar.gz`, SHA-256
+`bb537b70b15b732f6d8827dd6578e3d8ce166636ce1f18ea9a074184fcce9177`).
+In a scratch copy, make its absolute-path checks accept drive paths (add
+`|| $p == [A-Za-z]:/*` to the `== /*` tests in
+`lib/bats-core/test_functions.bash`, `lib/bats-core/common.bash` and
+`libexec/bats-core/bats`), then:
+
+```sh
+python -I conformance/batsfiles.py --shell C:/path/to/qpsh.exe --bats bats-core-1.14.0 --bin C:/path/to/qpsh-bin --out bats-out
+```
 
 ### Configure scripts
 

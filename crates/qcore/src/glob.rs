@@ -43,8 +43,11 @@ pub fn has_glob_meta_ext(s: &str, extglob: bool) -> bool {
     has_glob_meta(s) || (extglob && has_extglob(s))
 }
 
+/// `*`, `?`, or a `[` with a `]` after it: as in bash, a lone `[` (the
+/// test command) is no pattern, and isn't looked up in the directory.
 pub fn has_glob_meta(s: &str) -> bool {
     let mut esc = false;
+    let mut open = false;
     for c in s.chars() {
         if esc {
             esc = false;
@@ -52,7 +55,9 @@ pub fn has_glob_meta(s: &str) -> bool {
         }
         match c {
             '\\' => esc = true,
-            '*' | '?' | '[' => return true,
+            '*' | '?' => return true,
+            '[' => open = true,
+            ']' if open => return true,
             _ => {}
         }
     }
@@ -555,8 +560,18 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
         if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
             (&pat[..3], &pat[3..])
         } else if pat.starts_with('/') {
-            let n = pat.len() - pat.trim_start_matches('/').len();
-            (&pat[..n], &pat[n..])
+            // The leading literal components are the root, resolved as a
+            // path: /c/x/*.h is C:/x/*.h, /tmp/* the temp directory.
+            let mut end = pat.len() - pat.trim_start_matches('/').len();
+            while let Some(k) = pat[end..].find('/') {
+                let comp = &pat[end..end + k];
+                if comp.contains('\\') || has_glob_meta_ext(comp, opts.extglob) {
+                    break;
+                }
+                end += k;
+                end += pat[end..].len() - pat[end..].trim_start_matches('/').len();
+            }
+            (&pat[..end], &pat[end..])
         } else {
             ("", pat)
         }
@@ -596,7 +611,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
         if !has_glob_meta_ext(comp, opts.extglob) {
             let lit = unescape(comp);
             for (disp, fs) in &cur {
-                let p = fs.join(&lit);
+                let p = crate::join_name(fs, &lit);
                 let d = join_disp(disp, &lit);
                 if last {
                     if std::fs::symlink_metadata(&p).is_ok() {
@@ -615,19 +630,19 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            let mut names: Vec<(String, bool)> = Vec::new();
+            let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
             for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
+                let name = crate::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
                 if fnmatch(comp, &name, flags) {
                     let is_dir = e.file_type().map(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir())).unwrap_or(false);
-                    names.push((name, is_dir));
+                    names.push((name, e.path(), is_dir));
                 }
             }
-            for (name, is_dir) in names {
+            for (name, path, is_dir) in names {
                 if (!last || trailing_slash) && !is_dir {
                     continue;
                 }
-                next.push((join_disp(disp, &name), fs.join(&name)));
+                next.push((join_disp(disp, &name), path));
             }
         }
         cur = next;
@@ -661,14 +676,14 @@ fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBu
         Err(_) => return,
     };
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = crate::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
         if !dotglob && name.starts_with('.') {
             continue;
         }
         if let Ok(t) = e.file_type() {
             if t.is_dir() {
                 let d = join_disp(disp, &name);
-                let p = fs.join(&name);
+                let p = e.path();
                 out.push((d.clone(), p.clone()));
                 walk_dirs(&d, &p, dotglob, out);
             }
@@ -680,12 +695,12 @@ fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBu
 fn walk_all(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = std::fs::read_dir(fs) else { return };
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = crate::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
         if !dotglob && name.starts_with('.') {
             continue;
         }
         let d = join_disp(disp, &name);
-        let p = fs.join(&name);
+        let p = e.path();
         out.push((d.clone(), p.clone()));
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             walk_all(&d, &p, dotglob, out);

@@ -77,6 +77,13 @@ impl Exp {
         let mut piece = String::new();
         while i < chars.len() {
             let c = chars[i];
+            // A drive's colon (C:/x, D:\y) doesn't split a field: with
+            // IFS=: a list of Windows paths splits into the paths.
+            if c == ':' && piece.len() == 1 && piece.as_bytes()[0].is_ascii_alphabetic() && self.cur.s.is_empty() && matches!(chars.get(i + 1), Some('/') | Some('\\')) {
+                piece.push(c);
+                i += 1;
+                continue;
+            }
             if is_other(c) {
                 self.cur.push_unquoted(&piece);
                 piece.clear();

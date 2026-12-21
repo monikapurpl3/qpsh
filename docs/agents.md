@@ -222,9 +222,12 @@ pkg-config --cflags --libs libpng zlib
 
 ## Differences from bash on Linux
 
-* There is no `fork`. Subshells are copies inside the same process, so
-  `$$` and `$BASHPID` don't change in them. `&`, `wait`, `jobs` and `kill`
-  work normally; a killed job ends with status 143.
+* There is no `fork`. Subshells are copies inside the same process; as in
+  bash, `$$` stays the same in them and `$BASHPID` changes. `&`, `wait`,
+  `jobs` and `kill` work normally (also `kill $$` from a watchdog
+  subshell); a killed job ends with status 143.
+* File names may contain `:` and `*?"<>|` (stored as private-use
+  characters, as Cygwin/MSYS2 do); native programs see those characters.
 * One process also means one crash could end everything, so qpsh contains
   what it can: runaway recursion (a script sourcing itself, `eval` loops)
   stops with `maximum nesting level exceeded`, functions stop at

@@ -690,7 +690,8 @@ fn safe_name(name: &str, absolute: bool) -> (String, Option<String>) {
     let mut s = name;
     let mut removed = String::new();
     let b = s.as_bytes();
-    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+    // A drive (C:/, C:\\, a bare C:); a:b is a name with a colon.
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\') {
         removed.push_str(&s[..2]);
         s = &s[2..];
     }
@@ -942,7 +943,7 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                 continue;
             }
             Op::Diff => {
-                let p = base.join(&name);
+                let p = qcore::join_name(&base, &name);
                 if e.kind == Kind::File {
                     match std::fs::read(&p) {
                         Ok(d) if d == data[e.data.clone()] => {}
@@ -989,7 +990,7 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
             }
             continue;
         }
-        let path = base.join(safe.trim_end_matches('/'));
+        let path = qcore::join_name(&base, safe.trim_end_matches('/'));
         match e.kind {
             Kind::Dir => {
                 if made.contains(&path) {
@@ -1057,7 +1058,7 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                     if !o.transforms.is_empty() {
                         t = apply_transforms(&t, &o.transforms);
                     }
-                    Some(base.join(safe_name(&t, o.absolute).0))
+                    Some(qcore::join_name(&base, &safe_name(&t, o.absolute).0))
                 } else {
                     None
                 };
@@ -1394,7 +1395,7 @@ impl Builder<'_> {
         }
         if kind == Kind::Dir && self.o.recursion {
             let mut kids: Vec<String> = match std::fs::read_dir(&p) {
-                Ok(rd) => rd.flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect(),
+                Ok(rd) => rd.flatten().map(|d| qcore::from_fs_name(&d.file_name().to_string_lossy()).into_owned()).collect(),
                 Err(err) => {
                     prog_err(ctx, format!("{name}: Cannot open: {}", cli::os_msg(&err)));
                     self.status = 2;

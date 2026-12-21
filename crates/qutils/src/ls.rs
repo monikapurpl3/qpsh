@@ -449,7 +449,7 @@ impl Lister<'_> {
             }
         }
         for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+            let name = qcore::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
             let md = if self.o.deref {
                 fs::metadata(e.path()).ok().or_else(|| e.metadata().ok())
             } else {

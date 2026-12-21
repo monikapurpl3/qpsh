@@ -385,7 +385,7 @@ pub fn generate(sh: &mut Shell, spec: &CompSpec, word: &str, ctx: &Context) -> (
         let base = qcore::resolve(&sh.cwd, ".");
         if let Ok(rd) = std::fs::read_dir(&base) {
             for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
+                let n = qcore::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
                 if qcore::fnmatch(&pat, &n, qcore::FnmatchFlags::default()) {
                     out.push(n);
                 }
@@ -582,7 +582,7 @@ pub fn files(sh: &Shell, word: &str, dirs_only: bool) -> Vec<String> {
     let show_hidden = prefix.starts_with('.');
     let mut v = Vec::new();
     for e in rd.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
+        let n = qcore::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
         if !n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) || (n.starts_with('.') && !show_hidden) {
             continue;
         }

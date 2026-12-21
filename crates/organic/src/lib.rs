@@ -16,7 +16,7 @@ pub mod project;
 pub mod scan;
 pub mod value;
 
-pub use prefix::{detect, entries, prepend, remove, Kind, Prefix};
+pub use prefix::{activation, detect, entries, invalidate, prepend, remove, Activation, Kind, Prefix, DETECT_VARS};
 
 use std::io::Write;
 use std::path::Path;
@@ -120,6 +120,14 @@ fn is_active(p: &Prefix, env: &[(String, String)]) -> bool {
 }
 
 pub fn organic_main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
+    // Prefixes may appear or change: the shell's cached detection is stale.
+    invalidate();
+    let st = organic_cmd(args, ctx);
+    invalidate();
+    st
+}
+
+fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     conda::set_home_from_env(ctx.env);
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("status");
     let env = ctx.env;

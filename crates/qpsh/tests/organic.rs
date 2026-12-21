@@ -133,6 +133,22 @@ fn prefix_activation_follows_cd() {
     assert_eq!(out, want);
 }
 
+/// Detection is cached for speed (a `cd` is cheaper than in MSYS2), but a
+/// project marker that appears or disappears is seen on the next `cd`.
+#[test]
+fn activation_sees_new_markers_at_once() {
+    let root = tmp("organic-marks");
+    std::fs::create_dir_all(root.join("p2/vcpkg_installed/x64-windows/include")).unwrap();
+    std::fs::create_dir_all(root.join("p2/sub")).unwrap();
+    let script = "cd p2/sub; echo \"a ${INCLUDE:-none}\"\n\
+        echo '{}' > ../vcpkg.json; cd .; echo \"b ${INCLUDE:-none}\"\n\
+        rm ../vcpkg.json; cd .; echo \"c ${INCLUDE:-none}\"\n\
+        echo '{}' > ../vcpkg.json; cd ..; echo \"d ${INCLUDE:-none}\"\n";
+    let out = qpsh(script, &root).replace(&slash(&root).replace('/', "\\"), "<ROOT>");
+    let inc = "<ROOT>\\p2\\vcpkg_installed\\x64-windows\\include";
+    assert_eq!(out, format!("a none\nb {inc}\nc none\nd {inc}\n"));
+}
+
 /// A conda-layout environment puts on PATH what `conda activate` does:
 /// programs that are not C libraries (perl, Python tools) live in
 /// `<env>/bin` and `<env>/Scripts`. Inside qpsh PATH uses forward slashes
