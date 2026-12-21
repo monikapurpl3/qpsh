@@ -140,3 +140,25 @@ echo /c/Win*/System32/notepad.ex?
     assert_eq!(out, "same\n/c/Windows/System32/notepad.exe\n");
     assert_eq!(code, 0);
 }
+
+/// Started without any console (a service, a GUI program, a detached
+/// parent), qpsh gives native programs a hidden UTF-8 console: their
+/// non-ASCII output isn't in the legacy code page, and the shell's own
+/// stdout and stderr still go where they went.
+#[test]
+fn no_console_parent() {
+    use std::os::windows::process::CommandExt;
+    let d = tmp("noconsole");
+    std::fs::create_dir_all(d.join("u")).unwrap();
+    std::fs::write(d.join("u/čćž.txt"), "").unwrap();
+    std::fs::write(d.join("u/日本.txt"), "").unwrap();
+    const DETACHED_PROCESS: u32 = 0x8;
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh"))
+        .args(["-c", "cmd /d /c dir /b u | sort; echo err >&2"])
+        .current_dir(&d)
+        .creation_flags(DETACHED_PROCESS)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "čćž.txt\n日本.txt\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
+}

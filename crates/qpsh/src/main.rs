@@ -55,6 +55,12 @@ fn real_main(args: Vec<String>) -> i32 {
     sys::install_ctrl_handler();
     sys::install_crash_filter();
     let name = prog_name(args.first().map(|s| s.as_str()).unwrap_or("qpsh"));
+    // Holds a hidden console for a qpsh started without one, until that
+    // qpsh has joined it (sys::ensure_console).
+    if args.get(1).is_some_and(|a| a == "--console-holder") {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return 0;
+    }
     if name == "qpsh" && args.get(1).is_some_and(|a| a == "--agent-guide") {
         // How AI agents should drive qpsh, matching this build.
         let _ = std::io::stdout().write_all(include_str!("../../../docs/agents.md").as_bytes());

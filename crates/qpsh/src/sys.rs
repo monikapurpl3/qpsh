@@ -509,6 +509,103 @@ pub fn set_utf8_console() {
     }
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AttachConsole(pid: u32) -> BOOL;
+    fn GetModuleHandleW(name: *const u16) -> HANDLE;
+    fn GetProcAddress(module: HANDLE, name: *const u8) -> *const c_void;
+}
+
+#[repr(C)]
+struct AllocConsoleOptions {
+    mode: i32,
+    use_show_window: BOOL,
+    show_window: u16,
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// qpsh started without a console (by a service, a GUI program or a
+/// detached parent): each native console program it starts would get a
+/// console of its own, a window, in the system's legacy code page, so
+/// `cmd` and C programs would write non-ASCII text in that code page.
+/// Before the first one starts, qpsh gets a hidden console in UTF-8,
+/// which they inherit, as they do a console qpsh runs in.
+pub fn ensure_console() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        // SAFETY: plain calls; GetConsoleCP is 0 without a console.
+        unsafe {
+            if GetConsoleCP() != 0 {
+                return;
+            }
+            // Getting a console may point the std handles at it: they stay
+            // what qpsh was given (pipes, files).
+            let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+            let saved = ids.map(|n| GetStdHandle(n));
+            let ok = alloc_hidden_console();
+            for (n, h) in ids.iter().zip(saved) {
+                SetStdHandle(*n, h);
+            }
+            if ok {
+                set_utf8_console();
+            }
+        }
+    });
+}
+
+/// A console with no window for this process.
+unsafe fn alloc_hidden_console() -> bool {
+    // Windows 11 24H2 and later can make one directly.
+    for dll in ["kernel32.dll", "kernelbase.dll"] {
+        let m = unsafe { GetModuleHandleW(wide_str(dll).as_ptr()) };
+        if m.is_null() {
+            continue;
+        }
+        let f = unsafe { GetProcAddress(m, c"AllocConsoleWithOptions".as_ptr().cast()) };
+        if f.is_null() {
+            continue;
+        }
+        type AllocWithOptions = unsafe extern "system" fn(*const AllocConsoleOptions, *mut i32) -> i32;
+        // SAFETY: the documented signature of AllocConsoleWithOptions.
+        let f: AllocWithOptions = unsafe { std::mem::transmute(f) };
+        let opts = AllocConsoleOptions { mode: 2, use_show_window: 0, show_window: 0 }; // ALLOC_CONSOLE_MODE_NO_WINDOW
+        let mut result = 0;
+        // S_OK and a new or existing console.
+        if unsafe { f(&opts, &mut result) } >= 0 && result != 0 {
+            return true;
+        }
+        break;
+    }
+    // Earlier versions: join the hidden console of a helper started with
+    // CREATE_NO_WINDOW (qpsh itself, waiting), then end the helper.
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let app = wide(exe.as_os_str());
+    let mut cmd: Vec<u16> = "qpsh --console-holder".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let made = unsafe { CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NO_WINDOW, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
+    if made == 0 {
+        return false;
+    }
+    let mut ok = false;
+    // Its console exists once it has started.
+    for _ in 0..500 {
+        if unsafe { AttachConsole(pi.dwProcessId) } != 0 {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    unsafe {
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    ok
+}
+
 /// Put back the code pages [`set_utf8_console`] replaced.
 pub fn restore_console_cp() {
     let v = SAVED_CP.swap(0, std::sync::atomic::Ordering::SeqCst);
@@ -831,6 +928,7 @@ pub struct SpawnReq<'a> {
 
 /// Create a process that inherits exactly its three std handles.
 pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
+    ensure_console();
     // Inheritable duplicates of the std handles.
     let mut dups: Vec<OwnedHandle> = Vec::with_capacity(3);
     let mut std_h: [HANDLE; 3] = [std::ptr::null_mut(); 3];
