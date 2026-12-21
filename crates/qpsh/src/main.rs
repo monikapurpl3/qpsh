@@ -311,11 +311,17 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         let chars: Vec<char> = a[1..].chars().collect();
         for c in chars {
             match c {
-                'c' if on => want_c = true,
+                'c' => want_c = true,
                 's' if on => read_stdin = true,
                 'i' if on => force_interactive = true,
                 'l' if on => login = true,
-                'r' | 'D' | 'p' | 'O' => {}
+                'O' => {
+                    i += 1;
+                    if let Some(n) = argv.get(i) {
+                        let _ = shell::builtins::shopt_set(sh, n, on);
+                    }
+                }
+                'r' | 'D' | 'p' => {}
                 'o' => {
                     i += 1;
                     if let Some(n) = argv.get(i) {
@@ -387,6 +393,8 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         };
         sh.arg0 = name.clone();
         sh.script_name = name.clone();
+        sh.base_source = Some(name.clone());
+        sh.cur_source = std::sync::Arc::from(name.as_str());
         sh.positional = rest[1..].to_vec();
         // A shebang with options (#!/bin/sh -e) applies when run as `sh file`? No:
         // only when executed directly. Plain `sh file` ignores it, like bash.

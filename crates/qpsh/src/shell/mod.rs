@@ -10,4 +10,5 @@ pub mod histexp;
 pub mod io;
 pub mod lookup;
 pub mod parser;
+pub mod print;
 pub mod vars;

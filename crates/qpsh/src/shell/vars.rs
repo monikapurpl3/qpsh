@@ -23,7 +23,7 @@ impl Value {
         match self {
             Value::Str(s) => vec![s.clone()],
             Value::Arr(a) => a.values().cloned().collect(),
-            Value::Assoc(m) => m.values().cloned().collect(),
+            Value::Assoc(m) => assoc_order(m).into_iter().map(|(_, v)| v.clone()).collect(),
         }
     }
 
@@ -31,7 +31,7 @@ impl Value {
         match self {
             Value::Str(_) => vec!["0".into()],
             Value::Arr(a) => a.keys().map(|k| k.to_string()).collect(),
-            Value::Assoc(m) => m.keys().cloned().collect(),
+            Value::Assoc(m) => assoc_order(m).into_iter().map(|(k, _)| k.clone()).collect(),
         }
     }
 
@@ -44,6 +44,30 @@ impl Value {
     }
 }
 
+/// An associative array's entries in bash's order. bash keeps them in a
+/// hash table (FNV-1 hash, 1024 buckets, four times as many once there
+/// are twice as many entries) and lists them bucket by bucket; scripts
+/// see that order in ${!a[@]}, ${a[@]} and declare -p.
+pub fn assoc_order(m: &BTreeMap<String, String>) -> Vec<(&String, &String)> {
+    let mut nb: u64 = 1024;
+    while m.len() as u64 >= nb * 2 {
+        nb *= 4;
+    }
+    let fnv1 = |s: &str| -> u64 {
+        let mut h: u32 = 2166136261;
+        for b in s.bytes() {
+            h = h.wrapping_mul(16777619) ^ b as u32;
+        }
+        h as u64
+    };
+    // (bucket, position) pairs sorted: small and cache-friendly; keys keep
+    // their order within a bucket.
+    let entries: Vec<(&String, &String)> = m.iter().collect();
+    let mut order: Vec<(u32, u32)> = entries.iter().enumerate().map(|(i, (k, _))| ((fnv1(k) & (nb - 1)) as u32, i as u32)).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, i)| entries[i as usize]).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Var {
     pub value: Option<Value>,
@@ -54,15 +78,18 @@ pub struct Var {
     pub case: Option<bool>,
     /// `declare -n`: the value names another variable (or `arr[i]`).
     pub nameref: bool,
+    /// `declare -a x` without a value: an array, but still unset
+    /// (declare -p shows no value).
+    pub declared_only: bool,
 }
 
 impl Var {
     pub fn new(v: impl Into<String>) -> Var {
-        Var { value: Some(Value::Str(v.into())), exported: false, readonly: false, integer: false, case: None, nameref: false }
+        Var { value: Some(Value::Str(v.into())), exported: false, readonly: false, integer: false, case: None, nameref: false, declared_only: false }
     }
     /// A declared variable without a value.
     pub fn none() -> Var {
-        Var { value: None, exported: false, readonly: false, integer: false, case: None, nameref: false }
+        Var { value: None, exported: false, readonly: false, integer: false, case: None, nameref: false, declared_only: false }
     }
     pub fn exported(v: impl Into<String>) -> Var {
         Var { exported: true, ..Var::new(v) }

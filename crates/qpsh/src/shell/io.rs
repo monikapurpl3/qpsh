@@ -335,6 +335,8 @@ pub struct ByteReader<'a> {
     seekable: bool,
     /// Fd::Data: where reading started and how much was taken.
     data_used: usize,
+    /// read -t: when to give up waiting for input (ErrorKind::TimedOut).
+    deadline: Option<std::time::Instant>,
 }
 
 impl<'a> ByteReader<'a> {
@@ -347,7 +349,32 @@ impl<'a> ByteReader<'a> {
             }
             _ => false,
         };
-        ByteReader { fd, buf: Vec::new(), pos: 0, seekable, data_used: 0 }
+        ByteReader { fd, buf: Vec::new(), pos: 0, seekable, data_used: 0, deadline: None }
+    }
+
+    pub fn set_deadline(&mut self, d: Option<std::time::Instant>) {
+        self.deadline = d;
+    }
+
+    /// With a deadline, wait until a pipe or the console has input.
+    fn wait_ready(&self, h: &HandleFd) -> io::Result<()> {
+        let Some(deadline) = self.deadline else { return Ok(()) };
+        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "timed out");
+        if h.console {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            return if sys::console_char_wait(h.raw(), left) { Ok(()) } else { Err(timed_out()) };
+        }
+        loop {
+            // Data, end of input, or not a pipe: the read won't wait.
+            if sys::pipe_available(h.raw()) != Some(0) {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(5)));
+        }
     }
 
     pub fn next(&mut self) -> io::Result<Option<u8>> {
@@ -381,6 +408,7 @@ impl<'a> ByteReader<'a> {
                     self.pos = 1;
                     return Ok(Some(self.buf[0]));
                 }
+                self.wait_ready(h)?;
                 let mut b = [0u8; 1];
                 let n = if h.console { read_console(h, &mut b)? } else { sys::read(h.raw(), &mut b)? };
                 Ok(if n == 0 { None } else { Some(b[0]) })

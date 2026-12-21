@@ -94,7 +94,7 @@ impl Default for Opts {
             globstar: false,
             nocasematch: false,
             expand_aliases: false,
-            lastpipe: true,
+            lastpipe: false,
             extglob: false,
             xpg_echo: false,
         }
@@ -170,6 +170,141 @@ pub fn decode_script(b: Vec<u8>) -> String {
             Ok(s) => s,
             Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
         },
+    }
+}
+
+/// A function call or `source` on the call stack.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub name: String,
+    pub src: Arc<str>,
+    pub line: u32,
+    pub func: bool,
+}
+
+impl Shell {
+    /// FUNCNAME: set only while a function runs; "main" at the bottom for
+    /// a script file.
+    /// `name=(text)` / `name+=(text)` from a string, as a compound
+    /// assignment (declare -a x='(a b)').
+    pub fn assign_compound_text(&mut self, name: &str, append: bool, text: &str) -> Result<(), String> {
+        let src = format!("{name}{}{text}", if append { "+=" } else { "=" });
+        let mut p = Parser::new(&src, self.lineno);
+        let node = p.parse_next().map_err(|e| e.msg)?;
+        match node {
+            Some(Node::Simple { assigns, words, .. }) if words.is_empty() && assigns.len() == 1 => match self.do_assign(&assigns[0]) {
+                Ok(()) => Ok(()),
+                Err(m) => Err(m.unwrap_or_default()),
+            },
+            _ => Err(format!("{text}: bad array assignment")),
+        }
+    }
+
+    /// A function as bash prints it (declare -f, type).
+    pub fn func_listing(&self, name: &str) -> Option<String> {
+        let body = self.funcs.get(name)?;
+        Some(format!("{}\n", super::print::function(name, body)))
+    }
+
+    pub fn stack_names(&self) -> Vec<String> {
+        if !self.frames.iter().any(|f| f.func) {
+            return Vec::new();
+        }
+        let mut v: Vec<String> = self.frames.iter().rev().map(|f| f.name.clone()).collect();
+        if self.base_source.is_some() {
+            v.push("main".into());
+        }
+        v
+    }
+
+    /// BASH_CMDS / BASH_ALIASES: the hash table / the aliases as an
+    /// associative array, refreshed when read.
+    pub fn sync_special_assoc(&mut self, name: &str) {
+        let m: std::collections::BTreeMap<String, String> = if name == "BASH_CMDS" {
+            self.hashed.lock().unwrap().iter().map(|(k, v)| (k.clone(), qcore::display_path(v))).collect()
+        } else {
+            self.aliases.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let vars = Arc::make_mut(&mut self.vars);
+        let v = vars.entry(name.to_string()).or_insert(Var::none());
+        v.value = Some(Value::Assoc(m));
+    }
+
+    /// The arrays bash keeps for the call stack and pushd, as declare -p
+    /// shows them.
+    pub fn special_arrays(&self) -> Vec<(&'static str, Var)> {
+        let arr = |items: Vec<String>, declared_only: bool| -> Var {
+            let mut v = Var::none();
+            v.value = Some(Value::Arr(items.into_iter().enumerate().map(|(i, s)| (i as i64, s)).collect()));
+            v.declared_only = declared_only;
+            v
+        };
+        let funcs = self.stack_names();
+        let empty = funcs.is_empty();
+        vec![
+            ("BASH_ARGC", arr(Vec::new(), false)),
+            ("BASH_ARGV", arr(Vec::new(), false)),
+            ("BASH_LINENO", arr(self.stack_lines().iter().map(|n| n.to_string()).collect(), false)),
+            ("BASH_SOURCE", arr(self.stack_sources(), false)),
+            ("DIRSTACK", arr(self.dirstack.iter().rev().map(|d| qcore::display_path(d)).collect(), false)),
+            ("FUNCNAME", arr(funcs, empty)),
+        ]
+    }
+
+    /// One entry of FUNCNAME ('n'), BASH_SOURCE ('s') or BASH_LINENO
+    /// ('l'), without building the whole array.
+    pub fn stack_entry(&self, i: usize, which: char) -> Option<String> {
+        let n = self.frames.len();
+        if which == 'n' && !self.frames.iter().any(|f| f.func) {
+            return None;
+        }
+        if i < n {
+            let f = &self.frames[n - 1 - i];
+            return Some(match which {
+                'n' => f.name.clone(),
+                's' => f.src.to_string(),
+                _ => f.line.to_string(),
+            });
+        }
+        if i == n {
+            if let Some(b) = &self.base_source {
+                return Some(match which {
+                    'n' => "main".to_string(),
+                    's' => b.clone(),
+                    _ => "0".to_string(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn stack_sources(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.frames.iter().rev().map(|f| f.src.to_string()).collect();
+        if let Some(b) = &self.base_source {
+            v.push(b.clone());
+        }
+        v
+    }
+
+    pub fn stack_lines(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.frames.iter().rev().map(|f| f.line).collect();
+        if self.base_source.is_some() {
+            v.push(0);
+        }
+        v
+    }
+}
+
+/// `$(< file)`: a command of one input redirection and nothing else.
+fn only_input_redir(node: &Node) -> Option<&Redir> {
+    let mut n = node;
+    loop {
+        match n {
+            Node::List(items) if items.len() == 1 => n = &items[0].0,
+            Node::Pipeline { cmds, bang: false, timed: false, .. } if cmds.len() == 1 => n = &cmds[0],
+            Node::Simple { assigns, words, redirs, .. } if assigns.is_empty() && words.is_empty() && redirs.len() == 1 && redirs[0].op == RedirOp::In && redirs[0].fd.is_none_or(|f| f == 0) => return Some(&redirs[0]),
+            _ => return None,
+        }
     }
 }
 
@@ -258,7 +393,23 @@ pub struct Shell {
     pub organic_added: Vec<(String, Vec<String>)>,
     pub getopts_sub: usize,
     pub arith_depth: u32,
-    pub funcnames: Vec<String>,
+    /// Function and `source` frames, innermost last (FUNCNAME,
+    /// BASH_SOURCE, BASH_LINENO, caller).
+    pub frames: Vec<Frame>,
+    /// The file whose code is running: the script, a sourced file, or
+    /// the file a running function was defined in ("environment" for -c).
+    pub cur_source: Arc<str>,
+    /// The script file (bash's bottom frame "main"), None for -c/stdin.
+    pub base_source: Option<String>,
+    /// Where each function was defined.
+    pub func_src: Arc<HashMap<String, Arc<str>>>,
+    /// A fatal expansion error met while assigning (see assign_err).
+    pub assign_fatal: Option<Ctl>,
+    /// Some variable is (or was) a nameref: variable accesses check.
+    pub namerefs: bool,
+    /// While the EXIT trap runs: the status before it (a bare `exit`
+    /// there keeps it).
+    pub exit_trap_status: Option<i32>,
     pub last_arg: String,
     pub umask: u32,
     pub in_trap: bool,
@@ -308,7 +459,13 @@ impl Shell {
             organic_added: Vec::new(),
             getopts_sub: 0,
             arith_depth: 0,
-            funcnames: Vec::new(),
+            frames: Vec::new(),
+            cur_source: Arc::from("environment"),
+            base_source: None,
+            func_src: Arc::new(HashMap::new()),
+            assign_fatal: None,
+            namerefs: false,
+            exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
@@ -369,7 +526,13 @@ impl Shell {
             organic_added: Vec::new(),
             getopts_sub: 0,
             arith_depth: 0,
-            funcnames: Vec::new(),
+            frames: Vec::new(),
+            cur_source: Arc::from("environment"),
+            base_source: None,
+            func_src: Arc::new(HashMap::new()),
+            assign_fatal: None,
+            namerefs: false,
+            exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
@@ -469,6 +632,14 @@ impl Shell {
     /// Where a nameref points, following chains: None if `name` isn't
     /// a nameref (or names nothing). The target may be `arr[i]`.
     pub fn ref_target(&self, name: &str) -> Option<String> {
+        // Every variable access asks: no work until a nameref exists.
+        if !self.namerefs {
+            return None;
+        }
+        match self.vars.get(name) {
+            Some(v) if v.nameref => {}
+            _ => return None,
+        }
         let mut cur = name.to_string();
         for hop in 0..10 {
             match self.vars.get(&cur) {
@@ -545,7 +716,9 @@ impl Shell {
             }
             "BASHPID" | "$" => g.pid.to_string(),
             "PPID" => g.ppid.to_string(),
-            "FUNCNAME" => self.funcnames.last()?.clone(),
+            "FUNCNAME" => self.stack_entry(0, 'n')?,
+            "BASH_SOURCE" => self.stack_entry(0, 's')?,
+            "BASH_LINENO" => self.stack_entry(0, 'l')?,
             "PIPESTATUS" => self.pipestatus.first()?.to_string(),
             "UID" | "EUID" => "1000".into(),
             "SHLVL" => "1".into(),
@@ -722,6 +895,15 @@ impl Shell {
         if let Some(t) = self.ref_target(name).filter(|t| !t.contains('[')) {
             return self.set_elem(&t, key, value, append);
         }
+        // BASH_CMDS and BASH_ALIASES are the hash table and the aliases.
+        if name == "BASH_CMDS" {
+            self.hashed.lock().unwrap().insert(key.to_string(), PathBuf::from(value));
+            return Ok(());
+        }
+        if name == "BASH_ALIASES" {
+            Arc::make_mut(&mut self.aliases).insert(key.to_string(), value);
+            return Ok(());
+        }
         if self.vars.get(name).is_some_and(|v| v.readonly) {
             return Err(format!("{name}: readonly variable"));
         }
@@ -729,7 +911,34 @@ impl Shell {
         if key.trim().is_empty() && !is_assoc {
             return Err(format!("{name}[{key}]: bad array subscript"));
         }
-        let mut idx = if is_assoc { 0 } else { self.arith(key)? };
+        // declare -i: elements are arithmetic too.
+        let mut value = value;
+        let mut append = append;
+        if self.vars.get(name).is_some_and(|v| v.integer) {
+            let old = if append {
+                match self.vars.get(name).and_then(|v| v.value.as_ref()) {
+                    Some(Value::Assoc(m)) => m.get(key).cloned(),
+                    Some(Value::Arr(a)) => key.trim().parse::<i64>().ok().and_then(|k| a.get(&k).cloned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let n = self.arith(&value)?;
+            let base = match old {
+                Some(o) => self.arith(&o).unwrap_or(0),
+                None => 0,
+            };
+            value = (base + n).to_string();
+            append = false;
+        }
+        let mut idx = if is_assoc {
+            0
+        } else if let Ok(n) = key.trim().parse::<i64>() {
+            n
+        } else {
+            self.arith(key)?
+        };
         if idx < 0 && !is_assoc {
             // From the end; before the first element is an error.
             let end = match self.vars.get(name).and_then(|v| v.value.as_ref()) {
@@ -781,6 +990,7 @@ impl Shell {
         let vars = Arc::make_mut(&mut self.vars);
         let v = vars.entry(name.to_string()).or_insert(Var::none());
         v.value = Some(Value::Arr(items.into_iter().enumerate().map(|(i, s)| (i as i64, s)).collect()));
+        v.declared_only = false;
         Ok(())
     }
 
@@ -832,6 +1042,28 @@ impl Shell {
     }
 
     /// Print an error message prefixed with the shell/script name.
+    /// A syntax error as bash reports it in a script: the message, then
+    /// the line it is on (not for an unexpected end of file).
+    pub fn syntax_error(&self, e: &super::parser::ParseError, src: &str, first_line: u32) {
+        // `bash -c`: "NAME: -c: line N: ..." for syntax errors.
+        if !self.interactive && self.opts.invoked == Some('c') && !self.script_name.is_empty() && self.source_depth == 0 {
+            let pre = format!("{}: -c: line {}", self.script_name, e.line);
+            let _ = writeln!(self.stderr(), "{pre}: {}", e.msg);
+            if !e.incomplete {
+                if let Some(t) = src.lines().nth(e.line.saturating_sub(first_line) as usize) {
+                    let _ = writeln!(self.stderr(), "{pre}: `{t}'");
+                }
+            }
+            return;
+        }
+        self.error(&e.msg);
+        if !self.interactive && !e.incomplete && !self.script_name.is_empty() {
+            if let Some(t) = src.lines().nth(e.line.saturating_sub(first_line) as usize) {
+                self.error(format!("`{t}'"));
+            }
+        }
+    }
+
     pub fn error(&self, msg: impl std::fmt::Display) {
         let mut e = self.stderr();
         let prefix = if self.interactive || self.script_name.is_empty() {
@@ -893,9 +1125,15 @@ impl Shell {
             if !t.is_empty() {
                 let st = self.status;
                 self.in_trap = true;
-                let _ = self.eval_string(&t);
+                let saved_exit = self.exit_trap_status.replace(st);
+                let r = self.eval_string(&t);
+                self.exit_trap_status = saved_exit;
                 self.in_trap = false;
-                self.status = st;
+                // `exit N` in the trap sets the shell's exit status.
+                self.status = match r {
+                    Err(Ctl::Exit(n)) => n,
+                    _ => st,
+                };
             }
         }
     }
@@ -903,7 +1141,22 @@ impl Shell {
     /// Run a string in the current shell (eval, traps, -c). Returns status;
     /// control flow (exit, return) propagates.
     pub fn eval_string(&mut self, src: &str) -> R {
-        let mut p = Parser::new(src, self.lineno.max(1));
+        self.eval_string_as(src, None)
+    }
+
+    /// eval_string; `eval` names itself in syntax errors and, like bash,
+    /// parses its text with a final newline.
+    pub fn eval_string_as(&mut self, src: &str, what: Option<&str>) -> R {
+        let owned;
+        let src = match what {
+            Some(_) if !src.ends_with('\n') => {
+                owned = format!("{src}\n");
+                owned.as_str()
+            }
+            _ => src,
+        };
+        let start_line = self.lineno.max(1);
+        let mut p = Parser::new(src, start_line);
         if self.opts.expand_aliases {
             p.set_aliases(Some(self.aliases.clone()));
         }
@@ -921,7 +1174,24 @@ impl Shell {
                 Ok(None) => break,
                 Err(e) => {
                     self.lineno = e.line;
-                    self.error(&e.msg);
+                    let first = start_line;
+                    match what {
+                        Some(w) if !self.interactive && !self.script_name.is_empty() => {
+                            let _ = writeln!(self.stderr(), "{}: {w}: line {}: {}", self.script_name, e.line, e.msg);
+                            if !e.incomplete {
+                                if let Some(t) = src.lines().nth(e.line.saturating_sub(first) as usize) {
+                                    let _ = writeln!(self.stderr(), "{}: {w}: line {}: `{t}'", self.script_name, e.line);
+                                }
+                            }
+                        }
+                        _ => self.syntax_error(&e, src, first),
+                    }
+                    if e.recover {
+                        self.status = 1;
+                        st = 1;
+                        p.skip_line();
+                        continue;
+                    }
                     // bash: a syntax error in eval fails the eval (status
                     // 2); only POSIX mode ends the shell.
                     return if self.interactive || !self.opts.posix { Ok(2) } else { Err(Ctl::Error(2)) };
@@ -945,7 +1215,12 @@ impl Shell {
                 Ok(None) => break,
                 Err(e) => {
                     self.lineno = e.line;
-                    self.error(format!("{}", e.msg));
+                    self.syntax_error(&e, src, 1);
+                    if e.recover {
+                        self.status = 1;
+                        p.skip_line();
+                        continue;
+                    }
                     self.status = 2;
                     break;
                 }
@@ -1101,6 +1376,10 @@ impl Shell {
             }),
             Node::For { var, list, body, redirs, line } => self.with_redirs(redirs, |sh| {
                 sh.lineno = *line;
+                if !super::parser::is_name(var) {
+                    sh.error(format!("`{var}': not a valid identifier"));
+                    return Ok(1);
+                }
                 let items = match list {
                     Some(words) => sh.expand_words(words)?,
                     None => sh.positional.clone(),
@@ -1108,9 +1387,15 @@ impl Shell {
                 let mut st = 0;
                 sh.loop_depth += 1;
                 let r = (|| -> R {
+                    // A nameref loop variable refers to each word in turn.
+                    let is_ref = sh.namerefs && sh.vars.get(var.as_str()).is_some_and(|v| v.nameref);
                     for it in items {
                         sh.check_interrupt()?;
-                        if let Err(e) = sh.set(var, it) {
+                        if is_ref {
+                            if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(var.as_str()) {
+                                v.value = Some(Value::Str(it));
+                            }
+                        } else if let Err(e) = sh.set(var, it) {
                             sh.error(e);
                             return Ok(1);
                         }
@@ -1204,7 +1489,14 @@ impl Shell {
                 Ok(st)
             }),
             Node::FuncDef { name, body } => {
+                if super::builtins::func_readonly(self, name) {
+                    self.error(format!("{name}: readonly function"));
+                    return Ok(1);
+                }
                 Arc::make_mut(&mut self.funcs).insert(name.clone(), body.clone());
+                if self.func_src.get(name) != Some(&self.cur_source) {
+                    Arc::make_mut(&mut self.func_src).insert(name.clone(), self.cur_source.clone());
+                }
                 Ok(0)
             }
             Node::Arith { expr, redirs, line } => self.with_redirs(redirs, |sh| {
@@ -1294,7 +1586,7 @@ impl Shell {
         let saved = self.fds.clone();
         if let Err(st) = self.apply_redirs(redirs) {
             self.fds = saved;
-            return Ok(st);
+            return self.check_errexit(st);
         }
         // {name}>file outlives the command (bash).
         let named: Vec<(usize, Option<Fd>)> = redirs
@@ -1377,8 +1669,17 @@ impl Shell {
         if create {
             oo.create(true);
         }
+        // A file this creates gets 666 minus umask; with the usual 022 that
+        // is the default 644 and nothing is stored.
+        let mode = 0o666 & !self.umask;
+        let new_file = create && mode != 0o644 && !path.exists();
         match oo.open(&path) {
-            Ok(f) => Ok(Fd::from_file(f)),
+            Ok(f) => {
+                if new_file {
+                    let _ = qcore::lxmeta::set_mode(&path, Some(0o100000 | mode));
+                }
+                Ok(Fd::from_file(f))
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir() {
                     return Err(format!("{target}: Is a directory"));
@@ -1421,7 +1722,8 @@ impl Shell {
                 self.fds.set(fd, Some(Fd::data(s.into_bytes())));
             }
             RedirOp::DupIn | RedirOp::DupOut => {
-                let t = self.expand_word_str(&r.target).map_err(|_| String::new())?;
+                let fields = self.expand_redir_target(&r.target).map_err(|_| String::new())?;
+                let t = fields.join(" ");
                 if t == "-" {
                     self.fds.set(fd, None);
                 } else if let Some(n) = t.strip_suffix('-').and_then(|s| s.parse::<usize>().ok()) {
@@ -1438,7 +1740,7 @@ impl Shell {
                         return Err(format!("{n}: Bad file descriptor"));
                     }
                     self.fds.set(fd, src);
-                } else if r.op == RedirOp::DupOut && r.fd.is_none() {
+                } else if r.op == RedirOp::DupOut && r.fd.is_none_or(|f| f == 1) && fields.len() == 1 {
                     // >&file == &>file
                     let f = self.open_target(&t, false, true, false, true, true)?;
                     self.fds.set(1, Some(f.clone()));
@@ -1448,14 +1750,20 @@ impl Shell {
                 }
             }
             _ => {
-                let t = self.expand_word_str(&r.target).map_err(|_| String::new())?;
+                // Expanded like a command word (splitting, braces, globs):
+                // it must give one file name (bash: "ambiguous redirect").
+                let fields = self.expand_redir_target(&r.target).map_err(|_| String::new())?;
+                if fields.len() != 1 {
+                    return Err(format!("{}: ambiguous redirect", fields.join(" ")));
+                }
+                let t = fields.into_iter().next().unwrap_or_default();
                 if t.is_empty() {
                     return Err(": No such file or directory".to_string());
                 }
                 let f = match r.op {
                     RedirOp::In => self.open_target(&t, true, false, false, false, false)?,
                     RedirOp::Out | RedirOp::Clobber | RedirOp::OutErr => {
-                        if r.op == RedirOp::Out && self.opts.noclobber {
+                        if matches!(r.op, RedirOp::Out | RedirOp::OutErr) && self.opts.noclobber {
                             let p = qcore::resolve(&self.cwd, &t);
                             if p.is_file() {
                                 return Err(format!("{t}: cannot overwrite existing file"));
@@ -1667,11 +1975,13 @@ impl Shell {
         }
         let argv = self.expand_words(words)?;
         // `exec` with only redirections makes them permanent.
-        if argv.len() == 1 && argv[0] == "exec" && !redirs.is_empty() && !matches!(self.resolve("exec"), Resolved::Function(_)) {
+        if (argv.len() == 1 || (argv.len() == 2 && argv[1] == "--")) && argv[0] == "exec" && !redirs.is_empty() && !matches!(self.resolve("exec"), Resolved::Function(_)) {
+            // A failed redirection fails exec (status 1); only POSIX mode
+            // ends the shell, as for a special builtin.
             return match self.apply_redirs(redirs) {
                 Ok(()) => Ok(0),
                 Err(s) => {
-                    if self.interactive || self.subshell > 0 {
+                    if self.interactive || self.subshell > 0 || !self.opts.posix {
                         Ok(s)
                     } else {
                         Err(Ctl::Error(s))
@@ -1684,6 +1994,9 @@ impl Shell {
                 if let Err(e) = self.do_assign(a) {
                     if let Some(msg) = e {
                         self.error(msg);
+                    }
+                    if let Some(c) = self.assign_fatal.take() {
+                        return Err(c);
                     }
                     return if self.interactive { Ok(1) } else { Err(self.soft_err()) };
                 }
@@ -1742,9 +2055,9 @@ impl Shell {
                         None => (head.trim_end_matches('=').to_string(), false),
                     };
                     if let WordPart::ArrayLit(elems) = &w.parts[1] {
-                        arrays.push(Assign { name: name.clone(), index: None, append, value: AssignValue::Array(elems.clone()) });
+                        arrays.push(Assign { raw: None, name: name.clone(), index: None, append, value: AssignValue::Array(elems.clone()) });
                     }
-                    plain.push(Word { parts: vec![WordPart::Lit(name)] });
+                    plain.push(Word { raw: None, parts: vec![WordPart::Lit(name)] });
                 }
                 _ => plain.push(w.clone()),
             }
@@ -1753,25 +2066,50 @@ impl Shell {
         let before = cmd == "readonly";
         if before {
             for a in &arrays {
-                if let Err(Some(m)) = self.do_assign(a) {
-                    self.error(m);
-                    return Ok(1);
+                if let Err(e) = self.do_assign(a) {
+                    if let Some(c) = self.assign_fatal.take() {
+                        return Err(c);
+                    }
+                    if let Some(m) = e {
+                        self.error(m);
+                        return Ok(1);
+                    }
                 }
             }
         }
         let st = self.run_simple(assigns, &plain, redirs, line)?;
         if !before && st == 0 {
             for a in &arrays {
-                if let Err(Some(m)) = self.do_assign(a) {
-                    self.error(m);
-                    return Ok(1);
+                if let Err(e) = self.do_assign(a) {
+                    if let Some(c) = self.assign_fatal.take() {
+                        return Err(c);
+                    }
+                    if let Some(m) = e {
+                        self.error(m);
+                        return Ok(1);
+                    }
                 }
             }
         }
         Ok(st)
     }
 
+    /// An expansion error in an assignment: fatal ones (set -u, ${x?},
+    /// interrupt) are kept for the caller, which ends the shell with them.
+    fn assign_err(&mut self, c: Ctl) -> Option<String> {
+        if matches!(c, Ctl::Error(_) | Ctl::Exit(_) | Ctl::Interrupt) {
+            self.assign_fatal = Some(c);
+        }
+        None
+    }
+
     pub fn do_assign(&mut self, a: &Assign) -> Result<(), Option<String>> {
+        // An assigned array is no longer just declared.
+        if matches!(a.value, AssignValue::Array(_)) {
+            if let Some(v) = Arc::make_mut(&mut self.vars).get_mut(&a.name) {
+                v.declared_only = false;
+            }
+        }
         // Through a nameref to the variable it names.
         if let Some(t) = self.ref_target(&a.name).filter(|t| !t.contains('[')) {
             let mut a2 = a.clone();
@@ -1780,10 +2118,14 @@ impl Shell {
         }
         match &a.value {
             AssignValue::Scalar(w) => {
-                let v = self.expand_word_str(w).map_err(|_| None)?;
+                let v = self.expand_word_str(w).map_err(|c| self.assign_err(c))?;
                 let r = match &a.index {
                     Some(iw) => {
-                        let k = self.expand_word_str(iw).map_err(|_| None)?;
+                        let k = self.expand_word_str(iw).map_err(|c| self.assign_err(c))?;
+                        let assoc = matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
+                        if (k == "*" || k == "@") && !assoc {
+                            return Err(Some(format!("{}[{k}]: bad array subscript", a.name)));
+                        }
                         self.set_elem(&a.name, &k, v, a.append)
                     }
                     None => {
@@ -1810,7 +2152,7 @@ impl Shell {
             }
             AssignValue::Array(elems) => {
                 if let Some(iw) = &a.index {
-                    let k = self.expand_word_str(iw).map_err(|_| None)?;
+                    let k = self.expand_word_str(iw).map_err(|c| self.assign_err(c))?;
                     return Err(Some(format!("{}[{k}]: cannot assign list to array member", a.name)));
                 }
                 let is_assoc = matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
@@ -1820,11 +2162,11 @@ impl Shell {
                 for el in elems {
                     match &el.key {
                         Some(kw) => {
-                            let key = self.expand_word_str(kw).map_err(|_| None)?;
-                            let val = self.expand_word_str(&el.value).map_err(|_| None)?;
+                            let key = self.expand_word_str(kw).map_err(|c| self.assign_err(c))?;
+                            let val = self.expand_word_str(&el.value).map_err(|c| self.assign_err(c))?;
                             items.push((Some(key), vec![val], el.append));
                         }
-                        None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|_| None)?, false)),
+                        None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|c| self.assign_err(c))?, false)),
                     }
                 }
                 if !a.append {
@@ -1836,8 +2178,12 @@ impl Shell {
                     } else {
                         self.set_array(&a.name, Vec::new()).map_err(Some)?;
                     }
-                } else if let Some(Value::Str(cur)) = self.var(&a.name).and_then(|v| v.value.clone()) {
-                    // s+=(x y) on a string keeps it as element 0.
+                } else if let Some(cur) = match self.var(&a.name).and_then(|v| v.value.as_ref()) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                } {
+                    // s+=(x y) on a string keeps it as element 0 (looked at
+                    // without copying an array: a+=(x) in a loop).
                     self.set_array(&a.name, vec![cur]).map_err(Some)?;
                 }
                 // An associative literal of plain words is key/value pairs
@@ -1846,6 +2192,11 @@ impl Shell {
                     let all_plain = items.iter().all(|(k, _, _)| k.is_none());
                     let words: Vec<String> = items.iter().filter(|(k, _, _)| k.is_none()).flat_map(|(_, v, _)| v.clone()).collect();
                     items.retain(|(k, _, _)| k.is_some());
+                    if !all_plain {
+                        for w in &words {
+                            self.error(format!("{}: {w}: must use subscript when assigning associative array", a.name));
+                        }
+                    }
                     if all_plain {
                         for pair in words.chunks(2) {
                             items.push((Some(pair[0].clone()), vec![pair.get(1).cloned().unwrap_or_default()], false));
@@ -1898,6 +2249,9 @@ impl Shell {
                     if let Err(e) = self.do_assign(a) {
                         if let Some(m) = e {
                             self.error(m);
+                        }
+                        if let Some(c) = self.assign_fatal.take() {
+                            return Err(c);
                         }
                         return Ok(1);
                     }
@@ -1957,10 +2311,19 @@ impl Shell {
                 _ => self.do_assign(a),
             };
             if let Err(e) = r {
+                // bash: a readonly variable keeps its value and the command
+                // still runs (not in POSIX mode).
+                let ro = e.as_deref().is_some_and(|m| m.ends_with(": readonly variable"));
                 if let Some(m) = e {
                     self.error(m);
                 }
+                if ro && !self.opts.posix {
+                    continue;
+                }
                 self.restore_vars(saved);
+                if let Some(c) = self.assign_fatal.take() {
+                    return Err(c);
+                }
                 return Ok(1);
             }
             self.export(&a.name);
@@ -1993,7 +2356,7 @@ impl Shell {
     /// and loop state it had, and the command's status is 70.
     pub fn eval_contained(&mut self, src: &str) -> R {
         let fds = self.fds.clone();
-        let (positional, depth, loops, frames, names) = (self.positional.clone(), self.func_depth, self.loop_depth, self.locals.len(), self.funcnames.len());
+        let (positional, depth, loops, frames, names, cur) = (self.positional.clone(), self.func_depth, self.loop_depth, self.locals.len(), self.frames.len(), self.cur_source.clone());
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_string(src))) {
             Ok(r) => r,
             Err(_) => {
@@ -2002,7 +2365,8 @@ impl Shell {
                         self.restore_vars(frame);
                     }
                 }
-                self.funcnames.truncate(names);
+                self.frames.truncate(names);
+                self.cur_source = cur;
                 self.fds = fds;
                 self.positional = positional;
                 self.func_depth = depth;
@@ -2026,12 +2390,15 @@ impl Shell {
         self.loop_depth = 0;
         self.func_depth += 1;
         self.locals.push(Vec::new());
-        self.funcnames.push(name.to_string());
+        let src = self.func_src.get(name).cloned().unwrap_or_else(|| self.cur_source.clone());
+        self.frames.push(Frame { name: name.to_string(), src: src.clone(), line: self.lineno, func: true });
+        let saved_src = std::mem::replace(&mut self.cur_source, src);
         // getopts' place inside a cluster (-xyz), kept for the caller when
         // the function makes OPTIND local (bash 4.4+).
         let getopts_saved = (self.getopts_sub, self.vars.get("\u{1}getopts_ind").cloned());
         let r = self.run(body);
-        self.funcnames.pop();
+        self.frames.pop();
+        self.cur_source = saved_src;
         if let Some(frame) = self.locals.pop() {
             let optind_local = frame.iter().any(|(k, _)| k == "OPTIND");
             if !frame.is_empty() {
@@ -2216,6 +2583,8 @@ impl Shell {
             }
             sh.arg0 = argv[0].clone();
             sh.script_name = argv[0].clone();
+            sh.base_source = Some(argv[0].clone());
+            sh.cur_source = Arc::from(argv[0].as_str());
             sh.positional = argv[1..].to_vec();
             for a in &iargs {
                 apply_shebang_opt(&mut sh, a);
@@ -2403,8 +2772,34 @@ impl Shell {
     // ------------------------------------------------------------ substitution
 
     pub fn command_subst(&mut self, node: &Node) -> Result<String, Ctl> {
+        // $(< file): the file's contents.
+        if let Some(r) = only_input_redir(node) {
+            let t = self.expand_word_str(&r.target)?;
+            let p = qcore::resolve(&self.cwd, &t);
+            return match std::fs::read(&p) {
+                Ok(b) => {
+                    let mut s = String::from_utf8_lossy(&b).into_owned();
+                    while s.ends_with('\n') {
+                        s.pop();
+                        if s.ends_with('\r') {
+                            s.pop();
+                        }
+                    }
+                    Ok(s)
+                }
+                Err(e) => {
+                    self.error(format!("{t}: {}", qcore::strerror(&e)));
+                    Ok(String::new())
+                }
+            };
+        }
         let buf = Arc::new(Mutex::new(Vec::new()));
         let mut sub = self.subshell();
+        // bash: a command substitution doesn't inherit set -e, unless
+        // inherit_errexit or POSIX mode.
+        if !(sub.opts.posix || super::builtins::shopt_on(&mut sub, "inherit_errexit")) {
+            sub.opts.errexit = false;
+        }
         sub.fds.set(1, Some(Fd::Buffer(buf.clone())));
         let r = sub.run(node);
         let st = match r {
@@ -2439,6 +2834,11 @@ impl Shell {
         }
         while out.last() == Some(&b'\n') {
             out.pop();
+        }
+        // NUL bytes can't be in a shell string: dropped, as bash does.
+        if out.contains(&0) {
+            out.retain(|&b| b != 0);
+            self.error("warning: command substitution: ignored null byte in input");
         }
         Ok(match String::from_utf8(out) {
             Ok(s) => s,

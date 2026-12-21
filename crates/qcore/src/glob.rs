@@ -562,25 +562,33 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
         }
     };
     let trailing_slash = rest.ends_with('/');
-    let comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    let mut comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    // `**/**` is `**`.
+    if opts.globstar {
+        comps.dedup_by(|a, b| *a == "**" && *b == "**");
+    }
     let base_fs = if root.is_empty() { cwd.to_path_buf() } else { crate::resolve(cwd, root) };
     let mut cur: Vec<(String, PathBuf)> = vec![(root.to_string(), base_fs)];
     for (idx, comp) in comps.iter().enumerate() {
         let last = idx + 1 == comps.len();
         let mut next: Vec<(String, PathBuf)> = Vec::new();
         if opts.globstar && *comp == "**" {
+            if last && !trailing_slash {
+                // `**` at the end: every file and directory below, and the
+                // directory itself as `dir/` (bash).
+                for (disp, fs) in &cur {
+                    if !disp.is_empty() {
+                        next.push((if disp.ends_with('/') { disp.clone() } else { format!("{disp}/") }, fs.clone()));
+                    }
+                    walk_all(disp, fs, opts.dotglob, &mut next);
+                }
+                cur = next;
+                continue;
+            }
             for (disp, fs) in &cur {
                 // zero dirs
                 next.push((disp.clone(), fs.clone()));
                 walk_dirs(disp, fs, opts.dotglob, &mut next);
-            }
-            if last {
-                // `**` alone at the end: list everything below
-                let mut all = Vec::new();
-                for (disp, fs) in &next {
-                    all.push((disp.clone(), fs.clone()));
-                }
-                next = all;
             }
             cur = next;
             continue;
@@ -629,8 +637,8 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
     }
     let mut out: Vec<String> = cur
         .into_iter()
+        .filter(|(d, _)| !d.is_empty())
         .map(|(d, _)| if trailing_slash && !d.ends_with('/') { format!("{d}/") } else { d })
-        .filter(|d| !d.is_empty())
         .collect();
     out.sort();
     out.dedup();
@@ -664,6 +672,23 @@ fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBu
                 out.push((d.clone(), p.clone()));
                 walk_dirs(&d, &p, dotglob, out);
             }
+        }
+    }
+}
+
+/// Files and directories below `fs`, recursively (not into links).
+fn walk_all(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(fs) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !dotglob && name.starts_with('.') {
+            continue;
+        }
+        let d = join_disp(disp, &name);
+        let p = fs.join(&name);
+        out.push((d.clone(), p.clone()));
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            walk_all(&d, &p, dotglob, out);
         }
     }
 }

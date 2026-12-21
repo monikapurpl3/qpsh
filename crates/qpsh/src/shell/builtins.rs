@@ -16,7 +16,8 @@ pub fn special(name: &str) -> Option<BuiltinFn> {
         "continue" => b_continue,
         "eval" => b_eval,
         "exec" => b_exec,
-        "exit" | "logout" => b_exit,
+        "exit" => b_exit,
+        "logout" => b_logout,
         "export" => b_export,
         "readonly" => b_readonly,
         "return" => b_return,
@@ -27,6 +28,46 @@ pub fn special(name: &str) -> Option<BuiltinFn> {
         "unset" => b_unset,
         _ => return None,
     })
+}
+
+/// bash's internal_getopt check: an option letter not in `valid` (a
+/// letter followed by `:` takes an argument) gives "NAME: -X: invalid
+/// option" and the usage line, status 2. `--` and a lone `-` end options.
+fn check_opts(sh: &Shell, argv: &[String], valid: &str, usage: &str) -> Result<(), i32> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" || !a.starts_with('-') || a.len() < 2 {
+            break;
+        }
+        let cs: Vec<char> = a[1..].chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            match valid.find(c) {
+                Some(at) if valid[at + 1..].starts_with(':') => {
+                    if k + 1 == cs.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                Some(_) => k += 1,
+                None => {
+                    sh.error(format!("{}: -{c}: invalid option", argv[0]));
+                    usage_line(sh, &argv[0], usage);
+                    return Err(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// "NAME: usage: ..." on stderr, without the script/line prefix (bash).
+fn usage_line(sh: &Shell, name: &str, usage: &str) {
+    if !usage.is_empty() {
+        let _ = writeln!(sh.stderr(), "{name}: usage: {usage}");
+    }
 }
 
 pub fn regular(name: &str) -> Option<BuiltinFn> {
@@ -51,6 +92,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
         "jobs" => b_jobs,
         "fg" => b_fg,
         "bg" => b_bg,
+        "enable" => b_enable,
         "disown" => b_disown,
         "kill" => b_kill,
         "umask" => b_umask,
@@ -76,7 +118,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
         "complete" => super::complete::b_complete,
         "compgen" => super::complete::b_compgen,
         "compopt" => super::complete::b_compopt,
-        "enable" | "bind" | "suspend" => b_true,
+        "bind" | "suspend" => b_true,
         _ => return None,
     })
 }
@@ -86,7 +128,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "shift", "times", "trap", "unset", "true", "false", "echo", "printf", "test", "[", "cd", "pwd", "read", "alias",
     "unalias", "type", "command", "builtin", "hash", "getopts", "wait", "jobs", "fg", "bg", "disown", "kill", "umask",
     "ulimit", "local", "declare", "typeset", "let", "shopt", "history", "fc", "pushd", "popd", "dirs", "mapfile", "readarray",
-    "help", "caller", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath", "complete", "compgen", "compopt",
+    "help", "caller", "enable", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath", "complete", "compgen", "compopt",
 ];
 
 fn out(sh: &Shell, s: &str) -> i32 {
@@ -473,13 +515,40 @@ fn b_popd(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
-    if argv.iter().any(|a| a == "-c") {
-        sh.dirstack.clear();
-        return Ok(0);
+    let (mut long, mut lines, mut numbered, mut pick) = (false, false, false, None::<i64>);
+    for a in &argv[1..] {
+        match a.as_str() {
+            "-c" => {
+                sh.dirstack.clear();
+                return Ok(0);
+            }
+            "-l" => long = true,
+            "-p" => lines = true,
+            "-v" => {
+                lines = true;
+                numbered = true;
+            }
+            _ if (a.starts_with('+') || a.starts_with('-')) && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) => {
+                let n: i64 = a[1..].parse().unwrap_or(0);
+                pick = Some(if a.starts_with('+') { n } else { -1 - n });
+            }
+            _ => {
+                sh.error(format!("dirs: {a}: invalid argument"));
+                sh.error("dirs: usage: dirs [-clpv] [+N] [-N]");
+                return Ok(1);
+            }
+        }
     }
-    let home = sh.get("HOME").unwrap_or_default();
+    // ~ for $HOME and paths under it (not for a mere name prefix).
+    let home = qcore::to_slash(&sh.get("HOME").unwrap_or_default()).trim_end_matches('/').to_string();
     let abbrev = |p: &str| -> String {
-        if !home.is_empty() && p.to_ascii_lowercase().starts_with(&home.to_ascii_lowercase()) {
+        if long || home.is_empty() {
+            return p.to_string();
+        }
+        let (pl, hl) = (p.to_ascii_lowercase(), home.to_ascii_lowercase());
+        if pl == hl {
+            "~".into()
+        } else if pl.starts_with(&hl) && pl.as_bytes().get(hl.len()) == Some(&b'/') {
             format!("~{}", &p[home.len()..])
         } else {
             p.to_string()
@@ -489,7 +558,27 @@ fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
     for d in sh.dirstack.iter().rev() {
         v.push(abbrev(&qcore::display_path(d)));
     }
-    Ok(out(sh, &format!("{}\n", v.join(" "))))
+    if let Some(n) = pick {
+        let i = if n < 0 { v.len() as i64 + n } else { n };
+        return match usize::try_from(i).ok().and_then(|i| v.get(i)) {
+            Some(d) => {
+                let s = format!("{d}\n");
+                Ok(out(sh, &s))
+            }
+            None => {
+                sh.error(format!("dirs: {}: directory stack index out of range", argv.last().cloned().unwrap_or_default()));
+                Ok(1)
+            }
+        };
+    }
+    let s = if numbered {
+        v.iter().enumerate().map(|(i, d)| format!("{i:2}  {d}\n")).collect()
+    } else if lines {
+        v.iter().map(|d| format!("{d}\n")).collect()
+    } else {
+        format!("{}\n", v.join(" "))
+    };
+    Ok(out(sh, &s))
 }
 
 // ------------------------------------------------------------ read / mapfile
@@ -551,6 +640,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
     let mut fdn = 0usize;
     let mut silent = false;
     let mut timeout_zero = false;
+    let mut timeout: Option<std::time::Duration> = None;
     let mut i = 1;
     while i < argv.len() {
         let a = &argv[i];
@@ -586,7 +676,15 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                 'a' => array = val(),
                 'u' => fdn = val().and_then(|s| s.parse().ok()).unwrap_or(0),
                 't' => {
-                    timeout_zero = val().and_then(|v| v.parse::<f64>().ok()) == Some(0.0);
+                    let t = val();
+                    match t.as_deref().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0 && v.is_finite()) {
+                        Some(v) if v == 0.0 => timeout_zero = true,
+                        Some(v) => timeout = Some(std::time::Duration::from_secs_f64(v)),
+                        None => {
+                            sh.error(format!("read: {}: invalid timeout specification", t.unwrap_or_default()));
+                            return Ok(1);
+                        }
+                    }
                 }
                 'i' => {
                     let _ = val();
@@ -633,6 +731,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
     let mut eof = false;
     let mut count = 0usize;
     let mut reader = crate::shell::io::ByteReader::new(fd.as_ref());
+    reader.set_deadline(timeout.map(|t| std::time::Instant::now() + t));
     let res: std::io::Result<()> = (|| {
         loop {
             if nchars.is_some_and(|n| count >= n) {
@@ -678,6 +777,10 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
             if !exact && b == delim {
                 break;
             }
+            // bash drops NUL bytes from what it reads.
+            if b == 0 {
+                continue;
+            }
             bytes.push(b);
             esc.push(false);
             if b & 0xC0 != 0x80 {
@@ -691,9 +794,13 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         crate::sys::set_console_mode(h, m);
         let _ = sh.stderr().write_all(b"\n");
     }
+    // Timed out: what was read is assigned, the status is 128+SIGALRM.
+    let timed_out = matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut);
     if let Err(e) = res {
-        sh.error(format!("read: {}", qcore::strerror(&e)));
-        return Ok(1);
+        if !timed_out {
+            sh.error(format!("read: {}", qcore::strerror(&e)));
+            return Ok(1);
+        }
     }
     if delim == b'\n' && bytes.last() == Some(&b'\r') && esc.last() == Some(&false) {
         bytes.pop();
@@ -736,8 +843,15 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         r
     };
     if let Err(e) = set_res {
-        sh.error(format!("read: {e}"));
+        if e.ends_with("readonly variable") {
+            sh.error(e);
+        } else {
+            sh.error(format!("read: {e}"));
+        }
         return Ok(1);
+    }
+    if timed_out {
+        return Ok(142);
     }
     // 1 when the input ended before the delimiter (the variables are set).
     Ok(if got_any && (!eof || nchars.is_some_and(|n| count >= n)) { 0 } else { 1 })
@@ -815,7 +929,48 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
 
 // ------------------------------------------------------------ variables
 
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+/// $'...' with C escapes (bash's form for strings with control chars).
+pub fn ansi_c_quote(s: &str) -> String {
+    let mut o = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\n' => o.push_str("\\n"),
+            '\t' => o.push_str("\\t"),
+            '\r' => o.push_str("\\r"),
+            '\x1b' => o.push_str("\\E"),
+            '\x07' => o.push_str("\\a"),
+            '\x08' => o.push_str("\\b"),
+            '\x0c' => o.push_str("\\f"),
+            '\x0b' => o.push_str("\\v"),
+            '\\' => o.push_str("\\\\"),
+            '\'' => o.push_str("\\'"),
+            c if c.is_control() => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
+            c => o.push(c),
+        }
+    }
+    o.push('\'');
+    o
+}
+
+/// A value as declare -p writes it: "..." (or $'...' with control chars).
+fn dq_value(v: &str) -> String {
+    if has_control(v) {
+        ansi_c_quote(v)
+    } else {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+    }
+}
+
+fn assoc_key(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)) { k.to_string() } else { dq_value(k) }
+}
+
 fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
+    // bash's order: a A i n r x l u.
     let mut flags = String::new();
     match &v.value {
         Some(Value::Arr(_)) => flags.push('a'),
@@ -825,18 +980,28 @@ fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
     if v.integer {
         flags.push('i');
     }
+    if v.nameref {
+        flags.push('n');
+    }
     if v.readonly {
         flags.push('r');
     }
     if v.exported {
         flags.push('x');
     }
+    match v.case {
+        Some(false) => flags.push('l'),
+        Some(true) => flags.push('u'),
+        None => {}
+    }
     let flags = if flags.is_empty() { "--".to_string() } else { format!("-{flags}") };
+    let empty_decl = v.declared_only && v.value.as_ref().is_some_and(|x| x.len() == 0);
     let val = match &v.value {
+        _ if empty_decl => String::new(),
         None => String::new(),
-        Some(Value::Str(s)) => format!("=\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")),
-        Some(Value::Arr(a)) => format!("=({})", a.iter().map(|(k, v)| format!("[{k}]=\"{}\"", v.replace('"', "\\\""))).collect::<Vec<_>>().join(" ")),
-        Some(Value::Assoc(m)) => format!("=({})", m.iter().map(|(k, v)| format!("[{k}]=\"{}\"", v.replace('"', "\\\""))).collect::<Vec<_>>().join(" ")),
+        Some(Value::Str(s)) => format!("={}", dq_value(s)),
+        Some(Value::Arr(a)) => format!("=({})", a.iter().map(|(k, v)| format!("[{k}]={}", dq_value(v))).collect::<Vec<_>>().join(" ")),
+        Some(Value::Assoc(m)) => format!("=({} )", crate::shell::vars::assoc_order(m).into_iter().map(|(k, v)| format!("[{}]={}", assoc_key(k), dq_value(v))).collect::<Vec<_>>().join(" ")),
     };
     format!("{cmd} {flags} {name}{val}\n")
 }
@@ -877,14 +1042,33 @@ fn assign_decl(sh: &mut Shell, name: &str, val: Option<(bool, String)>) -> Resul
 }
 
 fn b_export(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "fnp", "export [-fn] [name[=value] ...] or export -p") {
+        return Ok(st);
+    }
     let mut unexport = false;
+    let mut funcs = false;
     let mut names = Vec::new();
     for a in &argv[1..] {
         match a.as_str() {
             "-n" => unexport = true,
-            "-p" | "-f" | "--" => {}
+            "-f" => funcs = true,
+            "-p" | "--" => {}
             _ => names.push(a.clone()),
         }
+    }
+    if funcs {
+        let mut st = 0;
+        for n in &names {
+            if !sh.funcs.contains_key(n) {
+                sh.error(format!("export: {n}: not a function"));
+                st = 1;
+            }
+        }
+        return Ok(st);
+    }
+    if let Some(bad) = names.iter().find(|a| !is_name(&split_decl(a).0)) {
+        sh.error(format!("export: `{bad}': not a valid identifier"));
+        return Ok(1);
     }
     if names.is_empty() {
         let mut keys: Vec<&String> = sh.vars.iter().filter(|(_, v)| v.exported).map(|(k, _)| k).collect();
@@ -920,21 +1104,52 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "aAfnp", "readonly [-aAf] [name[=value] ...] or readonly -p") {
+        return Ok(st);
+    }
+    if argv[1..].iter().take_while(|a| a.starts_with('-') && *a != "--").any(|a| a.contains('f')) {
+        return readonly_funcs(sh, argv);
+    }
+    let opts: String = argv[1..].iter().take_while(|a| a.starts_with('-') && a.len() > 1 && *a != "--").flat_map(|a| a[1..].chars()).collect();
     let names: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-')).collect();
     if names.is_empty() {
-        let mut keys: Vec<&String> = sh.vars.iter().filter(|(_, v)| v.readonly).map(|(k, _)| k).collect();
+        let (want_a, want_aa) = (opts.contains('a'), opts.contains('A'));
+        let mut keys: Vec<&String> = sh
+            .vars
+            .iter()
+            .filter(|(k, v)| v.readonly && is_name(k) && (!want_a || matches!(v.value, Some(Value::Arr(_)))) && (!want_aa || matches!(v.value, Some(Value::Assoc(_)))))
+            .map(|(k, _)| k)
+            .collect();
         keys.sort();
         let mut s = String::new();
         for k in keys {
-            s.push_str(&print_var_decl(k, &sh.vars[k], "declare"));
+            let line = print_var_decl(k, &sh.vars[k], "declare");
+            // POSIX mode: `readonly -a x=(...)`, `readonly x`.
+            if sh.opts.posix {
+                let rest = line.trim_start_matches("declare ");
+                let (fl, tail) = rest.split_once(' ').unwrap_or(("", rest));
+                let fl: String = fl.trim_start_matches('-').chars().filter(|c| *c != 'r' && *c != '-').collect();
+                s.push_str(&if fl.is_empty() { format!("readonly {tail}") } else { format!("readonly -{fl} {tail}") });
+            } else {
+                s.push_str(&line);
+            }
         }
         return Ok(out(sh, &s));
     }
     let mut st = 0;
     for a in names {
         let (n, val) = split_decl(a);
+        if !is_name(&n) {
+            sh.error(format!("readonly: `{a}': not a valid identifier"));
+            st = 1;
+            continue;
+        }
         if let Err(e) = assign_decl(sh, &n, val) {
-            sh.error(format!("readonly: {e}"));
+            if e.ends_with(": readonly variable") {
+                sh.error(e);
+            } else {
+                sh.error(format!("readonly: {e}"));
+            }
             st = 1;
             continue;
         }
@@ -945,6 +1160,16 @@ fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "fvn", "unset [-f] [-v] [-n] [name ...]") {
+        return Ok(st);
+    }
+    {
+        let opts: String = argv[1..].iter().take_while(|a| a.starts_with('-') && a.len() > 1 && *a != "--").flat_map(|a| a[1..].chars()).collect();
+        if opts.contains('f') && opts.contains('v') {
+            sh.error("unset: cannot simultaneously unset a function and a variable");
+            return Ok(1);
+        }
+    }
     let mut funcs = false;
     let mut refs = false;
     let mut st = 0;
@@ -973,6 +1198,11 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
             continue;
         }
         if funcs {
+            if func_readonly(sh, a) {
+                sh.error(format!("unset: {a}: cannot unset: readonly function"));
+                st = 1;
+                continue;
+            }
             Arc::make_mut(&mut sh.funcs).remove(a);
             continue;
         }
@@ -1038,18 +1268,38 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
     let (mut arr, mut assoc, mut int, mut ro, mut exp, mut lower, mut upper, mut print, mut funcs, mut fnames) =
         (false, false, false, false, false, false, false, false, false, false);
     let mut unexp = false;
+    let mut unro = false;
+    let mut unint = false;
+    let mut unarr = false;
     // -n / +n: nameref on / off.
     let mut nref: Option<bool> = None;
     let mut names = Vec::new();
+    let mut opts_done = false;
     for a in &argv[1..] {
-        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 && names.is_empty() {
+        if a == "--" && names.is_empty() && !opts_done {
+            opts_done = true;
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 && names.is_empty() && !opts_done {
             let on = a.starts_with('-');
             for c in a[1..].chars() {
                 match c {
-                    'a' => arr = on,
-                    'A' => assoc = on,
-                    'i' => int = on,
-                    'r' => ro = on,
+                    'a' => {
+                        arr = on;
+                        unarr |= !on;
+                    }
+                    'A' => {
+                        assoc = on;
+                        unarr |= !on;
+                    }
+                    'i' => {
+                        int = on;
+                        unint = !on;
+                    }
+                    'r' => {
+                        ro = on;
+                        unro = !on;
+                    }
                     'x' => {
                         exp = on;
                         unexp = !on;
@@ -1063,6 +1313,7 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     'g' | 't' | 'I' => {}
                     _ => {
                         sh.error(format!("{}: -{c}: invalid option", argv[0]));
+                        usage_line(sh, &argv[0], "declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]");
                         return Ok(2);
                     }
                 }
@@ -1072,25 +1323,80 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         }
     }
     if funcs || fnames {
-        let mut keys: Vec<&String> = sh.funcs.keys().collect();
-        keys.sort();
-        let mut s = String::new();
-        for k in keys {
-            if names.is_empty() || names.contains(k) {
-                s.push_str(&format!("declare -f {k}\n"));
+        // Only r, x, t, g go with -f.
+        for (on, c) in [(arr, 'a'), (assoc, 'A'), (int, 'i'), (lower, 'l'), (upper, 'u'), (nref == Some(true), 'n')] {
+            if on {
+                sh.error(format!("{}: -{c}: invalid option", argv[0]));
+                return Ok(2);
             }
         }
-        return Ok(out(sh, &s));
+        if names.iter().any(|n| n.contains('=')) {
+            sh.error(format!("{}: cannot use `-f' to make functions", argv[0]));
+            return Ok(1);
+        }
+        let mut st = 0;
+        if (ro || unro) && !names.is_empty() {
+            for n in &names {
+                if !sh.funcs.contains_key(n) {
+                    st = 1;
+                } else if unro && func_readonly(sh, n) {
+                    sh.error(format!("{}: {n}: readonly function", argv[0]));
+                    st = 1;
+                } else if ro {
+                    set_func_readonly(sh, n);
+                }
+            }
+            return Ok(st);
+        }
+        let mut keys: Vec<String> = sh.funcs.keys().cloned().collect();
+        keys.sort();
+        let mut s = String::new();
+        for n in &names {
+            if !sh.funcs.contains_key(n) {
+                st = 1;
+            }
+        }
+        for k in keys {
+            if (names.is_empty() || names.contains(&k)) && (!ro || func_readonly(sh, &k)) {
+                let flags = if func_readonly(sh, &k) { "-fr" } else { "-f" };
+                if fnames && !names.is_empty() {
+                    s.push_str(&format!("{k}\n"));
+                } else if fnames {
+                    s.push_str(&format!("declare {flags} {k}\n"));
+                } else if let Some(t) = sh.func_listing(&k) {
+                    s.push_str(&t);
+                    if flags != "-f" {
+                        s.push_str(&format!("declare {flags} {k}\n"));
+                    }
+                }
+            }
+        }
+        out(sh, &s);
+        return Ok(st);
     }
     if names.is_empty() || print {
+        sh.sync_special_assoc("BASH_CMDS");
+        sh.sync_special_assoc("BASH_ALIASES");
+        let specials = sh.special_arrays();
         let mut keys: Vec<String> = if names.is_empty() { sh.vars.keys().filter(|k| is_name(k)).cloned().collect() } else { names.clone() };
         if names.is_empty() {
+            keys.extend(specials.iter().map(|(k, _)| k.to_string()));
             keys.sort();
+            keys.dedup();
         }
         let mut s = String::new();
         for k in &keys {
-            if let Some(v) = sh.vars.get(k) {
-                if (!arr || matches!(v.value, Some(Value::Arr(_)))) && (!assoc || matches!(v.value, Some(Value::Assoc(_)))) && (!exp || v.exported) && (!ro || v.readonly) {
+            let special = specials.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            if let Some(v) = special.or_else(|| sh.vars.get(k)) {
+                if (!arr || matches!(v.value, Some(Value::Arr(_))))
+                    && (!assoc || matches!(v.value, Some(Value::Assoc(_))))
+                    && (!exp || v.exported)
+                    && (!ro || v.readonly)
+                    && (!int || v.integer)
+                    && (nref != Some(true) || v.nameref)
+                    && (!lower || v.case == Some(false))
+                    && (!upper || v.case == Some(true))
+                {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
             } else if print && !names.is_empty() {
@@ -1118,6 +1424,16 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                 vars.insert(base.clone(), Var::none());
             }
         }
+        if unarr && sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_)))) {
+            sh.error(format!("{}: {base}: cannot destroy array variables in this way", argv[0]));
+            st = 1;
+            continue;
+        }
+        if unro && sh.vars.get(&base).is_some_and(|v| v.readonly) {
+            sh.error(format!("{}: {base}: readonly variable", argv[0]));
+            st = 1;
+            continue;
+        }
         let kind = sh.vars.get(&base).and_then(|v| v.value.as_ref()).map(|v| match v {
             Value::Arr(_) => 'a',
             Value::Assoc(_) => 'A',
@@ -1132,6 +1448,10 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         {
             let vars = Arc::make_mut(&mut sh.vars);
             let v = vars.entry(base.clone()).or_insert(Var::none());
+            // declare -a x (no value): an array that is still unset.
+            if (arr || assoc) && v.value.is_none() && val.is_none() {
+                v.declared_only = true;
+            }
             if assoc && !matches!(v.value, Some(Value::Assoc(_))) {
                 v.value = Some(Value::Assoc(Default::default()));
             } else if arr && !matches!(v.value, Some(Value::Arr(_))) {
@@ -1148,6 +1468,9 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             if int {
                 v.integer = true;
             }
+            if unint {
+                v.integer = false;
+            }
             if lower {
                 v.case = Some(false);
             }
@@ -1162,6 +1485,31 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             }
         }
         if let Some(on) = nref {
+            // typeset +n ref=v: v goes through the reference, then the
+            // reference becomes a plain variable (bash).
+            if !on {
+                if let Some(v) = &val {
+                    if let Err(e) = assign_decl(sh, &n, Some(v.clone())) {
+                        sh.error(format!("{}: {e}", argv[0]));
+                        st = 1;
+                    }
+                }
+                let vars = Arc::make_mut(&mut sh.vars);
+                if let Some(v) = vars.get_mut(&base) {
+                    v.nameref = false;
+                }
+                continue;
+            }
+            if n.contains('[') {
+                sh.error(format!("{}: {n}: reference variable cannot be an array", argv[0]));
+                st = 1;
+                continue;
+            }
+            if sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_)))) {
+                sh.error(format!("{}: {base}: reference variable cannot be an array", argv[0]));
+                st = 1;
+                continue;
+            }
             // The name it will hold must be a variable name (or name[sub]).
             if on {
                 let held = match &val {
@@ -1169,6 +1517,11 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     None => sh.vars.get(&base).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string(),
                 };
                 let tb = held.split('[').next().unwrap_or("");
+                if held == base {
+                    sh.error(format!("{}: {base}: nameref variable self references not allowed", argv[0]));
+                    st = 1;
+                    continue;
+                }
                 if !held.is_empty() && (!is_name(tb) || (held.contains('[') && !held.ends_with(']'))) {
                     sh.error(format!("{}: `{held}': invalid variable name for name reference", argv[0]));
                     st = 1;
@@ -1176,12 +1529,27 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                 }
             }
             // The reference itself: its value is the name it holds.
+            if on {
+                sh.namerefs = true;
+            }
             let vars = Arc::make_mut(&mut sh.vars);
             let v = vars.entry(base.clone()).or_insert(Var::none());
             v.nameref = on;
             if on {
                 if let Some((_, t)) = &val {
                     v.value = Some(Value::Str(t.clone()));
+                }
+                continue;
+            }
+        }
+        // declare -a x='(a b)': a quoted value of an array that looks like
+        // a compound assignment is one (bash).
+        if let Some((append, t)) = &val {
+            let is_arr = sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_))));
+            if is_arr && !n.contains('[') && t.starts_with('(') && t.ends_with(')') {
+                if let Err(e) = sh.assign_compound_text(&base, *append, t) {
+                    sh.error(format!("{}: {e}", argv[0]));
+                    st = 1;
                 }
                 continue;
             }
@@ -1230,11 +1598,15 @@ fn b_let(sh: &mut Shell, argv: &[String]) -> R {
 fn b_shift(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() > 2 {
         sh.error("shift: too many arguments");
-        return Err(Ctl::Error(1));
+        return Err(sh.discard_err());
     }
     let n: usize = match argv.get(1) {
-        Some(a) => match a.parse() {
-            Ok(n) => n,
+        Some(a) => match a.trim().parse::<i64>() {
+            Ok(n) if n < 0 => {
+                sh.error(format!("shift: {a}: shift count out of range"));
+                return Ok(1);
+            }
+            Ok(n) => n as usize,
             Err(_) => {
                 sh.error(format!("shift: {a}: numeric argument required"));
                 return Ok(1);
@@ -1242,6 +1614,12 @@ fn b_shift(sh: &mut Shell, argv: &[String]) -> R {
         },
         None => 1,
     };
+    if n > sh.positional.len() {
+        if shopt_on(sh, "shift_verbose") {
+            sh.error(format!("shift: {n}: shift count out of range"));
+        }
+        return Ok(1);
+    }
     if n > sh.positional.len() {
         if !sh.interactive && sh.opts.posix {
             sh.error("shift: shift count out of range");
@@ -1253,6 +1631,11 @@ fn b_shift(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 // ------------------------------------------------------------ set / shopt
+
+/// shopt -s/-u NAME; false if there is no such option.
+pub fn shopt_set(sh: &mut Shell, name: &str, on: bool) -> bool {
+    shopt_put(sh, name, on)
+}
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
     let o = &mut sh.opts;
@@ -1273,8 +1656,26 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "vi" => o.emacs = !on,
         "hashall" | "h" => o.hashall = on,
         "histexpand" | "H" => o.histexpand = on,
-        "notify" | "b" | "B" | "braceexpand" | "history" | "physical" | "P" | "privileged" | "p"
-        | "keyword" | "k" | "functrace" | "T" | "errtrace" | "E" | "interactive-comments" | "onecmd" | "t" => {}
+        "B" | "braceexpand" | "history" | "interactive-comments" => {}
+        // Remembered so set -o and shopt -o report them.
+        "notify" | "b" | "physical" | "P" | "privileged" | "p" | "keyword" | "k" | "functrace" | "T" | "errtrace" | "E" | "onecmd" | "t" | "nolog" => {
+            let long = match name {
+                "b" => "notify",
+                "P" => "physical",
+                "p" => "privileged",
+                "k" => "keyword",
+                "T" => "functrace",
+                "E" => "errtrace",
+                "t" => "onecmd",
+                n => n,
+            };
+            let key = format!("\u{1}seto_{long}");
+            if on {
+                let _ = sh.set(&key, "1");
+            } else {
+                let _ = sh.unset(&key);
+            }
+        }
         _ => return false,
     }
     true
@@ -1290,9 +1691,9 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
         for k in keys {
             let v = &sh.vars[k];
             match &v.value {
-                Some(Value::Str(x)) => s.push_str(&format!("{k}={}\n", shell_quote(x))),
-                Some(Value::Arr(a)) => s.push_str(&format!("{k}=({})\n", a.iter().map(|(i, v)| format!("[{i}]={}", shell_quote(v))).collect::<Vec<_>>().join(" "))),
-                Some(Value::Assoc(m)) => s.push_str(&format!("{k}=({})\n", m.iter().map(|(i, v)| format!("[{i}]={}", shell_quote(v))).collect::<Vec<_>>().join(" "))),
+                Some(Value::Str(x)) => s.push_str(&format!("{k}={}\n", if has_control(x) { ansi_c_quote(x) } else { shell_quote(x) })),
+                Some(Value::Arr(a)) => s.push_str(&format!("{k}=({})\n", a.iter().map(|(i, v)| format!("[{i}]={}", dq_value(v))).collect::<Vec<_>>().join(" "))),
+                Some(Value::Assoc(m)) => s.push_str(&format!("{k}=({} )\n", crate::shell::vars::assoc_order(m).into_iter().map(|(i, v)| format!("[{}]={}", assoc_key(i), dq_value(v))).collect::<Vec<_>>().join(" "))),
                 None => {}
             }
         }
@@ -1310,9 +1711,12 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
         if a == "-" {
             sh.opts.xtrace = false;
             sh.opts.verbose = false;
-            set_pos = true;
             i += 1;
             break;
+        }
+        if a == "+" {
+            i += 1;
+            continue;
         }
         let on = a.starts_with('-');
         if !(a.starts_with('-') || a.starts_with('+')) || a.len() < 2 {
@@ -1344,6 +1748,7 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
                 }
             } else if !set_opt(sh, &c.to_string(), on) {
                 sh.error(format!("set: {}{c}: invalid option", if on { '-' } else { '+' }));
+                usage_line(sh, "set", "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]");
                 return Ok(2);
             }
         }
@@ -1372,22 +1777,116 @@ fn shopt_ref<'a>(sh: &'a mut Shell, name: &str) -> Option<&'a mut bool> {
     })
 }
 
+/// `set -o` option names, as bash lists them.
+pub const SET_O_ALL: &[&str] = &[
+    "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall", "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical", "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
+];
+
 pub const SHOPT_NAMES: &[&str] = &["dotglob", "expand_aliases", "extglob", "failglob", "globstar", "lastpipe", "nocaseglob", "nocasematch", "nullglob", "xpg_echo"];
+
+/// All of bash 5.2's shopt options in its order, with their defaults in a
+/// script. Those qpsh doesn't act on are remembered, so scripts can set
+/// and query them.
+pub const SHOPT_ALL: &[(&str, bool)] = &[
+    ("autocd", false), ("assoc_expand_once", false), ("cdable_vars", false), ("cdspell", false), ("checkhash", false), ("checkjobs", false), ("checkwinsize", true), ("cmdhist", true),
+    ("compat31", false), ("compat32", false), ("compat40", false), ("compat41", false), ("compat42", false), ("compat43", false), ("compat44", false), ("complete_fullquote", true),
+    ("direxpand", false), ("dirspell", false), ("dotglob", false), ("execfail", false), ("expand_aliases", false), ("extdebug", false), ("extglob", false), ("extquote", true),
+    ("failglob", false), ("force_fignore", true), ("globasciiranges", true), ("globskipdots", true), ("globstar", false), ("gnu_errfmt", false), ("histappend", false), ("histreedit", false),
+    ("histverify", false), ("hostcomplete", true), ("huponexit", false), ("inherit_errexit", false), ("interactive_comments", true), ("lastpipe", false), ("lithist", false), ("localvar_inherit", false),
+    ("localvar_unset", false), ("login_shell", false), ("mailwarn", false), ("no_empty_cmd_completion", false), ("nocaseglob", false), ("nocasematch", false), ("noexpand_translation", false), ("nullglob", false),
+    ("patsub_replacement", true), ("progcomp", true), ("progcomp_alias", false), ("promptvars", true), ("restricted_shell", false), ("shift_verbose", false), ("sourcepath", true), ("varredir_close", false),
+    ("xpg_echo", false),
+];
+
+/// A shopt option's value: implemented ones from the shell, others from
+/// what the script set (or bash's default).
+fn shopt_get(sh: &mut Shell, name: &str) -> Option<bool> {
+    if let Some(r) = shopt_ref(sh, name) {
+        return Some(*r);
+    }
+    let def = SHOPT_ALL.iter().find(|(n, _)| *n == name)?.1;
+    Some(match sh.var(&format!("\u{1}shopt_{name}")).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) {
+        Some(v) => v == "1",
+        None => def,
+    })
+}
+
+/// Whether a shopt option is on (false for unknown names).
+pub fn shopt_on(sh: &mut Shell, name: &str) -> bool {
+    shopt_get(sh, name).unwrap_or(false)
+}
+
+fn shopt_put(sh: &mut Shell, name: &str, on: bool) -> bool {
+    if let Some(r) = shopt_ref(sh, name) {
+        *r = on;
+        return true;
+    }
+    if SHOPT_ALL.iter().any(|(n, _)| *n == name) {
+        let _ = sh.set(&format!("\u{1}shopt_{name}"), if on { "1" } else { "0" });
+        return true;
+    }
+    false
+}
 
 fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
     let mut mode: Option<bool> = None;
     let mut quiet = false;
     let mut o_mode = false;
+    let mut print = false;
     let mut names = Vec::new();
     for a in &argv[1..] {
-        match a.as_str() {
-            "-s" => mode = Some(true),
-            "-u" => mode = Some(false),
-            "-q" => quiet = true,
-            "-p" => {}
-            "-o" => o_mode = true,
-            _ => names.push(a.clone()),
+        if a.starts_with('-') && a.len() > 1 && !a[1..].chars().all(|c| "suqpo".contains(c)) && names.is_empty() {
+            let c = a[1..].chars().find(|c| !"suqpo".contains(*c)).unwrap_or('?');
+            sh.error(format!("shopt: -{c}: invalid option"));
+            usage_line(sh, "shopt", "shopt [-pqsu] [-o] [optname ...]");
+            return Ok(2);
         }
+        if a.starts_with('-') && a.len() > 1 && a[1..].chars().all(|c| "suqpo".contains(c)) {
+            for c in a[1..].chars() {
+                if (c == 's' && mode == Some(false)) || (c == 'u' && mode == Some(true)) {
+                    sh.error("shopt: cannot set and unset shell options simultaneously");
+                    return Ok(1);
+                }
+                match c {
+                    's' => mode = Some(true),
+                    'u' => mode = Some(false),
+                    'q' => quiet = true,
+                    'p' => print = true,
+                    _ => o_mode = true,
+                }
+            }
+            continue;
+        }
+        names.push(a.clone());
+    }
+    // Listing: `name<tab>on`, or with -p the commands that set them.
+    let line = |n: &str, v: bool, o: bool| -> String {
+        if print {
+            if o { format!("set {}o {n}\n", if v { '-' } else { '+' }) } else { format!("shopt {} {n}\n", if v { "-s" } else { "-u" }) }
+        } else {
+            format!("{n:<15}\t{}\n", if v { "on" } else { "off" })
+        }
+    };
+    if o_mode && mode.is_none() {
+        let list: Vec<String> = if names.is_empty() { SET_O_ALL.iter().map(|s| s.to_string()).collect() } else { names.clone() };
+        let mut s = String::new();
+        let mut st = 0;
+        for n in &list {
+            if !SET_O_ALL.contains(&n.as_str()) {
+                sh.error(format!("shopt: {n}: invalid option name"));
+                st = 1;
+                continue;
+            }
+            let v = sh.option_on(n);
+            if !v {
+                st = if names.is_empty() { st } else { 1 };
+            }
+            if !quiet {
+                s.push_str(&line(n, v, true));
+            }
+        }
+        out(sh, &s);
+        return Ok(st);
     }
     if o_mode {
         let mut st = 0;
@@ -1409,37 +1908,35 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
     }
     if names.is_empty() {
         let mut s = String::new();
-        for n in SHOPT_NAMES {
-            let v = *shopt_ref(sh, n).unwrap();
+        for (n, _) in SHOPT_ALL {
+            let v = shopt_get(sh, n).unwrap_or(false);
             if mode.is_none() || mode == Some(v) {
-                s.push_str(&format!("{:<20}\t{}\n", n, if v { "on" } else { "off" }));
+                s.push_str(&line(n, v, false));
             }
         }
         return Ok(out(sh, &s));
     }
     let mut st = 0;
     for n in names {
-        match shopt_ref(sh, &n) {
-            Some(r) => match mode {
-                Some(on) => *r = on,
+        match shopt_get(sh, &n) {
+            Some(cur) => match mode {
+                Some(on) => {
+                    shopt_put(sh, &n, on);
+                }
                 None => {
-                    let v = *r;
+                    let v = cur;
                     if !v {
                         st = 1;
                     }
                     if !quiet {
-                        out(sh, &format!("{:<20}\t{}\n", n, if v { "on" } else { "off" }));
+                        let l = line(&n, v, false);
+                        out(sh, &l);
                     }
                 }
             },
             None => {
-                // Accept unknown bash options silently when setting.
-                if mode.is_none() {
-                    if !quiet {
-                        sh.error(format!("shopt: {n}: invalid shell option name"));
-                    }
-                    st = 1;
-                }
+                sh.error(format!("shopt: {n}: invalid shell option name"));
+                st = 1;
             }
         }
     }
@@ -1448,12 +1945,45 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
 
 // ------------------------------------------------------------ control
 
+/// break/continue N: a count below 1 is an error that leaves every loop
+/// (bash); a word is "numeric argument required" (status 128 in bash's
+/// loop, here 1).
+fn loop_count(sh: &mut Shell, argv: &[String]) -> Result<u32, R> {
+    let Some(a) = argv.get(1) else { return Ok(1) };
+    match a.trim().parse::<i64>() {
+        Ok(n) if n >= 1 => Ok(n.min(u32::MAX as i64) as u32),
+        Ok(_) => {
+            sh.error(format!("{}: {a}: loop count out of range", argv[0]));
+            if sh.loop_depth > 0 {
+                sh.status = 1;
+                Err(Err(Ctl::Break(sh.loop_depth)))
+            } else {
+                Err(Ok(1))
+            }
+        }
+        Err(_) => {
+            // bash: fatal for every non-interactive shell.
+            sh.error(format!("{}: {a}: numeric argument required", argv[0]));
+            if !sh.interactive {
+                Err(Err(Ctl::Error(128)))
+            } else if sh.loop_depth > 0 {
+                Err(Err(Ctl::Break(sh.loop_depth)))
+            } else {
+                Err(Ok(1))
+            }
+        }
+    }
+}
+
 fn b_break(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() > 2 {
         sh.error("break: too many arguments");
-        return Err(Ctl::Error(1));
+        return Err(sh.discard_err());
     }
-    let n: u32 = argv.get(1).and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
+    let n = match loop_count(sh, argv) {
+        Ok(n) => n,
+        Err(c) => return c,
+    };
     if sh.loop_depth == 0 {
         sh.error("break: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
@@ -1464,9 +1994,12 @@ fn b_break(sh: &mut Shell, argv: &[String]) -> R {
 fn b_continue(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() > 2 {
         sh.error("continue: too many arguments");
-        return Err(Ctl::Error(1));
+        return Err(sh.discard_err());
     }
-    let n: u32 = argv.get(1).and_then(|a| a.parse().ok()).unwrap_or(1).max(1);
+    let n = match loop_count(sh, argv) {
+        Ok(n) => n,
+        Err(c) => return c,
+    };
     if sh.loop_depth == 0 {
         sh.error("continue: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
@@ -1487,12 +2020,16 @@ fn b_return(sh: &mut Shell, argv: &[String]) -> R {
     };
     if sh.func_depth == 0 && sh.source_depth == 0 {
         sh.error("return: can only `return' from a function or sourced script");
-        return Ok(1);
+        return Ok(2);
     }
     Err(Ctl::Return(n))
 }
 
 fn b_exit(sh: &mut Shell, argv: &[String]) -> R {
+    if argv.len() > 2 {
+        sh.error("exit: too many arguments");
+        return Err(sh.discard_err());
+    }
     let n = match argv.get(1) {
         Some(a) => match a.parse::<i64>() {
             Ok(n) => (n & 0xFF) as i32,
@@ -1501,20 +2038,27 @@ fn b_exit(sh: &mut Shell, argv: &[String]) -> R {
                 2
             }
         },
-        None => sh.status,
+        None => sh.exit_trap_status.unwrap_or(sh.status),
     };
     Err(Ctl::Exit(n))
 }
 
 fn b_eval(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "", "eval [arg ...]") {
+        return Ok(st);
+    }
+    let argv: Vec<String> = if argv.get(1).is_some_and(|a| a == "--") { std::iter::once(argv[0].clone()).chain(argv[2..].iter().cloned()).collect() } else { argv.to_vec() };
     let src = argv[1..].join(" ");
     if src.trim().is_empty() {
         return Ok(0);
     }
-    sh.eval_string(&src)
+    sh.eval_string_as(&src, Some("eval"))
 }
 
 fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "cla:", "exec [-cl] [-a name] [command [argument ...]] [redirection ...]") {
+        return Ok(st);
+    }
     // Redirection-only exec is handled by the executor (permanent redirs).
     if argv.len() < 2 {
         return Ok(0);
@@ -1538,10 +2082,17 @@ fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_source(sh: &mut Shell, argv: &[String]) -> R {
+    let usage = format!("{} filename [arguments]", argv[0]);
+    if let Err(st) = check_opts(sh, argv, "", &usage) {
+        return Ok(st);
+    }
+    let argv: Vec<String> = if argv.get(1).is_some_and(|a| a == "--") { std::iter::once(argv[0].clone()).chain(argv[2..].iter().cloned()).collect() } else { argv.to_vec() };
+    let argv = &argv[..];
     let file = match argv.get(1) {
         Some(f) => f.clone(),
         None => {
             sh.error(format!("{}: filename argument required", argv[0]));
+            usage_line(sh, &argv[0], &usage);
             return Ok(2);
         }
     };
@@ -1568,9 +2119,14 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     let saved_pos = if argv.len() > 2 { Some(std::mem::replace(&mut sh.positional, argv[2..].to_vec())) } else { None };
     let saved_name = std::mem::replace(&mut sh.script_name, file.clone());
     let saved_line = sh.lineno;
+    let srcname: Arc<str> = Arc::from(file.as_str());
+    sh.frames.push(crate::shell::exec::Frame { name: "source".into(), src: srcname.clone(), line: sh.lineno, func: false });
+    let saved_src = std::mem::replace(&mut sh.cur_source, srcname);
     sh.source_depth += 1;
     let r = sh.eval_string(&src);
     sh.source_depth -= 1;
+    sh.frames.pop();
+    sh.cur_source = saved_src;
     sh.script_name = saved_name;
     sh.lineno = saved_line;
     if let Some(p) = saved_pos {
@@ -1604,7 +2160,29 @@ fn sig_name(s: &str) -> Option<String> {
 }
 
 fn b_trap(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "lp", "trap [-lp] [[arg] signal_spec ...]") {
+        return Ok(st);
+    }
     let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "--").collect();
+    if args.first().is_some_and(|a| *a == "-p") && args.len() > 1 {
+        let mut st = 0;
+        let mut s = String::new();
+        for a in &args[1..] {
+            match sig_name(a) {
+                Some(k) => {
+                    if let Some(t) = sh.traps.get(&k) {
+                        s.push_str(&format!("trap -- {} {}\n", shell_quote(t), k));
+                    }
+                }
+                None => {
+                    sh.error(format!("trap: {a}: invalid signal specification"));
+                    st = 1;
+                }
+            }
+        }
+        out(sh, &s);
+        return Ok(st);
+    }
     if args.is_empty() || args[0] == "-p" {
         let mut s = String::new();
         let mut keys: Vec<&String> = sh.traps.keys().collect();
@@ -1663,6 +2241,9 @@ fn alias_quote(s: &str) -> String {
 }
 
 fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "p", "alias [-p] [name[=value] ... ]") {
+        return Ok(st);
+    }
     let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "-p" && a.as_str() != "--").collect();
     if args.is_empty() {
         let mut keys: Vec<&String> = sh.aliases.keys().collect();
@@ -1692,6 +2273,9 @@ fn b_alias(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_unalias(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "a", "unalias [-a] name [name ...]") {
+        return Ok(st);
+    }
     if argv.len() < 2 {
         sh.error("unalias: usage: unalias [-a] name [name ...]");
         return Ok(2);
@@ -1715,6 +2299,11 @@ const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", 
 
 /// Describe a command: (kind, text) for `type`/`command -v`.
 fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str, String)> {
+    // A name with a slash is that file, shown as written.
+    if name.contains(['/', '\\']) {
+        let p = qcore::resolve(&sh.cwd, name);
+        return lookup::executable_path(sh, &p).map(|_| ("file", name.to_string()));
+    }
     if !no_funcs {
         if let Some(a) = sh.aliases.get(name) {
             return Some(("alias", a.clone()));
@@ -1742,6 +2331,9 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
 }
 
 fn b_type(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "afptP", "type [-afptP] name [name ...]") {
+        return Ok(st);
+    }
     let mut tflag = false;
     let mut pflag = false;
     let mut st = 0;
@@ -1762,7 +2354,8 @@ fn b_type(sh: &mut Shell, argv: &[String]) -> R {
         match describe(sh, a, false) {
             Some((kind, text)) => {
                 if tflag {
-                    s.push_str(&format!("{}\n", if kind == "applet" { "builtin" } else { kind }));
+                    // A qpsh tool is a program as far as scripts go.
+                    s.push_str(&format!("{}\n", if kind == "applet" { "file" } else { kind }));
                 } else if pflag {
                     if kind == "file" {
                         s.push_str(&format!("{text}\n"));
@@ -1771,7 +2364,7 @@ fn b_type(sh: &mut Shell, argv: &[String]) -> R {
                     s.push_str(&match kind {
                         "alias" => format!("{a} is aliased to `{text}'\n"),
                         "keyword" => format!("{a} is a shell keyword\n"),
-                        "function" => format!("{a} is a function\n"),
+                        "function" => format!("{a} is a function\n{}", sh.func_listing(a).unwrap_or_default()),
                         "builtin" => format!("{a} is a shell builtin\n"),
                         "applet" => format!("{a} is a qpsh builtin (native in-process applet)\n"),
                         _ => format!("{a} is {text}\n"),
@@ -1791,6 +2384,9 @@ fn b_type(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_command(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "pVv", "command [-pVv] command [arg ...]") {
+        return Ok(st);
+    }
     let mut i = 1;
     let mut v = false;
     let mut vv = false;
@@ -1811,7 +2407,7 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(0);
     }
     if v || vv {
-        let mut st = 0;
+        let mut found_any = false;
         let mut s = String::new();
         for a in &argv[i..] {
             match describe(sh, a, false) {
@@ -1820,26 +2416,26 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
                         s.push_str(&match kind {
                             "alias" => format!("{a} is aliased to `{text}'\n"),
                             "keyword" => format!("{a} is a shell keyword\n"),
-                            "function" => format!("{a} is a function\n"),
+                            "function" => format!("{a} is a function\n{}", sh.func_listing(a).unwrap_or_default()),
                             "builtin" | "applet" => format!("{a} is a shell builtin\n"),
                             _ => format!("{a} is {text}\n"),
                         });
                     } else if kind == "alias" {
-                        s.push_str(&format!("alias {a}={}\n", shell_quote(&text)));
+                        s.push_str(&format!("alias {a}={}\n", alias_quote(&text)));
                     } else {
                         s.push_str(&format!("{text}\n"));
                     }
+                    found_any = true;
                 }
                 None => {
                     if vv {
                         sh.error(format!("command: {a}: not found"));
                     }
-                    st = 1;
                 }
             }
         }
         out(sh, &s);
-        return Ok(st);
+        return Ok(if found_any { 0 } else { 1 });
     }
     // Run, bypassing functions.
     let args = &argv[i..];
@@ -1869,21 +2465,49 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_builtin(sh: &mut Shell, argv: &[String]) -> R {
+    let argv: Vec<String> = if argv.get(1).is_some_and(|a| a == "--") { std::iter::once(argv[0].clone()).chain(argv[2..].iter().cloned()).collect() } else { argv.to_vec() };
     if argv.len() < 2 {
         return Ok(0);
     }
     let name = argv[1].as_str();
+    if !is_bash_builtin(name) && !matches!(name, "vsenv" | "oneapi" | "batenv" | "cygpath") {
+        sh.error(format!("builtin: {name}: not a shell builtin"));
+        return Ok(1);
+    }
     if let Some(f) = special(name).or_else(|| regular(name)) {
         return f(sh, &argv[1..]);
     }
-    if let Some((f, canon)) = crate::applets::find(name) {
-        return Ok(crate::host::run_applet(sh, f, canon, &argv[1..]));
+    // Applets that stand for bash builtins (test, printf, echo...).
+    if matches!(name, "test" | "[" | "printf" | "echo" | "kill" | "pwd" | "true" | "false") {
+        if let Some((f, canon)) = crate::applets::find(name) {
+            return Ok(crate::host::run_applet(sh, f, canon, &argv[1..]));
+        }
     }
     sh.error(format!("builtin: {name}: not a shell builtin"));
     Ok(1)
 }
 
 fn b_hash(sh: &mut Shell, argv: &[String]) -> R {
+    if let Err(st) = check_opts(sh, argv, "lrp:dt", "hash [-lr] [-p pathname] [-dt] [name ...]") {
+        return Ok(st);
+    }
+    if !sh.opts.hashall {
+        sh.error("hash: hashing disabled");
+        return Ok(1);
+    }
+    let mut missing = 0;
+    for n in argv[1..].iter().filter(|a| !a.starts_with('-')) {
+        if argv.iter().any(|a| a == "-p" || a == "-d" || a == "-t") {
+            break;
+        }
+        if !n.contains('/') && lookup::find_in_path(sh, n).is_none() && crate::applets::find(n).is_none() {
+            sh.error(format!("hash: {n}: not found"));
+            missing = 1;
+        }
+    }
+    if missing != 0 {
+        return Ok(missing);
+    }
     if argv.iter().any(|a| a == "-r") {
         sh.hashed.lock().unwrap().clear();
         lookup::clear_cache();
@@ -1919,6 +2543,17 @@ fn b_hash(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_getopts(sh: &mut Shell, argv: &[String]) -> R {
+    let r = getopts_inner(sh, argv)?;
+    if let Some(name) = argv.get(2) {
+        if !crate::shell::parser::is_name(name) {
+            sh.error(format!("getopts: `{name}': not a valid identifier"));
+            return Ok(1);
+        }
+    }
+    Ok(r)
+}
+
+fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() < 3 {
         sh.error("getopts: usage: getopts optstring name [arg ...]");
         return Ok(2);
@@ -2117,6 +2752,10 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
+    if !sh.interactive && !sh.opts.monitor {
+        sh.error("fg: no job control");
+        return Ok(1);
+    }
     let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
     match find_job(&spec) {
         Some(i) => {
@@ -2131,7 +2770,78 @@ fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
     }
 }
 
+/// readonly -f NAME...: functions that can't be redefined or unset.
+fn readonly_funcs(sh: &mut Shell, argv: &[String]) -> R {
+    let names: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-')).collect();
+    if names.is_empty() {
+        let mut keys: Vec<String> = sh.funcs.keys().filter(|k| func_readonly(sh, k)).cloned().collect();
+        keys.sort();
+        let s: String = keys.iter().map(|k| format!("declare -fr {k}\n")).collect();
+        return Ok(out(sh, &s));
+    }
+    let mut st = 0;
+    for n in names {
+        if sh.funcs.contains_key(n.as_str()) {
+            set_func_readonly(sh, n);
+        } else {
+            sh.error(format!("readonly: {n}: not a function"));
+            st = 1;
+        }
+    }
+    Ok(st)
+}
+
+/// Readonly functions are marked with a hidden variable, so subshells
+/// keep the mark.
+pub fn func_readonly(sh: &Shell, name: &str) -> bool {
+    sh.vars.contains_key(&format!("\u{1}rofunc_{name}"))
+}
+
+fn set_func_readonly(sh: &mut Shell, name: &str) {
+    let _ = sh.set(&format!("\u{1}rofunc_{name}"), "1");
+}
+
+/// logout leaves an interactive shell; a script gets bash's error.
+fn b_logout(sh: &mut Shell, argv: &[String]) -> R {
+    if sh.interactive {
+        return b_exit(sh, argv);
+    }
+    sh.error("logout: not login shell: use `exit'");
+    Ok(1)
+}
+
+/// enable: builtins are always on; asking for one that isn't is an error.
+fn b_enable(sh: &mut Shell, argv: &[String]) -> R {
+    let names: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-')).collect();
+    if names.is_empty() {
+        let mut all: Vec<&str> = BUILTIN_NAMES.to_vec();
+        all.sort();
+        let s: String = all.iter().map(|n| format!("enable {n}\n")).collect();
+        return Ok(out(sh, &s));
+    }
+    let mut st = 0;
+    for n in names {
+        if !is_bash_builtin(n) {
+            sh.error(format!("enable: {n}: not a shell builtin"));
+            st = 1;
+        }
+    }
+    Ok(st)
+}
+
+/// bash's own builtins (qpsh's extras like sh, make or vsenv aren't).
+fn is_bash_builtin(n: &str) -> bool {
+    matches!(
+        n,
+        ":" | "." | "[" | "alias" | "bg" | "bind" | "break" | "builtin" | "caller" | "cd" | "command" | "compgen" | "complete" | "compopt" | "continue" | "declare" | "dirs" | "disown" | "echo" | "enable" | "eval" | "exec" | "exit" | "export" | "false" | "fc" | "fg" | "getopts" | "hash" | "help" | "history" | "jobs" | "kill" | "let" | "local" | "logout" | "mapfile" | "popd" | "printf" | "pushd" | "pwd" | "read" | "readarray" | "readonly" | "return" | "set" | "shift" | "shopt" | "source" | "suspend" | "test" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask" | "unalias" | "unset" | "wait"
+    )
+}
+
 fn b_bg(sh: &mut Shell, argv: &[String]) -> R {
+    if !sh.interactive && !sh.opts.monitor {
+        sh.error("bg: no job control");
+        return Ok(1);
+    }
     let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
     if find_job(&spec).is_none() {
         sh.error(format!("bg: {spec}: no such job"));
@@ -2171,13 +2881,25 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(out(sh, "HUP INT QUIT ABRT KILL PIPE ALRM TERM USR1 USR2\n"));
     }
     if argv[1] == "-s" || argv[1] == "-n" {
-        sig = argv.get(2).cloned().unwrap_or_default();
+        let Some(s) = argv.get(2).cloned() else {
+            sh.error(format!("kill: {}: option requires an argument", argv[1]));
+            return Ok(2);
+        };
+        sig = s;
         i = 3;
     } else if argv[1].starts_with('-') && argv[1].len() > 1 && argv[1] != "--" {
         sig = argv[1][1..].to_string();
         i = 2;
     } else if argv[1] == "--" {
         i = 2;
+    }
+    if sig_name(&sig).is_none() && !sig.chars().all(|c| c.is_ascii_digit()) {
+        sh.error(format!("kill: {sig}: invalid signal specification"));
+        return Ok(1);
+    }
+    if i >= argv.len() {
+        usage_line(sh, "kill", "kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
+        return Ok(2);
     }
     let check_only = sig == "0";
     let mut st = 0;
@@ -2209,7 +2931,7 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         let pid: u32 = match a.parse() {
             Ok(p) => p,
             Err(_) => {
-                sh.error(format!("kill: {a}: arguments must be process or job IDs"));
+                sh.error(format!("kill: `{a}': not a pid or valid job spec"));
                 st = 1;
                 continue;
             }
@@ -2248,21 +2970,128 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
     Ok(st)
 }
 
+/// umask [-p] [-S] [MODE], as bash: an octal mask, or a symbolic mode
+/// for the permissions to allow (u-w,g=rx...). Files the shell creates
+/// (redirections) get 666 minus the mask.
 fn b_umask(sh: &mut Shell, argv: &[String]) -> R {
-    match argv.iter().skip(1).find(|a| !a.starts_with('-')) {
-        Some(m) => {
-            if let Ok(v) = u32::from_str_radix(m, 8) {
-                sh.umask = v;
-            }
-            Ok(0)
+    let (mut sym, mut pflag) = (false, false);
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
         }
-        None => {
-            if argv.iter().any(|a| a == "-S") {
-                Ok(out(sh, "u=rwx,g=rx,o=rx\n"))
-            } else {
-                let s = format!("{:04o}\n", sh.umask);
-                Ok(out(sh, &s))
+        if !a.starts_with('-') || a.len() < 2 {
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'S' => sym = true,
+                'p' => pflag = true,
+                _ => {
+                    sh.error(format!("umask: -{c}: invalid option"));
+                    usage_line(sh, "umask", "umask [-p] [-S] [mode]");
+                    return Ok(2);
+                }
             }
+        }
+        i += 1;
+    }
+    let show = |m: u32| -> String {
+        let bits = !m & 0o777;
+        let part = |sh: u32| -> String {
+            let b = (bits >> sh) & 7;
+            [(4, 'r'), (2, 'w'), (1, 'x')].iter().filter(|(v, _)| b & v != 0).map(|(_, c)| *c).collect()
+        };
+        format!("u={},g={},o={}", part(6), part(3), part(0))
+    };
+    let Some(arg) = argv.get(i) else {
+        let mut s = String::new();
+        if pflag {
+            s.push_str(if sym { "umask -S " } else { "umask " });
+        }
+        if sym {
+            s.push_str(&show(sh.umask));
+        } else {
+            s.push_str(&format!("{:04o}", sh.umask));
+        }
+        s.push('\n');
+        return Ok(out(sh, &s));
+    };
+    let new = if arg.starts_with(|c: char| c.is_ascii_digit()) {
+        match u32::from_str_radix(arg, 8) {
+            Ok(v) if v <= 0o777 => v,
+            _ => {
+                sh.error(format!("umask: {arg}: octal number out of range"));
+                return Ok(1);
+            }
+        }
+    } else {
+        match symbolic_mode(arg, !sh.umask & 0o777) {
+            Ok(bits) => !bits & 0o777,
+            Err(m) => {
+                sh.error(format!("umask: {m}"));
+                return Ok(1);
+            }
+        }
+    };
+    sh.umask = new;
+    if sym {
+        let s = format!("{}\n", show(new));
+        out(sh, &s);
+    }
+    Ok(0)
+}
+
+/// bash's parse_symbolic_mode: apply "who op perms[,...]" to permission
+/// bits.
+fn symbolic_mode(mode: &str, mut bits: u32) -> Result<u32, String> {
+    let s: Vec<char> = mode.chars().collect();
+    let mut i = 0;
+    loop {
+        let mut who = 0u32;
+        while let Some(&c) = s.get(i).filter(|c| "agou".contains(**c)) {
+            who |= match c {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                _ => 0o777,
+            };
+            i += 1;
+        }
+        let op = s.get(i).copied().unwrap_or('\0');
+        if !matches!(op, '+' | '-' | '=') {
+            return Err(format!("`{op}': invalid symbolic mode operator"));
+        }
+        i += 1;
+        let mut mask = 0u32;
+        while let Some(&c) = s.get(i).filter(|c| "rwx".contains(**c)) {
+            mask |= match c {
+                'r' => 0o444,
+                'w' => 0o222,
+                _ => 0o111,
+            };
+            i += 1;
+        }
+        match s.get(i) {
+            None | Some(',') => {
+                if who != 0 {
+                    mask &= who;
+                }
+                match op {
+                    '+' => bits |= mask,
+                    '-' => bits &= !mask,
+                    _ => {
+                        let w = if who == 0 { 0o777 } else { who };
+                        bits = (bits & !w) | mask;
+                    }
+                }
+                if s.get(i).is_none() {
+                    return Ok(bits);
+                }
+                i += 1;
+            }
+            Some(c) => return Err(format!("`{c}': invalid symbolic mode character")),
         }
     }
 }
@@ -2541,12 +3370,27 @@ fn b_help(sh: &mut Shell, _argv: &[String]) -> R {
     Ok(out(sh, &s))
 }
 
-fn b_caller(sh: &mut Shell, _argv: &[String]) -> R {
-    if sh.funcnames.is_empty() {
+fn b_caller(sh: &mut Shell, argv: &[String]) -> R {
+    // caller [N]: "LINE SUB FILE" of frame N; without N, "LINE FILE".
+    let (names, srcs, lines) = (sh.stack_names(), sh.stack_sources(), sh.stack_lines());
+    let n = match argv.get(1) {
+        Some(a) => match a.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                sh.error(format!("caller: {a}: invalid number"));
+                return Ok(2);
+            }
+        },
+        None => None,
+    };
+    let i = n.unwrap_or(0);
+    if i + 1 >= srcs.len() {
         return Ok(1);
     }
-    let f = sh.funcnames.iter().rev().nth(1).cloned().unwrap_or_else(|| "main".into());
-    let line = format!("{} {} {}\n", sh.lineno, f, sh.script_name);
+    let line = match n {
+        Some(_) => format!("{} {} {}\n", lines[i], names.get(i + 1).map(String::as_str).unwrap_or("main"), srcs[i + 1]),
+        None => format!("{} {}\n", lines[i], srcs[i + 1]),
+    };
     Ok(out(sh, &line))
 }
 

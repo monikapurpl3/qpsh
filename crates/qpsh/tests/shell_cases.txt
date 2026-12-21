@@ -1402,3 +1402,163 @@ alias ll='ls -l'
 case.sh: line 14: printf: `a[': not a valid identifier
 printf st=2
 [exit 0]
+
+=== conformance-errors
+--- script
+echo $((1/0)); echo same-line
+echo next
+((1/0)); echo "arith st=$?"
+eval 'if'; echo "eval st=$?"
+echo $[1+2] $[ 2 * 3 ]
+for (( ; ; )); do echo once; break; done
+f() { local OPTIND; getopts ab o; echo "inner $o"; }
+set -- -a -b; getopts ab o; echo "outer $o"; f -b; getopts ab o; echo "outer $o $OPTIND"; set --
+exec {fd}>out.txt; echo hi >&$fd; exec {fd}>&-; cat out.txt; [ "$fd" -ge 10 ] && echo fd-ok
+shopt -s expand_aliases; alias say='echo said'
+say it
+declare -A m; m=([k]=v); declare -a m 2>/dev/null; echo "conv st=$?"
+a=(1 2); test -v 'a[1]' && echo set1; test -v 'a[5]' || echo unset5
+--- expect
+case.sh: line 1: 1/0: division by 0 (error token is "0")
+next
+case.sh: line 3: ((: 1/0: division by 0 (error token is "0")
+arith st=1
+case.sh: eval: line 5: syntax error: unexpected end of file
+eval st=2
+3 6
+once
+outer a
+inner b
+outer b 3
+hi
+fd-ok
+said it
+conv st=1
+set1
+unset5
+[exit 0]
+
+=== conformance-builtins
+--- script
+set - +; echo "1[$*]"; set + -; echo "2[$*]"; set --
+IFS=:; a=(x 'y z'); s="${a[@]}"; echo "3[$s]"; IFS=' '
+readonly ro=1; ro=2 echo one 2>/dev/null; echo "ro st=$?"
+a=('' ''); echo "4[${a[@]:-x}]"; b=(''); echo "5[${b[@]:-x}]"; set -- '' ''; echo "6[${@:-x}]"; set --
+e=; x=x; echo "7[${e@Q}] [${u@Q}] [${x@A}]"
+x=/foo/bar; echo "8[${x//\//\\/}] [${x////\\/}]"; a=(aa bb); echo "${a[@]/#/p-}"
+f() { echo ${##}; }; f 0 1 2 3 4 5 6 7 8 9
+h=v; n=h; echo "9[${!n+"${!n}"}]"; unset h; echo "10[${!n+set}]"
+echo $\
+?
+for i.j in a; do echo in; done 2>/dev/null; echo "for st=$?"
+HOME=/home/q; echo x=~ a=~/b:~ --p=~
+printf '2\n3\n' > f.txt; y=$(< f.txt); echo "[$y]"
+echo hi | read line; echo "line=[$line]"
+g ()
+{
+    echo "g: ${FUNCNAME[*]}|${BASH_SOURCE[*]}|${BASH_LINENO[*]}"
+}
+g
+declare -f g
+type g
+shopt -p nullglob; shopt -s nosuch 2>/dev/null; echo "ns=$?"; shopt -q checkwinsize && echo cw-on
+command -v nosuch echo; echo "cv=$?"
+cat <<EOF \
+; echo two
+one
+EOF
+cat <<EOF; echo "x
+y"
+body
+EOF
+echo $'[\uZ]' $'[a\c]'
+exit 7 8 2>/dev/null; echo "exit st=$?"
+{ echo hi > {a,b}; } 2>/dev/null; echo "brace st=$?"
+x='a b'; { echo hi > $x; } 2>/dev/null; echo "split st=$?"
+echo hi > f*.txt; cat f.txt
+set -e; y=$(false; echo after); echo "y=$y"; set +e
+( shopt -s inherit_errexit; set -e; y=$(false; echo after); echo "unreached" ); echo "sub=$?"
+--- expect
+1[+]
+2[+]
+3[x y z]
+case.sh: line 3: ro: readonly variable
+one
+ro st=0
+4[ ]
+5[x]
+6[ ]
+7[''] [] [x='x']
+8[\/foo\/bar] [\/foo\/bar]
+p-aa p-bb
+2
+9[v]
+10[]
+0
+for st=1
+x=/home/q a=/home/q/b:/home/q --p=~
+[2
+3]
+line=[]
+g: g main|case.sh case.sh|19 0
+g () 
+{ 
+    echo "g: ${FUNCNAME[*]}|${BASH_SOURCE[*]}|${BASH_LINENO[*]}"
+}
+g is a function
+g () 
+{ 
+    echo "g: ${FUNCNAME[*]}|${BASH_SOURCE[*]}|${BASH_LINENO[*]}"
+}
+shopt -u nullglob
+ns=1
+cw-on
+echo
+cv=0
+one
+two
+body
+x
+y
+[\uZ] [a
+brace st=1
+split st=1
+hi
+y=after
+sub=1
+[exit 0]
+
+=== conformance-nounset
+--- script
+set -u
+t2() { x=$blarg; }
+t1() { eval "t2"; }
+echo before
+eval t1
+echo after
+--- expect
+before
+case.sh: line 2: blarg: unbound variable
+[exit 1]
+
+=== conformance-eval-assign
+--- script
+y=hi; eval x=\$y; echo "1 $x"
+ac_precious_vars='CC CFLAGS'
+ac_env_CC_set=set; ac_env_CC_value=gcc; ac_cv_env_CC_set=set; ac_cv_env_CC_value=gcc
+for ac_var in $ac_precious_vars; do
+  eval ac_old_set=\$ac_cv_env_${ac_var}_set
+  eval ac_new_set=\$ac_env_${ac_var}_set
+  eval ac_old_val=\$ac_cv_env_${ac_var}_value
+  eval ac_new_val=\$ac_env_${ac_var}_value
+  echo "$ac_var: [$ac_old_set] [$ac_new_set] [$ac_old_val] [$ac_new_val]"
+done
+eval foo=(1 2) bar=() qux=( "bash" ); echo "2 ${foo[1]} ${#bar[@]} ${qux[0]}"
+eval "z=\"a b\""; echo "3 $z"
+--- expect
+1 hi
+CC: [set] [set] [gcc] [gcc]
+CFLAGS: [] [] [] []
+2 2 0 bash
+3 a b
+[exit 0]

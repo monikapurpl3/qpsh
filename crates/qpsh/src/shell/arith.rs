@@ -69,88 +69,69 @@ fn parse_number(s: &str) -> Result<i64, String> {
     s.parse::<i64>().or_else(|_| s.parse::<u64>().map(|v| v as i64)).map_err(|_| bad())
 }
 
-fn lex(s: &str) -> Result<Vec<Tok>, String> {
-    let b: Vec<char> = s.chars().collect();
+/// Tokens, and the byte offset where each starts. Works on the bytes: an
+/// expression is evaluated for every `(( ))` and `$(( ))`, so no copies.
+fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
+    let b = s.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut starts = Vec::new();
     while i < b.len() {
         let c = b[i];
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             i += 1;
             continue;
         }
+        starts.push(i);
         if c.is_ascii_digit() {
             let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '#' || b[i] == '_' || b[i] == '@') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'#' || b[i] == b'_' || b[i] == b'@') {
                 i += 1;
             }
-            let t: String = b[st..i].iter().collect();
-            out.push(Tok::Num(parse_number(&t)?));
+            out.push(Tok::Num(parse_number(&s[st..i])?));
             continue;
         }
-        if c.is_ascii_alphabetic() || c == '_' {
+        if c.is_ascii_alphabetic() || c == b'_' {
             let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            out.push(Tok::Ident(b[st..i].iter().collect()));
+            out.push(Tok::Ident(s[st..i].to_string()));
             continue;
         }
-        match c {
-            '(' => {
-                out.push(Tok::LParen);
-                i += 1;
-                continue;
-            }
-            ')' => {
-                out.push(Tok::RParen);
-                i += 1;
-                continue;
-            }
-            '[' => {
-                out.push(Tok::LBrack);
-                i += 1;
-                continue;
-            }
-            ']' => {
-                out.push(Tok::RBrack);
-                i += 1;
-                continue;
-            }
-            '?' => {
-                out.push(Tok::Question);
-                i += 1;
-                continue;
-            }
-            ':' => {
-                out.push(Tok::Colon);
-                i += 1;
-                continue;
-            }
-            ',' => {
-                out.push(Tok::Comma);
-                i += 1;
-                continue;
-            }
-            _ => {}
+        let single = match c {
+            b'(' => Some(Tok::LParen),
+            b')' => Some(Tok::RParen),
+            b'[' => Some(Tok::LBrack),
+            b']' => Some(Tok::RBrack),
+            b'?' => Some(Tok::Question),
+            b':' => Some(Tok::Colon),
+            b',' => Some(Tok::Comma),
+            _ => None,
+        };
+        if let Some(t) = single {
+            out.push(t);
+            i += 1;
+            continue;
         }
-        let rest: String = b[i..(i + 3).min(b.len())].iter().collect();
-        match OPS.iter().find(|op| rest.starts_with(**op)) {
+        match OPS.iter().find(|op| b[i..].starts_with(op.as_bytes())) {
             Some(op) => {
                 out.push(Tok::Op(op));
                 i += op.len();
             }
             None => {
-                let tail: String = b[i..].iter().collect();
+                // i is at an ASCII byte or a character's first byte.
+                let tail = &s[i..];
                 return Err(format!("syntax error: invalid arithmetic operator (error token is \"{tail}\")"));
             }
         }
     }
-    Ok(out)
+    Ok((out, starts))
 }
 
 struct P<'a, E: ArithEnv> {
     toks: Vec<Tok>,
+    starts: Vec<usize>,
     pos: usize,
     env: &'a mut E,
     src: &'a str,
@@ -168,6 +149,13 @@ impl<'a, E: ArithEnv> P<'a, E> {
     }
     fn err<T>(&self, msg: &str) -> Result<T, String> {
         Err(format!("{}: {msg}", self.src.trim()))
+    }
+    /// The expression from token `i` on: bash's "error token".
+    fn rest(&self, i: usize) -> String {
+        match self.starts.get(i) {
+            Some(&st) => self.src[st..].to_string(),
+            None => String::new(),
+        }
     }
     fn val(&mut self, v: &V, live: bool) -> Result<i64, String> {
         match v {
@@ -372,23 +360,8 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 self.val(&lv, live)
             }
             None => self.err("syntax error: operand expected (error token is \"\")"),
-            Some(t) => self.err(&format!("syntax error: operand expected (error token is \"{}\")", tok_text(&t))),
+            Some(_) => self.err(&format!("syntax error: operand expected (error token is \"{}\")", self.rest(self.pos))),
         }
-    }
-}
-
-fn tok_text(t: &Tok) -> String {
-    match t {
-        Tok::Num(n) => n.to_string(),
-        Tok::Ident(s) => s.clone(),
-        Tok::Op(o) => o.to_string(),
-        Tok::LParen => "(".into(),
-        Tok::RParen => ")".into(),
-        Tok::LBrack => "[".into(),
-        Tok::RBrack => "]".into(),
-        Tok::Question => "?".into(),
-        Tok::Colon => ":".into(),
-        Tok::Comma => ",".into(),
     }
 }
 
@@ -449,14 +422,14 @@ fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
 
 /// Evaluate an (already parameter-expanded) arithmetic expression.
 pub fn eval<E: ArithEnv>(env: &mut E, src: &str) -> Result<i64, String> {
-    let toks = lex(src)?;
+    let (toks, starts) = lex(src)?;
     if toks.is_empty() {
         return Ok(0);
     }
-    let mut p = P { toks, pos: 0, env, src };
+    let mut p = P { toks, starts, pos: 0, env, src };
     let v = p.comma(true)?;
     if p.pos < p.toks.len() {
-        let t = tok_text(&p.toks[p.pos]);
+        let t = p.rest(p.pos);
         return p.err(&format!("syntax error in expression (error token is \"{t}\")"));
     }
     Ok(v)

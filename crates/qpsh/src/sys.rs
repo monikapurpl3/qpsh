@@ -228,6 +228,7 @@ unsafe extern "system" {
     fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read: *mut u32, ctl: *mut c_void) -> BOOL;
     fn ReadConsoleInputW(h: HANDLE, buf: *mut INPUT_RECORD, n: u32, read: *mut u32) -> BOOL;
     fn GetNumberOfConsoleInputEvents(h: HANDLE, n: *mut u32) -> BOOL;
+    fn PeekConsoleInputW(h: HANDLE, buf: *mut INPUT_RECORD, n: u32, read: *mut u32) -> BOOL;
     fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut CONSOLE_SCREEN_BUFFER_INFO) -> BOOL;
     fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     fn GetCurrentProcessId() -> u32;
@@ -974,6 +975,34 @@ pub fn process_env() -> Vec<(String, String)> {
         FreeEnvironmentStringsW(p);
     }
     out
+}
+
+/// Wait up to `timeout` for a typed character on a console input handle;
+/// other events (focus, mouse, key releases) are dropped. False on timeout.
+pub fn console_char_wait(h: HANDLE, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms = left.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: a console input handle; waiting changes nothing.
+        if unsafe { WaitForSingleObject(h, ms) } != 0 {
+            return false;
+        }
+        let mut rec = INPUT_RECORD::default();
+        let mut n = 0u32;
+        // SAFETY: room for one record.
+        if unsafe { PeekConsoleInputW(h, &mut rec, 1, &mut n) } == 0 || n == 0 {
+            return true;
+        }
+        if rec.key().is_some_and(|k| k.down && k.ch != 0) {
+            return true;
+        }
+        // SAFETY: removes the record just peeked.
+        unsafe { ReadConsoleInputW(h, &mut rec, 1, &mut n) };
+        if left.is_zero() {
+            return false;
+        }
+    }
 }
 
 /// Bytes available to read on a pipe without blocking (None if not a pipe).

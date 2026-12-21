@@ -159,9 +159,33 @@ impl Shell {
         Ok(out)
     }
 
+    /// A redirection's target, expanded like a command word: brace
+    /// expansion, splitting and globbing (more than one result is an
+    /// "ambiguous redirect"). It splits on IFS whitespace only: a Windows
+    /// path has a colon after its drive letter, and IFS=: must not cut it.
+    pub fn expand_redir_target(&mut self, w: &Word) -> Result<Vec<String>, Ctl> {
+        // A plain name (> /dev/null, > out.txt): nothing to expand.
+        if let [WordPart::Lit(s)] = w.parts.as_slice() {
+            if !s.contains(['*', '?', '[', '{', '~']) {
+                return Ok(vec![s.clone()]);
+            }
+        }
+        let ifs: String = ifs_of(self).chars().filter(|c| c.is_whitespace()).collect();
+        let ws = if needs_brace(w) { brace_expand(w) } else { vec![w.clone()] };
+        let mut out = Vec::new();
+        for w in &ws {
+            self.expand_one_ifs(w, true, ifs.clone(), &mut out)?;
+        }
+        Ok(out)
+    }
+
     fn expand_one(&mut self, w: &Word, split: bool, out: &mut Vec<String>) -> Result<(), Ctl> {
-        let mut e = Exp::new(split);
         let ifs = if split { ifs_of(self) } else { String::new() };
+        self.expand_one_ifs(w, split, ifs, out)
+    }
+
+    fn expand_one_ifs(&mut self, w: &Word, split: bool, ifs: String, out: &mut Vec<String>) -> Result<(), Ctl> {
+        let mut e = Exp::new(split);
         self.expand_parts(&w.parts, &mut e, false, &ifs)?;
         e.finish_field();
         for f in e.fields {
@@ -169,8 +193,19 @@ impl Shell {
                 continue;
             }
             if (f.glob || (self.opts.extglob && qcore::glob::has_extglob(&f.pat))) && split && !self.opts.noglob {
-                let opts = qcore::glob::GlobOpts { dotglob: self.opts.dotglob, nocase: self.opts.nocaseglob, globstar: self.opts.globstar, extglob: self.opts.extglob };
-                let m = qcore::glob::glob_with(&self.cwd, &f.pat, opts);
+                // GLOBIGNORE: matches it names are dropped, as are . and
+                // ..; setting it also turns on dotglob (bash).
+                let ignore = self.get("GLOBIGNORE").filter(|g| !g.is_empty());
+                let opts = qcore::glob::GlobOpts { dotglob: self.opts.dotglob || ignore.is_some(), nocase: self.opts.nocaseglob, globstar: self.opts.globstar, extglob: self.opts.extglob };
+                let mut m = qcore::glob::glob_with(&self.cwd, &f.pat, opts);
+                if let Some(g) = ignore {
+                    let fl = qcore::glob::FnmatchFlags { pathname: true, extglob: self.opts.extglob, casefold: self.opts.nocaseglob, ..Default::default() };
+                    let pats: Vec<&str> = g.split(':').filter(|p| !p.is_empty()).collect();
+                    m.retain(|name| {
+                        let base = name.rsplit('/').next().unwrap_or(name);
+                        base != "." && base != ".." && !pats.iter().any(|p| qcore::glob::fnmatch(p, name, fl))
+                    });
+                }
                 if !m.is_empty() {
                     out.extend(m);
                     continue;
@@ -229,8 +264,24 @@ impl Shell {
     /// An expansion error (bad arithmetic, bad substitution, a readonly
     /// target): bash abandons the rest of the line and the script goes on;
     /// in POSIX mode the shell exits.
+    /// An expansion error: the command line is abandoned (bash), the shell
+    /// exits in POSIX mode or under set -e.
     pub fn soft_err(&self) -> Ctl {
-        if self.opts.posix { Ctl::Error(1) } else { Ctl::CmdFail(1) }
+        if self.opts.posix || (self.opts.errexit && self.suppress_errexit == 0) { Ctl::Error(1) } else { Ctl::CmdFail(1) }
+    }
+
+    /// A builtin usage error bash answers by discarding the rest of the
+    /// command line (exit/shift/break/continue with too many arguments):
+    /// status 1 and a script goes on; a `-c` string ends, as does POSIX
+    /// mode.
+    pub fn discard_err(&self) -> Ctl {
+        if self.opts.posix || (!self.interactive && self.opts.invoked == Some('c')) { Ctl::Error(1) } else { Ctl::CmdFail(1) }
+    }
+
+    /// Exit status for an unset variable under set -u, or ${x?}: bash
+    /// gives 127 for `bash -c`, 1 for a script, stdin or interactively.
+    pub fn unbound_status(&self) -> i32 {
+        if !self.interactive && self.opts.invoked == Some('c') { 127 } else { 1 }
     }
 
     fn expand_parts(&mut self, parts: &[WordPart], e: &mut Exp, in_dq: bool, ifs: &str) -> Result<(), Ctl> {
@@ -263,7 +314,7 @@ impl Shell {
                         Err(msg) => {
                             let fatal = msg.ends_with("unbound variable");
                             self.error(msg);
-                            return Err(if fatal { Ctl::Error(1) } else { self.soft_err() });
+                            return Err(if fatal { Ctl::Error(self.unbound_status()) } else { self.soft_err() });
                         }
                     };
                     let t = v.to_string();
@@ -314,9 +365,12 @@ impl Shell {
     fn param_values(&mut self, pe: &ParamExp) -> Result<(Vec<String>, bool), Ctl> {
         // Returns (values, is_list). is_list = "@"-style multi-field.
         let name = pe.name.as_str();
+        if name.starts_with("BASH_") && matches!(name, "BASH_CMDS" | "BASH_ALIASES") {
+            self.sync_special_assoc(name);
+        }
         // A nameref: ${!ref} is the name it holds; anything else reads the
         // variable it names.
-        if self.vars.get(name).is_some_and(|v| v.nameref) {
+        if self.namerefs && self.vars.get(name).is_some_and(|v| v.nameref) {
             if pe.indirect && pe.index.is_none() {
                 let held = self.vars.get(name).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string();
                 return Ok((if held.is_empty() { vec![] } else { vec![held] }, false));
@@ -349,9 +403,23 @@ impl Shell {
             }
             // ${!a[1]}: the element names the variable.
             let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, op: ParamOp::Plain };
-            let target = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
+            let Some(target) = self.param_values(&direct)?.0.into_iter().next() else {
+                // bash: a reference that doesn't exist is an error; an
+                // array without element 0 just gives nothing.
+                if pe.index.is_none() && !self.var(&pe.name).is_some_and(|v| v.value.is_some()) {
+                    self.error(format!("{}: invalid indirect expansion", pe.name));
+                    return Err(self.soft_err());
+                }
+                return Ok((vec![], false));
+            };
             if target.is_empty() {
                 return Ok((vec![], false));
+            }
+            let base = target.split('[').next().unwrap_or("");
+            let valid = super::parser::is_name(base) || base.bytes().all(|b| b.is_ascii_digit()) || matches!(target.as_str(), "@" | "*" | "#" | "?" | "-" | "$" | "!");
+            if !valid || (target.contains('[') && !target.ends_with(']')) {
+                self.error(format!("{target}: invalid variable name"));
+                return Err(self.soft_err());
             }
             let inner = if let Some(br) = target.find('[') {
                 ParamExp {
@@ -390,35 +458,66 @@ impl Shell {
                 let n = self.arith(&i).unwrap_or(0) as usize;
                 return Ok((ps.get(n).cloned().into_iter().collect(), false));
             }
-            if name == "FUNCNAME" {
-                let f: Vec<String> = self.funcnames.iter().rev().cloned().collect();
+            if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO") {
+                // One element: no whole array (${FUNCNAME[0]} in every call).
+                if let Ok(n) = i.trim().parse::<usize>() {
+                    let which = match name {
+                        "FUNCNAME" => 'n',
+                        "BASH_SOURCE" => 's',
+                        _ => 'l',
+                    };
+                    return Ok((self.stack_entry(n, which).into_iter().collect(), false));
+                }
+                let f: Vec<String> = match name {
+                    "FUNCNAME" => self.stack_names(),
+                    "BASH_SOURCE" => self.stack_sources(),
+                    _ => self.stack_lines().iter().map(|n| n.to_string()).collect(),
+                };
                 if i == "@" || i == "*" {
                     return Ok((f, i == "@"));
                 }
                 let n = self.arith(&i).unwrap_or(0) as usize;
                 return Ok((f.get(n).cloned().into_iter().collect(), false));
             }
-            let val = self.vars.get(name).and_then(|v| v.value.clone());
+            // Look at the value in place: copying an array to read one
+            // element made ${a[i]} cost as much as the whole array.
             if i == "@" || i == "*" {
-                return Ok((val.map(|v| v.elements()).unwrap_or_default(), i == "@"));
+                let vals = self.vars.get(name).and_then(|v| v.value.as_ref()).map(|v| v.elements()).unwrap_or_default();
+                return Ok((vals, i == "@"));
             }
+            let kind = self.vars.get(name).and_then(|v| v.value.as_ref()).map(|v| match v {
+                Value::Assoc(_) => 'A',
+                Value::Arr(_) => 'a',
+                Value::Str(_) => 's',
+            });
+            let index = |sh: &mut Shell, i: &str| -> Result<i64, Ctl> {
+                if let Ok(n) = i.trim().parse::<i64>() {
+                    return Ok(n);
+                }
+                sh.arith(i).map_err(|msg| {
+                    sh.error(msg);
+                    Ctl::Error(1)
+                })
+            };
             return Ok((
-                match val {
-                    Some(Value::Assoc(m)) => m.get(&i).cloned().into_iter().collect(),
-                    Some(Value::Arr(a)) => {
-                        let n = match self.arith(&i) {
-                            Ok(n) => n,
-                            Err(msg) => {
-                                self.error(msg);
-                                return Err(Ctl::Error(1));
+                match kind {
+                    Some('A') => match self.vars.get(name).and_then(|v| v.value.as_ref()) {
+                        Some(Value::Assoc(m)) => m.get(&i).cloned().into_iter().collect(),
+                        _ => vec![],
+                    },
+                    Some('a') => {
+                        let n = index(self, &i)?;
+                        match self.vars.get(name).and_then(|v| v.value.as_ref()) {
+                            Some(Value::Arr(a)) => {
+                                let n = if n < 0 { a.keys().next_back().map(|k| k + 1).unwrap_or(0) + n } else { n };
+                                a.get(&n).cloned().into_iter().collect()
                             }
-                        };
-                        let n = if n < 0 { a.keys().next_back().map(|k| k + 1).unwrap_or(0) + n } else { n };
-                        a.get(&n).cloned().into_iter().collect()
+                            _ => vec![],
+                        }
                     }
-                    Some(Value::Str(s)) => {
+                    Some(_) => {
                         if self.arith(&i).unwrap_or(1) == 0 {
-                            vec![s]
+                            self.vars.get(name).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(|s| vec![s.to_string()]).unwrap_or_default()
                         } else {
                             vec![]
                         }
@@ -497,9 +596,19 @@ impl Shell {
                 Some(s) => s.chars().next().map(|c| c.to_string()).unwrap_or_default(),
             }
         };
-        let ifs_var: Option<String> = self.var("IFS").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(|s| s.to_string());
+        // $IFS only for joins ($*, a[*]): looked up when needed, not for
+        // every $x.
+        let ifs_of_var = |sh: &Shell| -> Option<String> { sh.var("IFS").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(|s| s.to_string()) };
         match &pe.op {
             ParamOp::Length => {
+                // ${#a[@]} of a plain array: its size, nothing copied.
+                if !pe.indirect && pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) && !matches!(pe.name.as_str(), "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" | "PIPESTATUS") {
+                    if let Some(n) = self.var(&pe.name).map(|v| v.value.as_ref().map(|x| x.len()).unwrap_or(0)) {
+                        let t = n.to_string();
+                        if in_dq { e.cur.push_quoted(&t) } else { e.push_split(&t, ifs) }
+                        return Ok(());
+                    }
+                }
                 let (vals, is_list) = self.param_values(pe)?;
                 let is_arr = pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
                 let n = if is_arr || ((pe.name == "@" || pe.name == "*") && is_list) || pe.name == "*" {
@@ -507,7 +616,7 @@ impl Shell {
                 } else {
                     if vals.is_empty() && self.opts.nounset && !self.param_is_set(pe)? {
                         self.error(format!("{}: unbound variable", pe.name));
-                        return Err(Ctl::Error(1));
+                        return Err(Ctl::Error(self.unbound_status()));
                     }
                     vals.first().map(|s| s.chars().count()).unwrap_or(0)
                 };
@@ -521,8 +630,13 @@ impl Shell {
                 // bash 5.2: ${name[@]} is never "unbound", set or not.
                 let all_elems = pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
                 if vals.is_empty() && self.opts.nounset && !all_elems && !matches!(pe.name.as_str(), "@" | "*" | "!") && !self.param_is_set(pe)? {
-                    self.error(format!("{}: unbound variable", pe.name));
-                    return Err(Ctl::Error(1));
+                    // bash names the element: array[7].
+                    let what = match &pe.index {
+                        Some(i) => format!("{}[{}]", pe.name, super::print::word(i)),
+                        None => pe.name.clone(),
+                    };
+                    self.error(format!("{what}: unbound variable"));
+                    return Err(Ctl::Error(self.unbound_status()));
                 }
                 let mut multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) || (pe.indirect && (pe.name.ends_with('@') || pe.name.ends_with('*')));
                 // ${!ref} where ref holds @, * or name[@]: a list too.
@@ -532,7 +646,8 @@ impl Shell {
                     multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
                 }
                 if multi {
-                    self.push_list(e, &vals, is_list, in_dq, ifs, &star_sep(&ifs_var));
+                    let sep = star_sep(&ifs_of_var(self));
+                    self.push_list(e, &vals, is_list, in_dq, ifs, &sep);
                 } else if let Some(v) = vals.first() {
                     if in_dq { e.cur.push_quoted(v) } else { e.push_split(v, ifs) }
                 }
@@ -540,12 +655,18 @@ impl Shell {
             }
             _ => {}
         }
+        let ifs_var = ifs_of_var(self);
         let set = self.param_is_set(pe)?;
         let (vals, is_list) = self.param_values(pe)?;
         let multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
         let joined = vals.join(&star_sep(&ifs_var));
-        // For $@ / a[@], "null" is about the joined "$*": ("" "") isn't null.
-        let null = if multi { joined.is_empty() } else { vals.iter().all(|v| v.is_empty()) };
+        // For $@ / a[@], "null" means joined with spaces ("" "" isn't null);
+        // for $* / a[*], joined with IFS.
+        let null = if multi {
+            if is_list { vals.is_empty() || (vals.len() == 1 && vals[0].is_empty()) } else { joined.is_empty() }
+        } else {
+            vals.iter().all(|v| v.is_empty())
+        };
         match &pe.op {
             ParamOp::Default(colon, w) | ParamOp::Alt(colon, w) => {
                 let use_word_default = if *colon { !set || null } else { !set };
@@ -611,12 +732,12 @@ impl Shell {
                 if bad {
                     let msg = self.expand_word_str(w)?;
                     let msg = if msg.is_empty() {
-                        if set { "parameter null or not set".to_string() } else { "parameter null or not set".to_string() }
+                        if *colon { "parameter null or not set".to_string() } else { "parameter not set".to_string() }
                     } else {
                         msg
                     };
                     self.error(format!("{}: {}", pe.name, msg));
-                    return Err(if self.interactive { Ctl::Error(1) } else { Ctl::Exit(1) });
+                    return Err(if self.interactive { Ctl::Error(1) } else { Ctl::Exit(self.unbound_status()) });
                 }
                 if in_dq { e.cur.push_quoted(&joined) } else { e.push_split(&joined, ifs) }
             }
@@ -738,7 +859,28 @@ impl Shell {
                 let res: Vec<String> = vals
                     .iter()
                     .map(|v| match t {
-                        'Q' => format!("'{}'", v.replace('\'', "'\\''")),
+                        'Q' => {
+                            if v.chars().any(|c| c.is_control()) { super::builtins::ansi_c_quote(v) } else { format!("'{}'", v.replace('\'', "'\\''")) }
+                        }
+                        'K' | 'k' => {
+                            if v.chars().any(|c| c.is_control()) { super::builtins::ansi_c_quote(v) } else { format!("'{}'", v.replace('\'', "'\\''")) }
+                        }
+                        'A' => {
+                            let q = if v.chars().any(|c| c.is_control()) { super::builtins::ansi_c_quote(v) } else { format!("'{}'", v.replace('\'', "'\\''")) };
+                            let mut flags = String::new();
+                            if let Some(var) = self.var(&pe.name) {
+                                if var.integer {
+                                    flags.push('i');
+                                }
+                                if var.readonly {
+                                    flags.push('r');
+                                }
+                                if var.exported {
+                                    flags.push('x');
+                                }
+                            }
+                            if flags.is_empty() { format!("{}={q}", pe.name) } else { format!("declare -{flags} {}={q}", pe.name) }
+                        }
                         'U' => qcore::upper(v),
                         'L' => qcore::lower(v),
                         'u' => case_convert(v, '^', false, ""),
@@ -796,6 +938,8 @@ impl Shell {
                 e.cur.push_quoted(&vals.join(sep));
             }
         } else {
+            // Not split (an assignment): $@ joins with spaces, $* with IFS.
+            let sep = if is_list && !e.split { " " } else { sep };
             for (i, v) in vals.iter().enumerate() {
                 if i > 0 && e.split {
                     if e.cur.keep {
@@ -942,11 +1086,11 @@ impl Shell {
                 WordPart::Lit(s) => out.push_str(s),
                 WordPart::Quoted(s) => esc(s, &mut out),
                 WordPart::DQuoted(_) => {
-                    let s = self.expand_word_str(&Word { parts: vec![p.clone()] })?;
+                    let s = self.expand_word_str(&Word { raw: None, parts: vec![p.clone()] })?;
                     esc(&s, &mut out);
                 }
                 _ => {
-                    let s = self.expand_word_str(&Word { parts: vec![p.clone()] })?;
+                    let s = self.expand_word_str(&Word { raw: None, parts: vec![p.clone()] })?;
                     out.push_str(&s);
                 }
             }
@@ -973,7 +1117,11 @@ impl Shell {
             "hashall" => o.hashall,
             "histexpand" => o.histexpand,
             "interactive" => self.interactive,
-            _ => false,
+            // Always on in qpsh.
+            "braceexpand" | "interactive-comments" => true,
+            "history" => self.interactive,
+            // Accepted and remembered (set -o errtrace ...).
+            other => self.vars.contains_key(&format!("\u{1}seto_{other}")),
         }
     }
 }
@@ -1220,7 +1368,7 @@ fn rebuild(toks: &[Tok]) -> Word {
     if !lit.is_empty() {
         parts.push(WordPart::Lit(lit));
     }
-    Word { parts }
+    Word { parts, raw: None }
 }
 
 fn expand_toks(toks: &[Tok], depth: u32) -> Vec<Vec<Tok>> {

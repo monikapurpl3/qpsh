@@ -35,11 +35,14 @@ pub struct ArrayElem {
 #[derive(Debug, Clone, Default)]
 pub struct Word {
     pub parts: Vec<WordPart>,
+    /// The source text, for words in function definitions (declare -f).
+    /// One pointer wide: every word of every script carries the field.
+    pub raw: Option<Arc<String>>,
 }
 
 impl Word {
     pub fn lit(s: &str) -> Word {
-        Word { parts: vec![WordPart::Lit(s.to_string())] }
+        Word { raw: None, parts: vec![WordPart::Lit(s.to_string())] }
     }
 
     /// The word as plain text if it consists only of unquoted literals.
@@ -148,6 +151,8 @@ pub struct Redir {
 
 #[derive(Debug, Clone)]
 pub struct Assign {
+    /// The source text, in function definitions (declare -f).
+    pub raw: Option<Arc<String>>,
     pub name: String,
     pub index: Option<Word>,
     pub append: bool,

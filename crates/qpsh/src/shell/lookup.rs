@@ -197,9 +197,10 @@ pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
             }
         }
         if let Some(f) = pick(name) {
-            // Extensionless file: only if it is a script.
+            // Extensionless file: a #! script, or a file chmod +x made
+            // executable (run as a shell script, as bash does).
             let p = Path::new(&dir).join(&f);
-            if is_script_file(&p) {
+            if is_script_file(&p) || qcore::lxmeta::get_mode(&p).is_some_and(|m| m & 0o111 != 0) {
                 found = Some(p);
                 break 'dirs;
             }
@@ -213,6 +214,29 @@ pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
     }
     map.entry(k).or_default().insert(lname, Entry { path: found.clone(), at: now });
     found
+}
+
+/// An executable file named with a path (command -v ./x, type ./x): a
+/// program by extension, a #! script, or a file with an x mode bit.
+pub fn executable_path(sh: &Shell, p: &Path) -> Option<PathBuf> {
+    let ok = |p: &Path| p.is_file() && (has_exec_ext(sh, p) || is_script_file(p) || qcore::lxmeta::get_mode(p).is_some_and(|m| m & 0o111 != 0));
+    if ok(p) {
+        return Some(p.to_path_buf());
+    }
+    let pe = sh.get("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    for e in pe.split(';').filter(|e| !e.is_empty()) {
+        let q = PathBuf::from(format!("{}{}", p.display(), e.to_ascii_lowercase()));
+        if q.is_file() {
+            return Some(q);
+        }
+    }
+    None
+}
+
+fn has_exec_ext(sh: &Shell, p: &Path) -> bool {
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
+    let pe = sh.get("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    pe.split(';').any(|e| e.len() > 1 && e[1..].eq_ignore_ascii_case(ext))
 }
 
 fn is_script_file(p: &Path) -> bool {
@@ -280,6 +304,13 @@ fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
     let explicit_exe = name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe");
     if !has_sep {
         if !explicit_exe {
+            // bash: a function may take a special builtin's name (not in
+            // POSIX mode).
+            if !sh.opts.posix && !sh.funcs.is_empty() {
+                if let Some(b) = sh.funcs.get(name) {
+                    return Resolved::Function(b.clone());
+                }
+            }
             if let Some(f) = super::builtins::special(name) {
                 return Resolved::Special(f);
             }
