@@ -178,6 +178,8 @@ struct Args<'a> {
     v: &'a [String],
     idx: usize,
     errs: Vec<String>,
+    /// The environment, for %(...)T's time zone.
+    env: &'a [(String, String)],
 }
 
 impl Args<'_> {
@@ -465,6 +467,55 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Run the format once. Returns true if output must stop (`\c`).
+/// At `[flags][width][.prec](FORMAT)T` (after the `%`): ((end of the
+/// flags, start of FORMAT), position of the `)` before `T`).
+fn time_conv(fmt: &[u8], i: usize) -> Option<((usize, usize), usize)> {
+    let mut j = i;
+    while j < fmt.len() && matches!(fmt[j], b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.') {
+        j += 1;
+    }
+    if fmt.get(j) != Some(&b'(') {
+        return None;
+    }
+    let close = (j + 1..fmt.len().saturating_sub(1)).find(|&k| fmt[k] == b')' && fmt[k + 1] == b'T')?;
+    Some(((j, j + 1), close))
+}
+
+/// Flags, width and precision of a conversion (no `*`).
+fn parse_flags(f: &[u8]) -> Spec {
+    let mut sp = Spec::default();
+    let mut i = 0;
+    while i < f.len() {
+        match f[i] {
+            b'-' => sp.minus = true,
+            b'+' => sp.plus = true,
+            b' ' => sp.space = true,
+            b'#' => sp.alt = true,
+            b'0' => sp.zero = true,
+            _ => break,
+        }
+        i += 1;
+    }
+    let mut w = 0usize;
+    while i < f.len() && f[i].is_ascii_digit() {
+        w = w * 10 + (f[i] - b'0') as usize;
+        i += 1;
+    }
+    if w > 0 {
+        sp.width = Some(w);
+    }
+    if f.get(i) == Some(&b'.') {
+        i += 1;
+        let mut p = 0usize;
+        while i < f.len() && f[i].is_ascii_digit() {
+            p = p * 10 + (f[i] - b'0') as usize;
+            i += 1;
+        }
+        sp.prec = Some(p);
+    }
+    sp
+}
+
 fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
     let mut i = 0;
     while i < fmt.len() {
@@ -490,6 +541,27 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             continue;
         }
         let mut sp = Spec::default();
+        // bash's %(FORMAT)T: a time (seconds since the epoch; -1 or empty
+        // now, -2 when the shell started) through strftime.
+        if let Some(((flags_end, tfmt_start), close_at)) = time_conv(fmt, i) {
+            let tfmt = String::from_utf8_lossy(&fmt[tfmt_start..close_at]).into_owned();
+            let arg = a.next().unwrap_or("").trim().to_string();
+            let (now, nsec) = crate::time::now();
+            let secs = match arg.as_str() {
+                "" | "-1" | "-2" => now,
+                s => s.parse::<i64>().unwrap_or_else(|_| {
+                    a.errs.push(format!("{s}: invalid number"));
+                    0
+                }),
+            };
+            let zone = crate::time::zone_from_env(a.env);
+            let tm = crate::time::to_tm(secs, if arg.is_empty() || arg == "-1" { nsec } else { 0 }, &zone);
+            let text = crate::time::strftime(if tfmt.is_empty() { "%X" } else { &tfmt }, &tm);
+            let spec = parse_flags(&fmt[i..flags_end]);
+            pad(&spec, text.as_bytes(), out);
+            i = close_at + 2;
+            continue;
+        }
         while i < fmt.len() {
             match fmt[i] {
                 b'-' => sp.minus = true,
@@ -668,7 +740,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
 /// Format a single argument with a printf format (used by `seq -f`).
 pub(crate) fn format_one(fmt: &str, arg: &str) -> String {
     let v = [arg.to_string()];
-    let mut a = Args { v: &v, idx: 0, errs: Vec::new() };
+    let mut a = Args { v: &v, idx: 0, errs: Vec::new(), env: &[] };
     let mut out = Vec::new();
     format_once(fmt.as_bytes(), &mut a, &mut out);
     String::from_utf8_lossy(&out).into_owned()
@@ -694,7 +766,7 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
         common::usage_err(ctx.stderr, prog, "missing operand");
         return 1;
     };
-    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new() };
+    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), env: ctx.env };
     let mut out = Vec::new();
     loop {
         let before = a.idx;

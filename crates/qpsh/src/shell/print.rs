@@ -30,6 +30,14 @@ pub fn function(name: &str, body: &Node) -> String {
     p.out
 }
 
+/// One command as text, the way $BASH_COMMAND shows it.
+pub fn command_line(n: &Node) -> String {
+    let mut p = Printer::default();
+    p.skip = 1;
+    p.command(n);
+    p.out
+}
+
 /// A function's body without its outer braces, and the braces' redirections.
 fn split_group(body: &Node) -> (&Node, &[Redir]) {
     match body {
@@ -288,7 +296,7 @@ impl Printer {
                 self.newline("esac");
                 self.trailing_redirs(redirs);
             }
-            Node::FuncDef { name, body } => {
+            Node::FuncDef { name, body, .. } => {
                 self.push(&format!("function {name} () \n"));
                 self.do_indent();
                 self.push("{ \n");
@@ -485,7 +493,7 @@ fn elem(e: &ArrayElem) -> String {
 fn arith_text(w: &Word) -> String {
     match &w.raw {
         Some(r) => r.trim().to_string(),
-        None => word(w),
+        None => word(w).trim().to_string(),
     }
 }
 
@@ -519,7 +527,12 @@ pub fn word(w: &Word) -> String {
 }
 
 fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
-    for p in ps {
+    for (i, p) in ps.iter().enumerate() {
+        // $name, unless a name character follows (then ${name}).
+        let next_is_name = match ps.get(i + 1) {
+            Some(WordPart::Lit(t)) | Some(WordPart::Quoted(t)) => t.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'),
+            _ => false,
+        };
         match p {
             WordPart::Lit(t) => s.push_str(t),
             WordPart::Quoted(t) => {
@@ -535,6 +548,10 @@ fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
                 s.push('"');
                 parts(inner, s, true);
                 s.push('"');
+            }
+            WordPart::Param(pe) if pe.index.is_none() && !pe.indirect && matches!(pe.op, ParamOp::Plain) && !next_is_name => {
+                s.push('$');
+                s.push_str(&pe.name);
             }
             WordPart::Param(pe) => {
                 s.push_str("${");

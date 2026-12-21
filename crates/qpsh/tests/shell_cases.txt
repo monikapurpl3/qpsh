@@ -1562,3 +1562,64 @@ CFLAGS: [] [] [] []
 2 2 0 bash
 3 a b
 [exit 0]
+
+=== scripting-traps
+--- script
+( trap 'echo "err $?"; exit 7' ERR; false; echo unreached ); echo "1 st=$?"
+( trap 'echo "ERR at $LINENO: $BASH_COMMAND"' ERR; [ 1 -eq 2 ]; echo after )
+( trap 'echo top-err' ERR; f() { false; echo in-f; }; f; echo "no -E" )
+( set -E; trap 'echo E-err' ERR; f() { false; }; f )
+( f() { trap 'echo "return trap st=$?"' RETURN; return 3; }; f; echo "f st=$?" )
+( trap 'echo "INT trap"; exit 130' INT; kill -INT $BASHPID; echo unreached ); echo "2 st=$?"
+( trap '' TERM; kill -TERM $BASHPID; echo "ignored TERM" )
+h() { echo "  dbg: $BASH_COMMAND [${BASH_LINENO[0]}]"; }
+( set -T; trap h DEBUG; x=1; echo "x=$x"; g() { :; }; g; trap - DEBUG )
+--- expect
+err 1
+1 st=7
+ERR at 2: [ 1 -eq 2 ]
+after
+in-f
+no -E
+E-err
+E-err
+return trap st=0
+f st=3
+INT trap
+2 st=130
+ignored TERM
+  dbg: x=1 [9]
+  dbg: echo "x=$x" [9]
+x=1
+  dbg: g [9]
+  dbg: g [9]
+  dbg: : [9]
+  dbg: trap - DEBUG [9]
+[exit 0]
+
+=== scripting-misc
+--- script
+say() { printf '<%s>\n' "$*"; }
+export -f say; bash -c 'say exported'; export -nf say; bash -c 'type say >/dev/null 2>&1 || echo unexported'
+TZ=UTC printf '%(%Y-%m-%d %H:%M:%S)T|%5(%j)T|\n' 86400 0
+readarray -t -d, parts <<< "a,b,c"; echo "${#parts[@]} ${parts[1]}"
+. /dev/stdin <<< 'from_stdin=yes'; echo "$from_stdin"
+printf 'echo "lib line $LINENO"\n' > lib.sh; . ./lib.sh
+[[ "  hi there  " =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] && echo "[${BASH_REMATCH[1]}]"
+[[ abc =~ ^(a|x)(b+)c$ ]] && echo "${BASH_REMATCH[2]}"
+t() { local -ra e=() o=(1 2); echo "${#e[@]} ${o[1]}"; }; t
+[[ -n $BASH && -n $BASH_VERSION ]] && echo "bash vars set"
+x=$'a\0b'; echo "${#x}"
+--- expect
+<exported>
+unexported
+1970-01-02 00:00:00|  001|
+3 b
+yes
+lib line 1
+[hi there]
+b
+0 2
+bash vars set
+1
+[exit 0]

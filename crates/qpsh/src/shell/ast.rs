@@ -259,6 +259,8 @@ pub enum Node {
     FuncDef {
         name: String,
         body: Arc<Node>,
+        /// Where the definition starts (a DEBUG trap reports it on entry).
+        line: u32,
     },
     Arith {
         expr: Word,

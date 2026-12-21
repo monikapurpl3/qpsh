@@ -1120,7 +1120,9 @@ impl Shell {
             // Always on in qpsh.
             "braceexpand" | "interactive-comments" => true,
             "history" => self.interactive,
-            // Accepted and remembered (set -o errtrace ...).
+            "errtrace" => o.errtrace,
+            "functrace" => o.functrace,
+            // Accepted and remembered (set -o notify ...).
             other => self.vars.contains_key(&format!("\u{1}seto_{other}")),
         }
     }

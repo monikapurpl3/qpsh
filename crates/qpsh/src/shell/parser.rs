@@ -770,6 +770,7 @@ impl Parser {
     }
 
     fn parse_function_kw(&mut self) -> PResult<Node> {
+        let def_line = self.line;
         self.eat_reserved("function");
         self.skip_blanks();
         let mut name = String::new();
@@ -796,7 +797,7 @@ impl Parser {
         self.raw_words += 1;
         let body = self.parse_command();
         self.raw_words -= 1;
-        Ok(Node::FuncDef { name, body: Arc::new(body?) })
+        Ok(Node::FuncDef { name, body: Arc::new(body?), line: def_line })
     }
 
     // ------------------------------------------------------------ [[ ]]
@@ -923,7 +924,9 @@ impl Parser {
             if depth == 0 && (c == ' ' || c == '\t' || c == '\n') {
                 break;
             }
-            if depth == 0 && (self.starts_with("]]") || self.starts_with("&&") || self.starts_with("||")) {
+            // `]]`, `&&` and `||` end the test only as words of their own:
+            // [[:space:]] inside the regex is part of it (bash).
+            if depth == 0 && b.is_empty() && (self.starts_with("]]") || self.starts_with("&&") || self.starts_with("||")) {
                 break;
             }
             match c {
@@ -985,7 +988,7 @@ impl Parser {
                             self.raw_words += 1;
                             let body = self.parse_command();
                             self.raw_words -= 1;
-                            return Ok(Node::FuncDef { name, body: Arc::new(body?) });
+                            return Ok(Node::FuncDef { name, body: Arc::new(body?), line });
                         }
                     }
                     return self.unexpected();

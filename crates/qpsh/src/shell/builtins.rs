@@ -865,34 +865,52 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
     let mut skip = 0usize;
     let mut fdn = 0usize;
     let mut name = "MAPFILE".to_string();
+    // Options as getopt reads them: -td, and -t -d , alike.
     let mut i = 1;
     while i < argv.len() {
-        match argv[i].as_str() {
-            "-t" => trim = true,
-            "-d" => {
-                i += 1;
-                delim = argv.get(i).and_then(|s| s.bytes().next()).unwrap_or(0);
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a.len() < 2 {
+            break;
+        }
+        let cs: Vec<char> = a[1..].chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            if c == 't' {
+                trim = true;
+                k += 1;
+                continue;
             }
-            "-n" => {
-                i += 1;
-                count = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            if !"dnOsuCc".contains(c) {
+                sh.error(format!("{}: -{c}: invalid option", argv[0]));
+                usage_line(sh, &argv[0], &format!("{} [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]", argv[0]));
+                return Ok(2);
             }
-            "-O" => {
+            let rest: String = cs[k + 1..].iter().collect();
+            let val = if !rest.is_empty() {
+                rest
+            } else {
                 i += 1;
-                origin = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                argv.get(i).cloned().unwrap_or_default()
+            };
+            match c {
+                'd' => delim = val.bytes().next().unwrap_or(0),
+                'n' => count = val.parse().unwrap_or(0),
+                'O' => origin = val.parse().unwrap_or(0),
+                's' => skip = val.parse().unwrap_or(0),
+                'u' => fdn = val.parse().unwrap_or(0),
+                _ => {}
             }
-            "-s" => {
-                i += 1;
-                skip = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            "-u" => {
-                i += 1;
-                fdn = argv.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            "-C" | "-c" => i += 1,
-            a => name = a.to_string(),
+            break;
         }
         i += 1;
+    }
+    if let Some(a) = argv.get(i) {
+        name = a.clone();
     }
     let fd = sh.fds.get(fdn).cloned();
     let mut items = Vec::new();
@@ -1048,13 +1066,23 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
     let mut unexport = false;
     let mut funcs = false;
     let mut names = Vec::new();
+    let mut opts_done = false;
     for a in &argv[1..] {
-        match a.as_str() {
-            "-n" => unexport = true,
-            "-f" => funcs = true,
-            "-p" | "--" => {}
-            _ => names.push(a.clone()),
+        if !opts_done && names.is_empty() && a.starts_with('-') && a.len() > 1 {
+            if a == "--" {
+                opts_done = true;
+                continue;
+            }
+            for c in a[1..].chars() {
+                match c {
+                    'n' => unexport = true,
+                    'f' => funcs = true,
+                    _ => {}
+                }
+            }
+            continue;
         }
+        names.push(a.clone());
     }
     if funcs {
         let mut st = 0;
@@ -1062,6 +1090,10 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
             if !sh.funcs.contains_key(n) {
                 sh.error(format!("export: {n}: not a function"));
                 st = 1;
+            } else if unexport {
+                sh.unexport_function(n);
+            } else {
+                sh.export_function(n);
             }
         }
         return Ok(st);
@@ -1204,6 +1236,7 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
                 continue;
             }
             Arc::make_mut(&mut sh.funcs).remove(a);
+            sh.unexport_function(a);
             continue;
         }
         if let Some(b) = a.find('[') {
@@ -1344,6 +1377,19 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     st = 1;
                 } else if ro {
                     set_func_readonly(sh, n);
+                }
+            }
+            return Ok(st);
+        }
+        // declare -fx NAME: export functions.
+        if (exp || unexp) && !names.is_empty() {
+            for n in &names {
+                if !sh.funcs.contains_key(n) {
+                    st = 1;
+                } else if exp {
+                    sh.export_function(n);
+                } else {
+                    sh.unexport_function(n);
                 }
             }
             return Ok(st);
@@ -1655,17 +1701,17 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "emacs" => o.emacs = on,
         "vi" => o.emacs = !on,
         "hashall" | "h" => o.hashall = on,
+        "errtrace" | "E" => o.errtrace = on,
+        "functrace" | "T" => o.functrace = on,
         "histexpand" | "H" => o.histexpand = on,
         "B" | "braceexpand" | "history" | "interactive-comments" => {}
         // Remembered so set -o and shopt -o report them.
-        "notify" | "b" | "physical" | "P" | "privileged" | "p" | "keyword" | "k" | "functrace" | "T" | "errtrace" | "E" | "onecmd" | "t" | "nolog" => {
+        "notify" | "b" | "physical" | "P" | "privileged" | "p" | "keyword" | "k" | "onecmd" | "t" | "nolog" => {
             let long = match name {
                 "b" => "notify",
                 "P" => "physical",
                 "p" => "privileged",
                 "k" => "keyword",
-                "T" => "functrace",
-                "E" => "errtrace",
                 "t" => "onecmd",
                 n => n,
             };
@@ -2109,7 +2155,30 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
         }
         found.unwrap_or_else(|| qcore::resolve(&sh.cwd, &file))
     };
-    let src = match std::fs::read(&path) {
+    // source /dev/stdin, /dev/fd/N: the shell's own descriptors.
+    let from_fd = match qcore::special_dev(&file) {
+        Some(qcore::Dev::Stdin) => Some(0usize),
+        Some(qcore::Dev::Fd(n)) => Some(n as usize),
+        _ => None,
+    };
+    let read = match from_fd {
+        Some(n) => {
+            let fd = sh.fds.get(n).cloned();
+            let mut reader = crate::shell::io::ByteReader::new(fd.as_ref());
+            let mut bytes = Vec::new();
+            let r = loop {
+                match reader.next() {
+                    Ok(Some(c)) => bytes.push(c),
+                    Ok(None) => break Ok(bytes),
+                    Err(e) => break Err(e),
+                }
+            };
+            reader.finish();
+            r
+        }
+        None => std::fs::read(&path),
+    };
+    let src = match read {
         Ok(b) => crate::shell::exec::decode_script(b),
         Err(e) => {
             sh.error(format!("{file}: {}", qcore::strerror(&e)));
@@ -2123,7 +2192,14 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     sh.frames.push(crate::shell::exec::Frame { name: "source".into(), src: srcname.clone(), line: sh.lineno, func: false });
     let saved_src = std::mem::replace(&mut sh.cur_source, srcname);
     sh.source_depth += 1;
-    let r = sh.eval_string(&src);
+    // A sourced file's lines count from 1 (LINENO, errors, BASH_LINENO).
+    sh.lineno = 1;
+    let mut r = sh.eval_string(&src);
+    if let Some(t) = sh.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+        if let Err(e) = sh.run_trap(&t) {
+            r = Err(e);
+        }
+    }
     sh.source_depth -= 1;
     sh.frames.pop();
     sh.cur_source = saved_src;
@@ -2901,9 +2977,14 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         usage_line(sh, "kill", "kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
         return Ok(2);
     }
+    if argv.get(i).is_some_and(|a| a == "--") {
+        i += 1;
+    }
     let check_only = sig == "0";
     let mut st = 0;
     for a in &argv[i..] {
+        // -PID: the process group; here the process (or job) itself.
+        let a = &if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) { a[1..].to_string() } else { a.clone() };
         if a.starts_with('%') {
             match find_job(a) {
                 Some(idx) => {
@@ -2953,6 +3034,38 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
                     continue;
                 }
             }
+        }
+        // Our own process: the signal is for this shell (subshells run in
+        // the same process). Its trap runs; otherwise the shell ends with
+        // 128+N, as a forked bash would. Never TerminateProcess(self).
+        if pid == super::exec::global().pid {
+            if check_only {
+                continue;
+            }
+            let name = sig_name(&sig).unwrap_or_else(|| "TERM".into());
+            match sh.traps.get(&name).cloned() {
+                Some(t) if t.is_empty() => {}
+                Some(t) => sh.run_trap(&t)?,
+                None => {
+                    if matches!(name.as_str(), "CHLD" | "WINCH" | "CONT" | "URG") {
+                        continue;
+                    }
+                    let n = match name.as_str() {
+                        "HUP" => 1,
+                        "INT" => 2,
+                        "QUIT" => 3,
+                        "ABRT" => 6,
+                        "KILL" => 9,
+                        "USR1" => 10,
+                        "USR2" => 12,
+                        "PIPE" => 13,
+                        "ALRM" => 14,
+                        _ => 15,
+                    };
+                    return Err(Ctl::Exit(128 + n));
+                }
+            }
+            continue;
         }
         const PROCESS_TERMINATE: u32 = 1;
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;

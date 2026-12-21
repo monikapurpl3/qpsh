@@ -55,6 +55,10 @@ pub struct Opts {
     pub emacs: bool,
     pub hashall: bool,
     pub histexpand: bool,
+    /// set -E: the ERR trap reaches functions and subshells.
+    pub errtrace: bool,
+    /// set -T: the RETURN (and DEBUG) trap reaches functions.
+    pub functrace: bool,
     // shopt
     pub nullglob: bool,
     pub failglob: bool,
@@ -87,6 +91,8 @@ impl Default for Opts {
             emacs: true,
             hashall: true,
             histexpand: false,
+            errtrace: false,
+            functrace: false,
             nullglob: false,
             failglob: false,
             dotglob: false,
@@ -197,6 +203,54 @@ impl Shell {
                 Err(m) => Err(m.unwrap_or_default()),
             },
             _ => Err(format!("{text}: bad array assignment")),
+        }
+    }
+
+    /// export -f: the environment variable bash uses for a function,
+    /// BASH_FUNC_name%%="() { ...}" (real bash imports it too).
+    pub fn export_function(&mut self, name: &str) -> bool {
+        let Some(body) = self.funcs.get(name) else { return false };
+        let text = super::print::function(name, body);
+        let Some((_, rest)) = text.split_once(" () \n") else { return false };
+        let key = format!("BASH_FUNC_{name}%%");
+        let value = format!("() {rest}");
+        self.func_exports = true;
+        let vars = Arc::make_mut(&mut self.vars);
+        vars.insert(key, Var::exported(value));
+        self.env_gen = next_gen();
+        true
+    }
+
+    pub fn unexport_function(&mut self, name: &str) {
+        let key = format!("BASH_FUNC_{name}%%");
+        if self.vars.contains_key(&key) {
+            Arc::make_mut(&mut self.vars).remove(&key);
+            self.env_gen = next_gen();
+        }
+    }
+
+    /// Functions in the environment (BASH_FUNC_name%%): defined when the
+    /// value is exactly one function definition (nothing after it: the
+    /// Shellshock lesson).
+    pub fn import_functions(&mut self) {
+        let found: Vec<(String, String)> = self
+            .vars
+            .iter()
+            .filter(|(k, v)| v.exported && k.starts_with("BASH_FUNC_") && k.ends_with("%%") && k.len() > 12)
+            .filter_map(|(k, v)| v.value.as_ref().and_then(|x| x.scalar()).map(|s| (k[10..k.len() - 2].to_string(), s.to_string())))
+            .collect();
+        for (name, val) in found {
+            if !val.starts_with("()") || name.chars().any(|c| c.is_whitespace() || ";&|<>()$`\\\"'".contains(c)) {
+                continue;
+            }
+            let src = format!("{name} {val}");
+            let mut p = Parser::new(&src, 1);
+            if let Ok(Some(Node::FuncDef { name: n, body, .. })) = p.parse_next() {
+                if n == name && matches!(p.parse_next(), Ok(None)) {
+                    self.func_exports = true;
+                    Arc::make_mut(&mut self.funcs).insert(n, body);
+                }
+            }
         }
     }
 
@@ -402,17 +456,28 @@ pub struct Shell {
     /// The script file (bash's bottom frame "main"), None for -c/stdin.
     pub base_source: Option<String>,
     /// Where each function was defined.
-    pub func_src: Arc<HashMap<String, Arc<str>>>,
+    pub func_src: Arc<HashMap<String, (Arc<str>, u32)>>,
     /// A fatal expansion error met while assigning (see assign_err).
     pub assign_fatal: Option<Ctl>,
     /// Some variable is (or was) a nameref: variable accesses check.
     pub namerefs: bool,
+    /// $BASH_COMMAND: the command running, kept only while a trap is set
+    /// (nothing else reads it).
+    pub cur_cmd: String,
+    /// The DEBUG trap already ran for the (( )) / [[ ]] now running.
+    pub debug_done: bool,
+    /// Some function is exported (BASH_FUNC_name%%): definitions refresh it.
+    pub func_exports: bool,
     /// While the EXIT trap runs: the status before it (a bare `exit`
     /// there keeps it).
     pub exit_trap_status: Option<i32>,
     pub last_arg: String,
     pub umask: u32,
     pub in_trap: bool,
+    /// The DEBUG / ERR trap is running: it doesn't fire again until done
+    /// (bash's per-trap "in progress"; other traps don't block it).
+    pub in_debug_trap: bool,
+    pub in_err_trap: bool,
     pub cmdsub_status: Option<i32>,
     pub is_bash: bool,
     pub script_name: String,
@@ -465,10 +530,15 @@ impl Shell {
             func_src: Arc::new(HashMap::new()),
             assign_fatal: None,
             namerefs: false,
+            cur_cmd: String::new(),
+            debug_done: false,
+            func_exports: false,
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
+            in_debug_trap: false,
+            in_err_trap: false,
             cmdsub_status: None,
             is_bash: false,
             script_name: String::new(),
@@ -532,10 +602,15 @@ impl Shell {
             func_src: Arc::new(HashMap::new()),
             assign_fatal: None,
             namerefs: false,
+            cur_cmd: String::new(),
+            debug_done: false,
+            func_exports: false,
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
+            in_debug_trap: false,
+            in_err_trap: false,
             cmdsub_status: None,
             is_bash: false,
             script_name: String::new(),
@@ -598,10 +673,20 @@ impl Shell {
         pwd.value = Some(Value::Str(cwd));
         pwd.exported = true;
         vars.insert("QPSH_VERSION".into(), Var::new(env!("CARGO_PKG_VERSION")));
+        // $BASH: the shell's own path (scripts run "$BASH" -c ...).
+        if !vars.contains_key("BASH") {
+            static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let exe = EXE.get_or_init(|| std::env::current_exe().map(|p| qcore::display_path(&p)).unwrap_or_default());
+            if !exe.is_empty() {
+                vars.insert("BASH".into(), Var::new(exe.clone()));
+            }
+        }
         vars.insert("OSTYPE".into(), Var::new("win32"));
         vars.insert("MACHTYPE".into(), Var::new("x86_64-pc-windows-msvc"));
         vars.insert("HOSTTYPE".into(), Var::new("x86_64"));
-        if self.is_bash {
+        // Whatever name started it, qpsh speaks bash: scripts that check
+        // BASH_VERSION (and set -u ones reading BASH_VERSINFO) find it.
+        {
             vars.insert("BASH_VERSION".into(), Var::new("5.2.37(1)-release"));
             let mut vi = std::collections::BTreeMap::new();
             for (i, v) in ["5", "2", "37", "1", "release", "x86_64-pc-windows-msvc"].iter().enumerate() {
@@ -610,6 +695,7 @@ impl Shell {
             vars.insert("BASH_VERSINFO".into(), Var { value: Some(Value::Arr(vi)), ..Var::new("") });
         }
         self.env_gen = next_gen();
+        self.import_functions();
     }
 
     /// Clone for a subshell.
@@ -619,11 +705,17 @@ impl Shell {
         s.loop_depth = 0;
         // Traps are reset in subshells, except ignored signals.
         if !s.traps.is_empty() {
-            let kept: HashMap<String, String> =
-                s.traps.iter().filter(|(_, v)| v.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (errtrace, functrace) = (s.opts.errtrace, s.opts.functrace);
+            let kept: HashMap<String, String> = s
+                .traps
+                .iter()
+                .filter(|(k, v)| v.is_empty() || (errtrace && k.as_str() == "ERR") || (functrace && matches!(k.as_str(), "DEBUG" | "RETURN")))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             s.traps = Arc::new(kept);
         }
-        s.in_trap = false;
+        // A subshell of a trap handler is still in it: no trap runs there
+        // (bash; a DEBUG trap with set -T would otherwise recurse).
         s
     }
 
@@ -716,6 +808,7 @@ impl Shell {
             }
             "BASHPID" | "$" => g.pid.to_string(),
             "PPID" => g.ppid.to_string(),
+            "BASH_COMMAND" => self.cur_cmd.clone(),
             "FUNCNAME" => self.stack_entry(0, 'n')?,
             "BASH_SOURCE" => self.stack_entry(0, 's')?,
             "BASH_LINENO" => self.stack_entry(0, 'l')?,
@@ -1084,7 +1177,7 @@ impl Shell {
             if let Some(t) = self.traps.get("INT").cloned() {
                 qcore::INTERRUPTED.store(false, Ordering::SeqCst);
                 if !t.is_empty() {
-                    self.run_trap(&t);
+                    self.run_trap(&t)?;
                 }
                 return Ok(());
             }
@@ -1096,27 +1189,77 @@ impl Shell {
     fn check_errexit(&mut self, st: i32) -> R {
         if st != 0 && self.opts.errexit && self.suppress_errexit == 0 {
             if let Some(t) = self.traps.get("ERR").cloned() {
-                self.run_trap(&t);
+                if !t.is_empty() && !self.in_err_trap {
+                    self.status = st;
+                    self.in_err_trap = true;
+                    let r = self.run_trap(&t);
+                    self.in_err_trap = false;
+                    r?;
+                }
             }
             return Err(Ctl::Exit(st));
         }
         if st != 0 && self.suppress_errexit == 0 {
             if let Some(t) = self.traps.get("ERR").cloned() {
-                if !t.is_empty() && !self.in_trap {
-                    self.run_trap(&t);
+                if !t.is_empty() && !self.in_err_trap {
+                    // $? in the trap is the failed command's status.
+                    self.status = st;
+                    self.in_err_trap = true;
+                    let r = self.run_trap(&t);
+                    self.in_err_trap = false;
+                    r?;
                 }
             }
         }
         Ok(st)
     }
 
-    pub fn run_trap(&mut self, cmd: &str) {
+    /// Before a command, with traps set: $BASH_COMMAND (only when an ERR
+    /// or DEBUG trap can read it: printing every command costs) and the
+    /// DEBUG trap.
+    fn before_command(&mut self, n: &Node, line: u32) -> Result<(), Ctl> {
+        let debug = self.traps.get("DEBUG").filter(|t| !t.is_empty()).cloned();
+        if debug.is_none() && !self.traps.contains_key("ERR") {
+            return Ok(());
+        }
+        // Inside a trap handler $BASH_COMMAND stays the command that set it
+        // off (bash).
+        if !self.in_trap {
+            self.cur_cmd = super::print::command_line(n);
+        }
+        if let Some(t) = debug {
+            self.lineno = line;
+            self.in_debug_trap = true;
+            let r = self.run_trap(&t);
+            self.in_debug_trap = false;
+            r?;
+        }
+        Ok(())
+    }
+
+    /// Remove a trap for a while (see call_function).
+    fn take_trap(&mut self, name: &str) -> Option<String> {
+        if self.traps.contains_key(name) {
+            Arc::make_mut(&mut self.traps).remove(name)
+        } else {
+            None
+        }
+    }
+
+    /// Run a trap's command; `exit` in it ends the shell (bash), any other
+    /// status is forgotten.
+    pub fn run_trap(&mut self, cmd: &str) -> Result<(), Ctl> {
         let saved = self.status;
         let was = self.in_trap;
         self.in_trap = true;
-        let _ = self.eval_string(cmd);
+        let r = self.eval_string(cmd);
         self.in_trap = was;
         self.status = saved;
+        match r {
+            Err(Ctl::Exit(n)) => Err(Ctl::Exit(n)),
+            Err(Ctl::Interrupt) => Err(Ctl::Interrupt),
+            _ => Ok(()),
+        }
     }
 
     pub fn run_exit_trap(&mut self) {
@@ -1263,7 +1406,12 @@ impl Shell {
             return Err(Ctl::Error(2));
         }
         match n {
-            Node::Simple { assigns, words, redirs, line } => self.run_simple(assigns, words, redirs, *line),
+            Node::Simple { assigns, words, redirs, line } => {
+                if !self.traps.is_empty() && !self.in_debug_trap {
+                    self.before_command(n, *line)?;
+                }
+                self.run_simple(assigns, words, redirs, *line)
+            }
             Node::Pipeline { cmds, bang, timed, stderr_pipe } => self.run_pipeline(cmds, *bang, *timed, stderr_pipe),
             Node::AndOr { first, rest } => {
                 self.suppress_errexit += 1;
@@ -1488,16 +1636,27 @@ impl Shell {
                 }
                 Ok(st)
             }),
-            Node::FuncDef { name, body } => {
+            Node::FuncDef { name, body, line } => {
                 if super::builtins::func_readonly(self, name) {
                     self.error(format!("{name}: readonly function"));
                     return Ok(1);
                 }
                 Arc::make_mut(&mut self.funcs).insert(name.clone(), body.clone());
-                if self.func_src.get(name) != Some(&self.cur_source) {
-                    Arc::make_mut(&mut self.func_src).insert(name.clone(), self.cur_source.clone());
+                // An exported function exports its new definition.
+                if self.func_exports && self.vars.contains_key(&format!("BASH_FUNC_{name}%%")) {
+                    self.export_function(name);
+                }
+                if self.func_src.get(name) != Some(&(self.cur_source.clone(), *line)) {
+                    Arc::make_mut(&mut self.func_src).insert(name.clone(), (self.cur_source.clone(), *line));
                 }
                 Ok(0)
+            }
+            Node::Arith { line, .. } | Node::Cond { line, .. } if !self.traps.is_empty() && !self.in_debug_trap && !self.debug_done => {
+                self.before_command(n, *line)?;
+                self.debug_done = true;
+                let r = self.run(n);
+                self.debug_done = false;
+                r
             }
             Node::Arith { expr, redirs, line } => self.with_redirs(redirs, |sh| {
                 sh.lineno = *line;
@@ -2064,6 +2223,25 @@ impl Shell {
         }
         let cmd = plain.first().and_then(|w| w.as_plain()).unwrap_or_default();
         let before = cmd == "readonly";
+        // declare/local/typeset -r NAME=(...): declare without -r, assign
+        // the arrays, then make them readonly.
+        let mut make_ro = false;
+        if !before {
+            let mut kept = Vec::with_capacity(plain.len());
+            for (i, w) in plain.into_iter().enumerate() {
+                match w.as_plain() {
+                    Some(p) if i > 0 && p.starts_with('-') && p.len() > 1 && p != "--" && p.contains('r') => {
+                        make_ro = true;
+                        let rest: String = p.chars().filter(|&c| c != 'r').collect();
+                        if rest != "-" {
+                            kept.push(Word::lit(&rest));
+                        }
+                    }
+                    _ => kept.push(w),
+                }
+            }
+            plain = kept;
+        }
         if before {
             for a in &arrays {
                 if let Err(e) = self.do_assign(a) {
@@ -2088,6 +2266,14 @@ impl Shell {
                         self.error(m);
                         return Ok(1);
                     }
+                }
+            }
+        }
+        if make_ro {
+            let vars = Arc::make_mut(&mut self.vars);
+            for a in &arrays {
+                if let Some(v) = vars.get_mut(&a.name) {
+                    v.readonly = true;
                 }
             }
         }
@@ -2390,13 +2576,54 @@ impl Shell {
         self.loop_depth = 0;
         self.func_depth += 1;
         self.locals.push(Vec::new());
-        let src = self.func_src.get(name).cloned().unwrap_or_else(|| self.cur_source.clone());
+        let (src, def_line) = self.func_src.get(name).cloned().unwrap_or_else(|| (self.cur_source.clone(), self.lineno));
         self.frames.push(Frame { name: name.to_string(), src: src.clone(), line: self.lineno, func: true });
         let saved_src = std::mem::replace(&mut self.cur_source, src);
         // getopts' place inside a cluster (-xyz), kept for the caller when
         // the function makes OPTIND local (bash 4.4+).
         let getopts_saved = (self.getopts_sub, self.vars.get("\u{1}getopts_ind").cloned());
-        let r = self.run(body);
+        // Traps a function doesn't inherit: ERR without set -E, RETURN
+        // without set -T (bash). Back afterwards unless it set its own.
+        let (hidden_err, hidden_ret) = if self.traps.is_empty() {
+            (None, None)
+        } else {
+            (if self.opts.errtrace { None } else { self.take_trap("ERR") }, if self.opts.functrace { None } else { self.take_trap("RETURN") })
+        };
+        let hidden_dbg = if !self.traps.is_empty() && !self.opts.functrace { self.take_trap("DEBUG") } else { None };
+        // bash runs an inherited DEBUG trap once on entry, at the line
+        // where the function was defined ($BASH_COMMAND is still the call).
+        if !self.in_debug_trap {
+            if let Some(t) = self.traps.get("DEBUG").filter(|t| !t.is_empty()).cloned() {
+                let call_line = self.lineno;
+                self.lineno = def_line;
+                self.in_debug_trap = true;
+                let e = self.run_trap(&t);
+                self.in_debug_trap = false;
+                self.lineno = call_line;
+                if let Err(c) = e {
+                    self.frames.pop();
+                    self.cur_source = saved_src;
+                    self.locals.pop();
+                    self.func_depth -= 1;
+                    self.loop_depth = saved_loop;
+                    self.positional = saved_pos;
+                    return Err(c);
+                }
+            }
+        }
+        let mut r = self.run(body);
+        if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+            if let Err(e) = self.run_trap(&t) {
+                r = Err(e);
+            }
+        }
+        for (name, t) in [("ERR", hidden_err), ("RETURN", hidden_ret), ("DEBUG", hidden_dbg)] {
+            if let Some(t) = t {
+                if !self.traps.contains_key(name) {
+                    Arc::make_mut(&mut self.traps).insert(name.to_string(), t);
+                }
+            }
+        }
         self.frames.pop();
         self.cur_source = saved_src;
         if let Some(frame) = self.locals.pop() {
@@ -2581,10 +2808,13 @@ impl Shell {
             if sh.is_bash {
                 sh.set_shell_vars();
             }
-            sh.arg0 = argv[0].clone();
-            sh.script_name = argv[0].clone();
-            sh.base_source = Some(argv[0].clone());
-            sh.cur_source = Arc::from(argv[0].as_str());
+            // Found on PATH: $0 and BASH_SOURCE are the path found, as in
+            // bash (scripts find their files from it).
+            let name = if argv[0].contains(['/', '\\']) { argv[0].clone() } else { qcore::display_path(path) };
+            sh.arg0 = name.clone();
+            sh.script_name = name.clone();
+            sh.base_source = Some(name.clone());
+            sh.cur_source = Arc::from(name.as_str());
             sh.positional = argv[1..].to_vec();
             for a in &iargs {
                 apply_shebang_opt(&mut sh, a);
