@@ -640,6 +640,69 @@ fn convert_path_only(a: &str) -> Option<String> {
     None
 }
 
+/// Convert the value of an environment variable for a native program, as
+/// MSYS2 does: a path, `-I/c/x`, or a list of paths, which becomes a `;`
+/// list. Options in a row (CFLAGS) are converted one by one. None when
+/// nothing in it is a POSIX path of ours.
+pub fn convert_env(v: &str) -> Option<String> {
+    if !v.contains('/') {
+        return None;
+    }
+    if v.starts_with('-') && v.contains(' ') {
+        let words: Vec<Option<String>> = v.split(' ').map(|w| if w.starts_with("//") { None } else { convert_arg(w) }).collect();
+        if words.iter().all(|w| w.is_none()) {
+            return None;
+        }
+        return Some(v.split(' ').zip(words).map(|(w, c)| c.unwrap_or_else(|| w.to_string())).collect::<Vec<_>>().join(" "));
+    }
+    // A `:` list of absolute POSIX paths, or a `;` list.
+    let sep = if v.contains(';') { ';' } else { ':' };
+    if v.contains(sep) && (sep == ';' || v.split(':').all(|p| p.is_empty() || p.starts_with('/')) && !v.starts_with("//")) {
+        let parts: Vec<Option<String>> = v.split(sep).map(convert_path_only).collect();
+        if parts.iter().all(|p| p.is_none()) {
+            return None;
+        }
+        return Some(v.split(sep).zip(parts).map(|(p, c)| c.unwrap_or_else(|| p.to_string())).collect::<Vec<_>>().join(";"));
+    }
+    if v.starts_with("//") { None } else { convert_arg(v) }
+}
+
+/// Libraries given the Unix way, `-L<dir> -l<name>` (what pkg-config
+/// prints), for compilers that would ignore them. cl, clang-cl and Intel's
+/// take a library by its file name; zig doesn't look in LIBRARY_PATH.
+/// `list` is that compiler's variable: LIB or LIBRARY_PATH.
+pub fn library_args(path: &Path, argv: &[String], cwd: &Path, list: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    let is_lib = |a: &String| a.len() > 2 && a.starts_with("-l") && !a.eq_ignore_ascii_case("-link");
+    if !argv.iter().any(is_lib) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    if stem == "zig" && argv.get(1).is_some_and(|a| a == "cc" || a == "c++") {
+        let mut v = argv.to_vec();
+        v.extend(split_path_list(&list("LIBRARY_PATH")?).iter().map(|d| format!("-L{d}")));
+        return Some(v);
+    }
+    if !matches!(stem.as_str(), "cl" | "clang-cl" | "icx" | "icx-cl" | "icpx" | "ifx") {
+        return None;
+    }
+    // After -link they are link.exe's; -LD and -LN are options of cl.
+    let end = argv.iter().position(|a| a.eq_ignore_ascii_case("-link") || a.eq_ignore_ascii_case("/link")).unwrap_or(argv.len());
+    let dir_of = |a: &String| a.strip_prefix("-L").filter(|d| d.contains(['/', '\\', ':'])).map(|d| cwd.join(qcore::posix_to_windows(d).unwrap_or_else(|| d.to_string())));
+    let mut dirs: Vec<PathBuf> = argv[..end].iter().filter_map(dir_of).collect();
+    dirs.extend(split_path_list(&list("LIB").unwrap_or_default()).into_iter().map(PathBuf::from));
+    let find = |n: &str| dirs.iter().find_map(|d| [format!("{n}.lib"), format!("lib{n}.lib")].iter().map(|f| d.join(f)).find(|p| qcore::is_file(p)));
+    let mut out = Vec::with_capacity(argv.len());
+    for (i, a) in argv.iter().enumerate() {
+        if i < end && is_lib(a) {
+            // One that isn't there (-lm) is ignored by the compiler as before.
+            out.push(find(&a[2..]).map(|p| qcore::display_path(&p)).unwrap_or_else(|| a.clone()));
+        } else if i >= end || dir_of(a).is_none() {
+            out.push(a.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Write a response file for long command lines, if the tool supports it.
 pub fn response_file(path: &Path, argv: &[String]) -> std::io::Result<Option<PathBuf>> {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -696,6 +759,43 @@ mod tests {
         assert_eq!(split_path_list("/usr/bin:/bin;C:/x"), vec!["/usr/bin", "/bin", "C:/x"]);
         assert_eq!(split_path_list("/opt/x:C:/y"), vec!["/opt/x", "C:/y"]);
         assert_eq!(native_path_list("/c/foo:C:/bar"), r"C:\foo;C:\bar");
+    }
+
+    #[test]
+    fn environment_values() {
+        for (v, want) in [
+            ("/c/foo", "C:/foo"),
+            ("/c/foo bar/x", "C:/foo bar/x"),
+            ("/c/foo;C:/z;/d/bar", "C:/foo;C:/z;D:/bar"),
+            ("/c/foo:/c/bar", "C:/foo;C:/bar"),
+            ("-I/c/foo", "-IC:/foo"),
+            ("-O2 -I/c/foo -L/d/x --sysroot=/c/s", "-O2 -IC:/foo -LD:/x --sysroot=C:/s"),
+            ("--x=/c/foo", "--x=C:/foo"),
+        ] {
+            assert_eq!(convert_env(v).as_deref(), Some(want), "{v}");
+        }
+        for v in ["", "/c", "C:/a", "C:/a:/c/b", "//srv/x", "//c", "/usr/bin", "/usr/bin:/bin", "http://x/c/y", "a /c/foo", "a/b;c/d", "- /x"] {
+            assert_eq!(convert_env(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn unix_library_arguments() {
+        let dir = std::env::temp_dir().join(format!("qpsh-libargs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        for f in ["z.lib", "libpng16.lib"] {
+            std::fs::write(dir.join("lib").join(f), "").unwrap();
+        }
+        let d = qcore::display_path(&dir.join("lib"));
+        let run = |exe: &str, args: &str| {
+            let argv: Vec<String> = format!("x {args}").split(' ').map(|s| s.to_string()).collect();
+            library_args(Path::new(exe), &argv, &dir, |v| (v == "LIBRARY_PATH").then(|| d.clone())).map(|v| v[1..].join(" "))
+        };
+        assert_eq!(run("C:/x/cl.exe", &format!("a.c -LD -L{d} -lz -lpng16 -lm -link -lz")).unwrap(), format!("a.c -LD {d}/z.lib {d}/libpng16.lib -lm -link -lz"));
+        assert_eq!(run("clang-cl.exe", "a.c -Llib -lz -Llib/").unwrap(), format!("a.c -Llib {d}/z.lib"));
+        assert_eq!(run("zig.exe", "cc a.c -lz").unwrap(), format!("cc a.c -lz -L{d}"));
+        assert_eq!((run("cl.exe", "a.c -link"), run("gcc.exe", "a.c -lz")), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

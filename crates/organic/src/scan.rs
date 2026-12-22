@@ -1095,13 +1095,13 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
         "bzip2" | "bz2" | "bzlib" => ("bzip2", "bzip2"),
         "liblzma" | "lzma" => ("liblzma-devel", "liblzma"),
         "zstd" | "libzstd" => ("zstd", "zstd"),
-        "lz4" | "liblz4" => ("lz4-c", "lz4"),
+        "lz4" | "liblz4" | "lz4-c" => ("lz4-c", "lz4"),
         "iconv" | "libiconv" => ("libiconv", "libiconv"),
         "intl" | "libintl" => ("libintl-devel", "gettext"),
         "sqlite3" | "sqlite" => ("libsqlite", "sqlite3"),
         "postgresql" | "pq" | "libpq" => ("libpq", "libpq"),
         "protobuf" | "libprotobuf" => ("libprotobuf", "protobuf"),
-        "absl" => ("libabseil", "abseil"),
+        "absl" | "abseil" | "libabseil" => ("libabseil", "abseil"),
         "eigen3" | "eigen" => ("eigen", "eigen3"),
         "glfw3" | "glfw" => ("glfw", "glfw3"),
         "openal" | "openal-soft" => ("openal-soft", "openal-soft"),
@@ -1172,6 +1172,13 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
         "bsdxml" => ("expat", "expat"),
         _ => return None,
     })
+}
+
+/// conda-forge's name for a library known by another (`flac`, `sqlite3`),
+/// if it is among `names`.
+pub fn conda_name(n: &str, names: &[String]) -> Option<String> {
+    let found = alias(&n.to_ascii_lowercase())?.0;
+    (found != n && names.binary_search_by(|x| x.as_str().cmp(found)).is_ok()).then(|| found.to_string())
 }
 
 /// vcpkg's name for a conda-forge library.
@@ -1254,7 +1261,9 @@ pub fn python_packages(chan: &crate::conda::Channel, names: &[String]) -> HashSe
                     if let Some(r) = rs.first() {
                         let b = r.build.as_bytes();
                         let py_build = b.starts_with(b"py") && b.get(2).is_some_and(|c| c.is_ascii_digit() || *c == b'_' || *c == b'h');
-                        if r.noarch == "python" || py_build {
+                        // Every build of it for some Python (boost).
+                        let needs_python = rs.iter().all(|r| r.depends.iter().any(|d| d == "python" || d.starts_with("python ") || d.starts_with("python_abi")));
+                        if r.noarch == "python" || py_build || needs_python {
                             found.lock().unwrap().insert(n);
                         }
                     }
@@ -1670,5 +1679,14 @@ enabled frei0r            && require_headers "frei0r.h"
         // The first name the build accepts is tried everywhere first.
         assert_eq!(r(&w(Kind::Cmake, &["WolfSSL", "zlib"])), Some(("wolfssl".into(), Source::Vcpkg)));
         assert!(unix_only("alsa") && unix_only("libdrm") && unix_only("xcb-shm") && !unix_only("zlib"));
+    }
+
+    #[test]
+    fn names_elsewhere() {
+        for (conda, vcpkg) in [("libabseil", "abseil"), ("lz4-c", "lz4"), ("libboost-devel", "boost"), ("liblzma-devel", "liblzma"), ("libtiff", "tiff"), ("fmt", "fmt"), ("tbb-devel", "tbb"), ("libprotobuf", "protobuf"), ("opencv", "opencv")] {
+            assert_eq!(vcpkg_name(conda), vcpkg, "{conda}");
+        }
+        let names: Vec<String> = ["libflac", "libsqlite", "zlib"].iter().map(|s| s.to_string()).collect();
+        assert_eq!((conda_name("FLAC", &names).as_deref(), conda_name("zlib", &names), conda_name("curl", &names)), (Some("libflac"), None, None));
     }
 }

@@ -197,6 +197,41 @@ pub fn builder(f: Family, env: &[(String, String)]) -> Option<PathBuf> {
     }
 }
 
+/// Before the path of zig at the end of a copy of qpsh that stands for gcc.
+pub const ZIG_TRAILER: &str = "\nqpsh runs this zig as gcc: ";
+
+/// zig under the names of MinGW's gcc, which vcpkg's triplets look for, in
+/// a directory of their own (see qpsh's zigcc.rs): the one called gcc.
+pub fn zig_as_gcc(zig: &Path) -> std::io::Result<PathBuf> {
+    // The program itself, not a package manager's link to it: an update
+    // of zig is another compiler.
+    let zig = std::fs::canonicalize(zig)?;
+    let zig = zig.to_string_lossy();
+    let zig = zig.strip_prefix(r"\\?\").unwrap_or(&zig).to_string();
+    let size = std::fs::metadata(&zig)?.len();
+    let id: String = qcore::hash::hex(&qcore::hash::sha256(format!("{zig} {size}").as_bytes()))[..12].to_string();
+    let dir = crate::conda::cache_root().join("zig").join(id);
+    let done = dir.join("x86_64-w64-mingw32-gcc.exe");
+    if done.is_file() {
+        return Ok(done);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut program = std::fs::read(std::env::current_exe()?)?;
+    program.extend(format!("{ZIG_TRAILER}{zig}\n{size}\n").into_bytes());
+    let part = dir.join("part");
+    std::fs::write(&part, program)?;
+    for arch in ["aarch64", "x86_64"] {
+        for tool in ["g++", "ar", "ranlib", "windres", "dlltool", "objcopy", "gcc"] {
+            let name = dir.join(format!("{arch}-w64-mingw32-{tool}.exe"));
+            if !name.is_file() {
+                std::fs::hard_link(&part, &name).or_else(|_| std::fs::copy(&part, &name).map(|_| ()))?;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&part);
+    Ok(done)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibKind {
     /// An import library of a DLL with mostly C functions.
@@ -227,7 +262,8 @@ pub fn lib_kind(lib: &Path) -> Option<LibKind> {
     let names = table.get(4 + n.checked_mul(4)?..)?;
     let (mut c, mut cxx, mut import) = (0usize, 0usize, false);
     for s in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        if s.starts_with(b"__IMPORT_DESCRIPTOR") {
+        if s.starts_with(b"__IMPORT_DESCRIPTOR") || s.starts_with(b"_head_") || s.ends_with(b"_iname") {
+            // The last two in GNU dlltool's (gmp and mpfr are made with gcc).
             import = true;
         } else if s.starts_with(b"__NULL_IMPORT") || s[0] == 0x7f {
         } else if s.strip_prefix(b"__imp_").unwrap_or(s).starts_with(b"?") {
@@ -244,17 +280,25 @@ pub fn lib_kind(lib: &Path) -> Option<LibKind> {
 }
 
 /// Whether an installed conda-forge package is of use to a MinGW compiler:
-/// it has a C library with a DLL, or no libraries at all (headers, tools).
-pub fn works_with_mingw(env_dir: &Path, files: &[String]) -> bool {
-    let mut libs = files
+/// the library it is named after is a DLL with C functions, or without one
+/// of that name most of its DLLs are, or it has none (headers, tools).
+pub fn works_with_mingw(env_dir: &Path, package: &str, files: &[String]) -> bool {
+    // libflac, FLAC.lib; libpng, libpng16.lib.
+    let plain = |s: &str| s.to_ascii_lowercase().trim_start_matches("lib").trim_end_matches("-devel").trim_end_matches("-dev").trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == '_').to_string();
+    let libs: Vec<(String, LibKind)> = files
         .iter()
-        .filter(|f| {
+        .filter_map(|f| {
             let l = f.to_ascii_lowercase();
-            l.starts_with("library/lib/") && l.ends_with(".lib") && !l["library/lib/".len()..].contains('/')
+            let name = l.strip_prefix("library/lib/")?.strip_suffix(".lib")?;
+            (!name.contains('/')).then(|| Some((plain(name), lib_kind(&env_dir.join(f))?)))?
         })
-        .filter_map(|f| lib_kind(&env_dir.join(f)))
-        .peekable();
-    libs.peek().is_none() || libs.any(|k| k == LibKind::C)
+        .collect();
+    let own: Vec<LibKind> = libs.iter().filter(|(n, _)| *n == plain(package)).map(|(_, k)| *k).collect();
+    if !own.is_empty() {
+        return own.contains(&LibKind::C);
+    }
+    let count = |k: LibKind| libs.iter().filter(|(_, x)| *x == k).count();
+    libs.is_empty() || count(LibKind::C) > 0 && count(LibKind::C) >= count(LibKind::Cxx)
 }
 
 #[cfg(test)]
@@ -310,9 +354,13 @@ mod tests {
         std::fs::write(dir.join("Library/lib/x.lib"), "not a library").unwrap();
         let kind = |f: &str| lib_kind(&dir.join(f));
         assert_eq!((kind(&c), kind(&cxx), kind(&st), kind("Library/lib/x.lib")), (Some(LibKind::C), Some(LibKind::Cxx), Some(LibKind::Static), None));
-        let works = |f: &[&String]| works_with_mingw(&dir, &f.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert!(works(&[&c]) && works(&[&cxx, &c]) && works(&[&"Library/include/x.h".to_string()]));
-        assert!(!works(&[&cxx]) && !works(&[&st]));
+        let gnu = lib("gmp.lib", &["_head_gmp_10_dll", "gmp_10_dll_iname", "__gmpz_add"]);
+        assert_eq!(kind(&gnu), Some(LibKind::C));
+        let works = |p: &str, f: &[&String]| works_with_mingw(&dir, p, &f.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(works("zlib", &[&c]) && works("x", &[&cxx, &c]) && works("x", &[&"Library/include/x.h".to_string()]));
+        assert!(!works("x", &[&cxx]) && !works("x", &[&st]));
+        // The library a package is named after decides.
+        assert!(!works("libfmt", &[&cxx, &c]) && works("libz-devel", &[&cxx, &c]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

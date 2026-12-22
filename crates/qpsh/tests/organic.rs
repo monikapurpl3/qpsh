@@ -44,7 +44,8 @@ fn qpsh(script: &str, cwd: &Path) -> String {
         .env_remove("ORGANIC_PREFIX")
         .env_remove("INCLUDE")
         .env_remove("LIB")
-        .env_remove("CPATH")
+        .env_remove("C_INCLUDE_PATH")
+        .env_remove("CPLUS_INCLUDE_PATH")
         .env_remove("LIBRARY_PATH")
         .env_remove("CC")
         .env_remove("CXX")
@@ -193,17 +194,17 @@ fn libraries_follow_the_compiler() {
         std::fs::create_dir_all(proj.join(d)).unwrap();
     }
     std::fs::write(proj.join("organic.toml"), "[dependencies]\nzlib = \"*\"\n").unwrap();
-    std::fs::write(proj.join("show.sh"), "echo \"$1 $CPATH\"\n").unwrap();
-    std::fs::write(proj.join("cl.sh"), "export CC=cl\necho \"$1 $CPATH\"\n").unwrap();
-    std::fs::write(proj.join("Makefile"), "all:\n\t@echo \"$(N) $$CPATH\"\n").unwrap();
-    let script = "cd proj; echo \"default $CPATH\"\n\
-        CC=gcc sh show.sh one-command; echo \"after $CPATH\"\n\
+    std::fs::write(proj.join("show.sh"), "echo \"$1 $C_INCLUDE_PATH\"\n").unwrap();
+    std::fs::write(proj.join("cl.sh"), "export CC=cl\necho \"$1 $C_INCLUDE_PATH\"\n").unwrap();
+    std::fs::write(proj.join("Makefile"), "all:\n\t@echo \"$(N) $$C_INCLUDE_PATH\"\n").unwrap();
+    let script = "cd proj; echo \"default $C_INCLUDE_PATH\"\n\
+        CC=gcc sh show.sh one-command; echo \"after $C_INCLUDE_PATH\"\n\
         make -s N=make-CC CC=gcc; make -s N=make\n\
-        export CC='ccache gcc'; echo \"exported $CPATH\"; sh cl.sh child-cl\n\
-        CC='zig cc'; echo \"zig $CPATH\"\n\
-        cd ..; echo \"left ${CPATH:-none}\"; cd proj/src; unset CC; echo \"unset $CPATH\"\n\
+        export CC='ccache gcc'; echo \"exported $C_INCLUDE_PATH\"; sh cl.sh child-cl\n\
+        CC='zig cc'; echo \"zig $C_INCLUDE_PATH\"\n\
+        cd ..; echo \"left ${C_INCLUDE_PATH:-none}\"; cd proj/src; unset CC; echo \"unset $C_INCLUDE_PATH\"\n\
         CXX=x86_64-w64-mingw32-g++ sh ../show.sh CXX; ORGANIC_TOOLCHAIN=gnu CC=cl sh ../show.sh variable\n\
-        organic toolchain; printf '\\n[organic]\\ntoolchain = \"gnu\"\\n' >> ../organic.toml; organic toolchain; echo \"project $CPATH\"\n\
+        organic toolchain; printf '\\n[organic]\\ntoolchain = \"gnu\"\\n' >> ../organic.toml; organic toolchain; echo \"project $C_INCLUDE_PATH\"\n\
         organic toolchain nonsense; echo \"status $?\"\n";
     let out = qpsh(script, &root)
         .replace(&slash(&root), "<ROOT>")

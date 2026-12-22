@@ -55,8 +55,8 @@ Usage: organic [COMMAND]
   organic which NAME   where NAME comes from, with its flags
   organic env [--sh|--cmd|--pwsh]
                        commands that set PATH, INCLUDE, LIB, PKG_CONFIG_PATH,
-                       CMAKE_PREFIX_PATH, CPATH and LIBRARY_PATH for other
-                       shells
+                       CMAKE_PREFIX_PATH, C_INCLUDE_PATH,
+                       CPLUS_INCLUDE_PATH and LIBRARY_PATH for other shells
   organic pkg-config ARGS...
                        same as pkg-config
 
@@ -368,13 +368,27 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let mpath = p.root.join(project::MANIFEST);
             let mut m = Manifest::read(&mpath);
             let original = std::fs::read(&mpath).ok();
+            let had: Vec<String> = m.deps.iter().map(|(n, _)| n.clone()).collect();
             let mut changed = false;
             let have_vcpkg = project::find_vcpkg(&env).is_some();
             let mut on_conda_forge: Option<Vec<String>> = None;
             for n in &names {
                 match action {
                     "add" => {
-                        let ms = conda::MatchSpec::parse(n);
+                        let mut ms = conda::MatchSpec::parse(n);
+                        if !vcpkg_flag && !ms.name.is_empty() && !m.vcpkg.iter().chain(&m.deps).any(|(k, _)| *k == ms.name) {
+                            let chan = conda::Channel::new(&m.channel, refresh);
+                            let all = on_conda_forge.get_or_insert_with(|| chan.all_names().unwrap_or_default());
+                            if let Some(real) = scan::conda_name(&ms.name, all) {
+                                // Not there, or taken by a Python package
+                                // (boost, protobuf, lz4).
+                                let python = || !names.iter().chain(&had).any(|n| n == "python") && scan::python_packages(&chan, &[ms.name.clone()]).contains(&ms.name);
+                                if all.binary_search(&ms.name).is_err() || python() {
+                                    let _ = writeln!(ctx.stderr, "organic: {} is called {real} on {}", ms.name, m.channel);
+                                    ms.name = real;
+                                }
+                            }
+                        }
                         if ms.name.is_empty() {
                             let _ = writeln!(ctx.stderr, "organic: bad package spec '{n}'");
                             return 2;
@@ -446,7 +460,7 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                 if r.is_ok() && action == "add" {
                     // A package without headers or import libraries (dav1d,
                     // libdav1d on conda-forge) usually has a -devel companion.
-                    let added: Vec<String> = names.iter().map(|n| conda::MatchSpec::parse(n).name).collect();
+                    let added: Vec<String> = m.deps.iter().map(|(n, _)| n.clone()).filter(|n| !had.contains(n)).collect();
                     let companions = project::dev_companions(&p, &m, &added);
                     if !companions.is_empty() {
                         for (pkg, dev) in &companions {

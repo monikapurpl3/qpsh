@@ -1256,7 +1256,21 @@ impl Shell {
             }
         }
         pairs.sort();
-        let block = sys::env_block(&pairs);
+        // Native programs don't know /c/x.
+        let converted: Vec<(usize, String)> = if std::env::var_os("QPSH_NOARGCONV").is_none() {
+            pairs.iter().enumerate().filter(|(_, (k, _))| k != "PATH").filter_map(|(i, (_, v))| Some((i, lookup::convert_env(v)?))).collect()
+        } else {
+            Vec::new()
+        };
+        let block = if converted.is_empty() {
+            sys::env_block(&pairs)
+        } else {
+            let mut native = pairs.clone();
+            for (i, v) in converted {
+                native[i].1 = v;
+            }
+            sys::env_block(&native)
+        };
         self.env_cache = Some((self.env_gen, Arc::new(pairs), Arc::new(block)));
     }
 
@@ -3157,6 +3171,8 @@ impl Shell {
     /// Build the command line for a native program and spawn it.
     pub fn spawn_external(&mut self, path: &Path, argv: &[String]) -> std::io::Result<sys::Child> {
         let conv = std::env::var_os("QPSH_NOARGCONV").is_none();
+        let with_libs = if conv { lookup::library_args(path, argv, &self.cwd, |v| self.get(v)) } else { None };
+        let argv = with_libs.as_deref().unwrap_or(argv);
         let mut line = String::with_capacity(256);
         let app = path.to_string_lossy().replace('/', "\\");
         sys::quote_arg(&mut line, &app, false);

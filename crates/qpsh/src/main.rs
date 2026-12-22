@@ -13,6 +13,7 @@ mod lineedit;
 mod makeworker;
 mod shell;
 mod sys;
+mod zigcc;
 
 use shell::exec::{Ctl, Shell};
 use shell::io::{FdReader, FdWriter};
@@ -36,6 +37,9 @@ fn main() {
         let _ = writeln!(e, "qpsh: internal error: {msg}{loc}");
     }));
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(st) = args.first().and_then(|a| zigcc::main(&prog_name(a), &args[1..])) {
+        std::process::exit(st);
+    }
     // Deeply recursive scripts need a big stack; the main thread's is 1 MB.
     let t = std::thread::Builder::new().name("qpsh".into()).stack_size(256 << 20).spawn(move || real_main(args));
     let code = match t {

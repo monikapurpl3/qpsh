@@ -294,14 +294,26 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname");
     // Build tools that look for the compiler on PATH themselves (CMake's
     // Makefile and Ninja generators, Meson, Ninja running cl).
-    let finds_compiler = matches!(base.as_str(), "cmake" | "meson" | "ninja") && path.is_some();
-    let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++")
+    // nvcc only works with cl.
+    let build_tool = matches!(base.as_str(), "cmake" | "meson" | "ninja" | "nvcc") && path.is_some();
+    // They get the environment of the compiler they will use: with CC=icx
+    // Intel's, and none for gcc.
+    let env = || -> Vec<(String, String)> { ["CC", "CXX", "PATH", organic::toolchain::VAR].iter().filter_map(|&k| Some((k.to_string(), sh.get(k)?))).collect() };
+    let finds_compiler = build_tool && (base == "nvcc" || !organic::family_from(&sh.cwd, &env()).0.mingw());
+    let is_intel = |b: &str| matches!(b, "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp");
+    if build_tool {
+        let named = ["CC", "CXX", "FC"].iter().filter_map(|k| sh.get(k)).find_map(|v| v.split_whitespace().map(|w| w.trim_end_matches(".exe")).find(|w| is_intel(w)).map(|w| w.to_string()));
+        if let Some(cc) = named.filter(|cc| crate::shell::lookup::find_in_path(sh, cc).is_none()) {
+            return auto_import(sh, &cc, None);
+        }
+    }
+    let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++" | "flang" | "flang-new" | "gfortran" | "f77" | "f95" | "fc")
         && path.is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
             !s.contains("msys") && !s.contains("mingw") && !s.contains("cygwin") && !s.contains("ucrt64") && !s.contains("clang64")
-                && (s.contains("clang") || base.starts_with("clang") || base == "lld-link")
+                && (s.contains("clang") || s.contains("flang") || base.starts_with("clang") || base == "lld-link")
         });
-    let intel = matches!(base.as_str(), "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp") && path.is_none();
+    let intel = is_intel(&base) && path.is_none();
     // An MSVC or Windows SDK tool run by its full path (FFmpeg's mslink:
     // "$(dirname cl)/link"; CMake's rc and mt) still needs LIB/INCLUDE; a
     // tool of the same name elsewhere doesn't.

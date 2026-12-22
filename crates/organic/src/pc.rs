@@ -211,6 +211,12 @@ pub struct Pc {
 }
 
 impl Pc {
+    /// Whether this is a static library and nothing else: one of vcpkg's
+    /// static triplets. What it needs has to be linked too, `--static` or not.
+    fn static_only(&self) -> bool {
+        let p = qcore::display_path(&self.path).to_ascii_lowercase();
+        p.split_once("/vcpkg_installed/").and_then(|(_, r)| r.split('/').next()).is_some_and(|t| t.contains("-static"))
+    }
     pub fn field(&self, k: &str) -> &str {
         self.fields.get(&k.to_ascii_lowercase()).map(|s| s.as_str()).unwrap_or("")
     }
@@ -908,7 +914,8 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             }
             seen.push(pc.module.clone());
             let mut kids: Vec<(Dep, bool)> = parse_deps(pc.field("requires")).into_iter().map(|d| (d, private)).collect();
-            kids.extend(parse_deps(pc.field("requires.private")).into_iter().map(|d| (d, true)));
+            let hide = private || !pc.static_only();
+            kids.extend(parse_deps(pc.field("requires.private")).into_iter().map(|d| (d, hide)));
             let mut push_kids = Vec::new();
             for (d, priv_) in kids {
                 match db.load(&d.name) {
@@ -1037,7 +1044,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                     continue;
                 }
                 fr.extend(fragments(pc.field("libs")));
-                if o.static_ {
+                if o.static_ || pc.static_only() {
                     fr.extend(fragments(pc.field("libs.private")));
                 }
             }

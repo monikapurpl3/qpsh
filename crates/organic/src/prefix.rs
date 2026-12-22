@@ -110,7 +110,11 @@ pub(crate) fn preferred_triplets(env: &[(String, String)], family: Family) -> Ve
         }
     }
     let arm = getenv(env, "PROCESSOR_ARCHITECTURE").is_some_and(|a| a.eq_ignore_ascii_case("ARM64"));
-    let base: &[&str] = if family.mingw() && arm {
+    let base: &[&str] = if family == Family::Zig {
+        // Static, as is usual with zig, whose linker also doesn't export a
+        // DLL's functions by itself as GNU ld does.
+        if arm { &["arm64-mingw-static-release", "arm64-mingw-static"] } else { &["x64-mingw-static-release", "x64-mingw-static"] }
+    } else if family.mingw() && arm {
         &["arm64-mingw-dynamic", "arm64-mingw-static"]
     } else if family.mingw() {
         &["x64-mingw-dynamic-release", "x64-mingw-dynamic", "x64-mingw-static-release", "x64-mingw-static", "x86-mingw-dynamic", "x86-mingw-static"]
@@ -514,8 +518,11 @@ pub const VARS: &[VarSpec] = &[
     VarSpec { name: "LIB", backslashes: true },
     VarSpec { name: "PKG_CONFIG_PATH", backslashes: false },
     VarSpec { name: "CMAKE_PREFIX_PATH", backslashes: false },
-    // gcc's (and clang's) INCLUDE and LIB.
-    VarSpec { name: "CPATH", backslashes: false },
+    // gcc's (and clang's) INCLUDE and LIB. Not CPATH: its directories come
+    // before those a build gives with -isystem, and could hold another
+    // version of a library than the one it found.
+    VarSpec { name: "C_INCLUDE_PATH", backslashes: false },
+    VarSpec { name: "CPLUS_INCLUDE_PATH", backslashes: false },
     VarSpec { name: "LIBRARY_PATH", backslashes: false },
 ];
 
@@ -531,7 +538,7 @@ pub fn entries(prefixes: &[Prefix]) -> Vec<(&'static str, Vec<String>)> {
             for p in prefixes {
                 let dirs = match v.name {
                     "PATH" => p.bin_dirs(),
-                    "INCLUDE" | "CPATH" => p.include_dirs(),
+                    "INCLUDE" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" => p.include_dirs(),
                     "LIB" | "LIBRARY_PATH" => p.lib_dirs(),
                     "PKG_CONFIG_PATH" => p.pkgconfig_dirs(),
                     _ => vec![p.root.clone()],

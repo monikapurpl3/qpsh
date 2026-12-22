@@ -531,16 +531,35 @@ fn vcpkg_env(ctx: &qcore::Ctx, exe: &Path) -> Vec<(String, String)> {
     env
 }
 
+fn path_of(env: &[(String, String)]) -> String {
+    env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default()
+}
+
+fn with_path(mut env: Vec<(String, String)>, path: String) -> Vec<(String, String)> {
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+    env.push(("PATH".into(), path));
+    env
+}
+
 /// `env` with the project's own programs on PATH: a gcc that was installed
 /// a moment ago isn't on this shell's yet.
-fn with_env_bin(p: &Project, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+fn with_env_bin(p: &Project, env: Vec<(String, String)>) -> Vec<(String, String)> {
     let bin = p.env_dir().join("Library").join("bin");
-    if bin.is_dir() {
-        let old = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default();
-        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
-        env.push(("PATH".into(), format!("{};{}", qcore::display_path(&bin), crate::prefix::split_list(&old).join(";"))));
+    if !bin.is_dir() {
+        return env;
     }
-    env
+    let path = format!("{};{}", qcore::display_path(&bin), crate::prefix::split_list(&path_of(&env)).join(";"));
+    with_path(env, path)
+}
+
+/// `env` for building with a MinGW compiler: that one and Windows on PATH,
+/// nothing else. vcpkg's MinGW triplets make PATH part of what a build is
+/// known by, and would build everything again after any change to it.
+fn for_builder(env: Vec<(String, String)>, compiler: &Path) -> Vec<(String, String)> {
+    let dir = compiler.parent().map(qcore::display_path).unwrap_or_default();
+    let windows = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SystemRoot")).map(|(_, v)| v.replace('\\', "/")).unwrap_or_else(|| "C:/Windows".into());
+    let path = format!("{dir};{windows}/System32;{windows};{windows}/System32/Wbem;{windows}/System32/WindowsPowerShell/v1.0").replace('/', "\\");
+    with_path(env, path)
 }
 
 pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
@@ -623,7 +642,13 @@ pub fn for_vcpkg(p: &Project, m: &Manifest) -> Vec<(String, String)> {
             continue;
         }
         let Some(inst) = of(n) else { continue };
-        if !crate::toolchain::works_with_mingw(&p.env_dir(), &inst.files) {
+        // The libraries of libboost-devel are in libboost.
+        let base = n.trim_end_matches("-devel").trim_end_matches("-dev");
+        let mut files = inst.files.clone();
+        if base != n && !files.iter().any(|f| f.to_ascii_lowercase().ends_with(".lib")) {
+            files.extend(of(base).map(|i| i.files.clone()).unwrap_or_default());
+        }
+        if !crate::toolchain::works_with_mingw(&p.env_dir(), base, &files) {
             let port = crate::scan::vcpkg_name(n);
             if !out.iter().any(|(_, q)| *q == port) && !m.vcpkg.iter().any(|(k, _)| *k == port) {
                 out.push((n.clone(), port));
@@ -691,7 +716,15 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         }
         return set_lock_baseline(&p.lock(), None);
     }
-    let replaced = if family.mingw() { replaced } else { Vec::new() };
+    let mut replaced = if family.mingw() { replaced } else { Vec::new() };
+    if !replaced.is_empty() {
+        let ports = crate::scan::vcpkg_ports(ctx.env);
+        let has = |port: &String| ports.is_empty() || ports.binary_search(port).is_ok();
+        for (n, _) in replaced.iter().filter(|(_, port)| !has(port)) {
+            let _ = writeln!(ctx.stderr, "organic: {n} is C++ made with MSVC, which {} can't link, and vcpkg doesn't have it", family.compiler());
+        }
+        replaced.retain(|(_, port)| has(port));
+    }
     if m.vcpkg.is_empty() && replaced.is_empty() {
         return Ok(());
     }
@@ -699,9 +732,9 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         let how = if family == Family::Gnu { ": `organic add gcc gxx` installs one" } else { "" };
         return Err(format!("{} isn't on PATH, and it has to build {}{how}", family.compiler(), m.vcpkg.iter().map(|(n, _)| n).chain(replaced.iter().map(|(n, _)| n)).cloned().collect::<Vec<_>>().join(", ")));
     }
-    for (n, port) in &replaced {
-        let as_port = if n == port { String::new() } else { format!(" ({port} there)") };
-        let _ = writeln!(ctx.stderr, "organic: {n}: conda-forge's is C++ made with MSVC, which {} can't link; vcpkg builds it instead{as_port}", family.compiler());
+    if !replaced.is_empty() {
+        let names: Vec<&str> = replaced.iter().map(|(n, _)| n.as_str()).collect();
+        let _ = writeln!(ctx.stderr, "organic: conda-forge's {} {} C++ made with MSVC, which {} can't link", names.join(", "), if names.len() == 1 { "is" } else { "are" }, family.compiler());
     }
     let dir = p.vcpkg_dir(family);
     let lock = p.lock();
@@ -743,7 +776,13 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     // A dry run first: a name vcpkg doesn't know fails before anything is
     // built, with a message about the name rather than vcpkg's plan.
     let root = exe.parent().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-    let env = with_env_bin(p, vcpkg_env(ctx, &exe));
+    let mut env = with_env_bin(p, vcpkg_env(ctx, &exe));
+    if let Some(mut compiler) = crate::toolchain::builder(family, &env) {
+        if family == Family::Zig {
+            compiler = crate::toolchain::zig_as_gcc(&compiler).map_err(|e| format!("could not set zig up for vcpkg: {e}"))?;
+        }
+        env = for_builder(env, &compiler);
+    }
     let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
     let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
     let _ = ctx.stdout.flush();
@@ -775,9 +814,16 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     }
     let mut argv = vec![exe_s, "install".into(), "--no-print-usage".into(), "--x-wait-for-lock".into()];
     argv.extend(opts);
+    // Builds happen under a short path: compilers and CMake still stop at
+    // 260 characters, and vcpkg's own directories in a project use up 150.
+    let work = cache_root().join("b").join(&qcore::hash::hex(&qcore::hash::sha256(qcore::display_path(&dir).to_lowercase().as_bytes()))[..8]);
+    argv.push(format!("--x-buildtrees-root={}", qcore::display_path(&work)));
+    argv.push("--clean-buildtrees-after-build".into());
+    argv.push("--clean-packages-after-build".into());
     if run_env(ctx, &argv, &dir, Some(env)) != 0 {
-        return Err("vcpkg install failed".into());
+        return Err(format!("vcpkg install failed; its logs are in {}", qcore::display_path(&work)));
     }
+    let _ = std::fs::remove_dir_all(&work);
     if !p.global {
         let _ = std::fs::write(p.root.join(".organic").join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
     }
