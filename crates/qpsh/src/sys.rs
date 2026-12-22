@@ -485,28 +485,128 @@ pub fn ansi_to_wide(b: &[u8]) -> Vec<u16> {
     w
 }
 
-/// The console's code pages before qpsh set UTF-8 (input << 32 | output),
-/// 0 when untouched.
-static SAVED_CP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(sa: *const c_void, owner: BOOL, name: *const u16) -> HANDLE;
+    fn ReleaseMutex(h: HANDLE) -> BOOL;
+    fn CreateFileMappingW(file: HANDLE, sa: *const c_void, protect: u32, high: u32, low: u32, name: *const u16) -> HANDLE;
+    fn OpenFileMappingW(access: u32, inherit: BOOL, name: *const u16) -> HANDLE;
+    fn MapViewOfFile(h: HANDLE, access: u32, high: u32, low: u32, n: usize) -> *mut c_void;
+    fn UnmapViewOfFile(p: *const c_void) -> BOOL;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(h: HANDLE, class: i32, buf: *mut c_void, len: u32, got: *mut u32) -> i32;
+}
+
+const FILE_MAP_WRITE: u32 = 2;
+const FILE_MAP_READ: u32 = 4;
+const PAGE_READWRITE: u32 = 4;
+const ERROR_ALREADY_EXISTS: i32 = 183;
+
+/// This process's part in its console's code page: the shared record of
+/// the code pages the console had (input << 32 | output). The record lives
+/// as long as a qpsh in the console holds it, so the last one to exit
+/// finds that out by failing to open it again.
+struct ConsoleCp {
+    section: HANDLE,
+    view: *mut u64,
+    key: usize,
+}
+unsafe impl Send for ConsoleCp {}
+
+static CONSOLE_CP: std::sync::Mutex<Option<ConsoleCp>> = std::sync::Mutex::new(None);
+
+fn console_name(key: usize, what: &str) -> Vec<u16> {
+    wide_str(&format!("Local\\qpsh-console-{key:x}-{what}"))
+}
+
+/// Run `f` while no other qpsh sets or restores this console's code page.
+/// A lock that can't be had soon (a suspended process) is not waited for.
+fn with_console_lock<T>(key: usize, f: impl FnOnce() -> T) -> T {
+    // SAFETY: a named mutex we wait for, release and close.
+    unsafe {
+        let m = CreateMutexW(std::ptr::null(), 0, console_name(key, "lock").as_ptr());
+        // 0: acquired; 0x80: acquired from a process that died with it.
+        let held = !m.is_null() && matches!(WaitForSingleObject(m, 500), 0 | 0x80);
+        let r = f();
+        if held {
+            ReleaseMutex(m);
+        }
+        if !m.is_null() {
+            CloseHandle(m);
+        }
+        r
+    }
+}
 
 /// Switch the console to UTF-8 (as `chcp 65001`) while qpsh runs, so
 /// native programs that convert text through the console code page (cmd,
-/// C programs) produce UTF-8, in pipes too, like every qpsh tool.
-/// QPSH_UTF8_CONSOLE=0 leaves the code page alone.
+/// C programs) produce UTF-8, in pipes too, like every qpsh tool. Several
+/// qpsh processes often share a console (a parallel build starting `sh`):
+/// the first one's record of the old code pages is shared, and the last
+/// one restores them. QPSH_UTF8_CONSOLE=0 leaves the code page alone.
 pub fn set_utf8_console() {
     if std::env::var_os("QPSH_UTF8_CONSOLE").is_some_and(|v| v == "0") {
         return;
     }
-    // SAFETY: plain calls; 0 means there is no console.
+    // SAFETY: plain calls; an output code page of 0 means there is no
+    // console. The view is 8 bytes of a section made for them.
     unsafe {
-        let (i, o) = (GetConsoleCP(), GetConsoleOutputCP());
-        if o == 0 || (i == 65001 && o == 65001) {
+        if GetConsoleOutputCP() == 0 {
             return;
         }
-        SAVED_CP.store(((i as u64) << 32) | o as u64, std::sync::atomic::Ordering::SeqCst);
-        SetConsoleOutputCP(65001);
-        SetConsoleCP(65001);
+        // The console's host process (ProcessConsoleHostProcess) is what
+        // the processes in one console have in common.
+        let mut key = 0usize;
+        NtQueryInformationProcess(GetCurrentProcess(), 49, (&mut key as *mut usize).cast(), std::mem::size_of::<usize>() as u32, std::ptr::null_mut());
+        with_console_lock(key, || {
+            let mut slot = CONSOLE_CP.lock().unwrap_or_else(|e| e.into_inner());
+            let (i, o) = (GetConsoleCP(), GetConsoleOutputCP());
+            if slot.is_none() {
+                let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 8, console_name(key, "cp").as_ptr());
+                let first = io::Error::last_os_error().raw_os_error() != Some(ERROR_ALREADY_EXISTS);
+                if !section.is_null() {
+                    let view = MapViewOfFile(section, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 8).cast::<u64>();
+                    if view.is_null() {
+                        CloseHandle(section);
+                    } else {
+                        if first {
+                            view.write((i as u64) << 32 | o as u64);
+                        }
+                        *slot = Some(ConsoleCp { section, view, key });
+                    }
+                }
+            }
+            if (i, o) != (65001, 65001) {
+                SetConsoleOutputCP(65001);
+                SetConsoleCP(65001);
+            }
+        });
     }
+}
+
+/// When this is the last qpsh in its console, put back the code pages
+/// [`set_utf8_console`] replaced.
+pub fn restore_console_cp() {
+    // (try_lock: this also runs when the process has crashed.)
+    let Some(c) = CONSOLE_CP.try_lock().ok().and_then(|mut s| s.take()) else { return };
+    with_console_lock(c.key, || {
+        // SAFETY: the view and section made by set_utf8_console.
+        unsafe {
+            let old = c.view.read();
+            UnmapViewOfFile(c.view.cast());
+            CloseHandle(c.section);
+            let other = OpenFileMappingW(FILE_MAP_READ, 0, console_name(c.key, "cp").as_ptr());
+            if !other.is_null() {
+                CloseHandle(other);
+            } else if old != 65001 << 32 | 65001 {
+                SetConsoleCP((old >> 32) as u32);
+                SetConsoleOutputCP(old as u32);
+            }
+        }
+    });
 }
 
 #[link(name = "kernel32")]
@@ -604,18 +704,6 @@ unsafe fn alloc_hidden_console() -> bool {
         CloseHandle(pi.hThread);
     }
     ok
-}
-
-/// Put back the code pages [`set_utf8_console`] replaced.
-pub fn restore_console_cp() {
-    let v = SAVED_CP.swap(0, std::sync::atomic::Ordering::SeqCst);
-    if v != 0 {
-        // SAFETY: plain calls.
-        unsafe {
-            SetConsoleCP((v >> 32) as u32);
-            SetConsoleOutputCP(v as u32);
-        }
-    }
 }
 
 pub fn set_title(t: &str) {

@@ -162,3 +162,36 @@ fn no_console_parent() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "čćž.txt\n日本.txt\n");
     assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
 }
+
+/// Several qpsh processes in one console (a parallel build starting `sh`):
+/// one that exits must not take UTF-8 away from those still running, and
+/// the last one puts the console's code page back.
+#[test]
+fn console_shared_by_several_qpsh() {
+    use std::os::windows::process::CommandExt;
+    let d = tmp("sharedconsole");
+    std::fs::create_dir_all(d.join("u")).unwrap();
+    std::fs::write(d.join("u/čćž.txt"), "").unwrap();
+    let q = env!("CARGO_BIN_EXE_qpsh");
+    // The long one starts first, short ones come and go, then it lists.
+    std::fs::write(
+        d.join("t.cmd"),
+        format!(
+            "@echo off\r\nchcp 850 >nul\r\nchcp > before.txt\r\n\
+             start /b \"\" \"{q}\" -c \"sleep 0.6; cmd /d /c dir /b u > long.txt; touch done\"\r\n\
+             for /l %%i in (1,1,6) do \"{q}\" -c \"cmd /d /c dir /b u > short%%i.txt\"\r\n\
+             :wait\r\nif not exist done goto wait\r\n\"{q}\" -c \"sleep 0.3\"\r\nchcp > after.txt\r\n"
+        ),
+    )
+    .unwrap();
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let st = Command::new("cmd").args(["/d", "/c", ".\\t.cmd"]).current_dir(&d).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+    assert!(st.success());
+    let read = |n: &str| String::from_utf8_lossy(&std::fs::read(d.join(n)).unwrap()).trim().to_string();
+    assert_eq!(read("long.txt"), "čćž.txt");
+    for i in 1..=6 {
+        assert_eq!(read(&format!("short{i}.txt")), "čćž.txt", "short {i}");
+    }
+    assert!(read("before.txt").contains("850"));
+    assert_eq!(read("after.txt"), read("before.txt"));
+}
