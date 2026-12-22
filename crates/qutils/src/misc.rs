@@ -272,46 +272,80 @@ fn fmt_i128(x: i128, buf: &mut [u8; 48]) -> &[u8] {
 // factor
 // ---------------------------------------------------------------------------
 
-fn mulmod(a: u64, b: u64, m: u64) -> u64 {
-    ((a as u128 * b as u128) % m as u128) as u64
+/// Arithmetic modulo an odd number in Montgomery form: a product takes two
+/// multiplications instead of a 128-bit division.
+struct Mont {
+    n: u64,
+    /// -1/n mod 2^64.
+    ninv: u64,
+    /// 2^64 mod n (the number 1) and 2^128 mod n (to convert).
+    one: u64,
+    r2: u64,
 }
 
-fn powmod(mut b: u64, mut e: u64, m: u64) -> u64 {
-    let mut r = 1u64 % m;
-    b %= m;
-    while e > 0 {
-        if e & 1 == 1 {
-            r = mulmod(r, b, m);
+impl Mont {
+    fn new(n: u64) -> Mont {
+        // Newton's iteration doubles the correct bits: 3, 6, ... 96.
+        let mut inv = n;
+        for _ in 0..5 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(n.wrapping_mul(inv)));
         }
-        b = mulmod(b, b, m);
-        e >>= 1;
+        let one = ((1u128 << 64) % n as u128) as u64;
+        let r2 = ((one as u128 * one as u128) % n as u128) as u64;
+        Mont { n, ninv: inv.wrapping_neg(), one, r2 }
     }
-    r
+    #[inline]
+    fn mul(&self, a: u64, b: u64) -> u64 {
+        let t = a as u128 * b as u128;
+        let m = (t as u64).wrapping_mul(self.ninv);
+        let (sum, over) = t.overflowing_add(m as u128 * self.n as u128);
+        let r = (sum >> 64) as u64;
+        if over || r >= self.n { r.wrapping_sub(self.n) } else { r }
+    }
+    #[inline]
+    fn add(&self, a: u64, b: u64) -> u64 {
+        let (r, over) = a.overflowing_add(b);
+        if over || r >= self.n { r.wrapping_sub(self.n) } else { r }
+    }
+    fn from(&self, a: u64) -> u64 {
+        self.mul(a % self.n, self.r2)
+    }
+    fn pow(&self, mut b: u64, mut e: u64) -> u64 {
+        let mut r = self.one;
+        while e > 0 {
+            if e & 1 == 1 {
+                r = self.mul(r, b);
+            }
+            b = self.mul(b, b);
+            e >>= 1;
+        }
+        r
+    }
 }
 
-fn is_prime(n: u64) -> bool {
-    if n < 2 {
-        return false;
+const SMALL_PRIMES: [u64; 15] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47];
+
+/// Whether an odd `n` without factors up to 47 is prime (Miller-Rabin with
+/// bases that are exact for 64-bit numbers).
+fn is_prime(n: u64, m: &Mont) -> bool {
+    if n < 53 * 53 {
+        return true;
     }
-    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
-        if n % p == 0 {
-            return n == p;
+    let s = (n - 1).trailing_zeros();
+    let d = (n - 1) >> s;
+    let minus_one = n - m.one;
+    let bases: &[u64] = if n < 4_759_123_141 { &[2, 7, 61] } else { &SMALL_PRIMES[..12] };
+    'outer: for &a in bases {
+        if a % n == 0 {
+            continue;
         }
-    }
-    let mut d = n - 1;
-    let mut s = 0;
-    while d % 2 == 0 {
-        d /= 2;
-        s += 1;
-    }
-    'outer: for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
-        let mut x = powmod(a, d, n);
-        if x == 1 || x == n - 1 {
+        let mut x = m.pow(m.from(a), d);
+        if x == m.one || x == minus_one {
             continue;
         }
         for _ in 1..s {
-            x = mulmod(x, x, n);
-            if x == n - 1 {
+            x = m.mul(x, x);
+            if x == minus_one {
                 continue 'outer;
             }
         }
@@ -327,47 +361,75 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-fn rho(n: u64) -> u64 {
-    if n % 2 == 0 {
-        return 2;
-    }
+/// A proper factor of an odd composite: Pollard's rho as Brent does it,
+/// with one gcd for a batch of steps.
+fn rho(n: u64, m: &Mont) -> u64 {
     let mut c = 1u64;
     loop {
-        let f = |x: u64| (mulmod(x, x, n) + c) % n;
-        let (mut x, mut y, mut d) = (2u64, 2u64, 1u64);
-        while d == 1 {
-            x = f(x);
-            y = f(f(y));
-            d = gcd(x.abs_diff(y), n);
+        let cm = m.from(c);
+        let f = |x: u64| m.add(m.mul(x, x), cm);
+        let (mut y, mut r, mut q) = (m.from(2), 1u64, m.one);
+        let (mut g, mut x, mut ys) = (1u64, y, y);
+        while g == 1 {
+            x = y;
+            for _ in 0..r {
+                y = f(y);
+            }
+            let mut k = 0;
+            while k < r && g == 1 {
+                ys = y;
+                for _ in 0..(r - k).min(64) {
+                    y = f(y);
+                    q = m.mul(q, x.abs_diff(y));
+                }
+                g = gcd(q, n);
+                k += 64;
+            }
+            r *= 2;
         }
-        if d != n {
-            return d;
+        if g == n {
+            // The batch went past the factor: its steps one by one.
+            loop {
+                ys = f(ys);
+                g = gcd(x.abs_diff(ys), n);
+                if g != 1 {
+                    break;
+                }
+            }
+        }
+        if g != n {
+            return g;
         }
         c += 1;
     }
 }
 
 fn factorize(n: u64, out: &mut Vec<u64>) {
-    if n == 1 {
+    if n == 0 {
         return;
     }
     let mut n = n;
-    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47] {
+    for p in SMALL_PRIMES {
         while n % p == 0 {
             out.push(p);
             n /= p;
         }
     }
-    if n == 1 {
-        return;
+    if n > 1 {
+        factor_odd(n, out);
     }
-    if is_prime(n) {
+}
+
+/// `n` has no factor up to 47.
+fn factor_odd(n: u64, out: &mut Vec<u64>) {
+    let m = Mont::new(n);
+    if is_prime(n, &m) {
         out.push(n);
         return;
     }
-    let d = rho(n);
-    factorize(d, out);
-    factorize(n / d, out);
+    let d = rho(n, &m);
+    factor_odd(d, out);
+    factor_odd(n / d, out);
 }
 
 /// `factor [NUMBER]...`
@@ -423,6 +485,23 @@ mod tests {
         let mut v = vec!["seq"];
         v.extend_from_slice(a);
         run(seq, &v, b"").1
+    }
+
+    /// Checked against GNU factor.
+    #[test]
+    fn factor_cases() {
+        for (n, want) in [
+            ("0", "0:\n"),
+            ("1", "1:\n"),
+            ("360", "360: 2 2 2 3 3 5\n"),
+            ("2809", "2809: 53 53\n"),
+            ("4759123141", "4759123141: 48781 97561\n"),
+            ("9223372036854775807", "9223372036854775807: 7 7 73 127 337 92737 649657\n"),
+            ("18446744073709551557", "18446744073709551557: 18446744073709551557\n"),
+            ("18446744073709551615", "18446744073709551615: 3 5 17 257 641 65537 6700417\n"),
+        ] {
+            assert_eq!(run(factor, &["factor", n], b"").1, want);
+        }
     }
 
     #[test]

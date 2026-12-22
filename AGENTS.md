@@ -61,6 +61,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   $env:ORGANIC_BLESS = 'C:/msys64/usr/bin/bash.exe'; cargo test -p qpsh --test organic
   ```
 
+* Speed against MSYS2: `python -I bench/commands.py --help`. It times every
+  command and shell operation on the same inputs in both and flags what
+  is `SLOWER` or gives different output. Run it after changing a tool.
 * The real-world check is `qpsh examples/build-ffmpeg.sh msvc` (and
   `clang`). It needs network access and takes a few minutes.
 

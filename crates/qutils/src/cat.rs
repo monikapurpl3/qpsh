@@ -2194,76 +2194,75 @@ Convert blanks in each FILE to tabs, writing to standard output.
   -t, --tabs=LIST  use comma separated list of tab positions (enables -a)
 ";
 
+/// One line, as GNU unexpand does it: a run of blanks that reaches a tab
+/// stop becomes a tab. A single space just before a stop is held back: it
+/// becomes a tab only if more blanks follow it, otherwise it stays a space.
 fn unexpand_line(line: &[u8], tabs: &Tabs, all: bool, tmp: &mut Vec<u8>) {
     tmp.clear();
     let mut col = 0usize;
-    // Pending blanks: start column and original bytes.
-    let mut pend_start = 0usize;
-    let mut pend: Vec<u8> = Vec::new();
-    let mut pend_has_tab = false;
-    let mut leading = true;
-    let mut i = 0;
-    while i < line.len() {
-        let c = line[i];
-        if (c == b' ' || c == b'\t') && (leading || all) {
-            if pend.is_empty() {
-                pend_start = col;
-                pend_has_tab = false;
-            }
-            let ncol = if c == b'\t' { tabs.next(col).unwrap_or(col + 1) } else { col + 1 };
-            pend.push(c);
-            if c == b'\t' {
-                pend_has_tab = true;
-            }
-            // Emit tabs for every stop crossed.
-            loop {
-                let Some(stop) = tabs.next(pend_start) else { break };
-                if stop > ncol {
-                    break;
+    let mut convert = true;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut one_blank = false;
+    // The start of a line counts as following a blank (as in GNU).
+    let mut prev_blank = true;
+    for &b in line {
+        let mut c = b;
+        let blank = c == b' ' || c == b'\t';
+        if blank && convert {
+            match tabs.next(col) {
+                // Past the last stop: the rest of the line stays as it is.
+                None => convert = false,
+                Some(next) => {
+                    if c == b'\t' {
+                        col = next;
+                        if let Some(p) = pending.first_mut() {
+                            *p = b'\t';
+                        }
+                    } else {
+                        col += 1;
+                        if !(prev_blank && col == next) {
+                            if col == next {
+                                one_blank = true;
+                            }
+                            pending.push(c);
+                            prev_blank = true;
+                            continue;
+                        }
+                        // The run reaches a stop: one tab replaces it.
+                        c = b'\t';
+                        if let Some(p) = pending.first_mut() {
+                            *p = b'\t';
+                        }
+                    }
+                    // Keep a held-back single blank: it was before the
+                    // previous stop, and is a tab now.
+                    pending.truncate(one_blank as usize);
                 }
-                if stop - pend_start >= 2 || pend_has_tab {
-                    tmp.push(b'\t');
-                } else {
-                    tmp.push(b' ');
-                }
-                pend_start = stop;
-                pend.clear();
-                pend_has_tab = false;
             }
-            col = ncol;
-            if col > pend_start && pend.is_empty() {
-                // Blanks past the last stop with no further stops.
-                tmp.extend(std::iter::repeat_n(b' ', col - pend_start));
-                pend_start = col;
-            }
-            i += 1;
-            continue;
-        }
-        // Non-blank: flush pending blanks literally.
-        if !pend.is_empty() {
-            tmp.extend(std::iter::repeat_n(b' ', col - pend_start));
-            pend.clear();
-        }
-        if c == b'\n' {
-            tmp.push(c);
-            i += 1;
-            continue;
-        }
-        leading = false;
-        if !all {
-            tmp.extend_from_slice(&line[i..]);
-            return;
-        }
-        if c == b'\x08' {
+        } else if c == b'\x08' {
             col = col.saturating_sub(1);
-        } else if c & 0xC0 != 0x80 {
+        } else if c != b'\n' && c & 0xC0 != 0x80 {
             col += 1;
         }
+        if !pending.is_empty() {
+            if pending.len() > 1 && one_blank {
+                pending[0] = b'\t';
+            }
+            tmp.extend_from_slice(&pending);
+            pending.clear();
+            one_blank = false;
+        }
+        prev_blank = blank;
+        if !blank && !all {
+            convert = false;
+        }
         tmp.push(c);
-        i += 1;
     }
-    if !pend.is_empty() {
-        tmp.extend(std::iter::repeat_n(b' ', col - pend_start));
+    if !pending.is_empty() {
+        if pending.len() > 1 && one_blank {
+            pending[0] = b'\t';
+        }
+        tmp.extend_from_slice(&pending);
     }
 }
 
@@ -2749,6 +2748,9 @@ mod tests {
         assert_eq!(run(unexpand, &["unexpand", "-a"], b"        x       y\n").1, "\tx\ty\n");
         assert_eq!(run(unexpand, &["unexpand", "-t", "4"], b"    a   b\n").1, "\ta\tb\n");
         assert_eq!(run(unexpand, &["unexpand", "-a"], b"abcdefg h\n").1, "abcdefg h\n");
+        // One space before a stop: a tab only when more blanks follow.
+        assert_eq!(run(unexpand, &["unexpand", "-a"], b"abcdefg   h\n").1, "abcdefg\t  h\n");
+        assert_eq!(run(unexpand, &["unexpand", "-t", "1"], b" a b\n").1, "\ta b\n");
         assert_eq!(run(unexpand, &["unexpand"], b"   x\n").1, "   x\n");
     }
 

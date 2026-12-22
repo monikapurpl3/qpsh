@@ -1072,9 +1072,11 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
     if op == Op::List && !out.is_empty() {
         let _ = ctx.stdout.write_all(out.as_bytes());
     }
-    // Write the files on several threads (file creation dominates on Windows).
+    // Write the files on several threads: creating and closing them
+    // dominates on Windows (a virus scanner looks at each), and that still
+    // gets faster up to 32 threads.
     if !jobs.is_empty() {
-        let threads = cli::cores().min(jobs.len()).clamp(1, 16);
+        let threads = cli::cores().min(jobs.len()).clamp(1, 32);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let touch = o.touch;

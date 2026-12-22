@@ -80,10 +80,10 @@ builds, best of three or more runs:
 
   | | MSYS2 bash | before | now |
   |---|---|---|---|
-  | 20,000 `echo x > file` | 2951 ms | 2379 ms | 2326 ms |
-  | 50,000 `[ -f file ]` | 2769 ms | 1812 ms | 432 ms |
-  | 20,000 `cd dir; cd ../..` | 21276 ms | 52291 ms | 3314 ms |
-  | 20 globs of 3,582 DLLs under `/c/...` | 186 ms | no match | 109 ms |
+  | 20,000 `echo x > file` | 3105 ms | 1942 ms | 1995 ms |
+  | 50,000 `[ -f file ]` | 2978 ms | 1846 ms | 429 ms |
+  | 20,000 `cd dir; cd ../..` | 23249 ms | 55380 ms | 3310 ms |
+  | 20 globs of 3,582 DLLs under `/c/...` | 185 ms | no match | 115 ms |
 
   `cd` was slower than MSYS2's: VTune showed 93% of it in organic's
   prefix detection, a dozen path lookups per parent directory. Directory

@@ -2025,7 +2025,12 @@ fn chmod_one(p: &Path, disp: &str, spec: &str, verbose: bool, changes: bool, qui
             return false;
         }
     };
-    let old = meta::mode_of(p, &md, meta::ExecCheck::Full) & 0o7777;
+    // Whether a file is a script (`#!`) takes reading it: only when the new
+    // mode depends on the old x bits (755 doesn't, go-w does).
+    let mut old = meta::mode_of(p, &md, meta::ExecCheck::ExtOnly) & 0o7777;
+    if verbose || changes || apply_mode(spec, old, md.is_dir()) != apply_mode(spec, old | 0o111, md.is_dir()) {
+        old = meta::mode_of(p, &md, meta::ExecCheck::Full) & 0o7777;
+    }
     let Some(new) = apply_mode(spec, old, md.is_dir()) else { return false };
     if let Err(e) = meta::set_mode(p, &md, new) {
         if !quiet {
@@ -2042,19 +2047,23 @@ fn chmod_one(p: &Path, disp: &str, spec: &str, verbose: bool, changes: bool, qui
     true
 }
 
-fn walk_paths(p: &Path, disp: &str, f: &mut dyn FnMut(&Path, &str) -> bool) -> bool {
-    let mut ok = f(p, disp);
-    if let Ok(md) = fs::symlink_metadata(p) {
-        if is_real_dir(&md) {
-            if let Ok(rd) = fs::read_dir(p) {
-                for e in rd.flatten() {
-                    let n = e.file_name();
-                    ok &= walk_paths(&e.path(), &common::join_disp(disp, &n.to_string_lossy()), f);
-                }
-            }
+/// Everything `chmod -R` changes below `p`: links found on the way are
+/// left alone (GNU).
+fn chmod_tree(p: &Path, disp: &str, list: &mut Vec<(PathBuf, String)>) {
+    list.push((p.to_path_buf(), disp.to_string()));
+    let Ok(md) = fs::symlink_metadata(p) else { return };
+    if !is_real_dir(&md) {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(p) else { return };
+    for e in rd.flatten() {
+        let d = common::join_disp(disp, &qcore::from_fs_name(&e.file_name().to_string_lossy()));
+        match e.file_type() {
+            Ok(t) if t.is_symlink() => {}
+            Ok(t) if t.is_dir() => chmod_tree(&e.path(), &d, list),
+            _ => list.push((e.path(), d)),
         }
     }
-    ok
 }
 
 /// `chmod [-Rvcf] MODE[,MODE]... FILE...` (only the owner-write bit has
@@ -2131,7 +2140,20 @@ pub fn chmod(args: &[String], ctx: &mut Ctx) -> i32 {
     for op in &ops {
         let p = qcore::resolve(ctx.cwd, op);
         let ok = if rec {
-            walk_paths(&p, op, &mut |pp, dd| chmod_one(pp, dd, &spec, verbose, changes, quiet, &mut out, err))
+            let mut list = Vec::new();
+            chmod_tree(&p, op, &mut list);
+            let done = parallel_map(&list, |(pp, dd)| {
+                let (mut o, mut e) = (Vec::new(), Vec::new());
+                let ok = qcore::interrupted() || chmod_one(pp, dd, &spec, verbose, changes, quiet, &mut o, &mut e);
+                (ok, o, e)
+            });
+            let mut all = true;
+            for (ok, o, e) in done {
+                all &= ok;
+                let _ = out.write_all(&o);
+                let _ = err.write_all(&e);
+            }
+            all
         } else {
             chmod_one(&p, op, &spec, verbose, changes, quiet, &mut out, err)
         };

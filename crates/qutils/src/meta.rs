@@ -93,17 +93,17 @@ pub fn mode_of(path: &Path, md: &Metadata, check: ExecCheck) -> u32 {
     if md.file_type().is_symlink() {
         return S_IFLNK | 0o777;
     }
-    let derived = derived_mode(path, md, check);
     match stored_mode(path) {
         Some(m) => {
-            let mut mode = (derived & S_IFMT) | (m & 0o7777);
+            // Only the file type: no need to look for `#!`.
+            let mut mode = (derived_mode(path, md, ExecCheck::ExtOnly) & S_IFMT) | (m & 0o7777);
             // A Windows tool may have made it read-only since.
             if md.is_file() && is_readonly_attr(md) {
                 mode &= !0o222;
             }
             mode
         }
-        None => derived,
+        None => derived_mode(path, md, check),
     }
 }
 
@@ -382,7 +382,7 @@ pub fn set_mode(path: &Path, md: &Metadata, perm: u32) -> std::io::Result<()> {
         perm == base && [ExecCheck::ExtOnly, ExecCheck::Full].iter().all(|&c| (derived_mode(path, md, c) & 0o100 != 0) == x)
     };
     let want = if plain { None } else { Some(if is_dir { S_IFDIR } else { S_IFREG } | perm) };
-    if !is_dir && perm & 0o200 != 0 {
+    if !is_dir && perm & 0o200 != 0 && is_readonly_attr(md) {
         set_readonly(path, false)?;
     }
     if stored_mode(path) != want {
