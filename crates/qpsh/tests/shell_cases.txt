@@ -1662,3 +1662,204 @@ sleep 2 & echo "11 jobs in \$(): $(jobs -p | wc -l)"; kill %1; wait
 10 wait -n sum=6
 11 jobs in $(): 1
 [exit 0]
+
+=== scripting-path-override
+--- script
+mkdir -p po/stubs po/late && cd po
+printf '#!/bin/sh\necho "stub date $*"\n' > stubs/date; printf '#!/bin/sh\necho "stub sort"\n' > stubs/sort; printf '#!/bin/sh\necho no\n' > stubs/echo; printf 'not a script\n' > stubs/wc; chmod +x stubs/date stubs/sort stubs/echo
+old=$PATH
+PATH=$PWD/stubs:$PATH
+date +x; echo builtin-echo; printf 'b\na\n' | sort; printf 'x\n' | wc -l
+[[ $(command -v date) == *stubs/date ]] && echo "command -v finds the stub"; type -t date; command date y
+(PATH=$old; [[ $(date +%Y) == 20* ]] && echo "subshell with the old PATH: real date")
+printf '#!/bin/sh\necho "stub uniq"\n' > stubs/uniq; chmod +x stubs/uniq; uniq < /dev/null; rm stubs/uniq
+bash -c 'date from-child'; env date via-env; echo z | xargs date via-xargs
+f() { local PATH=$PWD/late:$PATH; date late; }; printf '#!/bin/sh\necho "late $*"\n' > late/date; chmod +x late/date; f; date again
+PATH=$old; [[ $(date +%Y) == 20* ]] && echo "real date again"
+PATH=$PWD/late:$old date temp-assign; [[ $(date +%Y) == 20* ]] && echo "real date after"
+printf '#!/bin/sh\necho "mytool $*"\n' > late/mytool; chmod +x late/mytool; PATH=$PWD/late:$old mytool arg; mytool 2>/dev/null || echo "gone: $?"
+n=0; PATH=$PWD/late:$old N=$((n+=1)) mytool; echo "n=$n"
+date() { echo "function date"; }; date; unset -f date
+cd ..; rm -r po
+--- expect
+stub date +x
+builtin-echo
+stub sort
+1
+command -v finds the stub
+file
+stub date y
+subshell with the old PATH: real date
+stub uniq
+stub date from-child
+stub date via-env
+stub date via-xargs z
+late late
+stub date again
+real date again
+late temp-assign
+real date after
+mytool arg
+gone: 127
+mytool 
+n=1
+function date
+[exit 0]
+
+=== scripting-source-missing
+--- script
+source ./nofile1 2>/dev/null; echo "same line st=$?"
+. ./nofile2 2>/dev/null
+echo "next line st=$?"
+. ./nofile3 2>/dev/null || echo "or-branch"
+f() { source ./nofile4 2>/dev/null; echo "in f st=$?"; }; f
+if . ./nofile5 2>/dev/null; then echo yes; else echo no; fi
+source nofile6 2>/dev/null; echo "by name st=$?"
+. /tmp 2>/dev/null; echo "directory st=$?"
+source 2>/dev/null; echo "no argument st=$?"
+bash -c '. ./nofile7 2>/dev/null; echo "-c st=$?"'
+bash --posix -c '. ./nofile8 2>/dev/null; echo "posix st=$?"'; echo "posix ended $?"
+set -e; (. ./nofile10 2>/dev/null; echo "not reached"); echo "not reached either"
+--- expect
+same line st=1
+next line st=1
+or-branch
+in f st=1
+no
+by name st=1
+directory st=1
+no argument st=2
+-c st=1
+posix ended 1
+[exit 1]
+
+=== scripting-exit-trap-state
+--- script
+t() { echo "== $1"; bash -c "$2" 2>&1 | sed 's/^[^ ]*: line/X: line/'; }
+H='h() { local s=$?; echo "st=$s fn=${FUNCNAME[*]} ln=${BASH_LINENO[*]}"; }; trap h EXIT
+'
+t 'exit in a function' "$H"'f() { exit 3
+}
+g() { f
+}
+g'
+t 'set -e in a function' "$H"'set -e; f() { local a=1
+false
+echo no; }; f'
+t 'set -u in a function' "$H"'set -u; f() { local a=1
+echo $nope
+}; f'
+t 'top level' "$H"'false
+exit 4'
+t 'inline trap' 'trap '\''echo "fn=${FUNCNAME[*]} ln=${BASH_LINENO[*]} l=$LINENO a=${a-unset} \$1=${1-none}"'\'' EXIT; f() { local a=5; exit 2
+}
+f arg'
+t 'debug in exit trap' 'set -T; d() { echo "D ${FUNCNAME[*]:1} [$BASH_COMMAND]"; }; h() { :; }; trap d DEBUG; trap h EXIT; f() { false
+exit 1
+}; f'
+t 'subshell' "$H"'f() { ( trap h EXIT; exit 5 ); echo "sub $?"; }; f'
+t 'source fails under -e' "$H"'set -e; f() { :
+source ./nonexistent
+}; f'
+t 'return trap and exit' 'set -T; trap "echo RET" RETURN; trap "echo EXIT" EXIT; f() { exit 1; }; f'
+t 'err trap' 'set -E; trap '\''echo "ERR ${FUNCNAME[*]} $LINENO"'\'' ERR; trap '\''echo "EXIT ${FUNCNAME[*]}"'\'' EXIT; set -e; f() { :
+false
+}; f'
+t 'group redirected' 'trap "echo trap out" EXIT; { exit 1; } > /dev/null'
+t 'set -e, redirected' 'set -e; trap "echo trap out" EXIT; f() { false; }; f > /dev/null'
+t 'temp env' 'trap "echo trap A=\$A" EXIT; f() { exit 1; }; A=5 f'
+t 'loop and args' 'trap "echo \$# \$1 \$i" EXIT; f() { for i in 7 8; do exit; done; }; f a b c'
+t 'nested local' 'x=global; trap "echo x=\$x" EXIT; g() { exit; }; f() { local x=inner; g; }; f'
+t 'local cleanup dir' 'f() { local d=/tmp/zz; trap "echo rm \$d" EXIT; exit 1; }; f'
+t 'local, normal end' 'f() { local d=/tmp/zz; trap "echo rm [\$d]" EXIT; }; f'
+t 'exit in source' 'echo "exit 3" > ./exs.sh; trap '\''echo "${BASH_SOURCE[*]} ${FUNCNAME[*]} $?"'\'' EXIT; . ./exs.sh; rm ./exs.sh'
+t 'return trap' 'set -T; trap "echo RET" RETURN; f() { return 3; }; f; g() { exit 1; }; g'
+t 'exit in trap handler' 'trap "echo E; exit 9" EXIT; f() { exit 1; }; f; echo no'
+--- expect
+== exit in a function
+st=3 fn=h f g ln=1 4 6
+== set -e in a function
+st=1 fn=h f ln=1 4
+== set -u in a function
+X: line 3: nope: unbound variable
+st=127 fn=h ln=1
+== top level
+st=4 fn=h ln=1
+== inline trap
+fn=f ln=3 l=1 a=5 $1=arg
+== debug in exit trap
+D  [trap h EXIT]
+D  [f]
+D f [f]
+D f [false]
+D f [exit 1]
+D f [exit 1]
+D h f [exit 1]
+D h f [exit 1]
+== subshell
+st=5 fn=h f ln=1 2
+sub 5
+st=0 fn=h ln=1
+== source fails under -e
+X: line 3: ./nonexistent: No such file or directory
+st=1 fn=h f ln=1 4
+== return trap and exit
+EXIT
+== err trap
+ERR f 2
+EXIT f
+== group redirected
+trap out
+== set -e, redirected
+trap out
+== temp env
+trap A=5
+== loop and args
+3 a 7
+== nested local
+x=inner
+== local cleanup dir
+rm /tmp/zz
+== local, normal end
+rm []
+== exit in source
+  3
+== return trap
+RET
+== exit in trap handler
+E
+[exit 0]
+
+=== scripting-option-flags
+--- script
+set -eET; echo "1 $-"; f() { local o="$-"; set +eET; echo "2 $-"; false; set "-$o"; echo "3 $-"; }; f; echo "4 $-"
+shopt -qo functrace && echo "functrace on"; shopt -qo errtrace && echo "errtrace on"; set -o | grep -E "trace|errexit"
+set -u -f; echo "5 $-"; set +e +u +f +E +T; echo "6 $-"; set -a; set -C; set -v +v; echo "7 $-"; set +a +C +k
+g() { trap - DEBUG; }; d() { n=$((n+1)); }; n=0; set -T; trap d DEBUG; g; :; echo "8 $n"; trap - DEBUG
+set +T; n=0; trap d DEBUG; g; :; :; echo "9 $n"; trap - DEBUG
+e() { trap - DEBUG; echo E; }; set -E -T; n=0; trap d DEBUG; trap e ERR; h() { false; :; }; h; :; trap - ERR; echo "10 $n"
+( trap - DEBUG ERR; set -eET; trap e ERR; x() { echo "x $n"; }; trap x EXIT; n=0; trap d DEBUG; k() { false; }; k )
+set +eET; trap - ERR EXIT DEBUG; echo "$SHELLOPTS"; (set -eo pipefail; [[ $SHELLOPTS =~ errexit && :$SHELLOPTS: == *:pipefail:* ]] && echo "in SHELLOPTS")
+--- expect
+1 ehBET
+2 hB
+3 ehBET
+4 ehBET
+functrace on
+errtrace on
+errexit        	on
+errtrace       	on
+functrace      	on
+xtrace         	off
+5 efhuBET
+6 hB
+7 ahBC
+8 3
+9 4
+E
+10 7
+E
+x 6
+braceexpand:hashall:interactive-comments
+in SHELLOPTS
+[exit 0]

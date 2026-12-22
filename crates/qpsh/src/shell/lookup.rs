@@ -7,9 +7,10 @@
 use super::ast::Node;
 use super::exec::{BuiltinFn, Shell};
 use crate::sys;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type AppletFn = fn(&[String], &mut qcore::Ctx) -> i32;
 
@@ -140,8 +141,108 @@ fn key_hash(path: &str, pathext: &str) -> u64 {
     h.finish()
 }
 
+/// Counts changes of any shell's PATH (see [`Front`]).
+static PATH_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub fn path_changed() {
-    // Entries are keyed by PATH; nothing to do. Kept for symmetry/`hash -r`.
+    PATH_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The directories a script has put in front of the PATH qpsh started
+/// with, as of a PATH_GEN.
+#[derive(Clone, Default)]
+pub struct Front {
+    at: u64,
+    dirs: Arc<Vec<PathBuf>>,
+}
+
+fn dir_key(d: &str) -> String {
+    let d = qcore::posix_to_windows(d).unwrap_or_else(|| d.to_string());
+    qcore::to_slash(&d).trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// PATH entries that don't take a built-in tool's place: those qpsh was
+/// started with (true: here the front ends) and those it adds itself
+/// (false: toolchains, organic).
+fn quiet_dirs() -> &'static Mutex<HashMap<String, bool>> {
+    static DIRS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut m: HashMap<String, bool> = split_path_list(&std::env::var("PATH").unwrap_or_default()).iter().map(|d| (dir_key(d), true)).collect();
+        m.insert(dir_key(&super::exec::global().bin_dir.to_string_lossy()), true);
+        Mutex::new(m)
+    })
+}
+
+/// qpsh itself adds these directories to PATH.
+pub fn add_quiet_dirs<'a>(dirs: impl IntoIterator<Item = &'a str>) {
+    let mut m = quiet_dirs().lock().unwrap_or_else(|e| e.into_inner());
+    for d in dirs {
+        m.entry(dir_key(d)).or_insert(false);
+    }
+    path_changed();
+}
+
+/// A command a script has put before the built-in tool of that name:
+/// `PATH=$PWD/stubs:$PATH; date` runs stubs/date, as in bash. Only in the
+/// directories the script put in front ([`Front`]), so that Windows' own
+/// sort.exe or an MSYS2 on PATH don't replace the built-in tools.
+pub fn overriding(sh: &mut Shell, name: &str) -> Option<PathBuf> {
+    let at = PATH_GEN.load(Ordering::Relaxed);
+    if sh.path_front.at != at {
+        let list = split_path_list(&sh.get("PATH").unwrap_or_default());
+        let quiet = quiet_dirs().lock().unwrap_or_else(|e| e.into_inner());
+        let dirs = list
+            .iter()
+            .map(|d| (d, quiet.get(&dir_key(d)).copied()))
+            .take_while(|(_, q)| *q != Some(true))
+            .filter(|(_, q)| q.is_none())
+            .map(|(d, _)| qcore::resolve(&sh.cwd, d))
+            .collect();
+        drop(quiet);
+        sh.path_front = Front { at, dirs: Arc::new(dirs) };
+    }
+    if sh.path_front.dirs.is_empty() || super::builtins::is_bash_builtin(name) {
+        return None;
+    }
+    let dirs = sh.path_front.dirs.clone();
+    dirs.iter().find_map(|d| {
+        if !dir_has(d, name) {
+            return None;
+        }
+        let ext = pathext_list(sh).into_iter().chain([String::new()]).map(|e| d.join(format!("{name}{e}")));
+        ext.into_iter().find(|p| executable_path(sh, p).is_some_and(|q| q == *p))
+    })
+}
+
+/// Whether directory `d` has `name`, or it with an extension. The names of a
+/// directory are remembered with its last-write time, which changes when an
+/// entry is added or removed (one changed in the last clock ticks is read
+/// again: a second change could leave the same time).
+fn dir_has(d: &Path, name: &str) -> bool {
+    type Names = Arc<HashSet<String>>;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (u64, Names)>>> = Mutex::new(None);
+    const RACY: u64 = 200_000; // 20 ms
+    let Some((_, stamp)) = qcore::file_attrs(d) else { return false };
+    let known = CACHE.lock().unwrap().get_or_insert_default().get(d).filter(|(t, _)| *t == stamp).map(|(_, n)| n.clone());
+    let names = match known {
+        Some(n) => n,
+        None => {
+            let mut set = HashSet::new();
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if let Some(i) = n.rfind('.') {
+                    set.insert(n[..i].to_string());
+                }
+                set.insert(n);
+            }
+            let n: Names = Arc::new(set);
+            if sys::now_filetime().saturating_sub(stamp) > RACY {
+                CACHE.lock().unwrap().get_or_insert_default().insert(d.to_path_buf(), (stamp, n.clone()));
+            }
+            n
+        }
+    };
+    names.contains(&name.to_ascii_lowercase())
 }
 
 pub fn clear_cache() {
@@ -321,6 +422,9 @@ fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
                 return Resolved::Builtin(f);
             }
             if let Some((f, canon)) = crate::applets::find(name) {
+                if let Some(p) = overriding(sh, name) {
+                    return own_exe(sh, p);
+                }
                 // Weak applets yield to a real program of that name
                 // (`link` is far more often MSVC's linker than coreutils').
                 if WEAK_APPLETS.contains(&canon) {

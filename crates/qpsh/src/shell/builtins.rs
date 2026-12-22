@@ -1785,7 +1785,7 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
                     }
                     None => {
                         let mut s = String::new();
-                        for n in SET_O {
+                        for n in SET_O_ALL {
                             let st = sh.option_on(n);
                             if on {
                                 s.push_str(&format!("{:<15}\t{}\n", n, if st { "on" } else { "off" }));
@@ -2186,7 +2186,9 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
         Ok(b) => crate::shell::exec::decode_script(b),
         Err(e) => {
             sh.error(format!("{file}: {}", qcore::strerror(&e)));
-            return if sh.interactive { Ok(1) } else { Err(Ctl::Error(1)) };
+            // An ordinary failure (`. ./conf || true`); it ends a script
+            // only in POSIX mode, where `.` is a special builtin.
+            return if sh.opts.posix && !sh.interactive { Err(Ctl::Error(1)) } else { Ok(1) };
         }
     };
     let saved_pos = if argv.len() > 2 { Some(std::mem::replace(&mut sh.positional, argv[2..].to_vec())) } else { None };
@@ -2199,9 +2201,11 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     // A sourced file's lines count from 1 (LINENO, errors, BASH_LINENO).
     sh.lineno = 1;
     let mut r = sh.eval_string(&src);
-    if let Some(t) = sh.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
-        if let Err(e) = sh.run_trap(&t) {
-            r = Err(e);
+    if matches!(r, Ok(_) | Err(Ctl::Return(_))) {
+        if let Some(t) = sh.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+            if let Err(e) = sh.run_trap(&t) {
+                r = Err(e);
+            }
         }
     }
     sh.source_depth -= 1;
@@ -2524,7 +2528,10 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
         return f(sh, args);
     }
     if let Some((f, canon)) = crate::applets::find(name) {
-        return Ok(crate::host::run_applet(sh, f, canon, args));
+        return match lookup::overriding(sh, name) {
+            Some(p) => Ok(sh.run_external(&p, args)),
+            None => Ok(crate::host::run_applet(sh, f, canon, args)),
+        };
     }
     match lookup::resolve(sh, name) {
         Resolved::External(p) => Ok(sh.run_external(&p, args)),
@@ -2955,7 +2962,7 @@ fn b_enable(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 /// bash's own builtins (qpsh's extras like sh, make or vsenv aren't).
-fn is_bash_builtin(n: &str) -> bool {
+pub fn is_bash_builtin(n: &str) -> bool {
     matches!(
         n,
         ":" | "." | "[" | "alias" | "bg" | "bind" | "break" | "builtin" | "caller" | "cd" | "command" | "compgen" | "complete" | "compopt" | "continue" | "declare" | "dirs" | "disown" | "echo" | "enable" | "eval" | "exec" | "exit" | "export" | "false" | "fc" | "fg" | "getopts" | "hash" | "help" | "history" | "jobs" | "kill" | "let" | "local" | "logout" | "mapfile" | "popd" | "printf" | "pushd" | "pwd" | "read" | "readarray" | "readonly" | "return" | "set" | "shift" | "shopt" | "source" | "suspend" | "test" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask" | "unalias" | "unset" | "wait"

@@ -291,6 +291,14 @@ impl Shell {
         if !self.interactive && self.opts.invoked == Some('c') { 127 } else { 1 }
     }
 
+    /// An unset variable under set -u ends a script like `exit` (its EXIT
+    /// trap sees the function it happened in), `bash -c` like an error (it
+    /// doesn't); at a prompt it drops the command.
+    fn unbound_err(&self) -> Ctl {
+        let st = self.unbound_status();
+        if self.interactive || self.opts.invoked == Some('c') { Ctl::Error(st) } else { Ctl::Exit(st) }
+    }
+
     fn expand_parts(&mut self, parts: &[WordPart], e: &mut Exp, in_dq: bool, ifs: &str) -> Result<(), Ctl> {
         for p in parts {
             match p {
@@ -321,7 +329,7 @@ impl Shell {
                         Err(msg) => {
                             let fatal = msg.ends_with("unbound variable");
                             self.error(msg);
-                            return Err(if fatal { Ctl::Error(self.unbound_status()) } else { self.soft_err() });
+                            return Err(if fatal { self.unbound_err() } else { self.soft_err() });
                         }
                     };
                     let t = v.to_string();
@@ -554,7 +562,9 @@ impl Shell {
             (o.xtrace, 'x'),
             (true, 'B'),
             (o.noclobber, 'C'),
+            (o.errtrace, 'E'),
             (o.histexpand, 'H'),
+            (o.functrace, 'T'),
         ] {
             if on {
                 s.push(c);
@@ -623,7 +633,7 @@ impl Shell {
                 } else {
                     if vals.is_empty() && self.opts.nounset && !self.param_is_set(pe)? {
                         self.error(format!("{}: unbound variable", pe.name));
-                        return Err(Ctl::Error(self.unbound_status()));
+                        return Err(self.unbound_err());
                     }
                     vals.first().map(|s| s.chars().count()).unwrap_or(0)
                 };
@@ -643,7 +653,7 @@ impl Shell {
                         None => pe.name.clone(),
                     };
                     self.error(format!("{what}: unbound variable"));
-                    return Err(Ctl::Error(self.unbound_status()));
+                    return Err(self.unbound_err());
                 }
                 let mut multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) || (pe.indirect && (pe.name.ends_with('@') || pe.name.ends_with('*')));
                 // ${!ref} where ref holds @, * or name[@]: a list too.
@@ -1120,7 +1130,9 @@ impl Shell {
             "monitor" => o.monitor,
             "ignoreeof" => o.ignoreeof,
             "posix" => o.posix,
-            "emacs" => o.emacs,
+            // On at a prompt; a script starts without it, as in bash.
+            "emacs" => o.emacs && self.interactive,
+            "vi" => !o.emacs && self.interactive,
             "hashall" => o.hashall,
             "histexpand" => o.histexpand,
             "interactive" => self.interactive,

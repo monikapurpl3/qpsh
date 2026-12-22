@@ -509,6 +509,8 @@ pub struct Shell {
     /// to each variable (removed again when leaving the project).
     pub organic_key: String,
     pub organic_added: Vec<(String, Vec<String>)>,
+    /// Directories the script put in front of PATH (lookup::overriding).
+    pub path_front: lookup::Front,
     pub getopts_sub: usize,
     pub arith_depth: u32,
     /// Function and `source` frames, innermost last (FUNCNAME,
@@ -600,6 +602,7 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            path_front: Default::default(),
             getopts_sub: 0,
             arith_depth: 0,
             frames: Vec::new(),
@@ -678,6 +681,7 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            path_front: Default::default(),
             getopts_sub: 0,
             arith_depth: 0,
             frames: Vec::new(),
@@ -894,6 +898,7 @@ impl Shell {
                 ((*r >> 8) as u32).to_string()
             }
             "SECONDS" => g.start.elapsed().as_secs().to_string(),
+            "SHELLOPTS" => super::builtins::SET_O_ALL.iter().copied().filter(|o| self.option_on(o)).collect::<Vec<_>>().join(":"),
             "LINENO" => self.lineno.to_string(),
             "EPOCHSECONDS" => ((sys::now_filetime() / 10_000_000).saturating_sub(11_644_473_600)).to_string(),
             "EPOCHREALTIME" => {
@@ -1378,10 +1383,20 @@ impl Shell {
         }
     }
 
+    /// The shell is ending (`exit`, `set -e`) and has an EXIT trap to run:
+    /// functions leave their state in place, since in bash the trap still
+    /// sees the function's local variables, arguments and call stack
+    /// (`local d=$(mktemp -d); trap 'rm -r "$d"' EXIT`).
+    fn ends_in_exit_trap(&self, r: &R) -> bool {
+        matches!(r, Err(Ctl::Exit(_))) && self.traps.get("EXIT").is_some_and(|t| !t.is_empty())
+    }
+
     pub fn run_exit_trap(&mut self) {
         if let Some(t) = self.traps.get("EXIT").cloned() {
             Arc::make_mut(&mut self.traps).remove("EXIT");
             if !t.is_empty() {
+                // Its lines count from 1 (BASH_LINENO in what it calls).
+                self.lineno = 1;
                 let st = self.status;
                 self.in_trap = true;
                 let saved_exit = self.exit_trap_status.replace(st);
@@ -2562,6 +2577,10 @@ impl Shell {
     pub fn exec_argv(&mut self, argv: &[String], assigns: &[Assign], redirs: &[Redir]) -> R {
         let name = argv[0].as_str();
         let resolved = self.resolve(name);
+        // PATH=dir:$PATH cmd: cmd is looked up in that PATH.
+        if assigns.iter().any(|a| a.name == "PATH") && !matches!(resolved, Resolved::Special(_) | Resolved::Function(_) | Resolved::Builtin(_)) {
+            return self.with_temp_assigns(assigns, |sh| sh.exec_argv(argv, &[], redirs));
+        }
         match resolved {
             // bash: assignments before a special builtin last for that
             // command and reach the program `exec` starts; in POSIX mode
@@ -2652,6 +2671,9 @@ impl Shell {
             self.export(&a.name);
         }
         let r = f(self);
+        if self.ends_in_exit_trap(&r) {
+            return r;
+        }
         self.restore_vars(saved);
         r
     }
@@ -2708,6 +2730,7 @@ impl Shell {
             self.error(format!("{name}: maximum function nesting level exceeded ({limit})"));
             return Err(Ctl::Error(1));
         }
+        let call_line = self.lineno;
         let saved_pos = std::mem::replace(&mut self.positional, argv[1..].to_vec());
         let saved_loop = self.loop_depth;
         self.loop_depth = 0;
@@ -2731,7 +2754,6 @@ impl Shell {
         // where the function was defined ($BASH_COMMAND is still the call).
         if !self.in_debug_trap {
             if let Some(t) = self.traps.get("DEBUG").filter(|t| !t.is_empty()).cloned() {
-                let call_line = self.lineno;
                 self.lineno = def_line;
                 self.in_debug_trap = true;
                 let e = self.run_trap(&t);
@@ -2749,9 +2771,15 @@ impl Shell {
             }
         }
         let mut r = self.run(body);
-        if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
-            if let Err(e) = self.run_trap(&t) {
-                r = Err(e);
+        if self.ends_in_exit_trap(&r) {
+            return r;
+        }
+        // Not when an exit or an error ends the function.
+        if matches!(r, Ok(_) | Err(Ctl::Return(_))) {
+            if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+                if let Err(e) = self.run_trap(&t) {
+                    r = Err(e);
+                }
             }
         }
         for (name, t) in [("ERR", hidden_err), ("RETURN", hidden_ret), ("DEBUG", hidden_dbg)] {
@@ -2784,6 +2812,8 @@ impl Shell {
         self.func_depth -= 1;
         self.loop_depth = saved_loop;
         self.positional = saved_pos;
+        // Back at the call: a failure is reported there.
+        self.lineno = call_line;
         match r {
             Ok(s) => Ok(s),
             Err(Ctl::Return(s)) => Ok(s),

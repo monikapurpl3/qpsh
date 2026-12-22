@@ -126,6 +126,13 @@ fn apply(sh: &mut Shell, d: &[(String, Option<String>)]) {
         match v {
             Some(v) => {
                 let val = if k == "PATH" { crate::shell::lookup::shell_path_list(v) } else { v.clone() };
+                if k == "PATH" {
+                    // What the toolchain adds; what the script had put in
+                    // front keeps its place before the built-in tools.
+                    let had = crate::shell::lookup::split_path_list(&sh.get_str("PATH"));
+                    let new = crate::shell::lookup::split_path_list(&val);
+                    crate::shell::lookup::add_quiet_dirs(new.iter().filter(|d| !had.contains(d)).map(|d| d.as_str()));
+                }
                 let _ = sh.set_exported(k, val);
             }
             None => {
@@ -519,6 +526,9 @@ pub fn organic_refresh(sh: &mut Shell) {
             continue;
         }
         let add: Vec<String> = if var == "PATH" { add.iter().map(|e| e.replace('\\', "/")).collect() } else { add };
+        if var == "PATH" {
+            crate::shell::lookup::add_quiet_dirs(add.iter().map(|d| d.as_str()));
+        }
         let (v, added) = organic::prepend(sh.get(var).as_deref(), &add);
         if added.is_empty() {
             continue;

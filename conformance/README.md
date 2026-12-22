@@ -7,9 +7,9 @@ large real bash program), and release configure scripts. These scripts run the s
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 83.5% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 99.7% (66 scripts pass) | 76.8% (15 scripts pass) |
-| [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 451 |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 83.7% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 99.7% (66 scripts pass) | 77.2% (15 scripts pass) |
+| [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 457 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |
 
 For scale: bash itself matches what the Oils spec files expect of bash in
@@ -19,8 +19,7 @@ The comparison here is with what bash 5.2.26 actually printed.
 bats was run per file with a 180 s limit, with one local change to a
 scratch copy: its absolute-path checks also accept `C:/` (`[[ $p == /* ]]`
 in five places). Most remaining bats failures are those path checks in
-other forms, Ctrl-C and process-group tests, and line numbers in error
-reports from `setup` and `teardown`.
+other forms and Ctrl-C and process-group tests.
 
 ### Configure scripts
 
@@ -41,11 +40,11 @@ MSYS2 sets the build triple to `x86_64-w64-mingw32` through its
 
 ## What still differs
 
-Of the 401 Oils cases that differ from bash:
+Of the 395 Oils cases that differ from bash:
 
 * 90 are interactive features: history expansion, `fc`, `bind`,
   completion, prompt escapes, startup files.
-* 42 are traps and signals: signal numbers and `kill -l`, jobs killed by
+* 41 are traps and signals: signal numbers and `kill -l`, jobs killed by
   signals, `trap -p` formatting.
 * 35 are `cd`, `pwd` and `dirs` showing `C:/...` where bash has
   `/tmp/...`.
