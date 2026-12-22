@@ -1,0 +1,263 @@
+Ctrl-C cases for tests/interrupt.rs: script, then what bash printed when its
+process group got SIGINT.
+
+=== plain
+sleep 3; echo after
+--- expect
+[exit 130]
+
+=== trap-continue
+trap 'echo caught' INT; sleep 3; echo "after $?"
+--- expect
+caught
+after 130
+[exit 0]
+
+=== trap-exit
+trap 'echo caught; exit 5' INT; sleep 3; echo after
+--- expect
+caught
+[exit 5]
+
+=== ignored
+trap '' INT; sleep 1.2; echo "survived $?"
+--- expect
+survived 0
+[exit 0]
+
+=== exit-trap
+trap 'echo "exit trap"' EXIT; sleep 3; echo after
+--- expect
+exit trap
+[exit 130]
+
+=== both-traps
+trap 'echo "exit trap $?"' EXIT; trap 'echo int; exit 7' INT; sleep 3; echo after
+--- expect
+int
+exit trap 7
+[exit 7]
+
+=== child-handles
+"$SH" -c 'trap "echo child; exit 0" INT; sleep 3'; echo "parent goes on $?"
+--- expect
+child
+parent goes on 0
+[exit 0]
+
+=== child-dies
+"$SH" -c 'sleep 3'; echo "not reached $?"
+--- expect
+[exit 130]
+
+=== child-dies-parent-trap
+trap 'echo parent' INT; "$SH" -c 'sleep 3'; echo "after $?"
+--- expect
+parent
+after 130
+[exit 0]
+
+=== child-and-parent-trap
+trap 'echo parent' INT; "$SH" -c 'trap "echo child; exit 4" INT; sleep 3'; echo "after $?"
+--- expect
+child
+parent
+after 4
+[exit 0]
+
+=== script-child
+printf 'trap "echo inner; exit 2" INT\nsleep 3\n' > in.sh; trap 'echo outer; exit 3' INT; "$SH" in.sh; echo "after $?"
+--- expect
+inner
+outer
+[exit 3]
+
+=== busy-loop
+i=0; while :; do ((i++)); done; echo after
+--- expect
+[exit 130]
+
+=== loop-of-sleeps
+for i in 1 2 3 4 5 6; do sleep 0.25; done; echo after
+--- expect
+[exit 130]
+
+=== loop-trap 0.6 1.4
+n=0; trap 'n=$((n+1)); echo "int $n"' INT; while (( n < 2 )); do sleep 0.3; done; echo "n=$n"
+--- expect
+int 1
+int 2
+n=2
+[exit 0]
+
+=== pipeline
+sleep 3 | cat; echo after
+--- expect
+[exit 130]
+
+=== cmdsub
+x=$(sleep 3; echo in); echo "after [$x]"
+--- expect
+[exit 130]
+
+=== cmdsub-trap
+trap 'echo caught' INT; x=$(sleep 3; echo in); echo "after [$x] $?"
+--- expect
+caught
+after [] 130
+[exit 0]
+
+=== subshell-trap
+(trap 'echo sub; exit 3' INT; sleep 3); echo "sub st=$?"
+--- expect
+sub
+sub st=3
+[exit 0]
+
+=== background
+(sleep 1.2; echo "bg done") & trap 'echo caught' INT; sleep 3; wait; echo end
+--- expect
+caught
+bg done
+end
+[exit 0]
+
+=== wait-trap
+sleep 1.4 & trap 'echo caught' INT; wait $!; echo "wait $?"; wait $!; echo "again $?"
+--- expect
+caught
+wait 130
+again 0
+[exit 0]
+
+=== errexit
+set -e; trap 'echo caught' INT; sleep 3; echo after
+--- expect
+caught
+[exit 130]
+
+=== function
+f() { local v=1; trap 'echo "v=$v"; return 9' INT; sleep 3; echo "in f"; }; f; echo "f=$?"
+--- expect
+v=1
+f=9
+[exit 0]
+
+=== self-int
+trap 'echo c' INT; kill -INT $$; echo "after $?"; trap - INT; kill -INT $$; echo no
+--- expect
+c
+after 0
+[exit 130]
+
+=== job-int
+set -m; "$SH" -c 'trap "echo jobint; exit 6" INT; sleep 2; echo no' & p=$!; sleep 0.3; kill -INT -- -$p; wait $p; echo "job $?"; exit
+--- expect
+jobint
+job 6
+[exit 0]
+
+=== job-int-plain
+set -m; { sleep 2 & p=$!; sleep 0.2; kill -INT $p; wait $p; echo "job $?"; (sleep 2; echo no) & p=$!; sleep 0.2; kill -INT -$p; wait $p; echo "job $?"; } 2>/dev/null; exit
+--- expect
+job 130
+job 130
+[exit 0]
+
+=== read-stdin
+trap 'echo caught' INT; read -r x < <(sleep 3; echo hi); echo "read $? [$x]"
+--- expect
+caught
+read 1 []
+[exit 0]
+
+=== and-list
+sleep 3 && echo yes || echo "no $?"; echo after
+--- expect
+[exit 130]
+
+=== async-ignores-int
+sleep 0.5 & p=$!; sleep 0.2; kill -INT $p; wait $p; echo "async $?"; exit
+--- expect
+async 0
+[exit 0]
+
+=== async-trap 9
+( trap 'echo sub; exit 4' INT; sleep 1.5; echo "sub end" ) & p=$!; sleep 0.2; kill -INT $p; wait $p; echo "async $?"; exit
+--- expect
+sub
+async 4
+[exit 0]
+
+=== async-trap-ctrlc
+( trap 'echo sub > f; exit 4' INT; sleep 1.5; echo "sub end" ) & trap 'echo main' INT; sleep 3; wait; cat f; echo end
+--- expect
+main
+sub
+end
+[exit 0]
+
+=== ignored-child
+trap '' INT; "$SH" -c 'trap "echo no" INT; sleep 1.2; echo "child end $?"'; echo "parent $?"
+--- expect
+child end 0
+parent 0
+[exit 0]
+
+=== ignored-then-reset
+trap '' INT; trap - INT; sleep 3; echo no
+--- expect
+[exit 130]
+
+=== trap-return-err
+f() { trap 'return 5' ERR; false; echo "not here"; }; f 2>/dev/null; echo "f $?"; trap - ERR; exit
+--- expect
+f 5
+[exit 0]
+
+=== trap-break-loop
+trap 'echo hit; stop=1' INT; until [[ $stop ]]; do sleep 0.2; done; echo "stopped"
+--- expect
+hit
+stopped
+[exit 0]
+
+=== kill-term-job 9
+( trap 'echo term; exit 7' TERM; sleep 3 ) & p=$!; sleep 0.2; kill $p; wait $p; echo "$?"; sleep 5 & sleep 0.1; kill $!; wait $!; echo "$?"; { sleep 5 & sleep 0.1; kill -9 $!; wait $!; } 2>/dev/null; echo "$?"; exit
+--- expect
+term
+7
+143
+137
+[exit 0]
+
+=== kill-usr1 9
+trap 'echo usr1' USR1; ( sleep 0.3; kill -USR1 $$ ) & sleep 1; echo "slept $?"; wait; ( sleep 0.2; kill -HUP $$ ) & sleep 2; echo no
+--- expect
+usr1
+slept 0
+[exit 129]
+
+=== make-like
+"$SH" -c 'for i in 1 2 3 4 5 6 7 8; do sleep 0.3; echo "$i" > last; done'; echo no
+--- expect
+[exit 130]
+
+=== exit-in-exit-trap
+trap 'rm -f tmpf; echo cleaned' EXIT; touch tmpf; sleep 3
+--- expect
+cleaned
+[exit 130]
+
+=== int-exit-idiom
+cleanup() { echo "cleanup $1"; }; trap 'cleanup int; trap - INT; kill -INT $$' INT; trap 'cleanup exit' EXIT; sleep 3; echo no
+--- expect
+cleanup int
+cleanup exit
+[exit 130]
+
+=== local-in-exit-trap
+f() { local d=mydir; mkdir "$d"; trap 'rmdir "$d" && echo "removed $d"' EXIT; sleep 3; }; f
+--- expect
+removed mydir
+[exit 130]

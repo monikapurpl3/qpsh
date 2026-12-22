@@ -187,10 +187,9 @@ impl Pool {
             }
         };
         drop(keep);
-        let cancel = qcore::cancel_flag();
         let hs = [sys::raw(&w.done), sys::raw(&w.child.handle)];
         let st = loop {
-            match sys::wait_any(&hs, if cancel.is_some() { 50 } else { sys::INFINITE }) {
+            match sys::wait_any(&hs, if qcore::signals::can_be_killed() { 50 } else { sys::INFINITE }) {
                 Some(0) => {
                     let mut resp = [0u8; 5];
                     if read_exact(sys::raw(&w.from), &mut resp) {
@@ -205,7 +204,7 @@ impl Pool {
                 }
                 Some(_) => break crashed(sh, &w),
                 None => {
-                    if cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                    if qcore::signals::pending_kill().is_some() {
                         w.child.kill();
                         break crashed(sh, &w);
                     }
@@ -279,7 +278,7 @@ pub fn worker_main() -> i32 {
             crate::shell::exec::flush_pending_io();
             st
         };
-        let retire = qcore::INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
+        let retire = qcore::signals::CONSOLE.count() != 0;
         sys::set_event(done);
         let mut resp = st.to_le_bytes().to_vec();
         resp.push(retire as u8);

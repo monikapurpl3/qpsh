@@ -993,10 +993,10 @@ impl Shell {
         let (mine, theirs) = if out { (w, r) } else { (r, w) };
         std::thread::spawn(move || crate::sys::serve_procsub(pool, mine, !out));
         let mut sub = self.subshell();
-        let cf = qcore::cancel_flag();
+        let view = qcore::signals::view();
         // Shell code: the stack pipeline stages get.
         let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
-            qcore::set_cancel_flag(cf);
+            qcore::signals::set_view(view);
             let fd = super::io::Fd::from_handle(theirs);
             if out {
                 sub.fds.set(0, Some(fd));

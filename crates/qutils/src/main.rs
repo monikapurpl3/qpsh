@@ -4,7 +4,6 @@
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use qcore::{ChildReader, ChildWriter, Host, RunOpts};
@@ -16,7 +15,7 @@ unsafe extern "system" {
 unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
     // CTRL_C_EVENT / CTRL_BREAK_EVENT
     if kind <= 1 {
-        qcore::INTERRUPTED.store(true, Ordering::SeqCst);
+        qcore::signals::CONSOLE.raise(qcore::signals::INT);
         1
     } else {
         0

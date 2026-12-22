@@ -224,6 +224,7 @@ unsafe extern "system" {
     fn SetConsoleCP(cp: u32) -> BOOL;
     fn GetConsoleOutputCP() -> u32;
     fn GetConsoleCP() -> u32;
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> BOOL;
     fn WriteConsoleW(h: HANDLE, buf: *const u16, n: u32, written: *mut u32, res: *mut c_void) -> BOOL;
     fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read: *mut u32, ctl: *mut c_void) -> BOOL;
     fn ReadConsoleInputW(h: HANDLE, buf: *mut INPUT_RECORD, n: u32, read: *mut u32) -> BOOL;
@@ -429,8 +430,20 @@ pub fn write_console_w(h: HANDLE, w: &[u16]) -> io::Result<()> {
 /// Read UTF-16 from a console in cooked mode.
 pub fn read_console_w(h: HANDLE, buf: &mut [u16]) -> io::Result<usize> {
     let mut n = 0u32;
+    let before = qcore::signals::CONSOLE.count();
     if unsafe { ReadConsoleW(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 {
         return Err(last_err());
+    }
+    // Nothing read means Ctrl-C (Ctrl-Z comes as a character). The handler
+    // runs on its own thread: let it say so before this looks like the end
+    // of the input.
+    if n == 0 {
+        for _ in 0..100 {
+            if qcore::signals::CONSOLE.count() != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
     Ok(n as usize)
 }
@@ -753,7 +766,7 @@ static CTRL_HANDLER: OnceLock<()> = OnceLock::new();
 unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
     match kind {
         0 | 1 => {
-            qcore::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            qcore::signals::CONSOLE.raise(qcore::signals::INT);
             1
         }
         _ => 0,
@@ -905,7 +918,22 @@ impl Child {
     }
 
     pub fn kill(&self) {
-        unsafe { TerminateProcess(raw(&self.handle), 143) };
+        self.terminate(15);
+    }
+
+    /// End it with the status of a process that signal `n` killed.
+    pub fn terminate(&self, n: u32) {
+        unsafe { TerminateProcess(raw(&self.handle), 128 + n) };
+    }
+
+    /// Send a signal: SIGINT and SIGQUIT are the console's Ctrl-Break,
+    /// which programs can handle and which reaches the ones started in
+    /// their own group (background jobs); others end the program.
+    pub fn signal(&self, n: u32) {
+        const CTRL_BREAK_EVENT: u32 = 1;
+        if !matches!(n, 2 | 3) || unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) } == 0 {
+            self.terminate(n);
+        }
     }
 }
 

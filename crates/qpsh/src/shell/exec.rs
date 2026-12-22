@@ -111,8 +111,8 @@ impl Default for Opts {
 
 pub enum JobKind {
     Proc(Arc<sys::Child>),
-    /// In-process job and its cancel flag (set by `kill`).
-    Thread(Option<std::thread::JoinHandle<i32>>, Arc<std::sync::atomic::AtomicBool>),
+    /// In-process job and what `kill` sends to it.
+    Thread(Option<std::thread::JoinHandle<i32>>, Arc<qcore::signals::Signal>),
 }
 
 pub struct Job {
@@ -128,6 +128,14 @@ pub struct Job {
 }
 
 impl Job {
+    /// `kill -N`.
+    pub fn signal(&self, n: u32) {
+        match &self.kind {
+            JobKind::Proc(c) => c.signal(n),
+            JobKind::Thread(_, s) => s.raise(n),
+        }
+    }
+
     /// Poll for completion without blocking.
     pub fn poll(&mut self) -> Option<i32> {
         if let Some(s) = self.status {
@@ -176,25 +184,35 @@ pub fn decode_script(b: Vec<u8>) -> String {
 pub struct TopSignal {
     /// The signal number waiting to be handled, 0 for none.
     pub pending: std::sync::atomic::AtomicU32,
-    /// The cancel flag of the thread that shell runs on, once it has
-    /// started background jobs: setting it stops its foreground command.
-    pub flag: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// `kill $$` set that flag.
-    pub fired: std::sync::atomic::AtomicBool,
+    /// Set to stop the foreground command of that shell; there once it has
+    /// started background jobs.
+    pub wake: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Signals that shell has a trap for (bit N).
+    pub trapped: std::sync::atomic::AtomicU32,
 }
 
-/// Run an in-process child shell (a script, `bash -c`) on this thread: a
-/// `kill $$` aimed at it must not leave this thread's cancel flag set, nor
-/// a flag it created behind, for the shell that started it.
-pub fn run_child_shell(child: &mut Shell, f: impl FnOnce(&mut Shell) -> i32) -> i32 {
-    let cf = qcore::cancel_flag();
-    let st = f(child);
-    if child.top_sig.fired.load(Ordering::SeqCst) {
-        if let Some(fl) = child.top_sig.flag.lock().unwrap().as_ref() {
-            fl.store(false, Ordering::SeqCst);
+impl TopSignal {
+    pub fn send(&self, n: u32) {
+        self.pending.store(n, Ordering::SeqCst);
+        // A trap runs once the current command is done (USR1 to say
+        // something, say); what ends the shell, or is meant to, stops it.
+        let trapped = n < 32 && self.trapped.load(Ordering::SeqCst) & 1 << n != 0;
+        if !trapped || matches!(n, 1 | 2 | 3 | 9 | 15) {
+            if let Some(w) = self.wake.lock().unwrap().as_ref() {
+                w.store(true, Ordering::SeqCst);
+            }
         }
     }
-    qcore::set_cancel_flag(cf);
+}
+
+/// Run an in-process child shell (a script, `bash -c`) on this thread, with
+/// its own view of signals. A Ctrl-C that ended it (status 130) still waits
+/// for `parent`; one it handled doesn't, unless `parent` has an INT trap.
+pub fn run_child_shell(parent: &Shell, child: &mut Shell, f: impl FnOnce(&mut Shell) -> i32) -> i32 {
+    let (st, handled) = qcore::signals::nested(|| f(child));
+    if st != 130 && !parent.traps.contains_key("INT") {
+        qcore::signals::accept(handled);
+    }
     st
 }
 
@@ -545,9 +563,12 @@ pub struct Shell {
     pub top_sig: Arc<TopSignal>,
     /// $BASHPID of a subshell (0: the process id, as $$).
     pub bashpid: u32,
-    /// `( ... ) &`: the background subshell is that ( ), one process in
-    /// bash, so the ( ) keeps its $BASHPID (= $!).
-    pub same_bashpid: bool,
+    /// An ERR trap returned from its function: no second one for the call.
+    pub err_returned: bool,
+    /// The next program started is a background job.
+    pub starts_job: bool,
+    /// SIGINT was ignored when this shell started: traps can't change it.
+    pub int_ignored: bool,
     /// While the EXIT trap runs: the status before it (a bare `exit`
     /// there keeps it).
     pub exit_trap_status: Option<i32>,
@@ -619,7 +640,9 @@ impl Shell {
             started_jobs: false,
             top_sig: Arc::new(TopSignal::default()),
             bashpid: 0,
-            same_bashpid: false,
+            starts_job: false,
+            err_returned: false,
+            int_ignored: qcore::signals::ignoring_int(),
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
@@ -698,7 +721,9 @@ impl Shell {
             started_jobs: false,
             top_sig: Arc::new(TopSignal::default()),
             bashpid: 0,
-            same_bashpid: false,
+            starts_job: false,
+            err_returned: false,
+            int_ignored: qcore::signals::ignoring_int(),
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
@@ -1263,51 +1288,79 @@ impl Shell {
         let prefix = if self.interactive || self.script_name.is_empty() {
             "qpsh".to_string()
         } else {
-            format!("{}: line {}", self.script_name, self.lineno)
+            // In a function: the file that defined it, whose lines these are.
+            let name = match self.frames.last() {
+                Some(f) if f.func && !self.cur_source.is_empty() && &*self.cur_source != "environment" => &*self.cur_source,
+                _ => self.script_name.as_str(),
+            };
+            format!("{name}: line {}", self.lineno)
         };
         let _ = writeln!(e, "{prefix}: {msg}");
     }
 
     // ------------------------------------------------------------ running
 
+    /// A signal waits for this shell.
+    #[inline]
+    fn signalled(&self) -> bool {
+        qcore::interrupted() || self.subshell == 0 && self.top_sig.pending.load(Ordering::Relaxed) != 0
+    }
+
+    /// Deal with signals that came in, if any (see [`Shell::take_signals`]).
     pub fn check_interrupt(&mut self) -> Result<(), Ctl> {
-        let pending = if self.subshell == 0 && self.top_sig.pending.load(Ordering::Relaxed) != 0 { self.top_sig.pending.swap(0, Ordering::SeqCst) } else { 0 };
-        if pending != 0 || qcore::cancelled() {
-            // kill of this (in-process) job, or `kill $$` from a subshell:
-            // the signal's trap runs, an empty one ignores it; otherwise
-            // the shell ends with 128+N.
-            let name = if pending != 0 { signal_name(pending) } else { "TERM" };
-            if let Some(t) = self.traps.get(name).cloned() {
-                if let Some(f) = qcore::cancel_flag() {
-                    f.store(false, Ordering::SeqCst);
+        self.take_signals().map(|_| ())
+    }
+
+    /// Deal with the signals waiting for this shell: Ctrl-C, `kill` of its
+    /// job, `kill $$` from a subshell. A signal's trap runs, an empty one
+    /// ignores it, otherwise the shell ends with 128+N. Returns the last
+    /// signal a trap ran for (`wait` then returns 128+N), else 0.
+    pub fn take_signals(&mut self) -> Result<u32, Ctl> {
+        let mut trapped = 0;
+        loop {
+            let mut n = 0;
+            if self.subshell == 0 && self.top_sig.pending.load(Ordering::Relaxed) != 0 {
+                n = self.top_sig.pending.swap(0, Ordering::SeqCst);
+                if let Some(w) = self.top_sig.wake.lock().unwrap().as_ref() {
+                    w.store(false, Ordering::SeqCst);
                 }
-                if !t.is_empty() {
+            }
+            if n == 0 {
+                match qcore::signals::take() {
+                    Some(s) => n = s,
+                    None => return Ok(trapped),
+                }
+            }
+            let name = signal_name(n);
+            match self.traps.get(name).cloned() {
+                Some(t) if t.is_empty() && n != 9 => {}
+                Some(t) if n != 9 => {
+                    trapped = n;
                     self.run_trap(&t)?;
                 }
-                return Ok(());
+                _ if matches!(name, "CHLD" | "WINCH" | "CONT" | "URG") => {}
+                _ if n == qcore::signals::INT => return Err(Ctl::Interrupt),
+                _ => return Err(Ctl::Exit(128 + signal_number(name) as i32)),
             }
-            if matches!(name, "CHLD" | "WINCH" | "CONT" | "URG") {
-                if let Some(f) = qcore::cancel_flag() {
-                    f.store(false, Ordering::SeqCst);
-                }
-                return Ok(());
-            }
-            return Err(Ctl::Exit(128 + signal_number(name) as i32));
         }
-        if qcore::interrupted() {
-            if let Some(t) = self.traps.get("INT").cloned() {
-                qcore::INTERRUPTED.store(false, Ordering::SeqCst);
-                if !t.is_empty() {
-                    self.run_trap(&t)?;
-                }
-                return Ok(());
-            }
-            return Err(Ctl::Interrupt);
+    }
+
+    /// After a subshell or child shell that ran inside this one: a Ctrl-C
+    /// that came meanwhile is this shell's too, unless the child handled it
+    /// and went on (bash looks at how the child ended). With an INT trap
+    /// the trap runs either way.
+    fn after_child(&mut self, handled: qcore::signals::Handled, died: bool) -> Result<(), Ctl> {
+        if !died && !self.traps.contains_key("INT") {
+            qcore::signals::accept(handled);
         }
-        Ok(())
+        if self.signalled() { self.check_interrupt() } else { Ok(()) }
     }
 
     fn check_errexit(&mut self, st: i32) -> R {
+        // A command Ctrl-C stopped: the INT trap comes before set -e.
+        if st != 0 && self.signalled() {
+            self.check_interrupt()?;
+        }
         if st != 0 && self.opts.errexit && self.suppress_errexit == 0 {
             if let Some(t) = self.traps.get("ERR").cloned() {
                 if !t.is_empty() && !self.in_err_trap {
@@ -1322,12 +1375,15 @@ impl Shell {
         }
         if st != 0 && self.suppress_errexit == 0 {
             if let Some(t) = self.traps.get("ERR").cloned() {
-                if !t.is_empty() && !self.in_err_trap {
+                if std::mem::take(&mut self.err_returned) {
+                    // The function the trap returned from (bash).
+                } else if !t.is_empty() && !self.in_err_trap {
                     // $? in the trap is the failed command's status.
                     self.status = st;
                     self.in_err_trap = true;
                     let r = self.run_trap(&t);
                     self.in_err_trap = false;
+                    self.err_returned = matches!(r, Err(Ctl::Return(_)));
                     r?;
                 }
             }
@@ -1371,14 +1427,18 @@ impl Shell {
     /// status is forgotten.
     pub fn run_trap(&mut self, cmd: &str) -> Result<(), Ctl> {
         let saved = self.status;
+        let sub_status = self.cmdsub_status;
         let was = self.in_trap;
         self.in_trap = true;
         let r = self.eval_string(cmd);
         self.in_trap = was;
         self.status = saved;
+        self.cmdsub_status = sub_status;
         match r {
             Err(Ctl::Exit(n)) => Err(Ctl::Exit(n)),
             Err(Ctl::Interrupt) => Err(Ctl::Interrupt),
+            // `return` in a trap returns from the function it came in.
+            Err(Ctl::Return(n)) if self.func_depth > 0 || self.source_depth > 0 => Err(Ctl::Return(n)),
             _ => Ok(()),
         }
     }
@@ -1388,7 +1448,7 @@ impl Shell {
     /// sees the function's local variables, arguments and call stack
     /// (`local d=$(mktemp -d); trap 'rm -r "$d"' EXIT`).
     fn ends_in_exit_trap(&self, r: &R) -> bool {
-        matches!(r, Err(Ctl::Exit(_))) && self.traps.get("EXIT").is_some_and(|t| !t.is_empty())
+        (matches!(r, Err(Ctl::Exit(_))) || matches!(r, Err(Ctl::Interrupt)) && !self.interactive) && self.traps.get("EXIT").is_some_and(|t| !t.is_empty())
     }
 
     pub fn run_exit_trap(&mut self) {
@@ -1522,12 +1582,38 @@ impl Shell {
                 }
             }
         }
+        // A signal during the last command.
+        if self.signalled() {
+            match self.check_interrupt() {
+                Err(Ctl::Exit(s)) => self.status = s,
+                Err(Ctl::Interrupt) => self.status = 130,
+                _ => {}
+            }
+        }
         self.run_exit_trap();
         self.status
     }
 
+    /// End a subshell whose commands gave `r`: signals that came during the
+    /// last one, its EXIT trap. Returns its status and whether SIGINT ended
+    /// it.
+    fn finish(&mut self, r: R) -> (i32, bool) {
+        let r = match r {
+            Ok(_) | Err(Ctl::CmdFail(_) | Ctl::Return(_) | Ctl::Break(_) | Ctl::Continue(_)) if self.signalled() => self.check_interrupt().and(r),
+            r => r,
+        };
+        let died = matches!(r, Err(Ctl::Interrupt));
+        self.status = match r {
+            Ok(s) | Err(Ctl::Exit(s) | Ctl::Error(s) | Ctl::CmdFail(s) | Ctl::Return(s)) => s,
+            Err(Ctl::Interrupt) => 130,
+            Err(_) => self.status,
+        };
+        self.run_exit_trap();
+        (self.status, died)
+    }
+
     pub fn run(&mut self, n: &Node) -> R {
-        if qcore::interrupted() {
+        if self.signalled() {
             self.check_interrupt()?;
         }
         // Deep recursion (a script sourcing itself, eval loops): an error
@@ -1577,20 +1663,14 @@ impl Shell {
                 Ok(st)
             }
             Node::Subshell { body, redirs } => self.with_redirs(redirs, |sh| {
-                let same = std::mem::take(&mut sh.same_bashpid);
                 let mut sub = sh.subshell();
-                if same {
-                    sub.bashpid = sh.bashpid;
-                }
-                let st = match sub.run(body) {
-                    Ok(s) | Err(Ctl::CmdFail(s)) => s,
-                    Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::Return(s)) => s,
-                    Err(Ctl::Break(_)) | Err(Ctl::Continue(_)) => sub.status,
-                    Err(Ctl::Interrupt) => return Err(Ctl::Interrupt),
-                };
-                sub.status = st;
-                sub.run_exit_trap();
+                let ((st, died), handled) = qcore::signals::nested(|| {
+                    let r = sub.run(body);
+                    sub.finish(r)
+                });
                 drop(sub);
+                sh.status = st;
+                sh.after_child(handled, died)?;
                 sh.check_errexit(st)
             }),
             Node::Group { body, redirs } => self.with_redirs(redirs, |sh| sh.run(body)),
@@ -2140,19 +2220,13 @@ impl Shell {
             sub.fds.set(1, Some(wfd));
             sub.suppress_errexit = 0;
             let cmd = cmd.clone();
-            let cf = qcore::cancel_flag();
+            let view = qcore::signals::view();
             let h = std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn(move || {
-                    qcore::set_cancel_flag(cf);
-                    let st = match sub.run(&cmd) {
-                        Ok(s) => s,
-                        Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
-                        Err(Ctl::Interrupt) => 130,
-                        Err(_) => sub.status,
-                    };
-                    sub.status = st;
-                    sub.run_exit_trap();
+                    qcore::signals::set_view(view);
+                    let r = sub.run(&cmd);
+                    let (st, _) = sub.finish(r);
                     drop(sub);
                     flush_pending_io();
                     st
@@ -2164,6 +2238,7 @@ impl Shell {
         // Last stage in the current shell (lastpipe semantics).
         let saved0 = self.fds.get(0).cloned();
         self.fds.set(0, prev_read.take());
+        let mut handled = None;
         let last = if self.opts.lastpipe {
             self.suppress_errexit += 1;
             let r = self.run(&cmds[n - 1]);
@@ -2171,12 +2246,12 @@ impl Shell {
             r
         } else {
             let mut sub = self.subshell();
-            let r = sub.run(&cmds[n - 1]);
-            Ok(match r {
-                Ok(s) => s,
-                Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
-                Err(_) => sub.status,
-            })
+            let ((st, _), h) = qcore::signals::nested(|| {
+                let r = sub.run(&cmds[n - 1]);
+                sub.finish(r)
+            });
+            handled = Some(h);
+            Ok(st)
         };
         self.fds.set(0, saved0);
         // A stage that panicked (a qpsh bug, already reported): status 70.
@@ -2187,6 +2262,11 @@ impl Shell {
             Err(e) => return Err(e),
         };
         statuses.push(last_st);
+        if let Some(h) = handled {
+            let died = statuses.contains(&130);
+            self.status = last_st;
+            self.after_child(h, died)?;
+        }
         let st = if self.opts.pipefail {
             statuses.iter().rev().find(|&&s| s != 0).copied().unwrap_or(0)
         } else {
@@ -2198,21 +2278,18 @@ impl Shell {
 
     fn run_background(&mut self, node: &Node) -> i32 {
         // A subshell's `kill $$` must be able to stop this shell's
-        // foreground command: give its thread a cancel flag.
+        // foreground command.
         if self.subshell == 0 {
-            let mut slot = self.top_sig.flag.lock().unwrap();
+            let mut slot = self.top_sig.wake.lock().unwrap();
             if slot.is_none() {
-                let f = qcore::cancel_flag().unwrap_or_else(|| {
-                    let f = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    qcore::set_cancel_flag(Some(f.clone()));
-                    f
-                });
-                *slot = Some(f);
+                let w = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                qcore::signals::set_wake(Some(w.clone()));
+                *slot = Some(w);
             }
         }
         let mut sub = self.subshell();
         let sub_pid = sub.bashpid;
-        sub.same_bashpid = matches!(node, Node::Subshell { .. });
+        sub.starts_job = true;
         if !self.interactive {
             sub.fds.set(0, Some(Fd::Null));
         }
@@ -2236,30 +2313,27 @@ impl Shell {
                 }
             }
         }
+        sub.starts_job = false;
         let node = node.clone();
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag2 = flag.clone();
+        let signal = Arc::new(qcore::signals::Signal::new());
+        let view = qcore::signals::view().background(signal.clone(), self.interactive || self.opts.monitor);
         let h = std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(move || {
-                qcore::set_cancel_flag(Some(flag2.clone()));
-                let st = match sub.run(&node) {
-                    Ok(s) => s,
-                    Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
-                    Err(Ctl::Interrupt) => 130,
-                    Err(_) => sub.status,
+                qcore::signals::set_view(view);
+                // `( ... ) &` is one subshell, not one in another.
+                let r = match &node {
+                    Node::Subshell { body, redirs } => sub.with_redirs(redirs, |s| s.run(body)),
+                    n => sub.run(n),
                 };
-                // Killed: like SIGTERM.
-                let st = if flag2.load(Ordering::Relaxed) { 143 } else { st };
-                sub.status = st;
-                sub.run_exit_trap();
+                let (st, _) = sub.finish(r);
                 drop(sub);
                 flush_pending_io();
                 st
             })
             .expect("thread spawn");
         let pid = sub_pid;
-        self.add_job(pid, cmdtext, JobKind::Thread(Some(h), flag));
+        self.add_job(pid, cmdtext, JobKind::Thread(Some(h), signal));
         self.last_bg = Some(pid);
         0
     }
@@ -2267,6 +2341,8 @@ impl Shell {
     fn add_job(&mut self, pid: u32, cmd: String, kind: JobKind) {
         self.started_jobs = true;
         let mut jobs = global().jobs.lock().unwrap();
+        // Disowned jobs that have ended.
+        jobs.retain_mut(|j| j.owner != 0 || j.poll().is_none());
         let owner = self.shell_id;
         let id = jobs.iter().filter(|j| j.owner == owner).map(|j| j.id).max().unwrap_or(0) + 1;
         if self.interactive {
@@ -2870,7 +2946,17 @@ impl Shell {
                 line.push(' ');
                 line.push_str(&cmd);
                 match self.spawn_raw(Path::new(&comspec), &line) {
-                    Ok(child) => self.wait_child(&child, &argv[0]),
+                    Ok(child) => {
+                        let before = qcore::signals::CONSOLE.count();
+                        let st = self.wait_child(&child, &argv[0]);
+                        // cmd ends a batch file Ctrl-C stopped with status
+                        // 0: the signal is still this shell's.
+                        if st == 0 && qcore::signals::CONSOLE.count() != before && !qcore::signals::shielded() {
+                            qcore::signals::unclear_console(before);
+                            return 130;
+                        }
+                        st
+                    },
                     Err(e) => self.spawn_error(&argv[0], &e),
                 }
             }
@@ -2934,18 +3020,34 @@ impl Shell {
     }
 
     pub fn wait_child(&mut self, child: &sys::Child, name: &str) -> i32 {
-        let code = match qcore::cancel_flag() {
-            None => child.wait(),
-            // In a background job: poll so `kill` can stop the child.
-            Some(f) => loop {
+        use qcore::signals;
+        let before = signals::CONSOLE.count();
+        let code = if !signals::can_be_killed() {
+            child.wait()
+        } else {
+            // Poll so `kill` can stop the program with the job.
+            loop {
                 if let Some(c) = child.wait_timeout(50) {
                     break c;
                 }
-                if f.load(Ordering::Relaxed) {
-                    child.kill();
+                if let Some(n) = signals::pending_kill() {
+                    child.signal(n);
+                    break match child.wait_timeout(3000) {
+                        Some(c) => c,
+                        None => {
+                            child.terminate(n);
+                            child.wait()
+                        }
+                    };
                 }
-            },
+            }
         };
+        // It got the Ctrl-C too, dealt with it and ended normally: the
+        // script goes on, as in bash. (Many Windows programs end with some
+        // other status when interrupted: then the script stops.)
+        if code == 0 && signals::CONSOLE.count() != before && !self.traps.contains_key("INT") {
+            signals::clear_console();
+        }
         let (st, msg) = sys::map_exit_code(code);
         if let Some(m) = msg {
             self.error(format!("{name}: {m} (exit code 0x{code:08X})"));
@@ -2986,7 +3088,7 @@ impl Shell {
             for a in &iargs {
                 apply_shebang_opt(&mut sh, a);
             }
-            return run_child_shell(&mut sh, |sh| sh.run_script(&src));
+            return run_child_shell(self, &mut sh, |sh| sh.run_script(&src));
         }
         // Other interpreter: builtin/applet (awk, sed...) or PATH program.
         let mut full: Vec<String> = Vec::new();
@@ -3075,7 +3177,8 @@ impl Shell {
             stdin: handles[0],
             stdout: handles[1],
             stderr: handles[2],
-            new_group: false,
+            // Ctrl-C isn't for background jobs, nor under trap '' INT.
+            new_group: self.starts_job || qcore::signals::shielded(),
         };
         let r = sys::spawn(&req);
         drop(keep); // close our pipe ends so EOF propagates
@@ -3198,19 +3301,15 @@ impl Shell {
             sub.opts.errexit = false;
         }
         sub.fds.set(1, Some(Fd::Buffer(buf.clone())));
-        let r = sub.run(node);
-        let st = match r {
-            Ok(s) => s,
-            Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
-            Err(Ctl::Interrupt) => return Err(Ctl::Interrupt),
-            Err(_) => sub.status,
-        };
-        sub.status = st;
-        sub.run_exit_trap();
+        let ((st, died), handled) = qcore::signals::nested(|| {
+            let r = sub.run(node);
+            sub.finish(r)
+        });
         drop(sub);
         flush_pending_io();
         self.cmdsub_status = Some(st);
         self.status = st;
+        self.after_child(handled, died)?;
         let mut out = std::mem::take(&mut *buf.lock().unwrap());
         if out.contains(&b'\r') && std::env::var_os("QPSH_KEEPCR").is_none() {
             // CRLF from native tools: normalise to LF.

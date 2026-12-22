@@ -2301,6 +2301,15 @@ fn b_trap(sh: &mut Shell, argv: &[String]) -> R {
             }
         }
     }
+    if sh.subshell == 0 {
+        let bits = sh.traps.keys().map(|k| super::exec::signal_number(k)).filter(|&n| n < 32).fold(0, |b, n| b | 1 << n);
+        sh.top_sig.trapped.store(bits, std::sync::atomic::Ordering::SeqCst);
+    }
+    // trap '' INT also protects what the shell runs.
+    let ignored = sh.int_ignored || sh.traps.get("INT").is_some_and(|t| t.is_empty());
+    if ignored != qcore::signals::ignoring_int() {
+        qcore::signals::set_ignore_int(ignored);
+    }
     if st != 0 {
         sh.error("trap: invalid signal specification");
     }
@@ -2765,19 +2774,29 @@ fn visible_jobs(sh: &Shell, jobs: &[super::exec::Job]) -> Vec<usize> {
 /// Wait for the job with this pid, polling it in the table (where kill can
 /// still find it), checking for interrupts and kill of this shell. The
 /// finished job leaves the table.
-fn wait_pid(sh: &mut Shell, pid: u32) -> Result<i32, Ctl> {
+fn wait_pid(sh: &mut Shell, pid: u32) -> Result<Waited, Ctl> {
     loop {
         {
             let mut jobs = global().jobs.lock().unwrap();
-            let Some(i) = jobs.iter().position(|j| j.pid == pid) else { return Ok(127) };
+            let Some(i) = jobs.iter().position(|j| j.pid == pid) else { return Ok(Waited::Done(127)) };
             if let Some(s) = jobs[i].poll() {
                 jobs.remove(i);
-                return Ok(s);
+                return Ok(Waited::Done(s));
             }
         }
-        sh.check_interrupt()?;
+        let n = sh.take_signals()?;
+        if n != 0 {
+            return Ok(Waited::Signal(n));
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+enum Waited {
+    Done(i32),
+    /// A trap ran for this signal meanwhile: `wait` ends with 128+N and the
+    /// job stays.
+    Signal(u32),
 }
 
 /// The pid of a job of this shell, by %spec or pid.
@@ -2806,7 +2825,10 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                sh.check_interrupt()?;
+                let n = sh.take_signals()?;
+                if n != 0 {
+                    return Ok(128 + n as i32);
+                }
             }
         }
         let mut st = 0;
@@ -2816,7 +2838,10 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
                 jobs.iter().find(|j| j.status.is_none() && j.owner == sh.shell_id).map(|j| j.pid)
             };
             match pid {
-                Some(p) => st = wait_pid(sh, p)?,
+                Some(p) => match wait_pid(sh, p)? {
+                    Waited::Done(s) => st = s,
+                    Waited::Signal(n) => return Ok(128 + n as i32),
+                },
                 None => break,
             }
         }
@@ -2827,9 +2852,12 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
     let mut st = 0;
     for a in args {
         match job_pid(sh, a) {
-            Some(p) => {
-                st = wait_pid(sh, p)?;
-            }
+            Some(p) => match wait_pid(sh, p)? {
+                Waited::Done(s) => st = s,
+                Waited::Signal(n) => return Ok(128 + n as i32),
+            },
+            // A disowned one: nothing to wait for, but no mistake (bash).
+            None if a.parse().is_ok_and(|p: u32| global().jobs.lock().unwrap().iter().any(|j| j.pid == p && j.owner == 0)) => st = 0,
             None => {
                 sh.error(format!("wait: pid {a} is not a child of this shell"));
                 st = 127;
@@ -2893,7 +2921,28 @@ fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
                 }
             };
             out(sh, &format!("{cmd}\n"));
-            wait_pid(sh, pid)
+            // Ctrl-C is for the job now. A program in its own group can only
+            // be sent Ctrl-Break, which some (ping) don't end for: the
+            // second Ctrl-C ends it.
+            let mut times = 0;
+            loop {
+                {
+                    let mut jobs = global().jobs.lock().unwrap();
+                    let Some(i) = jobs.iter().position(|j| j.pid == pid) else { return Ok(127) };
+                    if let Some(s) = jobs[i].poll() {
+                        jobs.remove(i);
+                        return Ok(s);
+                    }
+                    while let Some(n) = qcore::signals::take() {
+                        times += 1;
+                        match &jobs[i].kind {
+                            super::exec::JobKind::Proc(c) if times > 1 => c.terminate(n),
+                            _ => jobs[i].signal(n),
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
         None => {
             sh.error(format!("fg: {spec}: no such job"));
@@ -2983,17 +3032,25 @@ fn b_bg(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn b_disown(sh: &mut Shell, argv: &[String]) -> R {
+    // No shell's job any more (jobs, wait), but `kill PID` still finds it.
     if argv.iter().any(|a| a == "-a") || argv.len() == 1 {
         let owner = sh.shell_id;
-        global().jobs.lock().unwrap().retain(|j| j.owner != owner);
+        for j in global().jobs.lock().unwrap().iter_mut().filter(|j| j.owner == owner) {
+            j.owner = 0;
+        }
         return Ok(0);
     }
-    for a in &argv[1..] {
-        if let Some(i) = find_job(sh, a) {
-            global().jobs.lock().unwrap().remove(i);
+    let mut st = 0;
+    for a in argv[1..].iter().filter(|a| a.as_str() != "-h" && a.as_str() != "-r") {
+        match find_job(sh, a) {
+            Some(i) => global().jobs.lock().unwrap()[i].owner = 0,
+            None => {
+                sh.error(format!("disown: {a}: no such job"));
+                st = 1;
+            }
         }
     }
-    Ok(0)
+    Ok(st)
 }
 
 #[link(name = "kernel32")]
@@ -3038,27 +3095,19 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         i += 1;
     }
     let check_only = sig == "0";
+    let num = sig.parse::<u32>().unwrap_or_else(|_| super::exec::signal_number(&sig_name(&sig).unwrap_or_default()));
+    let send = |j: &super::exec::Job| {
+        if !check_only {
+            j.signal(num);
+        }
+    };
     let mut st = 0;
     for a in &argv[i..] {
         // -PID: the process group; here the process (or job) itself.
         let a = &if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) { a[1..].to_string() } else { a.clone() };
         if a.starts_with('%') {
             match find_job(sh, a) {
-                Some(idx) => {
-                    let jobs = global().jobs.lock().unwrap();
-                    match &jobs[idx].kind {
-                        super::exec::JobKind::Proc(c) => {
-                            if !check_only {
-                                c.kill();
-                            }
-                        }
-                        super::exec::JobKind::Thread(_, flag) => {
-                            if !check_only {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                        }
-                    }
-                }
+                Some(idx) => send(&global().jobs.lock().unwrap()[idx]),
                 None => {
                     sh.error(format!("kill: {a}: no such job"));
                     st = 1;
@@ -3076,34 +3125,23 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         };
         // Our own job table first.
         if let Some(idx) = find_job_of(sh, a, true) {
-            let jobs = global().jobs.lock().unwrap();
-            match &jobs[idx].kind {
-                super::exec::JobKind::Proc(c) => {
-                    if !check_only {
-                        c.kill();
-                    }
-                    continue;
-                }
-                super::exec::JobKind::Thread(_, flag) => {
-                    if !check_only {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    continue;
-                }
+            let mut jobs = global().jobs.lock().unwrap();
+            if jobs[idx].poll().is_some() {
+                // Finished, waiting for `wait` or `jobs`.
+                drop(jobs);
+                sh.error(format!("kill: ({pid}) - No such process"));
+                st = 1;
+            } else {
+                send(&jobs[idx]);
             }
+            continue;
         }
         // $$ from a subshell: for the shell that owns $$ (subshells run
         // in its process): it handles it at its next command, and its
         // foreground command is stopped.
         if pid == super::exec::global().pid && sh.subshell > 0 && sh.bashpid != 0 {
             if !check_only {
-                let name = sig_name(&sig).unwrap_or_else(|| "TERM".into());
-                let n = if sig.bytes().all(|b| b.is_ascii_digit()) { sig.parse().unwrap_or(15) } else { super::exec::signal_number(&name) };
-                sh.top_sig.pending.store(n, std::sync::atomic::Ordering::SeqCst);
-                if let Some(f) = sh.top_sig.flag.lock().unwrap().as_ref() {
-                    sh.top_sig.fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                    f.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                sh.top_sig.send(num);
             }
             continue;
         }
@@ -3588,7 +3626,7 @@ fn b_sh(sh: &mut Shell, argv: &[String]) -> R {
     if child.is_bash {
         child.set_shell_vars();
     }
-    Ok(super::exec::run_child_shell(&mut child, |c| crate::run_shell_args(c, argv, false)))
+    Ok(super::exec::run_child_shell(sh, &mut child, |c| crate::run_shell_args(c, argv, false)))
 }
 
 fn b_make(sh: &mut Shell, argv: &[String]) -> R {

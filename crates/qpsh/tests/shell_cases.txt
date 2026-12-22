@@ -1863,3 +1863,55 @@ x 6
 braceexpand:hashall:interactive-comments
 in SHELLOPTS
 [exit 0]
+
+=== scripting-disown-kill
+--- script
+sleep 0.3 & p=$!; kill -0 $p && echo "1 alive"; sleep 0.6; kill -0 $p 2>/dev/null || echo "2 gone"; wait $p; echo "3 $?"
+sleep 5 & p=$!; disown; jobs | wc -l; kill -0 $p && echo "4 alive"; wait $p 2>/dev/null; echo "5 $?"; kill $p; echo "6 $?"; sleep 0.3; kill -0 $p 2>/dev/null; echo "7 $?"
+sleep 1 & sleep 1 & disown %1; jobs | wc -l; disown -a; jobs | wc -l; disown %9 2>/dev/null; echo "8 $?"
+--- expect
+1 alive
+2 gone
+3 0
+0
+4 alive
+5 0
+6 0
+7 1
+1
+0
+8 1
+[exit 0]
+
+=== scripting-error-names
+--- script
+exec 2>&1
+mkdir -p en && cd en
+printf 'nocmd1\nlf() {\n  nocmd2\n  echo ${zz?unset}\n}\n' > lib.sh
+printf '. ./lib.sh\nnocmd3\nmf() { nocmd4; lf; }\n(lf)\n(mf)\neval "nocmd5"\ncd /nonexist\ntrap nocmd6 EXIT\nset -u\n(echo $nope)\n(. ./u.sh)\n' > main.sh; printf '\n\necho $nope2\n' > u.sh
+bash main.sh; bash ./main.sh 2>&1 | head -2; bash "$PWD/main.sh" 2>&1 | head -2 | sed "s|$PWD|PWD|"
+bash -c '. ./lib.sh; lf' ; bash -c 'nocmd7
+nocmd8' x; cd ..; rm -r en
+--- expect
+./lib.sh: line 1: nocmd1: command not found
+main.sh: line 2: nocmd3: command not found
+./lib.sh: line 3: nocmd2: command not found
+./lib.sh: line 4: zz: unset
+main.sh: line 3: nocmd4: command not found
+./lib.sh: line 3: nocmd2: command not found
+./lib.sh: line 4: zz: unset
+main.sh: line 6: nocmd5: command not found
+main.sh: line 7: cd: /nonexist: No such file or directory
+main.sh: line 10: nope: unbound variable
+./u.sh: line 3: nope2: unbound variable
+main.sh: line 1: nocmd6: command not found
+./lib.sh: line 1: nocmd1: command not found
+./main.sh: line 2: nocmd3: command not found
+./lib.sh: line 1: nocmd1: command not found
+PWD/main.sh: line 2: nocmd3: command not found
+./lib.sh: line 1: nocmd1: command not found
+./lib.sh: line 3: nocmd2: command not found
+./lib.sh: line 4: zz: unset
+x: line 1: nocmd7: command not found
+x: line 2: nocmd8: command not found
+[exit 0]

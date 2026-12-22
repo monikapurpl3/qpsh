@@ -30,6 +30,16 @@ fn run_cmd(sh: &mut Shell, cmd: &str) -> i32 {
     st
 }
 
+/// Run `f`, a shell a tool starts, with its own view of signals: a Ctrl-C
+/// that ended it (130) still waits for the shell that runs the tool.
+fn apart(base: &Shell, f: impl FnOnce() -> i32) -> i32 {
+    let (st, handled) = qcore::signals::nested(f);
+    if st != 130 && !base.traps.contains_key("INT") {
+        qcore::signals::accept(handled);
+    }
+    st
+}
+
 // ------------------------------------------------------------ applets
 
 /// Run an applet with this shell's fds, cwd and environment.
@@ -95,7 +105,7 @@ impl AppletHost<'_> {
 impl qcore::Host for AppletHost<'_> {
     fn system(&self, cmd: &str) -> i32 {
         let mut s = self.sub();
-        let st = run_cmd(&mut s, cmd);
+        let st = apart(self.base, || run_cmd(&mut s, cmd));
         drop(s);
         flush_pending_io();
         st
@@ -151,11 +161,11 @@ impl qcore::Host for AppletHost<'_> {
             // A builtin, applet, function or script runs in this process:
             // run it on its own thread and cancel it when time is up (shell
             // loops and applets check the flag), as GNU timeout would kill it.
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (flag2, argv2) = (flag.clone(), argv.to_vec());
+            let signal = Arc::new(qcore::signals::Signal::new());
+            let (view, argv2) = (qcore::signals::view().limited(signal.clone()), argv.to_vec());
             let (tx, rx) = std::sync::mpsc::channel();
             let h = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
-                qcore::set_cancel_flag(Some(flag2));
+                qcore::signals::set_view(view);
                 let r = s.exec_argv(&argv2, &[], &[]);
                 let st = status_of(r, &s);
                 drop(s);
@@ -169,14 +179,16 @@ impl qcore::Host for AppletHost<'_> {
                     st
                 }
                 Err(_) => {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    signal.raise(qcore::signals::TERM);
                     let _ = h.join();
                     124
                 }
             };
         }
-        let r = s.exec_argv(argv, &[], &[]);
-        let st = status_of(r, &s);
+        let st = apart(self.base, || {
+            let r = s.exec_argv(argv, &[], &[]);
+            status_of(r, &s)
+        });
         drop(s);
         flush_pending_io();
         st
@@ -187,9 +199,9 @@ impl qcore::Host for AppletHost<'_> {
         let mut s = self.sub();
         s.fds.set(1, Some(Fd::from_handle(w)));
         let cmd = cmd.to_string();
-        let cf = qcore::cancel_flag();
+        let view = qcore::signals::view();
         let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
-            qcore::set_cancel_flag(cf);
+            qcore::signals::set_view(view);
             let st = run_cmd(&mut s, &cmd);
             drop(s);
             flush_pending_io();
@@ -203,9 +215,9 @@ impl qcore::Host for AppletHost<'_> {
         let mut s = self.sub();
         s.fds.set(0, Some(Fd::from_handle(r)));
         let cmd = cmd.to_string();
-        let cf = qcore::cancel_flag();
+        let view = qcore::signals::view();
         let h = std::thread::Builder::new().stack_size(THREAD_STACK).spawn(move || {
-            qcore::set_cancel_flag(cf);
+            qcore::signals::set_view(view);
             let st = run_cmd(&mut s, &cmd);
             drop(s);
             flush_pending_io();

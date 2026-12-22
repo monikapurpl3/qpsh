@@ -8,7 +8,6 @@ use crate::shell::histexp::Expanded;
 use crate::shell::{ast, lookup};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 const DEFAULT_PS1: &str = "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\] \\[\\e[1;34m\\]\\w\\[\\e[0;36m\\]\\G\\[\\e[0m\\]\\n\\$ ";
 
@@ -53,7 +52,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
         }
         let ps1 = sh.get("PS1").unwrap_or_else(|| "$ ".into());
         let prompt = expand_prompt(sh, &ps1);
-        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        qcore::signals::clear_console();
         let mut src = String::new();
         let mut first = true;
         let complete = loop {
@@ -125,9 +124,14 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
             }
         }
         add_history(&mut ed, histfile.as_deref(), &src);
-        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        qcore::signals::clear_console();
         let t0 = std::time::Instant::now();
-        let r = sh.eval_contained(&src);
+        let mut r = sh.eval_contained(&src);
+        // Ctrl-C during the last command, which ended without saying so
+        // (`cat` at the console sees the end of its input).
+        if r.is_ok() && qcore::interrupted() {
+            r = sh.check_interrupt().and(r);
+        }
         crate::shell::exec::flush_pending_io();
         sync_history(&mut ed, histfile.as_deref());
         match r {
@@ -144,7 +148,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
             Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => sh.status = s,
             Err(_) => {}
         }
-        qcore::INTERRUPTED.store(false, Ordering::SeqCst);
+        qcore::signals::clear_console();
         // Long-running commands: ring the bell? No — just remember timing for $QPSH_LAST_MS.
         let ms = t0.elapsed().as_millis() as u64;
         if ms != last_status_line {
