@@ -19,6 +19,8 @@ fn mem_cache() -> &'static Mutex<HashMap<u64, Vec<(String, Option<String>)>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const NO_CWD: &str = "NoDefaultCurrentDirectoryInExePath";
+
 const MARKER: &str = "::QPSH-ENV-BEGIN::";
 
 /// Variables whose values feed into the batch scripts' results.
@@ -79,6 +81,9 @@ fn run_bat(sh: &mut Shell, bat: &Path, args: &[String]) -> Result<Vec<(String, S
     for (k, v) in env.iter() {
         cmd.env(k, v);
     }
+    // Intel's setvars.bat calls the vars.bat of each directory it goes to,
+    // which cmd doesn't find with this set.
+    cmd.env_remove(NO_CWD);
     cmd.current_dir(&sh.cwd);
     cmd.stdin(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::inherit());
@@ -113,7 +118,7 @@ fn delta(before: &[(String, String)], after: &[(String, String)]) -> Vec<(String
         }
     }
     for (ku, (k, _)) in &b {
-        if !a.contains_key(ku) && ku != "PWD" && ku != "SHLVL" && ku != "_" {
+        if !a.contains_key(ku) && ku != "PWD" && ku != "SHLVL" && ku != "_" && !ku.eq_ignore_ascii_case(NO_CWD) {
             d.push((k.clone(), None));
         }
     }
@@ -499,6 +504,8 @@ pub fn batenv(sh: &mut Shell, file: &str, args: &[String]) -> i32 {
 /// CMAKE_PREFIX_PATH, undoing what the previous directory added. Called at
 /// startup and after every directory change; cheap when nothing changed.
 pub fn organic_refresh(sh: &mut Shell) {
+    sh.organic_stale = false;
+    sh.organic_gen = organic::generation();
     let off = sh.get("ORGANIC_AUTO").as_deref() == Some("0");
     // Only the variables detection reads (building the whole environment
     // on every cd costs more than the lookups).
@@ -529,13 +536,17 @@ pub fn organic_refresh(sh: &mut Shell) {
         if var == "PATH" {
             crate::shell::lookup::add_quiet_dirs(add.iter().map(|d| d.as_str()));
         }
-        let (v, added) = organic::prepend(sh.get(var).as_deref(), &add);
-        if added.is_empty() {
+        let cur = sh.get(var);
+        let (v, added) = organic::prepend(cur.as_deref(), &add);
+        // Without anything new, another compiler's libraries may have gone.
+        if added.is_empty() && cur.is_some_and(|c| organic::split_list(&c).len() == organic::split_list(&v).len()) {
             continue;
         }
         let _ = sh.set_exported(var, v);
         path_changed |= var == "PATH";
-        sh.organic_added.push((var.to_string(), added));
+        if !added.is_empty() {
+            sh.organic_added.push((var.to_string(), added));
+        }
     }
     let was_active = !sh.organic_key.is_empty();
     sh.organic_key = key;

@@ -5,6 +5,7 @@
 //! is that tool (the installer hardlinks these names to the binary).
 
 mod applets;
+mod autoconf;
 mod envimport;
 mod host;
 mod interactive;
@@ -398,6 +399,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
             }
         };
         sh.arg0 = name.clone();
+        autoconf::prepare(sh, &name, &src);
         sh.script_name = name.clone();
         sh.base_source = Some(name.clone());
         sh.cur_source = std::sync::Arc::from(name.as_str());

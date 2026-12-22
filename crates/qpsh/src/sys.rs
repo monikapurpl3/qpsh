@@ -293,6 +293,20 @@ pub fn raw_std_handle(which: u32) -> HANDLE {
     unsafe { GetStdHandle(which) }
 }
 
+/// The 8.3 short name of an existing path (itself where the drive has
+/// none).
+pub fn short_path(p: &Path) -> Option<std::path::PathBuf> {
+    let long = qcore::wide_path(p);
+    let mut buf = vec![0u16; long.len() + 260];
+    // SAFETY: NUL-terminated input, buffer of the given size.
+    let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n]);
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).into())
+}
+
 /// A new process's working directory, NUL-terminated. Windows keeps it
 /// in a MAX_PATH buffer, so a longer directory is given by its 8.3 short
 /// name when the drive has them, else refused with an error saying so.

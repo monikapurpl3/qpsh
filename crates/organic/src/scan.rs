@@ -1174,6 +1174,14 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// vcpkg's name for a conda-forge library.
+pub fn vcpkg_name(conda: &str) -> String {
+    let n = conda.to_ascii_lowercase();
+    let base = n.strip_suffix("-devel").or_else(|| n.strip_suffix("-dev")).unwrap_or(&n);
+    let short = base.strip_prefix("lib").unwrap_or(base);
+    [&n[..], base, short].iter().find_map(|k| alias(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| base.to_string())
+}
+
 /// Names to try for `n` as a package, most likely first.
 fn candidates(n: &str) -> Vec<String> {
     let n = n.to_ascii_lowercase();

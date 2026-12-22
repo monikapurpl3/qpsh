@@ -4,6 +4,8 @@
 //! A prefix is a directory with the usual `include/`, `lib/`, `bin/`,
 //! `lib/pkgconfig/` layout (for conda on Windows that is `<env>/Library`).
 
+use crate::toolchain::{self, Family};
+use std::path::{Path, PathBuf};
 
 /// is_dir/is_file without opening the path: detection runs on every `cd`.
 trait FastStat {
@@ -19,7 +21,6 @@ impl FastStat for Path {
         qcore::is_file(self)
     }
 }
-use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -101,7 +102,7 @@ fn getenv<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 /// Triplets in order of preference for this machine.
-pub(crate) fn preferred_triplets(env: &[(String, String)]) -> Vec<String> {
+pub(crate) fn preferred_triplets(env: &[(String, String)], family: Family) -> Vec<String> {
     let mut v = Vec::new();
     for k in ["VCPKG_TARGET_TRIPLET", "VCPKG_DEFAULT_TRIPLET"] {
         if let Some(t) = getenv(env, k) {
@@ -109,7 +110,11 @@ pub(crate) fn preferred_triplets(env: &[(String, String)]) -> Vec<String> {
         }
     }
     let arm = getenv(env, "PROCESSOR_ARCHITECTURE").is_some_and(|a| a.eq_ignore_ascii_case("ARM64"));
-    let base: &[&str] = if arm {
+    let base: &[&str] = if family.mingw() && arm {
+        &["arm64-mingw-dynamic", "arm64-mingw-static"]
+    } else if family.mingw() {
+        &["x64-mingw-dynamic-release", "x64-mingw-dynamic", "x64-mingw-static-release", "x64-mingw-static", "x86-mingw-dynamic", "x86-mingw-static"]
+    } else if arm {
         &["arm64-windows", "arm64-windows-static-md", "arm64-windows-static", "x64-windows", "x64-windows-static-md", "x64-windows-static"]
     } else {
         &["x64-windows", "x64-windows-static-md", "x64-windows-static", "x64-windows-release", "x86-windows", "x86-windows-static"]
@@ -119,14 +124,15 @@ pub(crate) fn preferred_triplets(env: &[(String, String)]) -> Vec<String> {
 }
 
 /// `<installed>/<triplet>`, choosing the triplet that is there.
-fn pick_triplet(installed: &Path, env: &[(String, String)]) -> Option<(PathBuf, String)> {
-    for t in preferred_triplets(env) {
+fn pick_triplet(installed: &Path, env: &[(String, String)], family: Family) -> Option<(PathBuf, String)> {
+    for t in preferred_triplets(env, family) {
         let p = installed.join(&t);
         if p.join("include").fast_dir() || p.join("lib").fast_dir() {
             return Some((p, t));
         }
     }
-    // Any other triplet directory (vcpkg/ holds metadata).
+    // Any other triplet directory (vcpkg/ holds metadata). MSVC and MinGW
+    // builds don't mix, but a C library of either works for both.
     let mut others: Vec<String> = std::fs::read_dir(installed)
         .ok()?
         .flatten()
@@ -198,6 +204,7 @@ pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
 
 fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix> {
     crate::conda::set_home_from_env(env);
+    let family = toolchain::find_family(cwd, env, &|d| (if cached { marks_cached(d) } else { marks(d) }) & MARK_ORGANIC != 0).0;
     let mut out: Vec<Prefix> = Vec::new();
     let mut push = |p: Prefix| {
         if !out.iter().any(|q| same_path(&q.root, &p.root)) {
@@ -235,55 +242,63 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix
                 dirs.push(qcore::resolve(&dir, d));
             }
             dirs.extend(manifest_installed_dirs(&dir));
-            if let Some((root, t)) = dirs.iter().find_map(|d| pick_triplet(d, env)) {
+            if let Some((root, t)) = dirs.iter().find_map(|d| pick_triplet(d, env, family)) {
                 push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
             }
         }
         if m & MARK_ORGANIC != 0 {
             found = true;
-            let lib = dir.join(".organic").join("env").join("Library");
-            if lib.fast_dir() {
-                push(Prefix { kind: Kind::Organic, root: lib, detail: String::new(), source: qcore::display_path(&dir) });
-            }
-            // Its [vcpkg] libraries.
-            if let Some((root, t)) = pick_triplet(&dir.join(".organic").join("vcpkg").join("vcpkg_installed"), env) {
-                push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
+            for p in own_prefixes(&dir.join(".organic"), Kind::Organic, &qcore::display_path(&dir), env, family) {
+                push(p);
             }
         }
         if found {
             break;
         }
     }
-    let globals = if cached { globals_cached(env) } else { globals(env) };
+    let globals = if cached { globals_cached(env, family) } else { globals(env, family) };
     for p in globals {
         push(p);
     }
     out
 }
 
+/// What organic installed in `dir` (a project's .organic, or the global
+/// environment): conda-forge's libraries and those vcpkg built. For a MinGW
+/// compiler its own builds come first, since they replace C++ libraries of
+/// the same name that it can't use.
+fn own_prefixes(dir: &Path, kind: Kind, source: &str, env: &[(String, String)], family: Family) -> Vec<Prefix> {
+    let built = |f: Family| {
+        let (root, t) = pick_triplet(&dir.join(f.vcpkg_dir()).join("vcpkg_installed"), env, f)?;
+        Some(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: source.to_string() })
+    };
+    let own = if family.mingw() { built(family) } else { None };
+    // Without a build of its own, C libraries built with MSVC still do.
+    let msvc = if own.is_none() { built(Family::Msvc) } else { None };
+    let lib = dir.join("env").join("Library");
+    let conda = lib.fast_dir().then(|| Prefix { kind, root: lib, detail: String::new(), source: source.to_string() });
+    own.into_iter().chain(conda).chain(msvc).collect()
+}
+
 /// The prefixes that don't depend on the directory: the active conda
 /// environment, VCPKG_ROOT, organic's global environment.
-fn globals(env: &[(String, String)]) -> Vec<Prefix> {
+fn globals(env: &[(String, String)], family: Family) -> Vec<Prefix> {
     let mut out = Vec::new();
-    let mut push = |p: Prefix| out.push(p);
     if let Some(c) = getenv(env, "CONDA_PREFIX") {
         let lib = Path::new(c).join("Library");
         if lib.fast_dir() {
             let name = getenv(env, "CONDA_DEFAULT_ENV").unwrap_or("").to_string();
-            push(Prefix { kind: Kind::Conda, root: lib, detail: name, source: "CONDA_PREFIX".into() });
+            out.push(Prefix { kind: Kind::Conda, root: lib, detail: name, source: "CONDA_PREFIX".into() });
         }
     }
     if let Some(r) = getenv(env, "VCPKG_ROOT") {
-        if let Some((root, t)) = pick_triplet(&Path::new(r).join("installed"), env) {
-            push(Prefix { kind: Kind::VcpkgClassic, root, detail: t, source: "VCPKG_ROOT".into() });
+        if let Some((root, t)) = pick_triplet(&Path::new(r).join("installed"), env, family) {
+            out.push(Prefix { kind: Kind::VcpkgClassic, root, detail: t, source: "VCPKG_ROOT".into() });
         }
     }
-    let global = crate::conda::cache_root().join("global").join("env").join("Library");
+    let global = crate::conda::cache_root().join("global");
     if global.fast_dir() {
-        push(Prefix { kind: Kind::Global, root: global, detail: String::new(), source: "organic add -g".into() });
-    }
-    if let Some((root, t)) = pick_triplet(&crate::conda::cache_root().join("global").join("vcpkg").join("vcpkg_installed"), env) {
-        push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: "organic add -g".into() });
+        out.extend(own_prefixes(&global, Kind::Global, "organic add -g", env, family));
     }
     out
 }
@@ -312,6 +327,10 @@ pub const DETECT_VARS: &[&str] = &[
     "CONDA_DEFAULT_ENV",
     "PROCESSOR_ARCHITECTURE",
     "LOCALAPPDATA",
+    "CC",
+    "CXX",
+    toolchain::VAR,
+    "PATH",
 ];
 
 /// How long cached global prefixes and results are trusted; organic's
@@ -325,7 +344,8 @@ pub fn invalidate() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn generation() -> u64 {
+/// Changes with [`invalidate`].
+pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -379,7 +399,9 @@ fn now_filetime() -> u64 {
 
 fn env_key(env: &[(String, String)]) -> String {
     let mut k = String::new();
-    for v in DETECT_VARS {
+    // PATH only matters for telling a compiler's kind.
+    let path = toolchain::reads_path(env);
+    for v in DETECT_VARS.iter().filter(|v| path || **v != "PATH") {
         k.push_str(getenv(env, v).unwrap_or(""));
         k.push('\u{1}');
     }
@@ -402,16 +424,17 @@ impl<T> Timed<T> {
     }
 }
 
-fn globals_cached(env: &[(String, String)]) -> Vec<Prefix> {
+fn globals_cached(env: &[(String, String)], family: Family) -> Vec<Prefix> {
     static CACHE: std::sync::Mutex<Option<Timed<Vec<Prefix>>>> = std::sync::Mutex::new(None);
-    let key = env_key(env);
+    // The project can choose the family too.
+    let key = format!("{}{}", env_key(env), family.name());
     if let Some(t) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if t.fresh(&key) {
             return t.value.clone();
         }
     }
     let generation = generation();
-    let v = globals(env);
+    let v = globals(env, family);
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Timed { key, at: std::time::Instant::now(), generation, value: v.clone() });
     v
 }
@@ -491,6 +514,9 @@ pub const VARS: &[VarSpec] = &[
     VarSpec { name: "LIB", backslashes: true },
     VarSpec { name: "PKG_CONFIG_PATH", backslashes: false },
     VarSpec { name: "CMAKE_PREFIX_PATH", backslashes: false },
+    // gcc's (and clang's) INCLUDE and LIB.
+    VarSpec { name: "CPATH", backslashes: false },
+    VarSpec { name: "LIBRARY_PATH", backslashes: false },
 ];
 
 /// Entries each variable gets from these prefixes (to prepend, in order).
@@ -505,8 +531,8 @@ pub fn entries(prefixes: &[Prefix]) -> Vec<(&'static str, Vec<String>)> {
             for p in prefixes {
                 let dirs = match v.name {
                     "PATH" => p.bin_dirs(),
-                    "INCLUDE" => p.include_dirs(),
-                    "LIB" => p.lib_dirs(),
+                    "INCLUDE" | "CPATH" => p.include_dirs(),
+                    "LIB" | "LIBRARY_PATH" => p.lib_dirs(),
                     "PKG_CONFIG_PATH" => p.pkgconfig_dirs(),
                     _ => vec![p.root.clone()],
                 };
@@ -524,7 +550,19 @@ fn norm_entry(s: &str) -> String {
 /// Prepend `add` to a `;` list, skipping entries already present.
 /// Returns the new value and the entries actually added.
 pub fn prepend(current: Option<&str>, add: &[String]) -> (String, Vec<String>) {
-    let cur: Vec<String> = current.map(split_list).unwrap_or_default();
+    let mut cur: Vec<String> = current.map(split_list).unwrap_or_default();
+    // An outer shell may have added the same project's libraries for
+    // another compiler: those would be found first.
+    let home = |n: &str| ["/.organic/", "/organic/global/"].iter().find_map(|m| n.find(m).map(|i| n[..i + m.len()].to_string()));
+    let homes: Vec<String> = add.iter().filter_map(|a| home(&norm_entry(a))).collect();
+    let before = cur.len();
+    let keep: Vec<String> = add.iter().map(|a| norm_entry(a)).collect();
+    if !homes.is_empty() {
+        cur.retain(|c| {
+            let n = norm_entry(c);
+            keep.contains(&n) || !home(&n).is_some_and(|h| homes.contains(&h))
+        });
+    }
     let mut added = Vec::new();
     for a in add {
         let n = norm_entry(a);
@@ -533,6 +571,11 @@ pub fn prepend(current: Option<&str>, add: &[String]) -> (String, Vec<String>) {
         }
     }
     let mut all = added.clone();
+    if cur.len() < before {
+        // Changed compilers: this one's order.
+        all = add.to_vec();
+        cur.retain(|c| !keep.contains(&norm_entry(c)));
+    }
     all.extend(cur);
     (all.join(";"), added)
 }
@@ -556,6 +599,11 @@ mod tests {
         assert_eq!(v, "D:\\z;C:\\x;C:\\y");
         assert_eq!(added, vec!["D:\\z"]);
         assert_eq!(remove(&v, &added), "C:\\x;C:\\y");
+        // Another compiler's libraries of the same project go.
+        let (gnu, env, msvc) = ("C:/p/.organic/vcpkg-gnu/i", "C:/p/.organic/env/i", "C:/p/.organic/vcpkg/i");
+        let (v, added) = prepend(Some(&format!("{gnu};{env};C:/x;C:/q/.organic/env/i")), &[env.into(), msvc.into()]);
+        assert_eq!(v, format!("{env};{msvc};C:/x;C:/q/.organic/env/i"));
+        assert_eq!(added, vec![msvc]);
     }
 
     #[test]

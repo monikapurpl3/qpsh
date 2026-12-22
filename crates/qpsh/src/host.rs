@@ -472,6 +472,21 @@ fn make_config(sh: &Shell) -> qmake::MakeConfig {
 
 /// `make` builtin: GNU make, in-process, with recipes run by qpsh.
 pub fn run_make(sh: &mut Shell, argv: &[String]) -> i32 {
+    // make CC=gcc: gcc's libraries, as for CC=gcc make.
+    let given = |a: &String| ["CC=", "CXX="].iter().any(|p| a.starts_with(p)) && sh.get(a.split('=').next().unwrap_or("")).as_deref() != a.split_once('=').map(|(_, v)| v);
+    let compilers: Vec<(String, String)> = argv.iter().filter(|a| given(a)).filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    if compilers.is_empty() {
+        return run_make_in(sh, argv);
+    }
+    let mut child = sh.clone();
+    for (k, v) in compilers {
+        let _ = child.set_exported(&k, v);
+    }
+    child.refresh_libraries();
+    run_make_in(&mut child, argv)
+}
+
+fn run_make_in(sh: &mut Shell, argv: &[String]) -> i32 {
     let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone(), workers: crate::makeworker::PoolUse::new() });
     let cfg = make_config(sh);
     with_ctx(sh, "make", argv, |a, ctx| qmake::main(a, ctx, host.clone(), &cfg))

@@ -14,9 +14,11 @@ pub mod pc;
 pub mod prefix;
 pub mod project;
 pub mod scan;
+pub mod toolchain;
 pub mod value;
 
-pub use prefix::{activation, detect, entries, invalidate, prepend, remove, Activation, Kind, Prefix, DETECT_VARS};
+pub use toolchain::{family_from, Family};
+pub use prefix::{activation, generation, detect, entries, invalidate, prepend, remove, split_list, Activation, Kind, Prefix, DETECT_VARS};
 
 use std::io::Write;
 use std::path::Path;
@@ -52,18 +54,30 @@ Usage: organic [COMMAND]
   organic list         packages (pkg-config modules) in those prefixes
   organic which NAME   where NAME comes from, with its flags
   organic env [--sh|--cmd|--pwsh]
-                       commands that set PATH, INCLUDE, LIB, PKG_CONFIG_PATH
-                       and CMAKE_PREFIX_PATH for other shells
+                       commands that set PATH, INCLUDE, LIB, PKG_CONFIG_PATH,
+                       CMAKE_PREFIX_PATH, CPATH and LIBRARY_PATH for other
+                       shells
   organic pkg-config ARGS...
                        same as pkg-config
 
+  organic toolchain [NAME]
+                       whose C++ libraries this project uses: msvc (MSVC,
+                       clang, Intel), gnu (MinGW gcc), llvm-mingw or zig;
+                       with NAME, choose one
+
   organic clean        empty the package cache
 
-Projects: a directory with organic.toml uses conda-forge (prebuilt, MSVC
-compatible) installed into .organic/env; libraries conda-forge doesn't
-have (or added with --vcpkg) go in its [vcpkg] section and are built by
-vcpkg into .organic/vcpkg. With vcpkg.json, `organic add` runs vcpkg; with
-pixi.toml, pixi. A new project gets an organic.toml.
+Projects: a directory with organic.toml uses conda-forge (prebuilt)
+installed into .organic/env; libraries conda-forge doesn't have (or added
+with --vcpkg) go in its [vcpkg] section and are built by vcpkg into
+.organic/vcpkg. With vcpkg.json, `organic add` runs vcpkg; with pixi.toml,
+pixi. A new project gets an organic.toml.
+
+Compilers: conda-forge's libraries are made with MSVC. C libraries work with
+every compiler, C++ libraries only with MSVC, clang and Intel's; for gcc,
+llvm-mingw and zig vcpkg builds those with that compiler, from source. The
+compiler is the one in ORGANIC_TOOLCHAIN or CC, else the project's
+(`organic toolchain`, or gcc when `organic add gcc gxx` installed it).
 
 Prefixes come from, nearest project first: organic.toml + .organic/env,
 .pixi/envs/<env>, vcpkg.json with vcpkg_installed/<triplet>, then
@@ -149,6 +163,10 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         "status" => {
             let ps = detect(cwd, env);
             let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
+            let (family, why) = family_from(cwd, env);
+            if family.mingw() {
+                let _ = writeln!(out, "Libraries for {} ({why})", family.compiler());
+            }
             if ps.is_empty() {
                 let _ = writeln!(out, "No library prefixes here.");
                 let _ = writeln!(out, "organic looks for .pixi/envs, vcpkg.json + vcpkg_installed, CONDA_PREFIX, VCPKG_ROOT and ORGANIC_PREFIX.");
@@ -160,6 +178,14 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                 let n = count_packages(p);
                 let _ = writeln!(out, "{:<22} {}  ({n} package{}, {state})", p.label(), rel(&p.root, cwd), if n == 1 { "" } else { "s" });
                 let _ = writeln!(out, "{:<22} from {}", "", if p.source.contains('/') { rel(Path::new(&p.source), cwd) } else { p.source.clone() });
+            }
+            let p = project::find(cwd, false, None);
+            if family.mingw() && p.backend == project::Backend::Conda && !p.vcpkg_dir(family).join("vcpkg_installed").is_dir() {
+                let m = project::Manifest::read(&p.root.join(project::MANIFEST));
+                let names: Vec<String> = m.vcpkg.iter().map(|(n, _)| n.clone()).chain(project::for_vcpkg(&p, &m).into_iter().map(|(n, _)| n)).collect();
+                if !names.is_empty() {
+                    let _ = writeln!(out, "Not built for {} yet: {} (`organic sync` does)", family.compiler(), names.join(", "));
+                }
             }
             0
         }
@@ -247,6 +273,7 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         "search" => search(&args[2..], ctx),
         "scan" => scan_cmd(&args[2..], ctx),
         "info" | "show" => info(&args[2..], ctx),
+        "toolchain" => toolchain_cmd(&args[2..], ctx),
         "clean" => clean(ctx),
         other => {
             let _ = writeln!(ctx.stderr, "organic: unknown command '{other}' (try `organic help`)");
@@ -455,6 +482,38 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             1
         }
     }
+}
+
+/// `organic toolchain [NAME]`.
+fn toolchain_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
+    let (f, why) = family_from(ctx.cwd, ctx.env);
+    let Some(name) = args.first() else {
+        let _ = writeln!(ctx.stdout, "{}  ({})", f.name(), if why.is_empty() { "the default" } else { &why });
+        return 0;
+    };
+    let Some(new) = Family::parse(name) else {
+        let _ = writeln!(ctx.stderr, "organic: toolchain: '{name}' is not one of {}", Family::ALL.map(|f| f.name()).join(", "));
+        return 2;
+    };
+    let p = project::find(ctx.cwd, false, None);
+    if p.backend != project::Backend::Conda {
+        let _ = writeln!(ctx.stderr, "organic: toolchain: this project's libraries come from {}, not organic.toml", if p.backend == project::Backend::Vcpkg { "vcpkg.json (choose a triplet with VCPKG_TARGET_TRIPLET)" } else { "pixi.toml" });
+        return 1;
+    }
+    let path = p.root.join(project::MANIFEST);
+    let mut m = project::Manifest::read(&path);
+    m.set_in("organic", "toolchain", new.name());
+    if let Err(e) = m.write(&path) {
+        let _ = writeln!(ctx.stderr, "organic: {e}");
+        return 1;
+    }
+    let (now, why) = family_from(ctx.cwd, ctx.env);
+    if now != new {
+        let _ = writeln!(ctx.stderr, "organic: note: {why} says {} here, and goes first", now.name());
+    }
+    // Its C++ libraries.
+    let m = project::Manifest::read(&path);
+    if now == new && !(m.deps.is_empty() && m.vcpkg.is_empty()) { manage("sync", &[], ctx) } else { 0 }
 }
 
 fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {

@@ -527,6 +527,12 @@ pub struct Shell {
     /// to each variable (removed again when leaving the project).
     pub organic_key: String,
     pub organic_added: Vec<(String, Vec<String>)>,
+    /// CC or ORGANIC_TOOLCHAIN changed: other libraries may be the ones to
+    /// use (see `organic::toolchain`).
+    pub organic_stale: bool,
+    /// `organic::generation` the libraries were looked up in: organic may
+    /// have run in a subshell (`organic add x | tail`).
+    pub organic_gen: u64,
     /// Directories the script put in front of PATH (lookup::overriding).
     pub path_front: lookup::Front,
     pub getopts_sub: usize,
@@ -623,6 +629,8 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            organic_stale: false,
+            organic_gen: organic::generation(),
             path_front: Default::default(),
             getopts_sub: 0,
             arith_depth: 0,
@@ -704,6 +712,8 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            organic_stale: false,
+            organic_gen: organic::generation(),
             path_front: Default::default(),
             getopts_sub: 0,
             arith_depth: 0,
@@ -1062,8 +1072,10 @@ impl Shell {
                 vars.insert(name.to_string(), v);
             }
         }
-        if name == "PATH" {
-            lookup::path_changed();
+        match name {
+            "PATH" => lookup::path_changed(),
+            "CC" | "CXX" | organic::toolchain::VAR => self.organic_stale = true,
+            _ => {}
         }
         self.touch_env(exported);
         Ok(())
@@ -1101,8 +1113,10 @@ impl Shell {
             }
             let exp = v.exported;
             Arc::make_mut(&mut self.vars).remove(name);
-            if name == "PATH" {
-                lookup::path_changed();
+            match name {
+                "PATH" => lookup::path_changed(),
+                "CC" | "CXX" | organic::toolchain::VAR => self.organic_stale = true,
+                _ => {}
             }
             self.touch_env(exp);
         }
@@ -2356,6 +2370,7 @@ impl Shell {
     fn run_simple(&mut self, assigns: &[Assign], words: &[Word], redirs: &[Redir], line: u32) -> R {
         self.lineno = line;
         self.cmdsub_status = None;
+        self.refresh_libraries();
         // Declaration builtins with array literals: `local a=(x y)`.
         if words.iter().any(|w| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)))) {
             return self.run_decl_arrays(assigns, words, redirs, line);
@@ -2746,12 +2761,26 @@ impl Shell {
             }
             self.export(&a.name);
         }
+        // CC=gcc ./configure: gcc's libraries, for that command.
+        self.refresh_libraries();
         let r = f(self);
         if self.ends_in_exit_trap(&r) {
             return r;
         }
+        if saved.iter().any(|(n, _)| matches!(n.as_str(), "CC" | "CXX" | organic::toolchain::VAR)) {
+            self.organic_stale = true;
+        }
         self.restore_vars(saved);
+        self.refresh_libraries();
         r
+    }
+
+    /// Look the libraries up again if they may be others now.
+    #[inline]
+    pub fn refresh_libraries(&mut self) {
+        if self.organic_stale || self.organic_gen != organic::generation() {
+            crate::envimport::organic_refresh(self);
+        }
     }
 
     fn restore_vars(&mut self, saved: Vec<(String, Option<Var>)>) {
@@ -3081,6 +3110,7 @@ impl Shell {
             // bash (scripts find their files from it).
             let name = if argv[0].contains(['/', '\\']) { argv[0].clone() } else { qcore::display_path(path) };
             sh.arg0 = name.clone();
+            crate::autoconf::prepare(&mut sh, &name, &src);
             sh.script_name = name.clone();
             sh.base_source = Some(name.clone());
             sh.cur_source = Arc::from(name.as_str());

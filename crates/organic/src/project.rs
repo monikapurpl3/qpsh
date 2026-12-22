@@ -4,6 +4,7 @@
 
 use crate::conda::{cache_root, Channel, MatchSpec, Solver};
 use crate::install::{human, Env, Pin};
+use crate::toolchain::Family;
 use crate::value::{parse_json, to_json, Value};
 use qcore::RunOpts;
 use std::collections::HashMap;
@@ -64,10 +65,13 @@ impl Project {
     pub fn env_dir(&self) -> PathBuf {
         if self.global { self.root.join("env") } else { self.root.join(".organic").join("env") }
     }
-    /// Where the `[vcpkg]` libraries are built: a generated vcpkg manifest
-    /// project whose vcpkg_installed/<triplet> is one of the prefixes.
-    pub fn vcpkg_dir(&self) -> PathBuf {
-        if self.global { self.root.join("vcpkg") } else { self.root.join(".organic").join("vcpkg") }
+    /// Where vcpkg builds this project's libraries for a family of
+    /// compilers: a generated vcpkg manifest project whose
+    /// vcpkg_installed/<triplet> is one of the prefixes. One for each
+    /// family, since vcpkg removes what was built for another triplet.
+    pub fn vcpkg_dir(&self, family: Family) -> PathBuf {
+        let d = if self.global { self.root.clone() } else { self.root.join(".organic") };
+        d.join(family.vcpkg_dir())
     }
     pub fn lock(&self) -> PathBuf {
         self.root.join(LOCK)
@@ -82,6 +86,8 @@ pub struct Manifest {
     pub deps: Vec<(String, String)>,
     pub vcpkg: Vec<(String, String)>,
     pub channel: String,
+    /// `toolchain = "gnu"` or `"msvc"`: whose C++ libraries to use.
+    pub toolchain: Option<String>,
     text: String,
 }
 
@@ -97,7 +103,7 @@ fn unquote(v: &str) -> String {
 impl Manifest {
     pub fn read(path: &Path) -> Manifest {
         let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
-        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), channel: DEFAULT_CHANNEL.into(), text: text.clone() };
+        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, text: text.clone() };
         let mut section = String::new();
         for line in text.lines() {
             let t = line.trim();
@@ -114,6 +120,7 @@ impl Manifest {
                 DEPS => m.deps.push((k, v)),
                 VCPKG => m.vcpkg.push((k, v)),
                 "organic" if k == "channel" => m.channel = v,
+                "organic" if k == "toolchain" => m.toolchain = Some(v),
                 _ => {}
             }
         }
@@ -122,8 +129,8 @@ impl Manifest {
 
     fn new_text() -> String {
         "# Libraries for this project, installed by `organic` from conda-forge\n\
-         # into .organic/env (prebuilt, MSVC-compatible). Versions use conda\n\
-         # syntax: \"*\", \">=3\", \"1.3.*\".\n\n[dependencies]\n"
+         # into .organic/env (prebuilt). Versions use conda syntax: \"*\",\n\
+         # \">=3\", \"1.3.*\".\n\n[dependencies]\n"
             .to_string()
     }
 
@@ -133,14 +140,18 @@ impl Manifest {
         self.set_in(DEPS, name, spec);
     }
 
-    /// Set (or add) an entry of `[dependencies]` or `[vcpkg]`; a name lives
-    /// in one of them only.
+    /// Set (or add) an entry of a section. A library lives in one of
+    /// `[dependencies]` and `[vcpkg]` only.
     pub fn set_in(&mut self, which: &str, name: &str, spec: &str) {
         if self.text.trim().is_empty() {
             self.text = Manifest::new_text();
         }
-        let other = if which == DEPS { VCPKG } else { DEPS };
-        if self.list(other).iter().any(|(k, _)| k == name) {
+        let other = match which {
+            DEPS => Some(VCPKG),
+            VCPKG => Some(DEPS),
+            _ => None,
+        };
+        if let Some(other) = other.filter(|o| self.list(o).iter().any(|(k, _)| k == name)) {
             self.remove_from(other, name);
         }
         let line = format!("{name} = \"{spec}\"");
@@ -182,7 +193,11 @@ impl Manifest {
             }
         }
         self.text = lines.join("\n") + "\n";
-        let list = if which == DEPS { &mut self.deps } else { &mut self.vcpkg };
+        let list = match which {
+            DEPS => &mut self.deps,
+            VCPKG => &mut self.vcpkg,
+            _ => return,
+        };
         match list.iter_mut().find(|(k, _)| k == name) {
             Some(d) => d.1 = spec.to_string(),
             None => list.push((name.to_string(), spec.to_string())),
@@ -430,7 +445,35 @@ pub fn dev_companions(p: &Project, m: &Manifest, added: &[String]) -> Vec<(Strin
 
 // ------------------------------------------------------------ vcpkg
 
-/// vcpkg.exe: VCPKG_ROOT, PATH, then the copy bundled with Visual Studio.
+/// Where organic keeps a vcpkg of its own ([`get_vcpkg`]).
+fn own_vcpkg() -> PathBuf {
+    crate::conda::cache_root().join("vcpkg").join("vcpkg.exe")
+}
+
+/// vcpkg.exe, fetched from Microsoft's releases when there is none here
+/// (no Visual Studio: a machine with only gcc).
+fn get_vcpkg(ctx: &mut qcore::Ctx) -> Result<PathBuf, String> {
+    if let Some(p) = find_vcpkg(ctx.env) {
+        return Ok(p);
+    }
+    let exe = own_vcpkg();
+    let dir = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let _ = writeln!(ctx.stderr, "organic: vcpkg isn't installed; getting it from github.com/microsoft/vcpkg-tool into {}", qcore::display_path(&dir));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
+    let body = crate::net::fetch("https://github.com/microsoft/vcpkg-tool/releases/latest/download/vcpkg.exe")?;
+    let part = dir.join("vcpkg.exe.part");
+    std::fs::write(&part, body).and_then(|_| std::fs::rename(&part, &exe)).map_err(|e| format!("{}: {e}", qcore::display_path(&exe)))?;
+    // Its scripts and triplets (vcpkg knows their hash).
+    let env = vcpkg_env(ctx, &exe);
+    if run_env(ctx, &[exe.to_string_lossy().into_owned(), "bootstrap-standalone".into()], &dir, Some(env)) != 0 {
+        let _ = std::fs::remove_file(&exe);
+        return Err("vcpkg bootstrap-standalone failed".into());
+    }
+    Ok(exe)
+}
+
+/// vcpkg.exe: VCPKG_ROOT, PATH, the copy bundled with Visual Studio, then
+/// organic's own.
 pub fn find_vcpkg(env: &[(String, String)]) -> Option<PathBuf> {
     let get = |k: &str| env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
     if let Some(r) = get("VCPKG_ROOT") {
@@ -467,7 +510,7 @@ pub fn find_vcpkg(env: &[(String, String)]) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    None
+    Some(own_vcpkg()).filter(|p| p.is_file())
 }
 
 fn run(ctx: &mut qcore::Ctx, argv: &[String], cwd: &Path) -> i32 {
@@ -488,8 +531,20 @@ fn vcpkg_env(ctx: &qcore::Ctx, exe: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// `env` with the project's own programs on PATH: a gcc that was installed
+/// a moment ago isn't on this shell's yet.
+fn with_env_bin(p: &Project, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let bin = p.env_dir().join("Library").join("bin");
+    if bin.is_dir() {
+        let old = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default();
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+        env.push(("PATH".into(), format!("{};{}", qcore::display_path(&bin), crate::prefix::split_list(&old).join(";"))));
+    }
+    env
+}
+
 pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
-    let exe = find_vcpkg(ctx.env).ok_or("vcpkg not found: install it (or the Visual Studio 'vcpkg' component) or set VCPKG_ROOT")?;
+    let exe = get_vcpkg(ctx)?;
     let exe_s = exe.to_string_lossy().into_owned();
     let manifest = p.root.join("vcpkg.json");
     if !manifest.is_file() {
@@ -543,11 +598,63 @@ pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[Strin
     Ok(())
 }
 
-/// The triplet `[vcpkg]` libraries are built for: VCPKG_TARGET_TRIPLET or
+/// The triplet libraries are built for: VCPKG_TARGET_TRIPLET or
 /// VCPKG_DEFAULT_TRIPLET, else x64-windows (arm64-windows on ARM64), which
-/// like conda-forge gives DLLs and the dynamic CRT.
-pub fn build_triplet(env: &[(String, String)]) -> String {
-    crate::prefix::preferred_triplets(env).into_iter().next().unwrap_or_else(|| "x64-windows".into())
+/// like conda-forge gives DLLs and the dynamic CRT; for MinGW compilers
+/// x64-mingw-dynamic, without its debug build where this vcpkg has that
+/// triplet (it halves the time, and their release libraries do for
+/// debugging, unlike MSVC's).
+pub fn build_triplet(env: &[(String, String)], family: Family, vcpkg: &Path) -> String {
+    let all = crate::prefix::preferred_triplets(env, family);
+    let dir = vcpkg.parent().unwrap_or(Path::new(".")).join("triplets");
+    let known = |t: &str| ["", "community"].iter().any(|d| dir.join(d).join(format!("{t}.cmake")).is_file());
+    all.iter().find(|t| !t.ends_with("-release") || known(t)).cloned().unwrap_or_else(|| "x64-windows".into())
+}
+
+/// The conda-forge libraries of a project that a MinGW compiler can't link:
+/// C++ ones, and static ones. (Its own name, vcpkg's name for it.)
+pub fn for_vcpkg(p: &Project, m: &Manifest) -> Vec<(String, String)> {
+    let env = Env::new(p.env_dir());
+    let installed = env.installed();
+    let of = |n: &str| installed.iter().find(|i| i.name == n);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (n, _) in &m.deps {
+        if crate::toolchain::is_gcc_package(n) || m.vcpkg.iter().any(|(k, _)| k == n) {
+            continue;
+        }
+        let Some(inst) = of(n) else { continue };
+        if !crate::toolchain::works_with_mingw(&p.env_dir(), &inst.files) {
+            let port = crate::scan::vcpkg_name(n);
+            if !out.iter().any(|(_, q)| *q == port) && !m.vcpkg.iter().any(|(k, _)| *k == port) {
+                out.push((n.clone(), port));
+            }
+        }
+    }
+    out
+}
+
+/// The packages vcpkg's dry run says it will build: (asked for, needed by
+/// those).
+fn planned(out: &str) -> (Vec<String>, Vec<String>) {
+    let (mut asked, mut needed) = (Vec::new(), Vec::new());
+    let mut building = false;
+    for l in out.lines() {
+        if !l.starts_with(' ') {
+            building = l.contains("will be built") || l.contains("will be rebuilt");
+            continue;
+        }
+        let t = l.trim_start();
+        let (list, t) = match t.strip_prefix("* ") {
+            Some(t) => (&mut needed, t),
+            None => (&mut asked, t),
+        };
+        let name = t.split([':', '[']).next().unwrap_or("").to_string();
+        // Helpers that only hold CMake scripts.
+        if building && !name.is_empty() && !name.starts_with("vcpkg-") {
+            list.push(name);
+        }
+    }
+    (asked, needed)
 }
 
 fn sq(s: &str) -> String {
@@ -570,16 +677,35 @@ fn read_baseline(dir: &Path) -> Option<String> {
 /// `organic sync` elsewhere builds the same versions; `update` moves it to
 /// the registry's newest commit.
 pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool) -> Result<(), String> {
-    let dir = p.vcpkg_dir();
-    let lock = p.lock();
-    if m.vcpkg.is_empty() {
-        if dir.exists() {
+    let family = crate::toolchain::family_from(&p.root, &with_env_bin(p, ctx.env.to_vec())).0;
+    let replaced = for_vcpkg(p, m);
+    // The other families' builds stay until nothing is to be built at all.
+    if m.vcpkg.is_empty() && replaced.is_empty() {
+        let mut removed = false;
+        for dir in Family::ALL.iter().map(|f| p.vcpkg_dir(*f)).filter(|d| d.exists()) {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
+            removed = true;
+        }
+        if removed {
             let _ = writeln!(ctx.stderr, "organic: removed the libraries built by vcpkg");
         }
-        return set_lock_baseline(&lock, None);
+        return set_lock_baseline(&p.lock(), None);
     }
-    let exe = find_vcpkg(ctx.env).ok_or("vcpkg not found: install it (or the Visual Studio 'vcpkg' component) or set VCPKG_ROOT")?;
+    let replaced = if family.mingw() { replaced } else { Vec::new() };
+    if m.vcpkg.is_empty() && replaced.is_empty() {
+        return Ok(());
+    }
+    if family.mingw() && crate::toolchain::builder(family, &with_env_bin(p, ctx.env.to_vec())).is_none() {
+        let how = if family == Family::Gnu { ": `organic add gcc gxx` installs one" } else { "" };
+        return Err(format!("{} isn't on PATH, and it has to build {}{how}", family.compiler(), m.vcpkg.iter().map(|(n, _)| n).chain(replaced.iter().map(|(n, _)| n)).cloned().collect::<Vec<_>>().join(", ")));
+    }
+    for (n, port) in &replaced {
+        let as_port = if n == port { String::new() } else { format!(" ({port} there)") };
+        let _ = writeln!(ctx.stderr, "organic: {n}: conda-forge's is C++ made with MSVC, which {} can't link; vcpkg builds it instead{as_port}", family.compiler());
+    }
+    let dir = p.vcpkg_dir(family);
+    let lock = p.lock();
+    let exe = get_vcpkg(ctx)?;
     let exe_s = exe.to_string_lossy().into_owned();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
     let cfg = dir.join("vcpkg-configuration.json");
@@ -600,7 +726,7 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         }
         _ => {}
     }
-    let deps: Vec<String> = m.vcpkg.iter().map(|(n, _)| format!("    \"{n}\"")).collect();
+    let deps: Vec<String> = m.vcpkg.iter().map(|(n, _)| n).chain(replaced.iter().map(|(_, port)| port)).map(|n| format!("    \"{n}\"")).collect();
     std::fs::write(&man, format!("{{\n  \"dependencies\": [\n{}\n  ]\n}}\n", deps.join(",\n"))).map_err(|e| e.to_string())?;
     if update {
         let env = vcpkg_env(ctx, &exe);
@@ -608,11 +734,18 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
             return Err("vcpkg x-update-baseline failed".into());
         }
     }
-    let triplet = build_triplet(ctx.env);
+    let triplet = build_triplet(ctx.env, family, &exe);
+    let mut opts = vec!["--triplet".to_string(), triplet.clone()];
+    if family.mingw() {
+        // vcpkg's helper programs too: there may be no MSVC.
+        opts.extend(["--host-triplet".into(), triplet.clone()]);
+    }
     // A dry run first: a name vcpkg doesn't know fails before anything is
     // built, with a message about the name rather than vcpkg's plan.
     let root = exe.parent().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-    let cmd = format!("cd {} && VCPKG_ROOT={} {} install --dry-run --triplet {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), sq(&triplet));
+    let env = with_env_bin(p, vcpkg_env(ctx, &exe));
+    let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
+    let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
     let _ = ctx.stdout.flush();
     let (out, st) = match ctx.host.popen_read(&cmd) {
         Ok(mut r) => {
@@ -630,10 +763,18 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         let tail: Vec<&str> = out.lines().rev().take(15).collect();
         return Err(format!("vcpkg could not plan the build:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
     }
-    let names: Vec<&str> = m.vcpkg.iter().map(|(n, _)| n.as_str()).collect();
-    let _ = writeln!(ctx.stderr, "organic: building {} with vcpkg ({triplet}, from source; packages built before come from vcpkg's cache)", names.join(", "));
-    let env = vcpkg_env(ctx, &exe);
-    let argv = [exe_s, "install".into(), "--triplet".into(), triplet, "--no-print-usage".into(), "--x-wait-for-lock".into()];
+    let (asked, needed) = planned(&out);
+    if !asked.is_empty() || !needed.is_empty() {
+        let what = if asked.is_empty() { &needed } else { &asked };
+        let _ = writeln!(ctx.stderr, "organic: building {} from source with {} (vcpkg, {triplet})", what.join(", "), family.compiler());
+        if !asked.is_empty() && !needed.is_empty() {
+            let more = if needed.len() > 8 { format!("{}, ...", needed[..8].join(", ")) } else { needed.join(", ") };
+            let _ = writeln!(ctx.stderr, "organic: and {} more they need: {more}", needed.len());
+        }
+        let _ = writeln!(ctx.stderr, "organic: WARNING: this compiles the libraries on this PC. Small ones take seconds, big ones (Qt, OpenCV,\norganic:          Boost) an hour or more and gigabytes of disk space. vcpkg keeps what it built, so the next\norganic:          time is quick. Ctrl-C stops it.");
+    }
+    let mut argv = vec![exe_s, "install".into(), "--no-print-usage".into(), "--x-wait-for-lock".into()];
+    argv.extend(opts);
     if run_env(ctx, &argv, &dir, Some(env)) != 0 {
         return Err("vcpkg install failed".into());
     }
