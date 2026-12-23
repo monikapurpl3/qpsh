@@ -69,6 +69,10 @@ fn strip_comment(s: &str) -> String {
 /// Returns (name, op, value).
 pub fn find_assign(line: &str) -> Option<(&str, &'static str, &str)> {
     let b = line.as_bytes();
+    // (Lines of a dependency file have none and can be long.)
+    if !b.contains(&b'=') {
+        return None;
+    }
     let mut depth = 0i32;
     let mut i = 0;
     while i < b.len() {
@@ -116,6 +120,9 @@ pub fn is_drive_colon(b: &[u8], i: usize) -> bool {
 /// Index of the first top-level rule colon.
 fn find_colon(line: &str) -> Option<usize> {
     let b = line.as_bytes();
+    if !b.contains(&b'(') && !b.contains(&b'{') {
+        return line.match_indices(':').map(|(i, _)| i).find(|&i| !is_drive_colon(b, i));
+    }
     let mut depth = 0i32;
     for i in 0..b.len() {
         match b[i] {
@@ -130,6 +137,9 @@ fn find_colon(line: &str) -> Option<usize> {
 
 fn find_top(line: &str, ch: u8) -> Option<usize> {
     let b = line.as_bytes();
+    if !b.contains(&ch) {
+        return None;
+    }
     let mut depth = 0i32;
     for i in 0..b.len() {
         match b[i] {
@@ -574,7 +584,7 @@ impl Make {
     fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
         for w in name_words(s) {
-            let w = Make::plain_name(&w).to_string();
+            let w = if w.starts_with("./") { Make::plain_name(&w).to_string() } else { w };
             if qcore::has_glob_meta(&w) && !w.contains('%') {
                 let g = self.glob(&w);
                 if !g.is_empty() {
@@ -806,7 +816,8 @@ impl Make {
 
         // Explicit (possibly static pattern) rule.
         let mut ctx_targets = Vec::with_capacity(targets.len());
-        for t in &targets {
+        let mut deps = deps;
+        for (n, t) in targets.iter().enumerate() {
             let k = Make::key(t);
             let (tdeps, stem) = match &static_pat {
                 Some(sp) => match pattern_match(sp, t) {
@@ -816,6 +827,7 @@ impl Make {
                         (deps.clone(), None)
                     }
                 },
+                None if n + 1 == targets.len() => (std::mem::take(&mut deps), None),
                 None => (deps.clone(), None),
             };
             let too = match (&static_pat, &stem) {
@@ -877,24 +889,39 @@ impl Make {
 /// Target/prerequisite names: blanks separate, `\ ` is a space inside a
 /// name (dependency files write `C:/Program\ Files/...`).
 fn name_words(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\\' && matches!(it.peek(), Some(' ') | Some('\t')) {
-            cur.push(it.next().unwrap());
-        } else if c.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(c);
+    let mut i = 0;
+    loop {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
         }
+        if i >= b.len() {
+            return out;
+        }
+        let start = i;
+        let mut escapes = 0;
+        while i < b.len() && !b[i].is_ascii_whitespace() {
+            if b[i] == b'\\' && matches!(b.get(i + 1), Some(b' ' | b'\t')) {
+                escapes += 1;
+                i += 1;
+            }
+            i += 1;
+        }
+        let w = &s[start..i];
+        if escapes == 0 {
+            out.push(w.to_string());
+            continue;
+        }
+        let mut name = String::with_capacity(w.len() - escapes);
+        let mut from = 0;
+        for (at, _) in w.match_indices(['\\']).filter(|(at, _)| matches!(w.as_bytes().get(at + 1), Some(b' ' | b'\t'))) {
+            name.push_str(&w[from..at]);
+            from = at + 1;
+        }
+        name.push_str(&w[from..]);
+        out.push(name);
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 /// Split on blanks outside `$(...)` / `${...}` (for second expansion).
@@ -963,6 +990,11 @@ mod tests {
         assert_eq!(find_assign("C:/x/y.o: foo"), None);
         assert_eq!(find_assign("$(A:.c=.o): x"), None);
         assert_eq!(find_colon("C:/x/y.o: foo"), Some(8));
+        assert_eq!(find_colon("$(A:.c=.o): foo"), Some(10));
+        assert_eq!(find_colon(" C:/x/y.h D:/z.h"), None);
+        assert_eq!(name_words("a  b\tC:/Program\\ Files/x\\ y.h \\ z\\\n"), ["a", "b", "C:/Program Files/x y.h", " z\\"]);
+        assert_eq!(name_words(" \t"), Vec::<String>::new());
+        assert_eq!(name_words("č\\ ž 日本"), ["č ž", "日本"]);
     }
 
     #[test]

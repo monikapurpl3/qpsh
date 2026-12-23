@@ -46,6 +46,9 @@ pub fn has_glob_meta_ext(s: &str, extglob: bool) -> bool {
 /// `*`, `?`, or a `[` with a `]` after it: as in bash, a lone `[` (the
 /// test command) is no pattern, and isn't looked up in the directory.
 pub fn has_glob_meta(s: &str) -> bool {
+    if !s.bytes().any(|c| matches!(c, b'*' | b'?' | b'[')) {
+        return false;
+    }
     let mut esc = false;
     let mut open = false;
     for c in s.chars() {
