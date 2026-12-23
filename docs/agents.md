@@ -214,6 +214,11 @@ pkg-config --cflags --libs libpng zlib
 * In a project with `vcpkg.json`, `organic add` uses vcpkg alone. In a
   project with `pixi.toml`, it uses pixi.
 * Tools go global: `organic add -g ninja nasm`.
+* Downloads are checked against the SHA-256 in the channel's index and in
+  `organic.lock`; packages aren't signed. A project's own `.organic`,
+  `.pixi` or `vcpkg_installed` folder goes in front of `PATH` on `cd`, so in a
+  project you don't trust set `ORGANIC_AUTO=0` first, in the environment
+  or before the `cd`.
 * Python packages are refused: use pip or uv.
 * organic adds the `-devel` package by itself when a library ships its
   headers separately, and makes `-lfoo` find `libfoo.lib`.
@@ -221,7 +226,9 @@ pkg-config --cflags --libs libpng zlib
 ## make, CMake, configure
 
 * `make` is GNU make 4.4. `make -j` uses all CPUs, and recursive makes
-  share the job limit.
+  share the job limit. Archive members (`lib.a(x.o)`) work, also with `-j`;
+  with your own `ARFLAGS` include `U` (`rvU`), or MinGW's and LLVM's `ar`
+  leave out the dates and every member is made again.
 * Output in pipes and logs is plain. `[n/total]` progress appears only on
   a terminal; `QMAKE_PROGRESS=0` or `1` overrides that.
 * A failed recipe with a missing tool prints a hint naming installed
@@ -269,8 +276,9 @@ pkg-config --cflags --libs libpng zlib
   keep only the read-only attribute. Owners (`chown`) are not stored.
   `test -x foo` also accepts `foo.exe`.
 * Symlinks are rare on Windows; packages and tools don't rely on them.
-* Command lines over 32 KB are passed through response files
-  automatically.
+* Windows limits command lines to 32 KB. Longer ones for compilers, linkers
+  and `ar` go through a response file automatically; other programs fail
+  with `Argument list too long` (status 126), so use `xargs`.
 
 ## When something goes wrong
 
