@@ -1465,29 +1465,90 @@ fn line_endings(args: &[String], ctx: &mut Ctx, prog: &str, to_dos: bool) -> i32
 
 // ------------------------------------------------------------ cksum
 
-fn posix_crc(data: &[u8]) -> u32 {
-    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let t = T.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
-            let mut c = (i as u32) << 24;
-            for _ in 0..8 {
-                c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
-            }
-            *e = c;
+/// The generator polynomial of the POSIX CRC, without its x^32.
+const CRC_POLY: u32 = 0x04C1_1DB7;
+
+/// x^n modulo the polynomial.
+const fn x_to_the(n: u32) -> u32 {
+    let mut c = 1u32;
+    let mut i = 0;
+    while i < n {
+        c = if c & 0x8000_0000 != 0 { (c << 1) ^ CRC_POLY } else { c << 1 };
+        i += 1;
+    }
+    c
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ CRC_POLY } else { c << 1 };
+            bit += 1;
         }
-        t
-    });
-    let mut crc = 0u32;
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+fn crc_bytes(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
-        crc = (crc << 8) ^ t[((crc >> 24) as u8 ^ b) as usize];
+        crc = (crc << 8) ^ CRC_TABLE[usize::from((crc >> 24) as u8 ^ b)];
     }
-    let mut n = data.len() as u64;
-    while n > 0 {
-        crc = (crc << 8) ^ t[((crc >> 24) as u8 ^ (n as u8)) as usize];
-        n >>= 8;
+    crc
+}
+
+/// Continue the CRC, 64 bytes at a time with carry-less multiplication, as
+/// GNU cksum does.
+fn crc_update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128 && is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("ssse3") {
+        let (whole, rest) = data.split_at(data.len() & !63);
+        // SAFETY: the processor has the instructions.
+        return crc_bytes(unsafe { crc_fold(crc, whole) }, rest);
     }
-    !crc
+    crc_bytes(crc, data)
+}
+
+/// `data` is a multiple of 64 bytes, at least 64. The 512 bits held are
+/// moved on by multiplying their halves with x^n modulo the polynomial.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,ssse3")]
+fn crc_fold(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let swap = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let load = |b: &[u8]| {
+        let b: &[u8; 16] = b.try_into().unwrap();
+        // SAFETY: 16 bytes, read without alignment.
+        _mm_shuffle_epi8(unsafe { _mm_loadu_si128(b.as_ptr().cast()) }, swap)
+    };
+    let by = |bits: u32| _mm_set_epi64x(i64::from(x_to_the(bits + 64)), i64::from(x_to_the(bits)));
+    let fold = |x: __m128i, k: __m128i, next: __m128i| {
+        _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128::<0x11>(x, k), _mm_clmulepi64_si128::<0x00>(x, k)), next)
+    };
+    let (far, near) = (by(512), by(128));
+    let mut blocks = data.chunks_exact(64);
+    let first = blocks.next().unwrap_or(&[0; 64]);
+    let mut x = [load(&first[..16]), load(&first[16..32]), load(&first[32..48]), load(&first[48..])];
+    x[0] = _mm_xor_si128(x[0], _mm_set_epi32(crc as i32, 0, 0, 0));
+    for b in blocks {
+        x = [fold(x[0], far, load(&b[..16])), fold(x[1], far, load(&b[16..32])), fold(x[2], far, load(&b[32..48])), fold(x[3], far, load(&b[48..]))];
+    }
+    let one = fold(fold(fold(x[0], near, x[1]), near, x[2]), near, x[3]);
+    let mut last = [0u8; 16];
+    // SAFETY: 16 bytes, written without alignment.
+    unsafe { _mm_storeu_si128(last.as_mut_ptr().cast(), _mm_shuffle_epi8(one, swap)) };
+    crc_bytes(0, &last)
+}
+
+/// The CRC goes over the length too, as few bytes as it needs.
+fn crc_end(crc: u32, len: u64) -> u32 {
+    let bytes = 8 - len.leading_zeros() as usize / 8;
+    !crc_bytes(crc, &len.to_le_bytes()[..bytes])
 }
 
 pub fn cksum(args: &[String], ctx: &mut Ctx) -> i32 {
@@ -1532,10 +1593,27 @@ pub fn cksum(args: &[String], ctx: &mut Ctx) -> i32 {
         files.push("-".into());
     }
     let mut st = 0;
+    let mut buf = vec![0u8; 256 << 10];
     for f in &files {
-        match read_input(ctx.stdin, ctx.cwd, f) {
-            Ok(d) => {
-                let line = if f == "-" { format!("{} {}\n", posix_crc(&d), d.len()) } else { format!("{} {} {f}\n", posix_crc(&d), d.len()) };
+        let sum = open_input(ctx.stdin, ctx.cwd, f).and_then(|mut r| {
+            let (mut crc, mut len) = (0, 0);
+            loop {
+                match r.read(&mut buf) {
+                    _ if qcore::interrupted() => return Ok(None),
+                    Ok(0) => return Ok(Some((crc_end(crc, len), len))),
+                    Ok(n) => {
+                        crc = crc_update(crc, &buf[..n]);
+                        len += n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        match sum {
+            Ok(None) => return 130,
+            Ok(Some((crc, len))) => {
+                let line = if f == "-" { format!("{crc} {len}\n") } else { format!("{crc} {len} {f}\n") };
                 let _ = ctx.stdout.write_all(line.as_bytes());
             }
             Err(e) => {
@@ -1954,8 +2032,14 @@ mod tests {
     #[test]
     fn posix_cksum() {
         // `printf 'hello\n' | cksum` -> 3015617425 6
-        assert_eq!(posix_crc(b"hello\n"), 3015617425);
-        assert_eq!(posix_crc(b""), 4294967295);
+        let sum = |d: &[u8]| crc_end(crc_update(0, d), d.len() as u64);
+        assert_eq!(sum(b"hello\n"), 3015617425);
+        assert_eq!(sum(b""), 4294967295);
+        // The fast way gives what the table does, at every length.
+        let d: Vec<u8> = (0..1000u32).map(|i| (i * i >> 3) as u8).collect();
+        for n in 0..d.len() {
+            assert_eq!(crc_update(0x1234_5678, &d[..n]), crc_bytes(0x1234_5678, &d[..n]), "{n}");
+        }
     }
 
     #[test]
