@@ -203,3 +203,34 @@ fn console_shared_by_several_qpsh() {
     assert!(read("before.txt").contains("850"));
     assert_eq!(read("after.txt"), read("before.txt"));
 }
+
+/// The same with the first qpsh leaving first, and with one that is killed
+/// and can't put anything back: the next one does.
+#[test]
+fn console_after_first_one_leaves_or_is_killed() {
+    use std::os::windows::process::CommandExt;
+    let d = tmp("consoleorder");
+    std::fs::create_dir_all(d.join("u")).unwrap();
+    std::fs::write(d.join("u/čćž.txt"), "").unwrap();
+    let q = env!("CARGO_BIN_EXE_qpsh");
+    std::fs::write(
+        d.join("t.cmd"),
+        format!(
+            "@echo off\r\nchcp 850 >nul\r\nchcp > before.txt\r\n\
+             start /b \"\" \"{q}\" -c \"sleep 0.2\"\r\n\
+             \"{q}\" -c \"sleep 0.5; cmd /d /c dir /b u > second.txt\"\r\nchcp > after.txt\r\n\
+             \"{q}\" -c \"taskkill /f /pid $$ >/dev/null; sleep 5\"\r\nchcp > killed.txt\r\n\
+             \"{q}\" -c true\r\nchcp > next.txt\r\n"
+        ),
+    )
+    .unwrap();
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let st = Command::new("cmd").args(["/d", "/c", ".\\t.cmd"]).current_dir(&d).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+    assert!(st.success());
+    let read = |n: &str| String::from_utf8_lossy(&std::fs::read(d.join(n)).unwrap()).trim().to_string();
+    assert_eq!(read("second.txt"), "čćž.txt");
+    assert!(read("before.txt").contains("850"));
+    assert_eq!(read("after.txt"), read("before.txt"));
+    assert!(read("killed.txt").contains("65001"));
+    assert_eq!(read("next.txt"), read("before.txt"));
+}

@@ -556,6 +556,30 @@ fn with_console_lock<T>(key: usize, f: impl FnOnce() -> T) -> T {
     }
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AddConsoleAliasW(source: *const u16, target: *const u16, exe: *const u16) -> BOOL;
+    fn GetConsoleAliasW(source: *const u16, target: *mut u16, bytes: u32, exe: *const u16) -> u32;
+}
+
+/// Note the code pages to go back to in the console itself (as an alias
+/// for a program that doesn't exist): the note is still there when every
+/// qpsh in the console has been killed, and the next one can put them back.
+fn set_console_note(cp: Option<(u32, u32)>) {
+    let text = cp.map(|(i, o)| wide_str(&format!("{i} {o}")));
+    // SAFETY: NUL-terminated strings; no target removes the alias.
+    unsafe { AddConsoleAliasW(wide_str("code-pages").as_ptr(), text.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()), wide_str("qpsh:").as_ptr()) };
+}
+
+fn console_note() -> Option<(u32, u32)> {
+    let mut b = [0u16; 32];
+    // SAFETY: the size is the buffer's, in bytes.
+    unsafe { GetConsoleAliasW(wide_str("code-pages").as_ptr(), b.as_mut_ptr(), std::mem::size_of_val(&b) as u32, wide_str("qpsh:").as_ptr()) };
+    let s = String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0)?]);
+    let (i, o) = s.split_once(' ')?;
+    Some((i.parse().ok()?, o.parse().ok()?))
+}
+
 /// Switch the console to UTF-8 (as `chcp 65001`) while qpsh runs, so
 /// native programs that convert text through the console code page (cmd,
 /// C programs) produce UTF-8, in pipes too, like every qpsh tool. Several
@@ -588,7 +612,14 @@ pub fn set_utf8_console() {
                         CloseHandle(section);
                     } else {
                         if first {
-                            view.write((i as u64) << 32 | o as u64);
+                            let mut old = (i, o);
+                            if old == (65001, 65001) {
+                                // Perhaps by a qpsh that was killed.
+                                old = console_note().unwrap_or(old);
+                            } else {
+                                set_console_note(Some(old));
+                            }
+                            view.write((old.0 as u64) << 32 | old.1 as u64);
                         }
                         *slot = Some(ConsoleCp { section, view, key });
                     }
@@ -619,6 +650,7 @@ pub fn restore_console_cp() {
             } else if old != 65001 << 32 | 65001 {
                 SetConsoleCP((old >> 32) as u32);
                 SetConsoleOutputCP(old as u32);
+                set_console_note(None);
             }
         }
     });
