@@ -1,0 +1,8 @@
+Name: priv
+Description: flags only for static linking
+Version: 1.0
+Requires.private: privdep
+Libs: -lpriv
+Libs.private: -lm
+Cflags: -DPRIV_DLL
+Cflags.private: -UPRIV_DLL -DPRIV_STATIC

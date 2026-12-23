@@ -85,6 +85,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
         "unalias" => b_unalias,
         "type" => b_type,
         "command" => b_command,
+        "doas" => crate::doas::doas,
         "builtin" => b_builtin,
         "hash" => b_hash,
         "getopts" => b_getopts,
@@ -126,7 +127,7 @@ pub fn regular(name: &str) -> Option<BuiltinFn> {
 pub const BUILTIN_NAMES: &[&str] = &[
     ":", ".", "source", "break", "continue", "eval", "exec", "exit", "logout", "export", "readonly", "return", "set",
     "shift", "times", "trap", "unset", "true", "false", "echo", "printf", "test", "[", "cd", "pwd", "read", "alias",
-    "unalias", "type", "command", "builtin", "hash", "getopts", "wait", "jobs", "fg", "bg", "disown", "kill", "umask",
+    "unalias", "type", "command", "doas", "builtin", "hash", "getopts", "wait", "jobs", "fg", "bg", "disown", "kill", "umask",
     "ulimit", "local", "declare", "typeset", "let", "shopt", "history", "fc", "pushd", "popd", "dirs", "mapfile", "readarray",
     "help", "caller", "enable", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath", "complete", "compgen", "compopt",
 ];

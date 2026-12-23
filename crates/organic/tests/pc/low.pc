@@ -1,0 +1,6 @@
+Name: low
+Description: low
+Version: 1
+Requires: 
+Libs: -llow
+Cflags: -Dlow

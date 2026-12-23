@@ -42,6 +42,10 @@ pub trait MakeHost: Send + Sync {
     /// Write to make's stdout / stderr (thread-safe, unbuffered).
     fn write_out(&self, data: &[u8]);
     fn write_err(&self, data: &[u8]);
+    /// Running with administrator rights?
+    fn is_admin(&self) -> bool {
+        false
+    }
 }
 
 /// Embedder-provided defaults.
@@ -897,6 +901,19 @@ fn run(e: &Env) -> i32 {
                 }
             }
         };
+        // https://xkcd.com/149 (unless the makefile knows how to make one)
+        if goals == ["me", "a", "sandwich"]
+            && !goals.iter().any(|g| m.targets.contains_key(g) || m.cwd.join(g).exists())
+            && !m.targets.contains_key(".DEFAULT")
+            && !m.pattern_rules.iter().any(|r| r.targets.iter().any(|t| t == "%"))
+        {
+            if !e.host.is_admin() {
+                m.err("What? Make it yourself.");
+                return 2;
+            }
+            e.host.write_out("\u{1F96A}\n".as_bytes());
+            return 0;
+        }
         let mut g = build::Graph::new();
         let ids = m.plan_goals(&mut g, &goals, false);
         let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();

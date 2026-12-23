@@ -1,0 +1,6 @@
+Name: top
+Description: top
+Version: 1
+Requires: mid low
+Libs: -ltop
+Cflags: -Dtop

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const INT: u32 = 2;
+pub const KILL: u32 = 9;
 pub const TERM: u32 = 15;
 
 /// Something signals are sent to: the console (Ctrl-C) or a background job.
@@ -215,9 +216,11 @@ impl View {
     pub fn background(self, job: Arc<Signal>, job_control: bool) -> View {
         View { ignore_int: self.ignore_int || !job_control, console_off: self.console_off || job_control, job: Some(job), job_seen: 0, wake: None, ..self }
     }
-    /// The view of a command with a time limit, which `job` stops.
+    /// The view of a command with a time limit, which `job` stops. In a
+    /// background job SIGINT reaches it that way only (as with timeout,
+    /// which handles SIGINT, so its command starts with it not ignored).
     pub fn limited(self, job: Arc<Signal>) -> View {
-        View { job: Some(job), job_seen: 0, ..self }
+        View { ignore_int: false, console_off: self.console_off || self.ignore_int, job: Some(job), job_seen: 0, ..self }
     }
 }
 

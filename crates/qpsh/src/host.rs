@@ -44,7 +44,11 @@ fn apart(base: &Shell, f: impl FnOnce() -> i32) -> i32 {
 
 /// Run an applet with this shell's fds, cwd and environment.
 pub fn run_applet(sh: &mut Shell, f: AppletFn, canon: &str, argv: &[String]) -> i32 {
-    let st = with_ctx(sh, canon, argv, |a, ctx| f(a, ctx));
+    let mut st = with_ctx(sh, canon, argv, |a, ctx| f(a, ctx));
+    // Tools say 130 for any signal that stopped them.
+    if let (130, Some(n)) = (st, qcore::signals::pending_kill()) {
+        st = 128 + n as i32;
+    }
     if canon == "organic" {
         // An environment may have appeared or changed.
         crate::envimport::organic_refresh(sh);
@@ -123,6 +127,7 @@ impl qcore::Host for AppletHost<'_> {
             }
             None => self.sub(),
         };
+        let sig = if opts.signal == 0 { qcore::signals::TERM } else { opts.signal };
         if let Some(c) = &opts.cwd {
             let p = qcore::resolve(&s.cwd, &qcore::display_path(c));
             s.cwd = PathBuf::from(crate::shell::exec::normalize_cwd(&qcore::display_path(&p)));
@@ -140,9 +145,18 @@ impl qcore::Host for AppletHost<'_> {
                             match child.wait_timeout(ms) {
                                 Some(code) => sys::map_exit_code(code).0,
                                 None => {
-                                    child.kill();
-                                    child.wait();
-                                    124
+                                    child.signal(sig);
+                                    opts.sent.set(sig);
+                                    let code = match opts.kill_after {
+                                        Some(k) => child.wait_timeout(k.as_millis().min(u32::MAX as u128 - 1) as u32),
+                                        None => Some(child.wait()),
+                                    };
+                                    sys::map_exit_code(code.unwrap_or_else(|| {
+                                        child.terminate(qcore::signals::KILL);
+                                        opts.sent.set(qcore::signals::KILL);
+                                        child.wait()
+                                    }))
+                                    .0
                                 }
                             }
                         }
@@ -179,9 +193,19 @@ impl qcore::Host for AppletHost<'_> {
                     st
                 }
                 Err(_) => {
-                    signal.raise(qcore::signals::TERM);
+                    signal.raise(sig);
+                    opts.sent.set(sig);
+                    let mut st = match opts.kill_after {
+                        Some(k) => rx.recv_timeout(k).ok(),
+                        None => rx.recv().ok(),
+                    };
+                    if st.is_none() && !h.is_finished() {
+                        signal.raise(qcore::signals::KILL);
+                        opts.sent.set(qcore::signals::KILL);
+                        st = rx.recv().ok();
+                    }
                     let _ = h.join();
-                    124
+                    st.unwrap_or(128 + opts.sent.get() as i32)
                 }
             };
         }
@@ -224,6 +248,10 @@ impl qcore::Host for AppletHost<'_> {
             st
         })?;
         Ok(Box::new(PipeWriter { w: Some(w), h: Some(h) }))
+    }
+
+    fn is_tty(&self, fd: usize) -> bool {
+        self.base.fds.get(fd).is_some_and(|f| f.is_console())
     }
 
     fn term_width(&self) -> Option<usize> {
@@ -411,6 +439,10 @@ impl QMakeHost {
 }
 
 impl qmake::MakeHost for QMakeHost {
+    fn is_admin(&self) -> bool {
+        crate::doas::is_elevated()
+    }
+
     fn run(&self, req: qmake::RunRequest<'_>) -> i32 {
         match req.capture {
             Some(cap) => {

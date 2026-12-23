@@ -1,0 +1,6 @@
+Name: mid
+Description: mid
+Version: 1
+Requires: low
+Libs: -lmid
+Cflags: -Dmid

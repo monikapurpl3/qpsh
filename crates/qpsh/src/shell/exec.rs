@@ -1325,6 +1325,9 @@ impl Shell {
         let mut e = self.stderr();
         let prefix = if self.interactive || self.script_name.is_empty() {
             "qpsh".to_string()
+        } else if self.script_name == "doas" {
+            // The one command that doas runs.
+            "doas".to_string()
         } else {
             // In a function: the file that defined it, whose lines these are.
             let name = match self.frames.last() {
@@ -3061,7 +3064,7 @@ impl Shell {
                 126
             }
             Some(740) => {
-                self.error(format!("{name}: The requested operation requires elevation"));
+                self.error(format!("{name}: The requested operation requires elevation (doas {name} runs it as administrator)"));
                 126
             }
 
@@ -3209,7 +3212,7 @@ impl Shell {
                     let h = sys::dup(sys::raw(&c.handle)).ok();
                     std::thread::spawn(move || {
                         if let Some(h) = h {
-                            let ch = sys::Child { handle: h, pid: 0 };
+                            let ch = sys::Child { handle: h, pid: 0, end: None };
                             ch.wait();
                         }
                         let _ = std::fs::remove_file(rsp);
@@ -3257,7 +3260,7 @@ impl Shell {
                 // Tie the I/O threads to the child: wait in a guard.
                 let h = sys::dup(sys::raw(&child.handle))?;
                 let waiter = std::thread::spawn(move || {
-                    let c = sys::Child { handle: h, pid: 0 };
+                    let c = sys::Child { handle: h, pid: 0, end: None };
                     c.wait();
                     for t in threads {
                         let _ = t.join();

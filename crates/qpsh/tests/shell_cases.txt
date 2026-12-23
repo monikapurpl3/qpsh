@@ -1915,3 +1915,31 @@ PWD/main.sh: line 2: nocmd3: command not found
 x: line 1: nocmd7: command not found
 x: line 2: nocmd8: command not found
 [exit 0]
+
+=== timeout-signals
+--- script
+timeout 0.2 sleep 3; echo "TERM $?"
+(timeout -s KILL 0.2 sleep 3; echo "KILL $?") 2>/dev/null
+timeout --preserve-status 0.2 sleep 3; echo "preserve $?"
+timeout -k 5 0.2 sleep 3; echo "-k $?"
+(timeout -k 0.2 0.2 sh -c 'trap "" TERM; while :; do :; done'; echo "-k, TERM ignored $?") 2>/dev/null
+timeout 0.2 sh -c 'trap "exit 5" TERM; while :; do :; done'; echo "trap $?"
+timeout --preserve-status 0.2 sh -c 'trap "exit 5" TERM; while :; do :; done'; echo "trap, preserve $?"
+timeout -v 0.2 sleep 3 2>&1; echo "-v $?"
+timeout 5 sh -c 'exit 124'; echo "its own 124: $?"
+timeout -s INT 0.2 sleep 3; echo "INT $?"
+{ timeout -s INT -k 3 0.2 sh -c 'while :; do :; done'; echo "INT, background $?"; } & wait
+--- expect
+TERM 124
+KILL 137
+preserve 143
+-k 124
+-k, TERM ignored 137
+trap 124
+trap, preserve 5
+timeout: sending signal TERM to command 'sleep'
+-v 124
+its own 124: 124
+INT 124
+INT, background 124
+[exit 0]

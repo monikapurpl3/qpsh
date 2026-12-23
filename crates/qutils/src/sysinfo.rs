@@ -773,8 +773,7 @@ pub fn stty(args: &[String], ctx: &mut Ctx) -> i32 {
         common::err(ctx.stderr, "stty", "'standard input': Inappropriate ioctl for device");
         return 1;
     }
-    let cols = ctx.var("COLUMNS").and_then(|s| s.parse::<usize>().ok()).or_else(|| ctx.host.term_width()).unwrap_or(80);
-    let rows = ctx.var("LINES").and_then(|s| s.parse::<usize>().ok()).unwrap_or(24);
+    let (cols, rows) = crate::extra::console_size().unwrap_or((80, 24));
     let ops: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
     match ops.as_slice() {
         ["size"] => emit(ctx, "stty", &format!("{rows} {cols}\n"), 0),
@@ -921,6 +920,7 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut g = Getopt::new(args, "+k:s:pfv", L);
     let (mut preserve, mut verbose) = (false, false);
     let mut sig = 15;
+    let mut kill_after = None;
     while let Some(r) = g.next() {
         match r {
             Ok(('s', v)) => match v.as_deref().and_then(signal_number) {
@@ -931,14 +931,15 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
                 }
             },
             Ok(('k', v)) => {
-                if v.as_deref().and_then(parse_duration).is_none() {
+                let Some(secs) = v.as_deref().and_then(parse_duration) else {
                     common::err(ctx.stderr, "timeout", format!("invalid time interval {}", squote(&v.unwrap_or_default())));
                     return 125;
-                }
+                };
+                kill_after = if secs == 0.0 { None } else { to_duration(secs) };
             }
             Ok(('p', _)) => preserve = true,
             Ok(('v', _)) => verbose = true,
-            Ok((HELP, _)) => return common::help(ctx.stdout, "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\nStart COMMAND, and kill it if still running after DURATION.\n\n      --preserve-status  exit with the same status as COMMAND, even when the command times out\n      --foreground       (accepted for compatibility)\n  -k, --kill-after=DURATION  (accepted; the command is always killed)\n  -s, --signal=SIGNAL    signal reported for the timeout (default TERM)\n  -v, --verbose          diagnose to stderr any signal sent upon timeout\n\nIf the command times out, and --preserve-status is not set, then exit with status 124.\n"),
+            Ok((HELP, _)) => return common::help(ctx.stdout, "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\nStart COMMAND, and kill it if still running after DURATION.\n\n      --preserve-status  exit with the same status as COMMAND, even when the command times out\n      --foreground       (accepted for compatibility)\n  -k, --kill-after=DURATION  also send KILL if COMMAND is still running\n                           this long after the initial signal was sent\n  -s, --signal=SIGNAL    the signal to send on timeout (default TERM)\n  -v, --verbose          diagnose to stderr any signal sent upon timeout\n\nIf the command times out, and --preserve-status is not set, then exit with status 124,\nor 137 if it was sent KILL.\n"),
             Ok((VERSION_OPT, _)) => return common::version(ctx.stdout, "timeout"),
             Ok(_) => {}
             Err(e) => {
@@ -958,15 +959,22 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
         return 125;
     };
     let _ = ctx.stdout.flush();
-    let opts = qcore::RunOpts { timeout: if secs == 0.0 { None } else { to_duration(secs) }, ..Default::default() };
+    let opts = qcore::RunOpts { timeout: if secs == 0.0 { None } else { to_duration(secs) }, signal: sig as u32, kill_after, ..Default::default() };
     let st = ctx.host.run(&ops[1..], &opts);
-    if st == 124 && opts.timeout.is_some() {
-        if verbose {
-            common::err(ctx.stderr, "timeout", format!("sending signal {} to command {}", signal_name(sig).unwrap_or("TERM"), squote(&ops[1])));
-        }
-        return if preserve { 128 + sig } else { 124 };
+    let sent = opts.sent.get() as i32;
+    if sent == 0 {
+        return st;
     }
-    st
+    if verbose {
+        for s in if sent == sig { vec![sig] } else { vec![sig, sent] } {
+            common::err(ctx.stderr, "timeout", format!("sending signal {} to command {}", signal_name(s).unwrap_or("TERM"), squote(&ops[1])));
+        }
+    }
+    match sent {
+        9 => 137,
+        _ if preserve => st,
+        _ => 124,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -29,3 +29,11 @@
 --modversion 'foo < 1.4.1'
 --atleast-pkgconfig-version 0.9.0
 --dont-define-prefix --variable=pcfiledir zlib
+--cflags priv
+--cflags --libs priv
+--static --cflags priv
+--static --cflags --libs priv
+--cflags privdep priv
+--cflags --libs low other top
+--static --libs top other low
+--libs mid low top

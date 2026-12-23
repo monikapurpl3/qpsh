@@ -76,7 +76,7 @@ git clone https://github.com/monikapurpl3/qpsh
 cd qpsh
 cargo build --release -p qpsh
 .\target\release\qpsh.exe --install
-sudo make me a sandwich   # this may not actually work on your machine
+doas make me a sandwich   # this may not actually work on your machine
 ```
 
 This puts `qpsh.exe`, `sh.exe`, `make.exe`, `pkg-config.exe` and the other

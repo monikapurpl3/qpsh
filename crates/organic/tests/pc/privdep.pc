@@ -1,0 +1,6 @@
+Name: privdep
+Description: needed by priv
+Version: 1.0
+Libs: -lprivdep
+Cflags: -DDEP
+Cflags.private: -DDEP_STATIC

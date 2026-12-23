@@ -691,7 +691,7 @@ fn word_bounds(s: &str) -> (usize, bool) {
                         let w = &s[start..i];
                         cmdpos = word_cmdpos && w.contains('=') && !w.starts_with('=');
                         if !cmdpos && word_cmdpos {
-                            cmdpos = matches!(w, "sudo" | "time" | "exec" | "command" | "builtin" | "nohup" | "env" | "then" | "do" | "else" | "!" | "if" | "while" | "until" | "{");
+                            cmdpos = matches!(w, "sudo" | "doas" | "time" | "exec" | "command" | "builtin" | "nohup" | "env" | "then" | "do" | "else" | "!" | "if" | "while" | "until" | "{");
                         }
                     }
                     in_word = false;

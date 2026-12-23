@@ -1,0 +1,6 @@
+Name: other
+Description: other
+Version: 1
+Requires: low
+Libs: -lother
+Cflags: -Dother

@@ -6,6 +6,7 @@
 
 mod applets;
 mod autoconf;
+mod doas;
 mod envimport;
 mod host;
 mod interactive;
@@ -56,7 +57,19 @@ fn prog_name(a0: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
-fn real_main(args: Vec<String>) -> i32 {
+fn real_main(mut args: Vec<String>) -> i32 {
+    if args.get(1).is_some_and(|a| a == "--elevated") {
+        // Started by `doas` through Windows' consent prompt. (Before the
+        // Ctrl-C handler: joining another console removes it.)
+        args = match doas::elevated(&args) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("doas: {e}");
+                return 1;
+            }
+        };
+        args[0] = "qpsh".into();
+    }
     sys::install_ctrl_handler();
     sys::install_crash_filter();
     let name = prog_name(args.first().map(|s| s.as_str()).unwrap_or("qpsh"));
@@ -516,7 +529,7 @@ fn install(args: &[String]) -> i32 {
         }
     }
     let sys32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
-    let mut names: Vec<&str> = vec!["sh", "bash", "make", "gmake"];
+    let mut names: Vec<&str> = vec!["sh", "bash", "make", "gmake", "doas"];
     names.extend(applets::names());
     names.extend(envimport::PROVIDED_TOOLS.iter().map(|(c, _)| *c));
     let (mut linked, mut skipped) = (0, Vec::new());

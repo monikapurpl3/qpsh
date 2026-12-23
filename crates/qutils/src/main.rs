@@ -89,8 +89,8 @@ impl ProcHost {
     }
 }
 
-fn wait_child(mut child: Child, timeout: Option<Duration>) -> i32 {
-    let deadline = timeout.map(|t| Instant::now() + t);
+fn wait_child(mut child: Child, opts: &RunOpts) -> i32 {
+    let deadline = opts.timeout.map(|t| Instant::now() + t);
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return st.code().unwrap_or(1),
@@ -106,7 +106,8 @@ fn wait_child(mut child: Child, timeout: Option<Duration>) -> i32 {
             if Instant::now() >= d {
                 let _ = child.kill();
                 let _ = child.wait();
-                return 124;
+                opts.sent.set(9);
+                return 137;
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -154,7 +155,7 @@ impl ChildWriter for PipeWriter {
 impl Host for ProcHost {
     fn system(&self, cmd: &str) -> i32 {
         match self.shell(cmd).spawn() {
-            Ok(c) => wait_child(c, None),
+            Ok(c) => wait_child(c, &RunOpts::default()),
             Err(_) => 127,
         }
     }
@@ -167,7 +168,7 @@ impl Host for ProcHost {
             return 127;
         };
         match c.spawn() {
-            Ok(child) => wait_child(child, opts.timeout),
+            Ok(child) => wait_child(child, opts),
             Err(e) => {
                 eprintln!("{}: {}", argv[0], qcore::strerror(&e));
                 if e.kind() == std::io::ErrorKind::PermissionDenied { 126 } else { 127 }

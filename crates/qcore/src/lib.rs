@@ -234,8 +234,14 @@ pub struct RunOpts {
     pub cwd: Option<PathBuf>,
     /// Give the child an empty stdin (NUL) instead of the applet's stdin.
     pub stdin_null: bool,
-    /// Kill the child after this long; `run` then returns 124.
+    /// Send the command `signal` after this long.
     pub timeout: Option<std::time::Duration>,
+    /// 0 is SIGTERM.
+    pub signal: u32,
+    /// Send SIGKILL this long after `signal`.
+    pub kill_after: Option<std::time::Duration>,
+    /// Set by `run`: the last signal sent because time was up, else 0.
+    pub sent: std::cell::Cell<u32>,
 }
 
 /// Services the hosting shell provides to applets. All commands run with
@@ -254,6 +260,11 @@ pub trait Host: Sync {
     /// Run `cmd` through the shell, giving us its stdin; its stdout is the
     /// applet's stdout.
     fn popen_write(&self, cmd: &str) -> io::Result<Box<dyn ChildWriter>>;
+    /// Is the shell's descriptor `fd` (2 and up: the first two are in
+    /// `Ctx`) a console?
+    fn is_tty(&self, _fd: usize) -> bool {
+        false
+    }
     /// Width of the terminal attached to stdout, if any.
     fn term_width(&self) -> Option<usize> {
         None

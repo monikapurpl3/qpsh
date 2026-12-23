@@ -95,7 +95,15 @@ fn render(cases: &[Case]) -> String {
 
 fn run_case(c: &Case, root: &Path, bless: Option<&str>) -> String {
     let dir = root.join(&c.name);
-    let _ = std::fs::remove_dir_all(&dir);
+    // A virus scanner may still hold a file of the last run: with that left
+    // behind, the case would start from the wrong state.
+    for _ in 0..100 {
+        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!dir.exists(), "can't remove {}", dir.display());
     std::fs::create_dir_all(&dir).unwrap();
     for (n, body) in &c.files {
         let p = dir.join(n);

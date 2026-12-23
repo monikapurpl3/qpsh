@@ -278,6 +278,29 @@ static VS_FAILED: AtomicBool = AtomicBool::new(false);
 static ONEAPI_FAILED: AtomicBool = AtomicBool::new(false);
 static NOTED_VS: AtomicBool = AtomicBool::new(false);
 static NOTED_ONEAPI: AtomicBool = AtomicBool::new(false);
+static NOTED_LLVM: AtomicBool = AtomicBool::new(false);
+
+/// LLVM's installer doesn't add it to PATH unless told to, and Visual
+/// Studio's clang never is: add the folder that has `tool`, at the end.
+fn find_llvm(sh: &mut Shell, tool: &str) -> bool {
+    if !matches!(tool, "clang" | "clang++" | "clang-cl" | "clang-cpp" | "lld-link" | "llvm-lib" | "llvm-ar" | "llvm-ranlib" | "llvm-nm" | "llvm-rc" | "llvm-mt" | "llvm-objdump" | "llvm-strip" | "clang-format" | "clang-tidy") {
+        return false;
+    }
+    let pf = sh.get("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    let mut dirs = vec![Path::new(&pf).join(r"LLVM\bin")];
+    dirs.extend(vs_roots(sh).iter().map(|r| r.join(r"VC\Tools\Llvm\x64\bin")));
+    let Some(dir) = dirs.iter().find(|d| d.join(format!("{tool}.exe")).is_file()) else { return false };
+    let dir = dir.to_string_lossy().replace('\\', "/");
+    let path = sh.get_str("PATH");
+    if crate::shell::lookup::split_path_list(&path).iter().any(|d| d.replace('\\', "/").eq_ignore_ascii_case(&dir)) {
+        return false;
+    }
+    apply(sh, &[("PATH".to_string(), Some(if path.is_empty() { dir.clone() } else { format!("{path};{dir}") }))]);
+    if !NOTED_LLVM.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(sh.stderr(), "qpsh: using '{tool}' from {dir} (set QPSH_AUTO_ENV=0 to disable)");
+    }
+    true
+}
 
 /// The variables that say which compilers are used, for organic.
 pub fn family_env(sh: &Shell) -> Vec<(String, String)> {
@@ -310,6 +333,9 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
         if let Some(cc) = named.filter(|cc| crate::shell::lookup::find_in_path(sh, cc).is_none()) {
             return auto_import(sh, &cc, None);
         }
+    }
+    if path.is_none() && find_llvm(sh, &base) {
+        return true;
     }
     let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++" | "flang" | "flang-new" | "gfortran" | "f77" | "f95" | "fc")
         && path.is_some_and(|p| {

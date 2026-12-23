@@ -206,7 +206,7 @@ impl<'a> Tester<'a, '_, '_> {
                 return Ok(match fd {
                     0 => self.ctx.stdin_tty,
                     1 => self.ctx.stdout_tty,
-                    _ => false,
+                    n => usize::try_from(n).is_ok_and(|n| self.ctx.host.is_tty(n)),
                 });
             }
             "-v" => return Ok(self.ctx.var(arg).is_some()),

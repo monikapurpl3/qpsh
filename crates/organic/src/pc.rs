@@ -994,6 +994,24 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             order.push(pc.clone());
             let _ = private;
         }
+        // A package goes before the ones it needs, however they were listed.
+        let mut sorted: Vec<String> = Vec::new();
+        let mut entered: Vec<String> = Vec::new();
+        // (module, its dependencies are done)
+        let mut stack: Vec<(String, bool)> = roots.iter().map(|p| (p.module.clone(), false)).collect();
+        while let Some((m, done)) = stack.pop() {
+            if done {
+                sorted.push(m);
+            } else if !entered.contains(&m) {
+                entered.push(m.clone());
+                stack.push((m.clone(), true));
+                if let Some(pc) = order.iter().find(|p| p.module == m) {
+                    let kids = ["requires", "requires.private"].map(|f| parse_deps(pc.field(f)));
+                    stack.extend(kids.into_iter().flatten().filter_map(|d| db.load(&d.name)).map(|p| (p.module, false)));
+                }
+            }
+        }
+        order.sort_by_key(|pc| std::cmp::Reverse(sorted.iter().position(|m| *m == pc.module)));
         let mut stack: Vec<String> = roots.iter().map(|p| p.module.clone()).collect();
         while let Some(m) = stack.pop() {
             if public.contains(&m) {
@@ -1074,6 +1092,8 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let mut fr: Vec<Frag> = Vec::new();
             for pc in &order {
                 fr.extend(fragments(pc.field("cflags")));
+            }
+            for pc in order.iter().filter(|pc| o.static_ || pc.static_only()) {
                 fr.extend(fragments(pc.field("cflags.private")));
             }
             let mut kept: Vec<Frag> = Vec::new();

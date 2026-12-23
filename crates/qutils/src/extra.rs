@@ -130,6 +130,22 @@ struct Console {
     in_mode: u32,
 }
 
+/// Columns and rows of the console, wherever the output goes.
+pub(crate) fn console_size() -> Option<(usize, usize)> {
+    let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+    let mut i = Csbi::default();
+    // SAFETY: NUL-terminated name; the handle is closed after use.
+    unsafe {
+        let h = CreateFileW(name.as_ptr(), 0xC000_0000, 3, std::ptr::null_mut(), 3, 0, std::ptr::null_mut());
+        if h == INVALID || h.is_null() {
+            return None;
+        }
+        let ok = GetConsoleScreenBufferInfo(h, &mut i) != 0;
+        CloseHandle(h);
+        ok.then(|| ((i.right - i.left) as usize + 1, (i.bottom - i.top) as usize + 1))
+    }
+}
+
 impl Console {
     fn open() -> Option<Console> {
         let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();

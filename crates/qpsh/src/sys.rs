@@ -863,6 +863,9 @@ pub fn install_ctrl_handler() {
 pub struct Child {
     pub handle: OwnedHandle,
     pub pid: u32,
+    /// An elevated process, which this one may not end: writing a signal's
+    /// number here makes it end itself (doas.rs).
+    pub end: Option<OwnedHandle>,
 }
 
 unsafe impl Send for Child {}
@@ -925,6 +928,10 @@ impl Child {
 
     /// End it with the status of a process that signal `n` killed.
     pub fn terminate(&self, n: u32) {
+        if let Some(end) = &self.end {
+            let _ = write(raw(end), &[n as u8]);
+            return;
+        }
         unsafe { TerminateProcess(raw(&self.handle), 128 + n) };
     }
 
@@ -1134,7 +1141,7 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
         return Err(e);
     }
     unsafe { CloseHandle(pi.hThread) };
-    Ok(Child { handle: unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pid: pi.dwProcessId })
+    Ok(Child { handle: unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pid: pi.dwProcessId, end: None })
 }
 
 /// Build a UTF-16 environment block from (key, value) pairs.

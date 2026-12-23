@@ -132,6 +132,11 @@ the command at spaces itself.
 Inside qpsh, `find`, `sort` and `timeout` are the POSIX versions, not
 Windows' own. `link` is MSVC's linker once Visual Studio is loaded.
 
+`doas COMMAND` runs a command as administrator: a Windows consent prompt
+opens on the user's screen and the command waits for the answer. Ask the
+user before you use it. `doas -n COMMAND` fails instead of asking (status
+1) unless the shell is elevated already.
+
 ## Compilers: just run them
 
 Run `cl`, `link`, `clang`, `clang-cl`, `lld-link`, `icx` or `ifx`

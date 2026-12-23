@@ -65,9 +65,15 @@ pkgconf                        pkgconf - virtual package defining pkgconf API ve
 bar                            Bar - bar needs foo and zlib
 baz                            baz - baz
 foo                            Foo - The foo library
+low                            low - low
+mid                            mid - mid
+other                          other - other
+priv                           priv - flags only for static linking
+privdep                        privdep - needed by priv
 prov                           prov - provides virt
 virt                           prov - provides virt (provided by prov)
 sp                             sp - spaces
+top                            top - top
 zlib                           zlib - zlib compression library
 [rc=0]
 ## --print-variables foo
@@ -109,4 +115,28 @@ Package 'foo' has version '1.4.2', required version is '< 1.4.1'
 [rc=0]
 ## --dont-define-prefix --variable=pcfiledir zlib
 <ROOT>/lib/pkgconfig
+[rc=0]
+## --cflags priv
+-DPRIV_DLL -DDEP
+[rc=0]
+## --cflags --libs priv
+-DPRIV_DLL -DDEP -lpriv
+[rc=0]
+## --static --cflags priv
+-DPRIV_DLL -DDEP -UPRIV_DLL -DPRIV_STATIC -DDEP_STATIC
+[rc=0]
+## --static --cflags --libs priv
+-DPRIV_DLL -DDEP -UPRIV_DLL -DPRIV_STATIC -DDEP_STATIC -lpriv -lm -lprivdep
+[rc=0]
+## --cflags privdep priv
+-DPRIV_DLL -DDEP
+[rc=0]
+## --cflags --libs low other top
+-Dother -Dtop -Dmid -Dlow -lother -ltop -lmid -llow
+[rc=0]
+## --static --libs top other low
+-ltop -lmid -lother -llow
+[rc=0]
+## --libs mid low top
+-ltop -lmid -llow
 [rc=0]
