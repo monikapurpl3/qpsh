@@ -152,6 +152,42 @@ pub struct Env {
     pub prefix: PathBuf,
 }
 
+/// CMake and pkg-config files that pass `-ignore:NNNN` on to whoever links
+/// the library (abseil's, and so re2's and protobuf's): Microsoft's linker
+/// takes it as "don't show this warning", clang++ as an unknown argument
+/// that stops the build. The same text without it, if there is any.
+fn without_ignore(data: &[u8]) -> Option<Vec<u8>> {
+    let t = std::str::from_utf8(data).ok()?;
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("ignore:") {
+        let digits = rest[i + 7..].bytes().take_while(u8::is_ascii_digit).count();
+        let (mut before, mut after) = (&rest[..i], &rest[i + 7 + digits..]);
+        let flag = before.strip_suffix(['-', '/']).filter(|b| digits > 0 && b.ends_with([';', ' ', '"', ':']));
+        let Some(b) = flag else {
+            out.push_str(&rest[..i + 7]);
+            rest = &rest[i + 7..];
+            continue;
+        };
+        before = b;
+        if let (Some(b), Some(a)) = (before.strip_suffix("$<LINK_ONLY:"), after.strip_prefix('>')) {
+            (before, after) = (b.strip_suffix('\\').unwrap_or(b), a);
+        }
+        // One separator goes with it.
+        match before.strip_suffix([';', ' ']) {
+            Some(b) => before = b,
+            None => after = after.strip_prefix(';').unwrap_or(after),
+        }
+        out.push_str(before);
+        rest = after;
+    }
+    if out.is_empty() && rest.len() == t.len() {
+        return None;
+    }
+    out.push_str(rest);
+    (out.len() != t.len()).then(|| out.into_bytes())
+}
+
 /// Prefix-placeholder replacement for one file.
 fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) -> Option<Vec<u8>> {
     let mut out = data.to_vec();
@@ -318,6 +354,7 @@ impl Env {
     }
 
     fn link(&self, pin: &Pin, pkg: &Path, warnings: &Mutex<Vec<String>>) -> Result<(), String> {
+        let is_config = |p: &str| p.ends_with(".cmake") || p.ends_with(".pc");
         let prefix_str = self.prefix.to_string_lossy().replace('/', "\\");
         let mut files = Vec::new();
         let mut paths_data = Vec::new();
@@ -347,7 +384,11 @@ impl Env {
                             data
                         }
                     };
+                    let out = if is_config(&e.path) { without_ignore(&out).unwrap_or(out) } else { out };
                     std::fs::write(&dst, out).map_err(|x| format!("{}: {x}", dst.display()))?;
+                    kind = "copy";
+                }
+                None if is_config(&e.path) && std::fs::read(&src).ok().and_then(|d| without_ignore(&d)).is_some_and(|d| std::fs::write(&dst, d).is_ok()) => {
                     kind = "copy";
                 }
                 None if e.softlink || std::fs::hard_link(&src, &dst).is_err() => {
@@ -499,6 +540,17 @@ pub fn fmt_time(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_flags() {
+        let f = |s: &str| without_ignore(s.as_bytes()).map(|b| String::from_utf8(b).unwrap());
+        assert_eq!(f("L \"absl::dll;-ignore:4221\"\nM \"-ignore:4221;x\"\n").as_deref(), Some("L \"absl::dll\"\nM \"x\"\n"));
+        assert_eq!(f("L \"absl::dll;\\$<LINK_ONLY:-ignore:4221>\"\n").as_deref(), Some("L \"absl::dll\"\n"));
+        assert_eq!(f("Libs: -L${libdir}  -ignore:4221\n").as_deref(), Some("Libs: -L${libdir} \n"));
+        assert_eq!(f("Libs: /ignore:4221 -lx\n").as_deref(), Some("Libs: -lx\n"));
+        assert_eq!(f("# signore:12, -ignore:me\n"), None);
+        assert_eq!(f("nothing"), None);
+    }
 
     #[test]
     fn prefix_replacement() {

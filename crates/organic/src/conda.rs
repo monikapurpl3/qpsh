@@ -630,6 +630,8 @@ pub struct Solver<'a> {
     virtuals: Vec<Record>,
     /// Records to keep if they still fit (installed / locked).
     prefer: HashMap<String, String>,
+    /// Decide this package before all others.
+    first: Option<String>,
     steps: usize,
     max_steps: usize,
     deadline: std::time::Instant,
@@ -659,6 +661,7 @@ impl<'a> Solver<'a> {
             chan,
             virtuals: virtual_packages(env),
             prefer: HashMap::new(),
+            first: None,
             steps: 0,
             max_steps: 500_000,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -678,11 +681,59 @@ impl<'a> Solver<'a> {
         self.prefer = keep;
     }
 
+    /// The newest packages that fit together. The search takes the newest
+    /// of whatever it decides first, so one library can end up years old
+    /// because another is at its very latest (fmt 12.2 leaves only spdlog
+    /// 1.10 from 2022; with fmt 12.1 it is the current one). So when a
+    /// requested library isn't at its newest, try deciding it first and
+    /// keep what is less behind overall.
     pub fn solve(&mut self, specs: &[MatchSpec]) -> Result<Vec<Record>, String> {
+        let mut best = self.solve_once(specs)?;
+        let mut behind = self.behind(specs, &best)?;
+        let mut late: Vec<(String, usize)> = behind.iter().filter(|(_, n)| *n > 0).cloned().collect();
+        late.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let total = |v: &[(String, usize)]| v.iter().map(|(_, n)| n).sum::<usize>();
+        for (name, _) in late.into_iter().take(4) {
+            self.first = Some(name);
+            if let Ok(sol) = self.solve_once(specs) {
+                let b = self.behind(specs, &sol)?;
+                if total(&b) < total(&behind) {
+                    (best, behind) = (sol, b);
+                }
+            }
+        }
+        self.first = None;
+        Ok(best)
+    }
+
+    /// For each requested package, how many newer versions the request
+    /// allows. (Those kept as they were are where they should be.)
+    fn behind(&self, specs: &[MatchSpec], sol: &[Record]) -> Result<Vec<(String, usize)>, String> {
+        let mut v: Vec<(String, usize)> = Vec::new();
+        for r in sol {
+            if v.iter().any(|(n, _)| *n == r.name) || !specs.iter().any(|s| s.name == r.name) {
+                continue;
+            }
+            let mut newer: Vec<&Version> = Vec::new();
+            if self.prefer.get(&r.name) != Some(&r.filename) {
+                let all = self.chan.records(&r.name)?;
+                for x in all.iter().filter(|x| x.vo.cmp(&r.vo) == Ordering::Greater && self.usable(x) && specs.iter().all(|s| s.name != x.name || s.matches(x))) {
+                    if !newer.iter().any(|n| n.cmp(&x.vo) == Ordering::Equal) {
+                        newer.push(&x.vo);
+                    }
+                }
+                v.push((r.name.clone(), newer.len()));
+            }
+        }
+        Ok(v)
+    }
+
+    fn solve_once(&mut self, specs: &[MatchSpec]) -> Result<Vec<Record>, String> {
         let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
         self.allow_python = names.iter().any(|n| n == "python");
         self.chan.prefetch(&names);
         self.deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        self.steps = 0;
         let mut st = State { assigned: BTreeMap::new(), reqs: HashMap::new(), cons: HashMap::new() };
         for v in &self.virtuals {
             st.assigned.insert(v.name.clone(), v.clone());
@@ -769,7 +820,8 @@ impl<'a> Solver<'a> {
                 self.failure = Some(self.explain(st, &n));
                 return Ok(Outcome::Conflict(Solver::requirers(st, &n)));
             }
-            if best.as_ref().is_none_or(|(_, b)| c.len() < b.len()) {
+            let first = self.first.as_ref() == Some(&n);
+            if first || best.as_ref().is_none_or(|(b, v)| c.len() < v.len() && self.first.as_ref() != Some(b)) {
                 best = Some((n, c));
             }
         }
@@ -864,6 +916,37 @@ mod tests {
         assert!(eq("1.1.0post1", "1.1.post1"));
         assert!(lt("2.0a0", "2.0"));
         assert!(lt("1.2.13", "2.0a0"));
+    }
+
+    #[test]
+    fn newest_overall() {
+        let chan = Channel::new("https://example.invalid/test", false);
+        let rec = |name: &str, version: &str, deps: &[&str]| {
+            let mut r = Record::virtual_pkg(name, version, "h0");
+            r.filename = format!("{name}-{version}-h0.conda");
+            r.dep_specs = Arc::new(deps.iter().map(|d| MatchSpec::parse(d)).collect());
+            r
+        };
+        let mut all = HashMap::new();
+        all.insert("fmt".to_string(), Arc::new(["12.2", "12.1", "11.0", "9.0"].map(|v| rec("fmt", v, &[])).to_vec()));
+        let mut spdlog: Vec<Record> = ["1.17", "1.16", "1.15", "1.14", "1.13"].iter().map(|v| rec("spdlog", v, &["fmt >=12.1,<12.2"])).collect();
+        spdlog.push(rec("spdlog", "1.10", &[]));
+        all.insert("spdlog".to_string(), Arc::new(spdlog));
+        *chan.records.lock().unwrap() = all;
+        let solve = |specs: &[&str], keep: &[(&str, &str)]| {
+            let mut s = Solver::new(&chan, &[]);
+            s.prefer(keep.iter().map(|(n, f)| (n.to_string(), f.to_string())).collect());
+            let v = s.solve(&specs.iter().map(|x| MatchSpec::parse(x)).collect::<Vec<_>>()).unwrap();
+            v.iter().map(|r| format!("{} {}", r.name, r.version)).collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(solve(&["fmt", "spdlog"], &[]), "fmt 12.1, spdlog 1.17");
+        assert_eq!(solve(&["spdlog", "fmt"], &[]), "fmt 12.1, spdlog 1.17");
+        assert_eq!(solve(&["fmt"], &[]), "fmt 12.2");
+        // What was asked for or is installed counts more.
+        assert_eq!(solve(&["fmt >=12.2", "spdlog"], &[]), "fmt 12.2, spdlog 1.10");
+        assert_eq!(solve(&["fmt", "spdlog"], &[("spdlog", "spdlog-1.10-h0.conda"), ("fmt", "fmt-12.2-h0.conda")]), "fmt 12.2, spdlog 1.10");
+        // Adding spdlog to a project that has fmt 12.2.
+        assert_eq!(solve(&["fmt", "spdlog"], &[("fmt", "fmt-12.2-h0.conda")]), "fmt 12.1, spdlog 1.17");
     }
 
     fn m(spec: &str, version: &str, build: &str) -> bool {

@@ -794,7 +794,7 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         env = for_builder(env, &compiler);
     }
     let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
-    let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
+    let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run --x-wait-for-lock {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
     let _ = ctx.stdout.flush();
     let (out, st) = match ctx.host.popen_read(&cmd) {
         Ok(mut r) => {
