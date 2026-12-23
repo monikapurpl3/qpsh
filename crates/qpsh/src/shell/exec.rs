@@ -3220,6 +3220,10 @@ impl Shell {
                 }
                 return r;
             }
+            // Windows' limit is 32767 with the NUL at the end.
+            if line.encode_utf16().count() > 32766 {
+                return Err(std::io::ErrorKind::ArgumentListTooLong.into());
+            }
         }
         if conv && self.get("VCToolsInstallDir").is_some() && lookup::cmake_needs_cl(path, argv, |v| self.get(v)) && !organic::family_from(&self.cwd, &crate::envimport::family_env(self)).0.mingw() {
             let mut pairs = self.env_pairs().to_vec();

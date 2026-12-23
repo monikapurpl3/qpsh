@@ -664,6 +664,7 @@ pub fn strerror(e: &io::Error) -> String {
         NotADirectory => "Not a directory".into(),
         DirectoryNotEmpty => "Directory not empty".into(),
         BrokenPipe => "Broken pipe".into(),
+        ArgumentListTooLong => "Argument list too long".into(),
         InvalidInput => "Invalid argument".into(),
         _ => {
             let s = e.to_string();

@@ -126,6 +126,14 @@ x='a:b'; for f in $x; do printf '{%s}' "$f"; done; echo
     assert_eq!(code, 0);
 }
 
+/// A command line over Windows' 32 KB fails as in bash, and xargs splits it.
+#[test]
+fn too_many_arguments() {
+    let script = "C:/Windows/System32/whoami.exe $(seq 10000); echo $?; seq 10000 | xargs C:/Windows/System32/whoami.exe 2> /dev/null; echo $?";
+    let (out, _) = qpsh(script, &tmp("arguments"));
+    assert!(out.starts_with("126\n123\n") && out.contains("whoami.exe: Argument list too long"), "{out}");
+}
+
 /// MSYS2-style /c/... paths work in patterns as they do as paths, and the
 /// matches keep the pattern's spelling.
 #[test]

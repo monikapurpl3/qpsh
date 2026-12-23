@@ -102,7 +102,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
     if name == "qpsh" && args.get(1).is_some_and(|a| a == "--install") {
         return install(&args[2..]);
     }
-    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--make-worker") {
+    // Whatever the name: make.exe starts itself for this.
+    if args.len() == 2 && args[1] == "--make-worker" {
         sys::set_isolated();
         return makeworker::worker_main();
     }

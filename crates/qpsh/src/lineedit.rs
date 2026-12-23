@@ -412,9 +412,14 @@ impl Editor {
                             }
                             0x12 => {
                                 // ^R
-                                if let Some(line) = self.isearch(&mut st)? {
+                                if let Some((line, run)) = self.isearch(&mut st)? {
                                     st.buf = line.chars().collect();
                                     st.pos = st.buf.len();
+                                    if run {
+                                        self.render(&mut st);
+                                        self.finish(&mut st);
+                                        return Ok(ReadResult::Line(line));
+                                    }
                                 }
                             }
                             0x10 | 0x0e => {
@@ -480,8 +485,9 @@ impl Editor {
         }
     }
 
-    /// Ctrl-R reverse incremental search. Returns the chosen line.
-    fn isearch(&mut self, st: &mut State) -> io::Result<Option<String>> {
+    /// Ctrl-R reverse incremental search. Returns the chosen line, and
+    /// whether to run it at once (Enter) or go on editing it.
+    fn isearch(&mut self, st: &mut State) -> io::Result<Option<(String, bool)>> {
         let mut q = String::new();
         let mut idx = self.history.len();
         let mut found: Option<usize> = None;
@@ -518,7 +524,7 @@ impl Editor {
                 st.prompt = orig_prompt;
                 st.pw = orig_pw;
                 let line = found.map(|i| self.history[i].clone());
-                return Ok(Some(line.unwrap_or_else(|| orig_buf.iter().collect())));
+                return Ok(Some((line.unwrap_or_else(|| orig_buf.iter().collect()), k.vk == VK_RETURN)));
             } else if k.ch >= 0x20 && !ctrl {
                 if let Some(c) = char::from_u32(k.ch as u32) {
                     q.push(c);

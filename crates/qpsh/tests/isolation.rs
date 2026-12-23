@@ -81,4 +81,10 @@ fn isolated_recipes_contain_a_real_crash() {
     assert!(out.contains("[Makefile:3: a] Error 139") && out.contains("b built") && out.contains("make 2") && code == 0, "{out}");
     let pid = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).unwrap_or("").to_string();
     assert_ne!(pid("shell pid "), pid("recipe pid "), "{out}");
+    // make.exe, as CMake starts it, has workers too.
+    let make = d.join("make.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_qpsh"), &make).unwrap();
+    let out = Command::new(&make).args(["-k", "-j3"]).current_dir(&d).env("QMAKE_ISOLATE", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("[Makefile:3: a] Error 139") && text.contains("b built") && text.contains("recipe pid ") && out.status.code() == Some(2), "{text}");
 }
