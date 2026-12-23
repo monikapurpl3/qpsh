@@ -104,8 +104,10 @@ struct Toolchain {
 
 fn toolchain() -> Toolchain {
     let ms = msvc();
-    // Headers: from the environment if a developer prompt set them.
-    let include = if env("INCLUDE").is_some() { Vec::new() } else { ms.as_ref().map(|m| m.include.clone()).unwrap_or_default() };
+    // Headers: from the environment if a developer prompt set them (INCLUDE
+    // may also hold just some libraries).
+    let prompt = env("INCLUDE").is_some_and(|v| std::env::split_paths(&v).any(|d| d.join("vcruntime.h").is_file()));
+    let include = if prompt { Vec::new() } else { ms.as_ref().map(|m| m.include.clone()).unwrap_or_default() };
     let ms_lib = ms.as_ref().map(|m| m.bin.join("lib.exe"));
     if let Some(cc) = env("CC") {
         let cc = PathBuf::from(cc);

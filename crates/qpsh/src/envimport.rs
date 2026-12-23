@@ -324,9 +324,13 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     // Makefile and Ninja generators, Meson, Ninja running cl).
     // nvcc only works with cl.
     let build_tool = matches!(base.as_str(), "cmake" | "meson" | "ninja" | "nvcc") && path.is_some();
+    // These find the compiler without any environment, but clang-cl and
+    // lld-link take INCLUDE and LIB for a complete one when they are set:
+    // with only organic's folders there, the C runtime would be missing.
+    let reads_include = matches!(base.as_str(), "cargo" | "rustc") && path.is_some() && sh.get("INCLUDE").is_some_and(|v| !v.trim().is_empty());
     // They get the environment of the compiler they will use: with CC=icx
     // Intel's, and none for gcc.
-    let finds_compiler = build_tool && (base == "nvcc" || !organic::family_from(&sh.cwd, &family_env(sh)).0.mingw());
+    let finds_compiler = (build_tool || reads_include) && (base == "nvcc" || !organic::family_from(&sh.cwd, &family_env(sh)).0.mingw());
     let is_intel = |b: &str| matches!(b, "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp");
     if build_tool {
         let named = ["CC", "CXX", "FC"].iter().filter_map(|k| sh.get(k)).find_map(|v| v.split_whitespace().map(|w| w.trim_end_matches(".exe")).find(|w| is_intel(w)).map(|w| w.to_string()));

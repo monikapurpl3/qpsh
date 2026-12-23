@@ -36,6 +36,8 @@ mkdir -p "$W/build-$TC"
 cd "$W"
 [ -d src ] || git clone --depth 1 --branch n9.1 https://git.ffmpeg.org/ffmpeg.git src
 cd "build-$TC"
+# The libraries go here, also when WORKDIR is inside another project.
+[ -f organic.toml ] || echo "[dependencies]" > organic.toml
 
 step "libraries"
 organic add $libs

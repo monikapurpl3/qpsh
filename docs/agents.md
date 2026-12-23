@@ -243,6 +243,7 @@ pkg-config --cflags --libs libpng zlib
   the compiler in `CC`: MSVC's, Intel's, or none for gcc. With neither `CC`
   nor `CXX` set, CMake gets `cl` when the project's libraries are for MSVC,
   even if a gcc is on `PATH`; for another compiler set `CC` and `CXX`.
+  `cargo` and `rustc` get MSVC's too in a folder with organic libraries.
 * Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
   `MINGW64_NT-…` (as Git Bash does), and the build triple is
   `x86_64-w64-mingw32`, as in MSYS2. qpsh sets it through `CONFIG_SITE`,

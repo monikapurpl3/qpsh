@@ -230,6 +230,19 @@ fn libraries_follow_the_compiler() {
     assert_eq!(got, want);
 }
 
+/// clang-cl takes INCLUDE for complete when it is set, so where organic's
+/// folders are in it cargo's build scripts need MSVC's there too.
+#[test]
+fn cargo_gets_msvc_next_to_libraries() {
+    let root = tmp("organic-cargo");
+    std::fs::create_dir_all(root.join("proj/.organic/env/Library/include")).unwrap();
+    std::fs::write(root.join("proj/organic.toml"), "[dependencies]\n").unwrap();
+    let script = "show() { cargo --version > v.txt 2> /dev/null; case $INCLUDE in *organic*MSVC*|*MSVC*organic*) echo $1 both;; *organic*) echo $1 organic;; '') echo $1 none;; *) echo $1 msvc;; esac; }\n\
+        show outside; cd proj; (export CC=gcc; show gcc); show inside";
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", script]).current_dir(&root).env_remove("INCLUDE").env_remove("LIB").env_remove("CC").env_remove("CXX").env_remove("VCToolsInstallDir").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "outside none\ngcc organic\ninside both\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// configure uses MinGW-w64's triple, through autoconf's site file as in
 /// MSYS2, however it is started; the user's own CONFIG_SITE goes first, and
 /// other scripts named configure are left alone.
