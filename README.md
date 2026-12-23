@@ -4,6 +4,19 @@
 `make`, the usual Unix tools and a library manager in one program, with no
 MSYS2 or Cygwin underneath.
 
+Real projects, with the same compiler on the same PC (32 threads):
+
+| | qpsh | MSYS2 |
+|---|---:|---:|
+| FFmpeg 9.1 (MSVC): `configure` | 30 s | 107 s |
+| FFmpeg: `make -j32` | 78 s | 121 s |
+| FFmpeg: `make`, nothing to do | 0.8 s | 2.9 s |
+| xz 5.8 (gcc): `configure` | 17 s | 122 s |
+| sed 4.9 (gcc): `configure` | 56 s | 231 s |
+
+[More numbers](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks): big files, small
+commands, and where MSYS2 is faster.
+
 ```
 $ organic add zlib libpng
 organic: 7 packages (2.9 MB) in .organic/env: 7 added, 0 removed, 0.2s
@@ -12,19 +25,12 @@ $ ./configure && make -j32
 ```
 
 * **Fast.** MSYS2 imitates Unix's `fork()` for every little command; qpsh
-  runs them inside one process.
+  runs them inside one process. On big files, too, its tools are as fast as GNU's
+  or faster.
 * **No setup.** Run `cl`, clang, gcc or Intel's compilers, and their
   environment is loaded when it's needed.
 * **Libraries included.** `organic add zlib`, and your compiler, CMake,
   `./configure` and `pkg-config` find it.
-
-FFmpeg 9.1, built with MSVC on 32 threads:
-
-| | qpsh | MSYS2 |
-|---|---|---|
-| `configure` | 30 s | 107 s |
-| `make -j32` | 78 s | 121 s |
-| `make`, nothing to do | 0.8 s | 2.9 s |
 
 ## Install
 

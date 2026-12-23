@@ -69,6 +69,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
 * Speed against MSYS2: `python -I bench/commands.py --help`. It times every
   command and shell operation on the same inputs in both and flags what
   is `SLOWER` or gives different output. Run it after changing a tool.
+* `python -I bench/throughput.py --help` does the same for files of 2 GiB, where
+  only the tool's own speed counts. Small calls mostly measure MSYS2's process
+  start: don't quote them as a tool's speed.
 * The real-world check is `qpsh examples/build-ffmpeg.sh msvc` (also
   `clang` and `gcc`). It needs network access and takes a few minutes.
 

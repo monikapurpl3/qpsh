@@ -223,6 +223,11 @@ rest_work() {
   local h
   for h in sha1sum sha224sum sha384sum sha512sum b2sum; do $h words.txt rows.csv src/* > sums; $h -c sums; done
   base32 rows.csv | base32 -d | cmp - rows.csv
+  # Larger than the pieces that files are read and written in.
+  for h in 1 2 3 4 5 6 7 8 9 10 11 12; do cat rows.csv; done > big.csv
+  cat big.csv > big2.csv; md5sum < big.csv; sha256sum < big.csv; cksum big.csv; base64 big.csv | base64 -d | cksum
+  gzip -c big.csv | gzip -dc | cksum; zstd -qc big.csv | zstd -dqc | cksum; bzip2 -1c big.csv | bzip2 -dc | cksum
+  tar cf big.tar big.csv big2.csv; mkdir bigx; tar xf big.tar -C bigx; tar czf big.tgz big.csv; tar xzf big.tgz -C bigx; tar tf big.tgz
   hexdump -C rows.csv | tail -1; xxd small.txt | tail -1; strings t.tar | wc -l
   shuf small.txt | sort -R | wc -l; column -t small.txt | tail -1
   awk '{ print "n" int(NR / 3), "n" NR + 5 }' small.txt | tsort | wc -l
