@@ -1119,6 +1119,7 @@ pub fn sort(args: &[String], ctx: &mut Ctx) -> i32 {
         Some(name) => match common::special_output(name) {
             Some(qcore::Dev::Stdout) | Some(qcore::Dev::Tty) => write_out(&cfg, &recs, delim, &mut *ctx.stdout),
             Some(qcore::Dev::Stderr) => write_out(&cfg, &recs, delim, &mut *ctx.stderr),
+            Some(qcore::Dev::Clipboard) => write_out(&cfg, &recs, delim, &mut qcore::clipboard::Writer::default()),
             Some(_) => Ok(()),
             None => match common::create_output(ctx.cwd, name, false) {
                 Ok(mut f) => write_out(&cfg, &recs, delim, &mut f),

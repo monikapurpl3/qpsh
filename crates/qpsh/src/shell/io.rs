@@ -41,6 +41,27 @@ pub enum Fd {
     Data(Arc<DataFd>),
     /// /dev/null
     Null,
+    /// Output for /dev/clipboard, which gets it when the last user is done.
+    Clipboard(Arc<Clipboard>),
+}
+
+/// Collects like [`Fd::Buffer`].
+pub struct Clipboard(pub Arc<Mutex<Vec<u8>>>);
+
+impl Clipboard {
+    pub fn new(append: bool) -> io::Result<Fd> {
+        let old = if append { qcore::clipboard::get()?.into_bytes() } else { Vec::new() };
+        Ok(Fd::Clipboard(Arc::new(Clipboard(Arc::new(Mutex::new(old))))))
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        // What a program wrote may still be on its way here.
+        super::exec::flush_pending_io();
+        let all = std::mem::take(&mut *self.0.lock().unwrap());
+        drop(qcore::clipboard::Writer(all));
+    }
 }
 
 impl Fd {
@@ -62,6 +83,7 @@ impl Fd {
             (Fd::Buffer(a), Fd::Buffer(b)) => Arc::ptr_eq(a, b),
             (Fd::Data(a), Fd::Data(b)) => Arc::ptr_eq(a, b),
             (Fd::Null, Fd::Null) => true,
+            (Fd::Clipboard(a), Fd::Clipboard(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -154,6 +176,10 @@ impl Write for FdWriter {
                 b.lock().unwrap().extend_from_slice(buf);
                 Ok(buf.len())
             }
+            Some(Fd::Clipboard(c)) => {
+                c.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
             Some(Fd::Data(_)) => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
             Some(Fd::Handle(h)) => {
                 if h.console {
@@ -221,7 +247,7 @@ impl Read for FdReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &self.fd {
             None => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
-            Some(Fd::Null) | Some(Fd::Buffer(_)) => Ok(0),
+            Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => Ok(0),
             Some(Fd::Data(d)) => {
                 let mut pos = d.pos.lock().unwrap();
                 let rem = &d.data[(*pos).min(d.data.len())..];
@@ -249,7 +275,7 @@ pub fn read_record(fd: Option<&Fd>, delim: u8, max: Option<usize>) -> io::Result
     let limit = max.unwrap_or(usize::MAX);
     match fd {
         None => return Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
-        Some(Fd::Null) | Some(Fd::Buffer(_)) => return Ok(None),
+        Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => return Ok(None),
         Some(Fd::Data(d)) => {
             let mut pos = d.pos.lock().unwrap();
             let start = (*pos).min(d.data.len());
@@ -380,7 +406,7 @@ impl<'a> ByteReader<'a> {
     pub fn next(&mut self) -> io::Result<Option<u8>> {
         match self.fd {
             None => Err(io::Error::other("Bad file descriptor")),
-            Some(Fd::Null) | Some(Fd::Buffer(_)) => Ok(None),
+            Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => Ok(None),
             Some(Fd::Data(d)) => {
                 let pos = *d.pos.lock().unwrap();
                 let at = pos + self.data_used;

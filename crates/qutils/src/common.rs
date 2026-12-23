@@ -399,6 +399,7 @@ pub fn open_input<'b>(stdin: &'b mut dyn Read, cwd: &Path, name: &str) -> io::Re
             Dev::Null => return Ok(Input::Null),
             Dev::Zero => return Ok(Input::Zero),
             Dev::Random => return Ok(Input::Random(random_seed())),
+            Dev::Clipboard => return qcore::clipboard::reader().map(Input::File),
             _ => {}
         }
     }
@@ -464,7 +465,7 @@ pub fn special_output(name: &str) -> Option<qcore::Dev> {
         return Some(qcore::Dev::Stdout);
     }
     match qcore::special_dev(name) {
-        Some(d @ (qcore::Dev::Stdout | qcore::Dev::Stderr | qcore::Dev::Null | qcore::Dev::Tty)) => Some(d),
+        Some(d @ (qcore::Dev::Stdout | qcore::Dev::Stderr | qcore::Dev::Null | qcore::Dev::Tty | qcore::Dev::Clipboard)) => Some(d),
         Some(qcore::Dev::Fd(1)) => Some(qcore::Dev::Stdout),
         Some(qcore::Dev::Fd(2)) => Some(qcore::Dev::Stderr),
         _ => None,

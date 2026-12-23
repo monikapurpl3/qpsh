@@ -1,11 +1,10 @@
 //! `grep`, `egrep`, `fgrep` (GNU grep 3.x compatible).
 
-use crate::common::{display, parse_num, resolve, resolve_long, Arg, OUTBUF};
+use crate::common::{display, open_file, parse_num, resolve, resolve_long, Arg, OUTBUF};
 use qcore::{Ctx, Dev, FnmatchFlags};
 use qregex::bytes::{count, memchr, memrchr, Finder};
 use qregex::{Config, Regex, Searcher, Syntax};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -677,7 +676,7 @@ fn trailer(o: &Opts, name: &str, show_name: bool, res: &FileRes, out: &mut dyn W
 
 fn search_file(o: &Opts, m: &Matcher, s: &mut Searcher, display: &str, path: &Path, show_name: bool, buf: &mut Vec<u8>) -> FileOut {
     let mut fo = FileOut { out: Vec::new(), err: Vec::new(), selected: false, error: false, printed: false };
-    let mut f = match File::open(path) {
+    let mut f = match open_file(Path::new(""), &path.to_string_lossy()) {
         Ok(f) => f,
         Err(e) => {
             if !o.no_messages {
@@ -785,8 +784,9 @@ fn expand(o: &Opts, cwd: &Path, ops: &[String], multi: bool, emit: &mut dyn FnMu
             }
             continue;
         }
-        if matches!(qcore::special_dev(op), Some(Dev::Null)) {
-            if !emit(Item::File { display: op.clone(), path: PathBuf::from(qcore::NULL_DEVICE), show_name: show }) {
+        if let Some(d @ (Dev::Null | Dev::Clipboard)) = qcore::special_dev(op) {
+            let path = PathBuf::from(if d == Dev::Null { qcore::NULL_DEVICE } else { op });
+            if !emit(Item::File { display: op.clone(), path, show_name: show }) {
                 return;
             }
             continue;
@@ -1576,7 +1576,7 @@ fn search_file_direct(
     sep: &Option<Vec<u8>>,
     used: &mut bool,
 ) -> io::Result<(bool, Option<Vec<u8>>)> {
-    let mut f = match File::open(path) {
+    let mut f = match open_file(Path::new(""), &path.to_string_lossy()) {
         Ok(f) => f,
         Err(e) => return Ok((false, Some(format!("{P}: {display}: {}\n", qcore::strerror(&e)).into_bytes()))),
     };

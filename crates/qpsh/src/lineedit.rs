@@ -99,8 +99,30 @@ pub fn prompt_width(p: &str) -> usize {
     w
 }
 
+/// Move the cursor between two places, as (row, column).
+fn move_to(out: &mut String, from: (usize, usize), to: (usize, usize)) {
+    if to.0 < from.0 {
+        out.push_str(&format!("\x1b[{}A", from.0 - to.0));
+    } else if to.0 > from.0 {
+        out.push_str(&format!("\x1b[{}B", to.0 - from.0));
+    }
+    if to.1 != from.1 || to.1 == 0 {
+        out.push('\r');
+        if to.1 > 0 {
+            out.push_str(&format!("\x1b[{}C", to.1));
+        }
+    }
+}
+
+/// A prompt without its \x01 and \x02 markers.
+fn visible(p: &str) -> String {
+    p.replace(['\x01', '\x02'], "")
+}
+
 pub struct Editor {
     pub history: Vec<String>,
+    /// Goes to the terminal with the next prompt, or `flush`.
+    pub before: String,
     kill: String,
     hin: sys::HANDLE,
     hout: sys::HANDLE,
@@ -115,6 +137,13 @@ struct State {
     pw: usize,
     /// Rows above the cursor occupied by the last render.
     cur_row: usize,
+    /// Its column, if the prompt is `drawn`.
+    cur_col: usize,
+    /// The prompt is on the screen. It isn't drawn again for every key: its
+    /// marks for the terminal belong to the first time.
+    drawn: bool,
+    /// The text as it is on the screen, when `drawn`.
+    shown: Vec<char>,
 }
 
 impl Editor {
@@ -124,7 +153,7 @@ impl Editor {
         if !sys::is_console(hin) || !sys::is_console(hout) {
             return None;
         }
-        Some(Editor { history: Vec::new(), kill: String::new(), hin, hout })
+        Some(Editor { history: Vec::new(), before: String::new(), kill: String::new(), hin, hout })
     }
 
     fn write(&self, s: &str) {
@@ -132,54 +161,65 @@ impl Editor {
         let _ = sys::write_console_w(self.hout, &w);
     }
 
+    /// Send what waits in `before`.
+    pub fn flush(&mut self) {
+        let s = std::mem::take(&mut self.before);
+        if !s.is_empty() {
+            self.write(&visible(&s));
+        }
+    }
+
     fn width(&self) -> usize {
         sys::console_width(self.hout).unwrap_or(80).max(10)
     }
 
-    /// Enable VT output once; children benefit too.
-    pub fn enable_vt(&self) {
-        if let Some(m) = sys::console_mode(self.hout) {
-            sys::set_console_mode(self.hout, m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        }
+    /// Enable VT output once; children benefit too. False if the console
+    /// has none.
+    pub fn enable_vt(&self) -> bool {
+        let ok = sys::console_mode(self.hout).is_some_and(|m| sys::set_console_mode(self.hout, m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING));
         let o = sys::raw_std_handle(sys::STD_OUTPUT_HANDLE);
         if sys::is_console(o) {
             if let Some(m) = sys::console_mode(o) {
                 sys::set_console_mode(o, m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
             }
         }
+        ok
     }
 
+    /// Bring the screen up to date: the prompt if it isn't there, and the
+    /// text from the first character that changed.
     fn render(&self, st: &mut State) {
         let width = self.width();
+        let columns = |t: &[char]| t.iter().map(|&c| char_width(c)).sum::<usize>();
         let mut out = String::with_capacity(st.prompt.len() + st.buf.len() + 32);
-        // Go back to the first row of the previous render.
-        if st.cur_row > 0 {
-            out.push_str(&format!("\x1b[{}A", st.cur_row));
+        let same = if st.drawn { st.shown.iter().zip(&st.buf).take_while(|(a, b)| a == b).count() } else { 0 };
+        let start = if st.drawn { st.pw + columns(&st.buf[..same]) } else { 0 };
+        let total = st.pw + columns(&st.buf);
+        let before = st.pw + columns(&st.buf[..st.pos]);
+        let mut at = (st.cur_row, st.cur_col);
+        let erase = !st.drawn || st.shown.len() > same;
+        if erase || st.buf.len() > same {
+            move_to(&mut out, at, (start / width, start % width));
+            if erase {
+                out.push_str("\x1b[J");
+            }
+            if !st.drawn {
+                out.push_str(&visible(&st.prompt));
+            }
+            out.extend(&st.buf[same..]);
+            if total > 0 && total % width == 0 && (!st.drawn || st.buf.len() > same) {
+                // Cursor sits in the deferred-wrap state; force the new row.
+                out.push_str("\r\n");
+            }
+            at = (total / width, total % width);
         }
-        out.push('\r');
-        out.push_str("\x1b[J");
-        // The prompt may span lines; only its last line counts for width.
-        out.push_str(&st.prompt.replace(['\x01', '\x02'], ""));
-        let text: String = st.buf.iter().collect();
-        out.push_str(&text);
-        let total = st.pw + st.buf.iter().map(|&c| char_width(c)).sum::<usize>();
-        let before = st.pw + st.buf[..st.pos].iter().map(|&c| char_width(c)).sum::<usize>();
-        let end_row = total / width;
-        if total > 0 && total % width == 0 {
-            // Cursor sits in the deferred-wrap state; force the new row.
-            out.push_str("\r\n");
+        (st.cur_row, st.cur_col) = (before / width, before % width);
+        move_to(&mut out, at, (st.cur_row, st.cur_col));
+        st.shown.clone_from(&st.buf);
+        st.drawn = true;
+        if !out.is_empty() {
+            self.write(&out);
         }
-        let cur_row = before / width;
-        let cur_col = before % width;
-        if end_row > cur_row {
-            out.push_str(&format!("\x1b[{}A", end_row - cur_row));
-        }
-        out.push('\r');
-        if cur_col > 0 {
-            out.push_str(&format!("\x1b[{cur_col}C"));
-        }
-        st.cur_row = cur_row;
-        self.write(&out);
     }
 
     /// Move below the edited text (before printing anything else).
@@ -194,6 +234,7 @@ impl Editor {
         out.push_str("\r\n");
         self.write(&out);
         st.cur_row = 0;
+        st.drawn = false;
     }
 
     fn read_key(&self) -> io::Result<Option<sys::KeyEvent>> {
@@ -233,10 +274,9 @@ impl Editor {
             Some(i) => (&prompt[..=i], &prompt[i + 1..]),
             None => ("", prompt),
         };
-        if !head.is_empty() {
-            self.write(&head.replace(['\x01', '\x02'], ""));
-        }
-        let mut st = State { buf: Vec::new(), pos: 0, prompt: last.to_string(), pw: prompt_width(last), cur_row: 0 };
+        self.before.push_str(head);
+        self.flush();
+        let mut st = State { buf: Vec::new(), pos: 0, prompt: last.to_string(), pw: prompt_width(last), cur_row: 0, cur_col: 0, drawn: false, shown: Vec::new() };
         self.render(&mut st);
         let mut hist_idx = self.history.len();
         let mut hist_prefix: Option<String> = None;
@@ -247,6 +287,10 @@ impl Editor {
             let k = match self.read_key()? {
                 Some(k) => k,
                 None => {
+                    // The terminal has wrapped the lines anew.
+                    let before = st.pw + st.buf[..st.pos].iter().map(|&c| char_width(c)).sum::<usize>();
+                    st.cur_row = before / self.width();
+                    st.drawn = false;
                     self.render(&mut st);
                     continue;
                 }
@@ -406,9 +450,10 @@ impl Editor {
                                 // ^L
                                 self.write("\x1b[H\x1b[2J");
                                 if !head.is_empty() {
-                                    self.write(&head.replace(['\x01', '\x02'], ""));
+                                    self.write(&visible(head));
                                 }
                                 st.cur_row = 0;
+                                st.drawn = false;
                             }
                             0x12 => {
                                 // ^R
@@ -497,6 +542,7 @@ impl Editor {
         let show = |s: &mut State, q: &str, hit: Option<&str>, failed: bool| {
             s.prompt = format!("({}reverse-i-search)'{}': ", if failed { "failed " } else { "" }, q);
             s.pw = prompt_width(&s.prompt);
+            s.drawn = false;
             s.buf = hit.unwrap_or("").chars().collect();
             s.pos = hit.and_then(|h| h.find(q)).map(|b| h_char_index(hit.unwrap(), b)).unwrap_or(0);
         };
@@ -514,6 +560,7 @@ impl Editor {
             } else if ctrl && (k.ch == 0x07 || k.ch == 0x03) || k.vk == VK_ESCAPE {
                 st.prompt = orig_prompt;
                 st.pw = orig_pw;
+                st.drawn = false;
                 st.buf = orig_buf;
                 st.pos = st.buf.len();
                 return Ok(None);
@@ -523,6 +570,7 @@ impl Editor {
             } else if k.vk == VK_RETURN || k.vk == VK_LEFT || k.vk == VK_RIGHT || k.vk == VK_HOME || k.vk == VK_END || (ctrl && (k.ch == 0x01 || k.ch == 0x05)) {
                 st.prompt = orig_prompt;
                 st.pw = orig_pw;
+                st.drawn = false;
                 let line = found.map(|i| self.history[i].clone());
                 return Ok(Some((line.unwrap_or_else(|| orig_buf.iter().collect()), k.vk == VK_RETURN)));
             } else if k.ch >= 0x20 && !ctrl {

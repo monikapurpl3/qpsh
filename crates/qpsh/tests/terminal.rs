@@ -1,0 +1,278 @@
+//! The interactive shell in a pseudo console: what a terminal gets from it.
+
+use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type H = *mut c_void;
+
+#[repr(C)]
+struct StartupInfoEx {
+    cb: u32,
+    reserved: [H; 3],
+    sizes: [u32; 7],
+    flags: u32,
+    show: [u16; 2],
+    reserved2: H,
+    std: [H; 3],
+    attributes: H,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreatePseudoConsole(size: u32, input: H, output: H, flags: u32, pc: *mut H) -> i32;
+    fn ClosePseudoConsole(pc: H);
+    fn InitializeProcThreadAttributeList(l: H, n: u32, flags: u32, size: *mut usize) -> i32;
+    fn UpdateProcThreadAttribute(l: H, flags: u32, a: usize, v: H, n: usize, prev: H, ret: H) -> i32;
+    fn CreateProcessW(app: *const u16, cmd: *mut u16, a: H, b: H, inherit: i32, flags: u32, env: *const u16, dir: *const u16, si: *mut StartupInfoEx, pi: *mut [usize; 3]) -> i32;
+    fn WaitForSingleObject(h: H, ms: u32) -> u32;
+    fn TerminateProcess(h: H, code: u32) -> i32;
+}
+
+struct Terminal {
+    pc: H,
+    input: std::io::PipeWriter,
+    screen: Arc<Mutex<Vec<u8>>>,
+    process: OwnedHandle,
+}
+
+impl Terminal {
+    /// `qpsh --norc` in a terminal of 60 columns, in `dir`.
+    fn start(dir: &std::path::Path, env: &[(&str, &str)]) -> Terminal {
+        let (in_r, input) = std::io::pipe().unwrap();
+        let (mut out_r, out_w) = std::io::pipe().unwrap();
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !["TERM", "PS1", "PROMPT_COMMAND", "QPSH_TITLE"].contains(&k.as_str())).collect();
+        vars.push(("HISTFILE".into(), dir.join("history").display().to_string()));
+        vars.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let block: Vec<u16> = vars.iter().flat_map(|(k, v)| wide(&format!("{k}={v}"))).chain([0]).collect();
+        let mut cmd = wide(&format!("\"{}\" --norc", env!("CARGO_BIN_EXE_qpsh")));
+        // SAFETY: the structures outlive the calls that use them.
+        unsafe {
+            let mut pc = std::ptr::null_mut();
+            assert_eq!(CreatePseudoConsole(60 | 25 << 16, in_r.as_raw_handle(), out_w.as_raw_handle(), 0, &mut pc), 0);
+            let mut n = 0;
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut n);
+            let mut list = vec![0usize; n.div_ceil(8)];
+            assert_ne!(InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 1, 0, &mut n), 0);
+            assert_ne!(UpdateProcThreadAttribute(list.as_mut_ptr().cast(), 0, 0x20016, pc, size_of::<H>(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            let mut si: StartupInfoEx = std::mem::zeroed();
+            si.cb = size_of::<StartupInfoEx>() as u32;
+            si.flags = 0x100;
+            si.attributes = list.as_mut_ptr().cast();
+            let mut pi = [0usize; 3];
+            // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+            let ok = CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0x80400, block.as_ptr(), wide(&dir.display().to_string()).as_ptr(), &mut si, &mut pi);
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            drop(OwnedHandle::from_raw_handle(pi[1] as H));
+            let screen = Arc::new(Mutex::new(Vec::new()));
+            let s = screen.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n @ 1..) = out_r.read(&mut b) {
+                    s.lock().unwrap().extend_from_slice(&b[..n]);
+                }
+            });
+            Terminal { pc, input, screen, process: OwnedHandle::from_raw_handle(pi[0] as H) }
+        }
+    }
+
+    /// Type `keys` and return what comes until `end` is there.
+    fn send(&mut self, keys: &str, end: &str) -> String {
+        self.input.write_all(keys.as_bytes()).unwrap();
+        let t = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let all = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+            if let Some(i) = all.find(end) {
+                self.screen.lock().unwrap().drain(..i + end.len());
+                return all[..i + end.len()].replace("\x1b\\", "<ST>").replace('\x07', "<BEL>").replace("\x1b]", "<OSC>").replace('\x1b', "<ESC>");
+            }
+            assert!(t.elapsed().as_secs() < 20, "no {end:?} in {all:?}");
+        }
+    }
+
+    fn wait(&self) {
+        // SAFETY: the process handle is open.
+        assert_eq!(unsafe { WaitForSingleObject(self.process.as_raw_handle(), 10000) }, 0, "still running");
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // SAFETY: both are open; ends the reading thread too.
+        unsafe {
+            TerminateProcess(self.process.as_raw_handle(), 1);
+            WaitForSingleObject(self.process.as_raw_handle(), 10000);
+            ClosePseudoConsole(self.pc);
+        }
+    }
+}
+
+/// The lines on a screen of 60 columns after `out`, which has only what
+/// the line editor uses.
+fn show(out: &str) -> Vec<String> {
+    let mut rows: Vec<Vec<char>> = vec![Vec::new()];
+    let (mut r, mut c) = (0, 0);
+    let mut it = out.replace("\x1b\\", "\x07").replace("<ST>", "\x07").replace("<BEL>", "\x07").replace("<OSC>", "\x1b]").replace("<ESC>", "\x1b").chars().collect::<Vec<_>>().into_iter();
+    while let Some(ch) = it.next() {
+        match ch {
+            '\r' => c = 0,
+            '\n' => r += 1,
+            '\x1b' => match it.next() {
+                Some(']') => while it.next().is_some_and(|x| x != '\x07') {},
+                _ => {
+                    let mut n = String::new();
+                    let end = loop {
+                        match it.next().unwrap() {
+                            x @ ('0'..='9' | '?') => n.push(x),
+                            x => break x,
+                        }
+                    };
+                    let k = n.parse().unwrap_or(1);
+                    match end {
+                        'A' => r -= k,
+                        'B' => r += k,
+                        'C' => c = (c + k).min(59),
+                        'J' => {
+                            rows.truncate(r + 1);
+                            if r < rows.len() {
+                                rows[r].truncate(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            ch => {
+                if c == 60 {
+                    (r, c) = (r + 1, 0);
+                }
+                rows.resize_with(rows.len().max(r + 1), Vec::new);
+                let len = rows[r].len().max(c + 1);
+                rows[r].resize(len, ' ');
+                rows[r][c] = ch;
+                c += 1;
+            }
+        }
+        rows.resize_with(rows.len().max(r + 1), Vec::new);
+    }
+    let mut v: Vec<String> = rows.into_iter().map(|l| l.into_iter().collect::<String>().trim_end().to_string()).collect();
+    v.push(format!("cursor {r},{c}"));
+    v
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("qpsh-terminal-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    d
+}
+
+const READY: &str = "\x1b]133;B\x1b\\";
+
+#[test]
+fn title_and_marks() {
+    let d = temp("title");
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("PS0", "[start]"), ("QPSH_TITLE", "T \\W")]);
+    let place = |p: &std::path::Path| {
+        let p = p.display().to_string();
+        format!("<OSC>9;9;\"{p}\"<ST><OSC>7;file:///{}<ST>", p.replace('\\', "/"))
+    };
+    let name = d.file_name().unwrap().to_str().unwrap().to_string();
+    let prompt = "<OSC>133;A<ST>$ <OSC>133;B<ST>";
+    let s = t.send("", READY);
+    assert!(s.contains(&format!("<OSC>2;T {name}<ST>{}", place(&d))) && s.ends_with(prompt) && !s.contains("133;D"), "{s}");
+    let s = t.send("cd sub; echo hi; false\r", READY);
+    assert!(s.contains(&format!("\r\n<OSC>133;C<ST><OSC>2;cd sub; echo hi; false - T {name}<ST>[start]hi\r\n<OSC>133;D;1<ST><OSC>2;T sub<ST>{}", place(&d.join("sub")))) && s.ends_with(prompt), "{s}");
+    // Nothing was run.
+    let s = t.send("\r", READY);
+    assert!(s.contains("\r\n<OSC>133;D<ST><OSC>2;T sub") && !s.contains("133;C") && s.ends_with(prompt), "{s}");
+    // The user's own title is the last one.
+    let s = t.send("PROMPT_COMMAND='printf \"\\e]2;mine\\a\"'\r", READY);
+    assert!(s.find("2;mine<").unwrap() > s.rfind("2;T sub").unwrap(), "{s}");
+    let s = t.send("QPSH_OSC=0 PROMPT_COMMAND=\r", "\x1b[J$ ");
+    let s = s + &t.send("echo a\r", "a\r\n\r\x1b[J$ ");
+    assert!(!s.split_once("133;C").unwrap().1.contains("133;"), "{s}");
+    // The title from before comes back at the end.
+    t.send("exit\r", "\n");
+    t.wait();
+    std::thread::sleep(Duration::from_millis(100));
+    let s = String::from_utf8_lossy(&t.screen.lock().unwrap()).to_lowercase();
+    assert!(s.contains("qpsh.exe"), "{s:?}");
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The line editor draws only what changed: the screen must be the same.
+#[test]
+fn editing() {
+    let d = temp("edit");
+    let mut t = Terminal::start(&d, &[("PS1", "head\n$ ")]);
+    let start = t.send("", READY);
+    let start = start[start.rfind("<OSC>133;A").unwrap()..].to_string();
+    let mut all = start.clone();
+    // `keys`, then what the screen and the cursor's place must be.
+    let mut check = |t: &mut Terminal, keys: &str, want: &[&str]| {
+        t.input.write_all(keys.as_bytes()).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..400 {
+            std::thread::sleep(Duration::from_millis(5));
+            let new = std::mem::take(&mut *t.screen.lock().unwrap());
+            all.push_str(&String::from_utf8_lossy(&new));
+            got = show(&all);
+            if got == want {
+                return;
+            }
+        }
+        panic!("{keys:?}\ngot  {got:?}\nwant {want:?}\n{:?}", &all[all.len().saturating_sub(400)..]);
+    };
+    let (left, home, end, del) = ("\x1b[D", "\x1b[H", "\x1b[F", "\x1b[3~");
+    check(&mut t, "echo abc", &["head", "$ echo abc", "cursor 1,10"]);
+    check(&mut t, &left.repeat(2), &["head", "$ echo abc", "cursor 1,8"]);
+    check(&mut t, "XY", &["head", "$ echo aXYbc", "cursor 1,10"]);
+    check(&mut t, "\x7f", &["head", "$ echo aXbc", "cursor 1,9"]);
+    check(&mut t, &del.repeat(2), &["head", "$ echo aX", "cursor 1,9"]);
+    // Exactly the width, one more, and back.
+    let x = "x".repeat(51);
+    let full = format!("$ echo aX{x}");
+    check(&mut t, &x, &["head", &full, "", "cursor 2,0"]);
+    check(&mut t, "yz", &["head", &full, "yz", "cursor 2,2"]);
+    check(&mut t, home, &["head", &full, "yz", "cursor 1,2"]);
+    let moved = format!("$ Aecho aX{}", &x[1..]);
+    check(&mut t, "A", &["head", &moved, "xyz", "cursor 1,3"]);
+    check(&mut t, "\x7f", &["head", &full, "yz", "cursor 1,2"]);
+    check(&mut t, end, &["head", &full, "yz", "cursor 2,2"]);
+    check(&mut t, "\x7f\x7f", &["head", &full, "", "cursor 2,0"]);
+    check(&mut t, "\x7f", &["head", &full[..59], "cursor 1,59"]);
+    // Ctrl-U, a search that is given up, and running the line.
+    check(&mut t, "\x15echo run", &["head", "$ echo run", "cursor 1,10"]);
+    check(&mut t, "\x12q", &["head", "(failed reverse-i-search)'q':", "cursor 1,30"]);
+    check(&mut t, "\x07", &["head", "$ echo run", "cursor 1,10"]);
+    check(&mut t, "\r", &["head", "$ echo run", "run", "head", "$", "cursor 4,2"]);
+    check(&mut t, "\x12un", &["head", "$ echo run", "run", "head", "(reverse-i-search)'un': echo run", "cursor 4,30"]);
+    check(&mut t, "\r", &["head", "$ echo run", "run", "head", "$ echo run", "run", "head", "$", "cursor 7,2"]);
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Links from `ls`, sequences a command prints, and what `less -R` lets
+/// through of a file's.
+#[test]
+fn links_and_less() {
+    let d = temp("links");
+    std::fs::write(d.join("a b.txt"), "x \x1b]8;;http://x/\x1b\\link\x1b]8;;\x1b\\ \x1b[31mred\x1b[m \x1b]0;evil\x07 end\n".repeat(60)).unwrap();
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("LESS", "")]);
+    t.send("", READY);
+    let s = t.send("ls --hyperlink=auto *.txt\r", READY);
+    let url = format!("file:///{}/a%20b.txt", d.display().to_string().replace('\\', "/"));
+    assert!(s.contains(&format!("<OSC>8;;{url}<BEL>'a b.txt'<OSC>8;;<BEL>")), "{s}");
+    let s = t.send("printf '\\e]0;own\\a'\r", READY);
+    assert!(s.contains("<OSC>0;own<BEL>"), "{s}");
+    let s = t.send("less -R 'a b.txt'\r", "a b.txt\x1b[0m");
+    assert!(s.contains("x <OSC>8;;http://x/<ST>link<OSC>8;;<ST> <ESC>[31mred<ESC>[m ESC]0;evil? end"), "{s}");
+    t.send("q", READY);
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -41,6 +41,8 @@ enum Class {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quote {
     Literal,
+    /// As it is, but `?` for control characters.
+    Mark,
     Shell,
     C,
     Escape,
@@ -78,6 +80,7 @@ struct Opts {
     deref_cmd: bool,
     width: usize,
     quote: Quote,
+    links: bool,
     ignore: Vec<String>,
     hide: Vec<String>,
     ignore_backups: bool,
@@ -204,6 +207,7 @@ fn width_of(s: &str) -> usize {
 fn quote_name(name: &str, q: Quote) -> String {
     match q {
         Quote::Literal => name.to_string(),
+        Quote::Mark => name.chars().map(|c| if c.is_control() { '?' } else { c }).collect(),
         Quote::C => {
             let mut o = String::from("\"");
             for c in name.chars() {
@@ -233,18 +237,60 @@ fn quote_name(name: &str, q: Quote) -> String {
             }
             o
         }
-        Quote::Shell => {
-            let special = name.is_empty()
-                || name.chars().any(|c| c.is_whitespace() || c.is_control() || "'\"\\$`!&*()|;<>?[]{}#~^".contains(c));
-            if !special {
-                name.to_string()
-            } else if !name.contains('\'') {
-                format!("'{name}'")
-            } else {
-                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+        Quote::Shell => shell_quote(name),
+    }
+}
+
+/// GNU's "shell-escape" style: quoted only when the shell needs it, with
+/// control characters as `$'\033'`, so none reach the terminal.
+fn shell_quote(name: &str) -> String {
+    let control = name.chars().any(|c| c.is_control());
+    // Special also inside "...", or outside of any quotes.
+    let strong = control || name.contains(['!', '"', '$', '&', '(', ')', '*', ';', '<', '=', '>', '?', '[', '^', '`', '|', '\\']);
+    let weak = name.is_empty() || name.contains(char::is_whitespace) || name.starts_with(['#', '~']) || name == "{" || name == "}";
+    if !name.contains('\'') {
+        if !strong && !weak {
+            return name.to_string();
+        }
+    } else if !strong {
+        return format!("\"{name}\"");
+    }
+    let mut o = String::from("'");
+    let mut dollar = false;
+    for c in name.chars() {
+        if c.is_control() {
+            if !dollar {
+                o.push_str("'$'");
+                dollar = true;
             }
+            match c {
+                '\x07' => o.push_str("\\a"),
+                '\x08' => o.push_str("\\b"),
+                '\t' => o.push_str("\\t"),
+                '\n' => o.push_str("\\n"),
+                '\x0b' => o.push_str("\\v"),
+                '\x0c' => o.push_str("\\f"),
+                '\r' => o.push_str("\\r"),
+                c => {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        o.push_str(&format!("\\{b:03o}"));
+                    }
+                }
+            }
+            continue;
+        }
+        if dollar {
+            o.push_str("''");
+            dollar = false;
+        }
+        if c == '\'' {
+            o.push_str("'\\''");
+        } else {
+            o.push(c);
         }
     }
+    o.push('\'');
+    o
 }
 
 /// GNU-ish version comparison (natural sort).
@@ -463,10 +509,21 @@ impl Lister<'_> {
         Some(v)
     }
 
+    /// `text` as a link to the entry's file, which for a symbolic link is
+    /// the one it leads to (--hyperlink).
+    fn link(&self, e: &Ent, text: String) -> String {
+        if !self.o.links {
+            return text;
+        }
+        let real = if e.md.as_ref().is_some_and(|m| m.file_type().is_symlink()) { fs::canonicalize(&e.path).ok() } else { None };
+        qcore::term::link(&qcore::term::file_url(&real.as_ref().unwrap_or(&e.path).to_string_lossy()), &text)
+    }
+
     fn display_name(&self, e: &Ent, base: &str) -> (String, usize) {
         let q = quote_name(base, self.o.quote);
         let ind = indicator(e, self.o.class);
         let w = width_of(&q) + ind.len();
+        let q = self.link(e, q);
         let painted = match &self.colors {
             Some(c) => paint(&q, c.for_ent(e)),
             None => q,
@@ -608,7 +665,7 @@ impl Lister<'_> {
             .collect();
         for (k, e) in ents.iter().enumerate() {
             let mut line = self.prefix(e, iw, bw);
-            let mode = if e.md.is_some() { meta::mode_string(e.mode) } else { "l?????????".into() };
+            let mode = if e.md.is_some() || e.mode == meta::dev_mode() { meta::mode_string(e.mode) } else { "l?????????".into() };
             line.push_str(&mode);
             line.push_str(" 1 ");
             if self.o.show_owner {
@@ -626,7 +683,7 @@ impl Lister<'_> {
             line.push_str(&n);
             if let Some(t) = &e.target {
                 line.push_str(" -> ");
-                let tq = quote_name(t, self.o.quote);
+                let tq = self.link(e, quote_name(t, self.o.quote));
                 match (&self.colors, &e.tmd) {
                     (Some(c), Some(tm)) => {
                         let fake = Ent {
@@ -665,7 +722,11 @@ impl Lister<'_> {
         }
         *first = false;
         if header {
-            let _ = writeln!(self.out, "{}:", quote_name(disp, self.o.quote));
+            let mut name = quote_name(disp, self.o.quote);
+            if self.o.links {
+                name = qcore::term::link(&qcore::term::file_url(&path.to_string_lossy()), &name);
+            }
+            let _ = writeln!(self.out, "{name}:");
         }
         sort_ents(&mut ents, &self.o);
         self.print_list(&ents, true);
@@ -701,6 +762,7 @@ List information about the FILEs (the current directory by default).\n\n\
   -h, --human-readable       with -l and -s, print sizes like 1K 234M 2G etc.\n\
       --si                   likewise, but use powers of 1000\n\
   -H                         follow symbolic links listed on the command line\n\
+      --hyperlink[=WHEN]     make file names links; WHEN as for --color\n\
   -i, --inode                print the index number of each file\n\
   -I, --ignore=PATTERN       do not list implied entries matching PATTERN\n\
   -k, --kibibytes            default to 1024-byte blocks\n\
@@ -711,6 +773,8 @@ List information about the FILEs (the current directory by default).\n\n\
   -N, --literal              print entry names without quoting\n\
   -o                         like -l, but do not list group information\n\
   -p                         append / indicator to directories\n\
+  -q, --hide-control-chars   print ? instead of control characters\n\
+      --show-control-chars   print them as they are\n\
   -Q, --quote-name           enclose entry names in double quotes\n\
   -r, --reverse              reverse order while sorting\n\
   -R, --recursive            list subdirectories recursively\n\
@@ -765,11 +829,11 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
         lo("format", HasArg::Req, '\u{E00C}'),
         lo("tabsize", HasArg::Req, 'T'),
         lo("block-size", HasArg::Req, '\u{E00D}'),
-        lo("hyperlink", HasArg::Opt, '\u{E00D}'),
+        lo("hyperlink", HasArg::Opt, '\u{E00E}'),
         lo("author", HasArg::No, '\u{E00D}'),
         lo("context", HasArg::No, 'Z'),
         lo("zero", HasArg::No, '\u{E00D}'),
-        lo("show-control-chars", HasArg::No, '\u{E00D}'),
+        lo("show-control-chars", HasArg::No, '\u{E00F}'),
         lo("hide-control-chars", HasArg::No, 'q'),
     ];
     let tty = ctx.stdout_tty;
@@ -798,12 +862,14 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
         deref_cmd: false,
         width: 80,
         quote: default_quote.unwrap_or(if tty { Quote::Shell } else { Quote::Literal }),
+        links: false,
         ignore: Vec::new(),
         hide: Vec::new(),
         ignore_backups: false,
         case_fold: !matches!(lc, Some("C") | Some("POSIX")),
     };
     let mut color_when = if prog == "ls" { "auto".to_string() } else { "never".to_string() };
+    let mut hide_control = tty;
     let mut width: Option<usize> = None;
     let mut sort_time = false;
     let mut g = Getopt::new(args, "aAbBcCdfFgGhHiI:klLmnNopqQrRsStT:uUvw:xX1Z", L);
@@ -876,7 +942,20 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
             'i' => o.inode = true,
             'I' => o.ignore.push(v.unwrap_or_default()),
             '\u{E005}' => o.hide.push(v.unwrap_or_default()),
-            'k' | 'T' | 'Z' | 'q' | '\u{E00D}' => {}
+            'k' | 'T' | 'Z' | '\u{E00D}' => {}
+            'q' => hide_control = true,
+            '\u{E00F}' => hide_control = false,
+            '\u{E00E}' => {
+                o.links = match v.as_deref() {
+                    None | Some("always") | Some("yes") | Some("force") => true,
+                    Some("auto") | Some("tty") | Some("if-tty") => tty,
+                    Some("never") | Some("no") | Some("none") => false,
+                    Some(x) => {
+                        common::usage_err(ctx.stderr, prog, format!("invalid argument {} for '--hyperlink'", squote(x)));
+                        return 2;
+                    }
+                }
+            }
             'l' => o.fmt = Fmt::Long,
             'm' => o.fmt = Fmt::Commas,
             'N' => o.quote = Quote::Literal,
@@ -952,6 +1031,9 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
             VERSION_OPT => return common::version(ctx.stdout, prog),
             _ => {}
         }
+    }
+    if hide_control && o.quote == Quote::Literal {
+        o.quote = Quote::Mark;
     }
     // -c / -u sort by that time when not long format (GNU rule).
     if !sort_time && o.time != TimeKind::Mod && o.fmt != Fmt::Long && o.sort == Sort::Name {
@@ -1165,6 +1247,12 @@ mod tests {
         assert_eq!(r.out(), "\x1b[01;32ma.sh\x1b[0m\nb.txt\n\x1b[01;32mC.exe\x1b[0m\n\x1b[01;34mdir\x1b[0m\n");
         let r = run_full(ls, &["ls", "--color=always", "dir"], b"", t.path(), &[("LS_COLORS", "di=01;33")], &qcore::NullHost);
         assert_eq!(r.out(), "inner\n\x1b[01;33msub\x1b[0m\n");
+        let url = qcore::term::file_url(&t.path().to_string_lossy());
+        let r = run_in(ls, &["ls", "--hyperlink", "--color=always", "-F", "-d", "./dir", "b.txt"], b"", t.path());
+        assert_eq!(r.out(), format!("\x1b[01;34m\x1b]8;;{url}/dir\x07./dir\x1b]8;;\x07\x1b[0m/\n\x1b]8;;{url}/b.txt\x07b.txt\x1b]8;;\x07\n"));
+        let r = run_in(ls, &["ls", "--hyperlink=auto", "b.txt"], b"", t.path());
+        assert_eq!(r.out(), "b.txt\n");
+        assert_eq!(run_in(ls, &["ls", "--hyperlink=x"], b"", t.path()).code, 2);
         crate::win::create_junction(&t.join("jn"), &t.join("dir")).unwrap();
         let r = run_in(ls, &["ls", "-l", "jn"], b"", t.path());
         let o = r.out();
@@ -1180,6 +1268,26 @@ mod tests {
         let r = run_in(ls, &["ls", "-1", "--quoting-style=shell"], b"", t.path());
         assert!(r.out().contains("a.sh"));
         assert_eq!(quote_name("my file", Quote::Shell), "'my file'");
+        // As GNU ls 9 prints them.
+        for (n, q) in [
+            ("a\x1bb", r"'a'$'\033''b'"),
+            ("\x1b\x1bb", r"''$'\033\033''b'"),
+            ("a\n", r"'a'$'\n'"),
+            ("a\u{85}b", r"'a'$'\302\205''b'"),
+            ("it's\x1bx", r"'it'\''s'$'\033''x'"),
+            ("a'b", r#""a'b""#),
+            ("a'b\"c", r#"'a'\''b"c'"#),
+            ("it's $x", r"'it'\''s $x'"),
+            ("a~", "a~"),
+            ("~a", "'~a'"),
+            ("a{b}]", "a{b}]"),
+            ("{", "'{'"),
+            ("a=b", "'a=b'"),
+            ("č%,:@+", "č%,:@+"),
+        ] {
+            assert_eq!(quote_name(n, Quote::Shell), q);
+        }
+        assert_eq!(quote_name("a\x1bč", Quote::Mark), "a?č");
         assert_eq!(quote_name("a b", Quote::Escape), "a\\ b");
         assert_eq!(quote_name("x", Quote::C), "\"x\"");
     }

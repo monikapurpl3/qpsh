@@ -11,11 +11,13 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub mod clipboard;
 pub mod deflate;
 pub mod glob;
 pub mod gzip;
 pub mod hash;
 pub mod lxmeta;
+pub mod term;
 pub mod width;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 
@@ -353,6 +355,7 @@ pub enum Dev {
     Tty,
     Zero,
     Random,
+    Clipboard,
     Fd(u32),
 }
 
@@ -367,6 +370,7 @@ pub fn special_dev(p: &str) -> Option<Dev> {
         "tty" | "console" => Dev::Tty,
         "zero" => Dev::Zero,
         "random" | "urandom" => Dev::Random,
+        "clipboard" => Dev::Clipboard,
         _ => {
             let n = rest.strip_prefix("fd/")?;
             Dev::Fd(n.parse().ok()?)

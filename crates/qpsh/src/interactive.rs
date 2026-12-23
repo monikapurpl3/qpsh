@@ -2,6 +2,7 @@
 //! notifications, completion.
 
 use crate::lineedit::{Completer, Editor, ReadResult};
+use crate::osc::Osc;
 use crate::shell::exec::{global, Ctl, Shell};
 use crate::shell::parser::Parser;
 use crate::shell::histexp::Expanded;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_PS1: &str = "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\] \\[\\e[1;34m\\]\\w\\[\\e[0;36m\\]\\G\\[\\e[0m\\]\\n\\$ ";
 
 pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -> i32 {
+    let _ = toplevel;
     sh.interactive = true;
     sh.opts.expand_aliases = true;
     sh.opts.monitor = true;
@@ -34,24 +36,37 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
         Some(e) => e,
         None => return run_dumb(sh),
     };
-    ed.enable_vt();
+    let mut osc = Osc::new(ed.enable_vt());
+    let old_title = crate::sys::title();
+    let st = run_console(sh, &mut ed, &mut osc);
+    if let (true, Some(t)) = (osc.titled(), old_title) {
+        crate::sys::set_title(&t);
+    }
+    st
+}
+
+/// The prompt at a console, until the shell ends.
+fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
     let histfile = sh.get("HISTFILE").filter(|s| !s.is_empty()).map(PathBuf::from);
     if let Some(h) = &histfile {
         ed.history = load_history(h);
         *global().history.lock().unwrap() = ed.history.clone();
     }
     let mut last_subst: Option<(String, String)> = None;
-    let _ = toplevel;
     let mut last_status_line = 0u64;
     loop {
         report_jobs(sh);
+        // Before the user's own code, whose title is then the one that stays.
+        ed.before = osc.before_prompt(sh);
         if let Some(pc) = sh.get("PROMPT_COMMAND").filter(|s| !s.is_empty()) {
             let st = sh.status;
+            ed.flush();
             let _ = sh.eval_string(&pc);
             sh.status = st;
         }
         let ps1 = sh.get("PS1").unwrap_or_else(|| "$ ".into());
         let prompt = expand_prompt(sh, &ps1);
+        let prompt = osc.prompt(sh, prompt);
         qcore::signals::clear_console();
         let mut src = String::new();
         let mut first = true;
@@ -111,7 +126,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
                     // bash shows the expanded command before running it.
                     let _ = writeln!(sh.stdout(), "{text}");
                     if print_only {
-                        add_history(&mut ed, histfile.as_deref(), &text);
+                        add_history(ed, histfile.as_deref(), &text);
                         continue;
                     }
                     src = text;
@@ -123,7 +138,12 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
                 }
             }
         }
-        add_history(&mut ed, histfile.as_deref(), &src);
+        add_history(ed, histfile.as_deref(), &src);
+        ed.before = osc.before_command(sh, &src);
+        if let Some(ps0) = sh.get("PS0").filter(|s| !s.is_empty()) {
+            ed.before.push_str(&expand_prompt(sh, &ps0));
+        }
+        ed.flush();
         qcore::signals::clear_console();
         let t0 = std::time::Instant::now();
         let mut r = sh.eval_contained(&src);
@@ -133,7 +153,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
             r = sh.check_interrupt().and(r);
         }
         crate::shell::exec::flush_pending_io();
-        sync_history(&mut ed, histfile.as_deref());
+        sync_history(ed, histfile.as_deref());
         match r {
             Ok(s) => sh.status = s,
             Err(Ctl::Exit(s)) => {

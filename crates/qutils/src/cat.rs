@@ -1706,6 +1706,7 @@ pub fn tee(args: &[String], ctx: &mut Ctx) -> i32 {
         Stderr,
         Null,
         File(File),
+        Clipboard(qcore::clipboard::Writer),
     }
     let mut dsts: Vec<(String, Option<Dst>)> = vec![("standard output".into(), Some(Dst::Stdout))];
     for f in &files {
@@ -1713,6 +1714,14 @@ pub fn tee(args: &[String], ctx: &mut Ctx) -> i32 {
             Some(qcore::Dev::Stdout) => Some(Dst::Stdout),
             Some(qcore::Dev::Stderr) => Some(Dst::Stderr),
             Some(qcore::Dev::Null) => Some(Dst::Null),
+            Some(qcore::Dev::Clipboard) => match qcore::clipboard::Writer::new(append) {
+                Ok(w) => Some(Dst::Clipboard(w)),
+                Err(e) => {
+                    file_err(ctx.stderr, "tee", f, &e);
+                    status = 1;
+                    None
+                }
+            },
             _ => match create_output(ctx.cwd, f, append) {
                 Ok(fh) => Some(Dst::File(fh)),
                 Err(e) => {
@@ -1747,6 +1756,7 @@ pub fn tee(args: &[String], ctx: &mut Ctx) -> i32 {
                 Dst::Stderr => ctx.stderr.write_all(&buf[..n]),
                 Dst::Null => Ok(()),
                 Dst::File(f) => f.write_all(&buf[..n]),
+                Dst::Clipboard(w) => w.write_all(&buf[..n]),
             };
             if let Err(e) = r {
                 let pipe = qcore::is_broken_pipe(&e);

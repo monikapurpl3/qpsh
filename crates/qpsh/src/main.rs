@@ -12,6 +12,7 @@ mod host;
 mod interactive;
 mod lineedit;
 mod makeworker;
+mod osc;
 mod shell;
 mod sys;
 mod zigcc;

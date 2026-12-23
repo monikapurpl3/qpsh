@@ -1,6 +1,6 @@
 //! `sed` (GNU sed 4.x compatible stream editor).
 
-use crate::common::{parse_num, resolve, resolve_long, Arg, OUTBUF};
+use crate::common::{open_file, parse_num, resolve, resolve_long, Arg, OUTBUF};
 use qcore::{Ctx, Dev};
 use qregex::bytes::memchr;
 use qregex::{Config, Regex, Syntax};
@@ -905,7 +905,7 @@ impl Input {
                 self.errors = true;
                 continue;
             }
-            match File::open(&p) {
+            match open_file(&self.cwd, &name) {
                 Ok(f) => {
                     self.cur = Some(LineReader::new(Some(f)));
                     self.cur_file = self.idx - 1;
@@ -1268,7 +1268,7 @@ impl Exec<'_> {
                     let mut data = Vec::new();
                     if matches!(qcore::special_dev(&f), Some(Dev::Stdin)) || f == "-" {
                         let _ = stdin.read_to_end(&mut data);
-                    } else if let Ok(mut fh) = File::open(resolve(&self.cwd, &f)) {
+                    } else if let Ok(mut fh) = open_file(&self.cwd, &f) {
                         let _ = fh.read_to_end(&mut data);
                     }
                     if !data.is_empty() {
@@ -1516,7 +1516,7 @@ impl Exec<'_> {
                         if f == "-" || matches!(qcore::special_dev(f), Some(Dev::Stdin)) {
                             LineReader::new(None)
                         } else {
-                            match File::open(resolve(&cwd, f)) {
+                            match open_file(&cwd, f) {
                                 Ok(fh) => LineReader::new(Some(fh)),
                                 Err(_) => {
                                     let mut r = LineReader::new(None);

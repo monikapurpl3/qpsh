@@ -391,6 +391,7 @@ impl Record {
 pub enum Sink {
     Stdout,
     Stderr,
+    Clipboard(qcore::clipboard::Writer),
     File(std::fs::File),
     Pipe(Box<dyn ChildWriter>),
 }
@@ -409,6 +410,7 @@ impl OutStream {
         }
         let r = match &mut self.sink {
             Sink::File(f) => f.write_all(&self.buf),
+            Sink::Clipboard(w) => w.write_all(&self.buf),
             Sink::Pipe(p) => p.write_all(&self.buf).and_then(|_| p.flush()),
             _ => Ok(()),
         };

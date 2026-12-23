@@ -331,6 +331,10 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
             _ => match (n.as_str(), qcore::special_dev(&n)) {
                 ("-", _) | (_, Some(qcore::Dev::Stdout)) | (_, Some(qcore::Dev::Fd(1))) => Sink::Stdout,
                 (_, Some(qcore::Dev::Stderr)) | (_, Some(qcore::Dev::Fd(2))) => Sink::Stderr,
+                (_, Some(qcore::Dev::Clipboard)) => match qcore::clipboard::Writer::new(kind == RedirKind::Append) {
+                    Ok(w) => Sink::Clipboard(w),
+                    Err(e) => return self.fatal(format!("can't redirect to `{n}' ({})", qcore::strerror(&e))),
+                },
                 _ => {
                     let path = self.ctx.path(&n);
                     let r = qcore::create_file(&path, kind == RedirKind::Append);
@@ -1325,7 +1329,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                 self.main_cur = MainCur::Stdin;
                 return Ok(true);
             }
-            match std::fs::File::open(self.ctx.path(&name)) {
+            match self.open_file(&name) {
                 Ok(f) => {
                     self.main_cur = MainCur::File(Reader::new(Src::File(f)));
                     return Ok(true);
@@ -1400,6 +1404,13 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
         }
     }
 
+    fn open_file(&self, name: &str) -> std::io::Result<std::fs::File> {
+        match qcore::special_dev(name) {
+            Some(qcore::Dev::Clipboard) => qcore::clipboard::reader(),
+            _ => std::fs::File::open(self.ctx.path(name)),
+        }
+    }
+
     fn input_ref(&mut self, name: &[u8], cmd: bool) -> R<Option<InRef>> {
         if !cmd && (name == b"-" || name == b"/dev/stdin") {
             return Ok(Some(InRef::Stdin));
@@ -1415,7 +1426,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                 Err(_) => return Ok(None),
             }
         } else {
-            match std::fs::File::open(self.ctx.path(&n)) {
+            match self.open_file(&n) {
                 Ok(f) => {
                     if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
                         return Ok(None);

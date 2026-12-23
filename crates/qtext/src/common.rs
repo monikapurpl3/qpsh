@@ -50,6 +50,7 @@ pub(crate) fn open_src(cwd: &Path, op: &str) -> io::Result<Src> {
     match qcore::special_dev(op) {
         Some(Dev::Stdin) | Some(Dev::Fd(0)) => return Ok(Src::Stdin),
         Some(Dev::Null) | Some(Dev::Zero) => return Ok(Src::Null),
+        Some(Dev::Clipboard) => return qcore::clipboard::reader().map(Src::File),
         _ => {}
     }
     let p = qcore::resolve(cwd, op);
@@ -57,6 +58,14 @@ pub(crate) fn open_src(cwd: &Path, op: &str) -> io::Result<Src> {
         return Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"));
     }
     File::open(&p).map(Src::File)
+}
+
+/// Open a file that may be the clipboard.
+pub(crate) fn open_file(cwd: &Path, op: &str) -> io::Result<File> {
+    match qcore::special_dev(op) {
+        Some(Dev::Clipboard) => qcore::clipboard::reader(),
+        _ => File::open(resolve(cwd, op)),
+    }
 }
 
 pub(crate) fn resolve(cwd: &Path, op: &str) -> PathBuf {

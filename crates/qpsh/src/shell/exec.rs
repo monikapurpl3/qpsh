@@ -2066,6 +2066,10 @@ impl Shell {
                 }
                 return Ok(Fd::Null);
             }
+            Some(qcore::Dev::Clipboard) => {
+                let r = if read && !write { qcore::clipboard::reader().map(Fd::from_file) } else { super::io::Clipboard::new(append) };
+                return r.map_err(|e| format!("{target}: {}", qcore::strerror(&e)));
+            }
             None => {}
         }
         let path = qcore::resolve(&self.cwd, target);
@@ -3291,10 +3295,17 @@ impl Shell {
         let mut handles: [Option<sys::HANDLE>; 3] = [None, None, None];
         let mut shared_buf: Option<(Arc<Mutex<Vec<u8>>>, sys::HANDLE)> = None;
         for i in 0..3 {
-            match self.fds.get(i) {
+            let fd = self.fds.get(i);
+            let buffer = match fd {
+                Some(Fd::Buffer(b)) => Some(b),
+                Some(Fd::Clipboard(c)) => Some(&c.0),
+                _ => None,
+            };
+            match fd {
                 None | Some(Fd::Null) => {}
                 Some(Fd::Handle(h)) => handles[i] = Some(h.raw()),
-                Some(Fd::Buffer(b)) => {
+                Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => {
+                    let Some(b) = buffer else { continue };
                     if let Some((sb, sh)) = &shared_buf {
                         if Arc::ptr_eq(sb, b) {
                             handles[i] = Some(*sh);

@@ -378,7 +378,7 @@ pub fn more(args: &[String], ctx: &mut Ctx) -> i32 {
 
 fn pager_main(args: &[String], ctx: &mut Ctx, more_style: bool) -> i32 {
     let prog = if more_style { "more" } else { "less" };
-    let mut o = PagerOpts { raw: false, quit_if_one_screen: more_style, no_alt: more_style, icase: false, quit_at_eof: more_style, more_style, line_numbers: false };
+    let mut o = PagerOpts { raw: more_style, quit_if_one_screen: more_style, no_alt: more_style, icase: false, quit_at_eof: more_style, more_style, line_numbers: false };
     if !more_style {
         if let Some(env) = ctx.var("LESS") {
             parse_pager_flags(&mut o, env);
@@ -449,49 +449,119 @@ enum Nav {
     Error,
 }
 
+/// Length of the escape sequence `s` starts with, and whether it may go to
+/// the terminal: colours (SGR) and links (OSC 8) as with `less -R`. A file
+/// can't set the title or the clipboard, or move the cursor.
+fn sequence(s: &str) -> Option<(usize, bool)> {
+    let b = s.as_bytes();
+    match b.get(1)? {
+        b'[' => {
+            let n = 2 + b[2..].iter().position(|c| !(0x20..0x40).contains(c))?;
+            Some((n + 1, b[n] == b'm')).filter(|_| (0x40..0x7f).contains(&b[n]))
+        }
+        b']' => {
+            let n = 2 + b[2..].iter().position(|&c| c < 0x20)?;
+            let end = match b[n] {
+                7 => n + 1,
+                0x1b if b.get(n + 1) == Some(&b'\\') => n + 2,
+                _ => return None,
+            };
+            Some((end, s.starts_with("\x1b]8;")))
+        }
+        _ => None,
+    }
+}
+
+const LINK_END: &str = "\x1b]8;;\x07";
+
 /// Split into display rows of `width` columns; returns (line number, text).
+/// Escape sequences are only left in with `raw`, and only harmless ones.
 fn layout(text: &str, width: usize, raw: bool) -> Vec<(usize, String)> {
     let mut rows = Vec::new();
     for (ln, line) in text.split('\n').enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            let mut rest = line;
+            while rest.len() > width {
+                rows.push((ln, rest[..width].to_string()));
+                rest = &rest[width..];
+            }
+            rows.push((ln, rest.to_string()));
+            continue;
+        }
         let mut cur = String::new();
         let mut col = 0;
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                if raw {
-                    // Copy the escape sequence without counting columns.
-                    cur.push(c);
-                    if chars.peek() == Some(&'[') {
-                        cur.push(chars.next().unwrap());
-                        while let Some(&n) = chars.peek() {
-                            cur.push(n);
-                            chars.next();
-                            if n.is_ascii_alphabetic() {
-                                break;
+        // Colours and the link in force, for the next row of the line.
+        let (mut sgr, mut link) = (String::new(), "");
+        let mut tmp = String::new();
+        let mut i = 0;
+        while let Some(c) = line[i..].chars().next() {
+            if c == '\x1b' && raw {
+                if let Some((n, pass)) = sequence(&line[i..]) {
+                    let seq = &line[i..i + n];
+                    i += n;
+                    if pass {
+                        cur.push_str(seq);
+                        if seq.starts_with("\x1b]") {
+                            // 8;PARAMS;URL: no URL ends the link.
+                            let url = seq[4..].split_once(';').map_or("", |x| x.1);
+                            link = if url.starts_with(['\x07', '\x1b']) { "" } else { seq };
+                        } else if matches!(seq, "\x1b[m" | "\x1b[0m") {
+                            sgr.clear();
+                        } else {
+                            sgr.push_str(seq);
+                            if sgr.len() > 200 {
+                                sgr.drain(..sgr.find('m').map_or(0, |i| i + 1));
                             }
                         }
+                    } else if !seq.ends_with('K') {
+                        // (GNU grep ends its colours with "erase to the end
+                        // of the line".)
+                        let shown = format!("ESC{}", seq[1..].replace(char::is_control, "?"));
+                        col += shown.len();
+                        cur.push_str(&shown);
                     }
                     continue;
                 }
-                cur.push_str("ESC");
-                col += 3;
-                continue;
             }
-            let (s, w): (String, usize) = if c == '\t' {
-                let n = 8 - col % 8;
-                (" ".repeat(n), n)
-            } else if (c as u32) < 32 {
-                (format!("^{}", ((c as u8) + 64) as char), 2)
-            } else {
-                (c.to_string(), 1)
+            i += c.len_utf8();
+            tmp.clear();
+            let w = match c {
+                '\x1b' => {
+                    tmp.push_str("ESC");
+                    3
+                }
+                '\t' => {
+                    let n = 8 - col % 8;
+                    tmp.extend(std::iter::repeat_n(' ', n));
+                    n
+                }
+                '\0'..='\x1f' | '\x7f' => {
+                    tmp.push('^');
+                    tmp.push((c as u8 ^ 64) as char);
+                    2
+                }
+                '\u{80}'..='\u{9f}' => {
+                    tmp.push_str(&format!("<U+{:04X}>", c as u32));
+                    8
+                }
+                c => {
+                    tmp.push(c);
+                    qcore::width::char_width(c)
+                }
             };
             if col + w > width {
-                rows.push((ln, std::mem::take(&mut cur)));
+                if !link.is_empty() {
+                    cur.push_str(LINK_END);
+                }
+                rows.push((ln, std::mem::replace(&mut cur, format!("{sgr}{link}"))));
                 col = 0;
             }
-            cur.push_str(&s);
+            cur.push_str(&tmp);
             col += w;
+        }
+        if !link.is_empty() {
+            cur.push_str(LINK_END);
         }
         rows.push((ln, cur));
     }
@@ -499,6 +569,21 @@ fn layout(text: &str, width: usize, raw: bool) -> Vec<(usize, String)> {
         rows.pop();
     }
     rows
+}
+
+/// A row's text without sequences, and where in it each of them was.
+fn split_sequences(row: &str) -> (String, Vec<(usize, &str)>) {
+    let (mut text, mut seqs) = (String::new(), Vec::new());
+    let mut i = 0;
+    while let Some(k) = row[i..].find('\x1b') {
+        text.push_str(&row[i..i + k]);
+        i += k;
+        let n = sequence(&row[i..]).map_or(1, |x| x.0);
+        seqs.push((text.len(), &row[i..i + n]));
+        i += n;
+    }
+    text.push_str(&row[i..]);
+    (text, seqs)
 }
 
 fn read_prompt(ctx: &mut Ctx, con: &Console, rows: usize, prefix: char) -> Option<String> {
@@ -527,7 +612,10 @@ fn page(ctx: &mut Ctx, con: &Console, name: &str, data: &[u8], o: &PagerOpts) ->
     let gutter = if o.line_numbers { 8 } else { 0 };
     let mut rows = layout(&text, w.saturating_sub(gutter).max(10), o.raw);
     if o.quit_if_one_screen && rows.len() < h {
-        let _ = ctx.stdout.write_all(data);
+        // Whole lines, which the terminal wraps itself.
+        for (_, l) in layout(&text, usize::MAX, o.raw) {
+            let _ = writeln!(ctx.stdout, "{l}");
+        }
         let _ = ctx.stdout.flush();
         return Nav::Next;
     }
@@ -666,32 +754,46 @@ fn page(ctx: &mut Ctx, con: &Console, name: &str, data: &[u8], o: &PagerOpts) ->
 
 fn find_row(rows: &[(usize, String)], search: &Option<(qregex::Regex, bool)>, top: usize, fwd: bool, include_top: bool) -> Option<usize> {
     let (re, _) = search.as_ref()?;
+    let hit = |i: &usize| {
+        let row = &rows[*i].1;
+        if row.contains('\x1b') { re.is_match(split_sequences(row).0.as_bytes()) } else { re.is_match(row.as_bytes()) }
+    };
     if fwd {
         let start = if include_top { top } else { top + 1 };
-        (start..rows.len()).find(|&i| re.is_match(rows[i].1.as_bytes()))
+        (start..rows.len()).find(hit)
     } else {
-        (0..top).rev().find(|&i| re.is_match(rows[i].1.as_bytes()))
+        (0..top).rev().find(hit)
     }
 }
 
-fn highlight(s: &str, re: &qregex::Regex) -> String {
-    let b = s.as_bytes();
-    let mut outp = String::new();
-    let mut pos = 0;
-    while pos <= b.len() {
-        match re.find_at(b, pos) {
-            Some((a, e)) if e > a => {
-                outp.push_str(&s[pos..a]);
-                outp.push_str("\x1b[7m");
-                outp.push_str(&s[a..e]);
-                outp.push_str("\x1b[27m");
-                pos = e;
+fn highlight(row: &str, re: &qregex::Regex) -> String {
+    let (text, seqs) = split_sequences(row);
+    let mut out = String::new();
+    let mut seqs = seqs.into_iter().peekable();
+    // Text up to `to`, with the sequences in it. A colour inside a match
+    // may switch its highlighting off: switch it on again.
+    let mut copy = |out: &mut String, from: usize, to: usize, on: bool| {
+        let mut pos = from;
+        while let Some((at, seq)) = seqs.next_if(|x| x.0 < to || (!on && x.0 == to)) {
+            out.push_str(&text[pos..at]);
+            out.push_str(seq);
+            if on {
+                out.push_str("\x1b[7m");
             }
-            _ => break,
+            pos = at;
         }
+        out.push_str(&text[pos..to]);
+    };
+    let mut pos = 0;
+    while let Some((a, e)) = re.find_at(text.as_bytes(), pos).filter(|m| m.1 > m.0) {
+        copy(&mut out, pos, a, false);
+        out.push_str("\x1b[7m");
+        copy(&mut out, a, e, true);
+        out.push_str("\x1b[27m");
+        pos = e;
     }
-    outp.push_str(&s[pos.min(s.len())..]);
-    outp
+    copy(&mut out, pos, text.len(), false);
+    out
 }
 
 // ------------------------------------------------------------ watch
@@ -1279,10 +1381,11 @@ struct TreeOpts {
     full: bool,
     ascii: bool,
     noreport: bool,
+    links: bool,
 }
 
 pub fn tree(args: &[String], ctx: &mut Ctx) -> i32 {
-    let mut o = TreeOpts { all: false, dirs_only: false, max_depth: usize::MAX, ignore: vec![], dirs_first: false, full: false, ascii: false, noreport: false };
+    let mut o = TreeOpts { all: false, dirs_only: false, max_depth: usize::MAX, ignore: vec![], dirs_first: false, full: false, ascii: false, noreport: false, links: false };
     let mut roots = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -1303,7 +1406,8 @@ pub fn tree(args: &[String], ctx: &mut Ctx) -> i32 {
             "-f" => o.full = true,
             "-A" | "--charset=ascii" => o.ascii = true,
             "--noreport" => o.noreport = true,
-            "--help" => return help(ctx.stdout, "Usage: tree [-a] [-d] [-L LEVEL] [-I PATTERN] [--dirsfirst] [-f] [--noreport] [DIR]...\n"),
+            "--hyperlink" => o.links = true,
+            "--help" => return help(ctx.stdout, "Usage: tree [-a] [-d] [-L LEVEL] [-I PATTERN] [--dirsfirst] [-f] [--noreport] [--hyperlink] [DIR]...\n"),
             "--version" => return version(ctx.stdout, "tree"),
             s => roots.push(s.to_string()),
         }
@@ -1315,7 +1419,7 @@ pub fn tree(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut w = BufWriter::new(&mut *ctx.stdout);
     let (mut nd, mut nf) = (0usize, 0usize);
     for r in &roots {
-        let _ = writeln!(w, "{r}");
+        let _ = writeln!(w, "{}", tree_name(&resolve(ctx.cwd, r), r, &o));
         walk_tree(&resolve(ctx.cwd, r), r, "", 1, &o, &mut w, &mut nd, &mut nf);
     }
     if !o.noreport {
@@ -1323,6 +1427,18 @@ pub fn tree(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let _ = w.flush();
     0
+}
+
+/// A name in the tree, which can be a link and has no control characters
+/// for the terminal.
+fn tree_name<'a>(path: &Path, name: &'a str, o: &TreeOpts) -> std::borrow::Cow<'a, str> {
+    if o.links {
+        qcore::term::link(&qcore::term::file_url(&path.to_string_lossy()), &name.replace(char::is_control, "?")).into()
+    } else if name.contains(char::is_control) {
+        name.replace(char::is_control, "?").into()
+    } else {
+        name.into()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,6 +1457,7 @@ fn walk_tree(dir: &Path, disp: &str, prefix: &str, depth: usize, o: &TreeOpts, w
     for (k, (name, is_dir)) in ents.iter().enumerate() {
         let is_last = k + 1 == ents.len();
         let shown = if o.full { format!("{}/{name}", disp.trim_end_matches('/')) } else { name.clone() };
+        let shown = tree_name(&dir.join(name), &shown, o);
         let _ = writeln!(w, "{prefix}{}{shown}", if is_last { last } else { tee });
         if *is_dir {
             *nd += 1;
@@ -2028,6 +2145,39 @@ pub fn whereis(args: &[String], ctx: &mut Ctx) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pager_rows() {
+        let show = |t: &str, w: usize, raw: bool| layout(t, w, raw).into_iter().map(|(n, r)| format!("{n}:{}", r.replace('\x1b', "~").replace('\x07', "!"))).collect::<Vec<_>>();
+        assert_eq!(show("abcdef\r\n\nxyz\n", 4, false), ["0:abcd", "0:ef", "1:", "2:xyz"]);
+        assert_eq!(show("a\tb\x01\x7f\u{9b}", 80, false), ["0:a       b^A^?<U+009B>"]);
+        assert_eq!(show("\x1b[1mx", 80, false), ["0:ESC[1mx"]);
+        // Wide characters take two columns, combining ones none.
+        assert_eq!(show("日本語e\u{301}x", 4, false), ["0:日本", "0:語e\u{301}x"]);
+        // A colour and a link go on in the next row.
+        let link = "\x1b]8;;http://x\x1b\\";
+        assert_eq!(show(&format!("\x1b[1m\x1b[31mab{link}cd\x1b]8;;\x07e\x1b[mf"), 3, true), [
+            "0:~[1m~[31mab~]8;;http://x~\\c~]8;;!",
+            "0:~[1m~[31m~]8;;http://x~\\d~]8;;!e~[mf",
+        ]);
+        assert_eq!(show(&format!("{link}a\nb"), 9, true), ["0:~]8;;http://x~\\a~]8;;!", "1:b"]);
+        // Titles, the clipboard and the cursor are not a file's business.
+        assert_eq!(show("\x1b]0;t\x07\x1b]52;c;eA==\x1b\\\x1b[2Ja\x1b[Kb\x1b(0\x1b", 80, true), ["0:ESC]0;t?ESC]52;c;eA==?\\ESC[2JabESC(0ESC"]);
+        let re = qregex::Regex::with_flags("bc|e", qregex::Syntax::Extended, Default::default()).unwrap();
+        let row = format!("a\x1b[31mb\x1b[0mc{link}de");
+        assert_eq!(highlight(&row, &re).replace('\x1b', "~"), "a~[31m~[7mb~[0m~[7mc~[27m~]8;;http://x~\\d~[7me~[27m");
+        assert_eq!(find_row(&[(0, "a".into()), (1, row)], &Some((re, true)), 0, true, true), Some(1));
+    }
+
+    #[test]
+    fn tree_links() {
+        let d = std::env::temp_dir().join(format!("qpsh-tree-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("a b")).unwrap();
+        let r = crate::common::testing::run_in(tree, &["tree", "--hyperlink", "--noreport", "."], b"", &d);
+        let url = qcore::term::file_url(&d.to_string_lossy());
+        assert_eq!(r.out(), format!("\x1b]8;;{url}\x07.\x1b]8;;\x07\n└── \x1b]8;;{url}/a%20b\x07a b\x1b]8;;\x07\n"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn posix_cksum() {

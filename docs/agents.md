@@ -91,6 +91,8 @@ status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
   UTF-8, in pipes too. `QPSH_UTF8_CONSOLE=0` leaves the code page alone.
   Text sent to the console that isn't UTF-8 is shown as the ANSI code
   page (`é` from an older program, not `�`).
+* `/dev/clipboard` reads and writes the clipboard's text. It is the
+  user's own clipboard: write to it only when asked.
 * Programs that read their command line in the ANSI code page (findstr,
   some older tools) get characters outside it replaced (`č` becomes `c`
   in code page 1252): Windows converts it for them. Programs that read

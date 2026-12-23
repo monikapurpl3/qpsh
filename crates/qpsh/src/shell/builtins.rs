@@ -413,9 +413,6 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
     if print {
         out(sh, &format!("{new}\n"));
     }
-    if sh.interactive && sh.subshell == 0 {
-        crate::sys::set_title(&new);
-    }
     Ok(0)
 }
 

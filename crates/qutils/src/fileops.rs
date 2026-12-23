@@ -1136,6 +1136,13 @@ pub fn cp(args: &[String], ctx: &mut Ctx) -> i32 {
         if qcore::interrupted() {
             return 130;
         }
+        if qcore::special_dev(&dd) == Some(qcore::Dev::Clipboard) {
+            let r = fs::read(qcore::resolve(cwd, &sd)).and_then(|d| qcore::clipboard::set(&String::from_utf8_lossy(&d)));
+            if let Err(e) = r {
+                c.error(format!("cannot copy {} to the clipboard: {}", squote(&sd), emsg(&e)));
+            }
+            continue;
+        }
         if let Some(dev) = qcore::special_dev(&sd) {
             // e.g. `cp /dev/null file`
             let r = (|| -> io::Result<()> {

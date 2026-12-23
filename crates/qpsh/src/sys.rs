@@ -234,6 +234,7 @@ unsafe extern "system" {
     fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     fn GetCurrentProcessId() -> u32;
     fn SetConsoleTitleW(t: *const u16) -> BOOL;
+    fn GetConsoleTitleW(t: *mut u16, n: u32) -> u32;
     fn GetFileAttributesW(p: *const u16) -> u32;
     fn FlushConsoleInputBuffer(h: HANDLE) -> BOOL;
     fn SetHandleInformation(h: HANDLE, mask: u32, flags: u32) -> BOOL;
@@ -756,6 +757,13 @@ unsafe fn alloc_hidden_console() -> bool {
 pub fn set_title(t: &str) {
     let w = wide_str(t);
     unsafe { SetConsoleTitleW(w.as_ptr()) };
+}
+
+/// The console window's title.
+pub fn title() -> Option<String> {
+    let mut w = [0u16; 1024];
+    let n = unsafe { GetConsoleTitleW(w.as_mut_ptr(), w.len() as u32) } as usize;
+    (n > 0 && n < w.len()).then(|| String::from_utf16_lossy(&w[..n]))
 }
 
 pub fn pid() -> u32 {

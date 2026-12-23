@@ -36,6 +36,7 @@ enum OutSel {
     Stderr,
     Null,
     File(File),
+    Clipboard(qcore::clipboard::Writer),
 }
 
 fn sel_output(cwd: &Path, name: Option<&str>) -> io::Result<OutSel> {
@@ -43,6 +44,7 @@ fn sel_output(cwd: &Path, name: Option<&str>) -> io::Result<OutSel> {
     Ok(match common::special_output(n) {
         Some(qcore::Dev::Stdout) | Some(qcore::Dev::Tty) => OutSel::Stdout,
         Some(qcore::Dev::Stderr) => OutSel::Stderr,
+        Some(qcore::Dev::Clipboard) => OutSel::Clipboard(qcore::clipboard::Writer::default()),
         Some(_) => OutSel::Null,
         None => OutSel::File(common::create_output(cwd, n, false)?),
     })
@@ -315,6 +317,7 @@ pub fn uniq(args: &[String], ctx: &mut Ctx) -> i32 {
         OutSel::Stderr => &mut ebuf,
         OutSel::Null => &mut sink,
         OutSel::File(f) => f,
+        OutSel::Clipboard(w) => w,
     };
     let mut out = BufWriter::with_capacity(BUF, w);
     let r = uniq_run(&cfg, input, &mut out, ctx.stderr, inname);
@@ -780,7 +783,8 @@ pub fn paste(args: &[String], ctx: &mut Ctx) -> i32 {
             continue;
         }
         let p = qcore::resolve(ctx.cwd, f);
-        match File::open(&p) {
+        let file = if qcore::special_dev(f) == Some(qcore::Dev::Clipboard) { qcore::clipboard::reader() } else { File::open(&p) };
+        match file {
             Ok(fh) => {
                 if fh.metadata().map(|m| m.is_dir()).unwrap_or(false) {
                     common::file_err(ctx.stderr, prog, f, &io::Error::new(io::ErrorKind::IsADirectory, "dir"));
@@ -1995,6 +1999,7 @@ pub fn shuf(args: &[String], ctx: &mut Ctx) -> i32 {
         OutSel::Stderr => &mut ebuf,
         OutSel::Null => &mut sink,
         OutSel::File(f) => f,
+        OutSel::Clipboard(w) => w,
     };
     let mut out = BufWriter::with_capacity(BUF, w);
     let mut st = seed;
