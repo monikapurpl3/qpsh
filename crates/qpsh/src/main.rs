@@ -39,7 +39,7 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(st) = args.first().and_then(|a| zigcc::main(&prog_name(a), &args[1..])) {
-        std::process::exit(st);
+        exit(st);
     }
     // Deeply recursive scripts need a big stack; the main thread's is 1 MB.
     let t = std::thread::Builder::new().name("qpsh".into()).stack_size(256 << 20).spawn(move || real_main(args));
@@ -48,7 +48,22 @@ fn main() {
         Err(_) => 70,
     };
     sys::restore_console_cp();
-    std::process::exit(code);
+    exit(code);
+}
+
+/// Leave at once. The build that counts for profile-guided optimization
+/// (bench/pgo.sh) saves its counts first: that is normally done by an
+/// `atexit` handler, and `ExitProcess` doesn't run those.
+pub fn exit(code: i32) -> ! {
+    #[cfg(qpsh_profile)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: LLVM's profile runtime, linked into such a build.
+        unsafe { __llvm_profile_write_file() };
+    }
+    std::process::exit(code)
 }
 
 fn prog_name(a0: &str) -> String {
@@ -485,7 +500,7 @@ pub fn source_file(sh: &mut Shell, p: &Path) {
         sh.lineno = 1;
         match sh.eval_string(&src) {
             Ok(s) => sh.status = s,
-            Err(Ctl::Exit(s)) => std::process::exit(s),
+            Err(Ctl::Exit(s)) => exit(s),
             Err(_) => {}
         }
         sh.lineno = saved_line;

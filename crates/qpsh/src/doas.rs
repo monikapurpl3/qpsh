@@ -257,7 +257,7 @@ fn end_on_signal(pipe: OwnedHandle) {
             let status = 128 + i32::from(n[0]);
             // SAFETY: the job made above; this process is in it.
             unsafe { TerminateJobObject(job as HANDLE, status as u32) };
-            std::process::exit(status);
+            crate::exit(status);
         }
     });
 }

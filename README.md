@@ -60,9 +60,11 @@ native way. That makes it much faster:
   them as soon as you `cd` into the project.
 
 For a real-world check, [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh)
-builds FFmpeg 9.1 with MSVC or clang from a clean checkout in a few
-minutes. It gets x264, dav1d, opus, lame and webp from organic and needs
-no setup.
+builds FFmpeg 9.1 with MSVC, clang or gcc from a clean checkout in a few
+minutes. It gets about 20 libraries (x264, x265, SVT-AV1, dav1d, opus,
+lame and more) from organic and needs no setup. Against MSYS2 with the same
+compiler, `configure` is 2 to 3.5 times faster and `make -j32` 16 to 36%
+shorter.
 
 ## Install
 
@@ -82,6 +84,14 @@ doas make me a sandwich   # this may not actually work on your machine
 This puts `qpsh.exe`, `sh.exe`, `make.exe`, `pkg-config.exe` and the other
 commands into `%USERPROFILE%\.qpsh\bin`. It also prints how to add that
 folder to your `PATH` and how to add qpsh to Windows Terminal.
+
+For a bit more speed, have qpsh measure itself at work and build it again
+with the result (a few minutes, about 6% faster on average):
+
+```powershell
+.\target\release\qpsh.exe bench/pgo.sh
+.\target\pgo\release\qpsh.exe --install
+```
 
 ## Learn more
 

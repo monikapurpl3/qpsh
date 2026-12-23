@@ -2,9 +2,10 @@
 
 qpsh is a native POSIX environment for Windows. It gives you a fast
 `sh`/`bash`-compatible shell, GNU make, coreutils, grep, sed, awk, tar,
-gzip, xz, bzip2, zstd, patch, m4, pkg-config, and **organic**, which gets C/C++ libraries. It has no MSYS2
-or Cygwin underneath, and it uses the toolchains already installed (Visual
-Studio, clang, Intel oneAPI, CMake, Python, Git).
+gzip, xz, bzip2, zstd, patch, m4, pkg-config, and **organic**, which gets
+C/C++ libraries. It has no MSYS2 or Cygwin underneath, and it uses the
+toolchains already installed (Visual Studio, clang, gcc, Intel oneAPI,
+CMake, Python, Git).
 
 When a task needs Unix tools, a `./configure` script, a Makefile, or
 compiling C/C++ on Windows, run it through qpsh. Don't install MSYS2
@@ -149,8 +150,9 @@ qpsh: loaded the MSVC x64 environment for 'cl' (set QPSH_AUTO_ENV=0 to disable)
 
 The same goes for clang, flang and nvcc, which need MSVC's libraries, and
 for Intel's compilers (oneAPI). This works in make recipes, for `command
--v cl`, and for wrappers such as `ccache cl`. Never run `vcvarsall.bat` or set `INCLUDE`/`LIB` by hand. To
-load explicitly, use `vsenv` (MSVC, x64 by default) or `oneapi`.
+-v cl`, and for wrappers such as `ccache cl`. Never run `vcvarsall.bat` or
+set `INCLUDE`/`LIB` by hand. To load explicitly, use `vsenv` (MSVC, x64 by
+default) or `oneapi`.
 
 ## Libraries: organic
 
@@ -255,7 +257,7 @@ pkg-config --cflags --libs libpng zlib
   background job, make recipe or interactive command fails only that
   command (status 70). A real crash (an access violation) ends the qpsh
   process with a message saying so; for make, `QMAKE_ISOLATE=1` contains
-  even that (see below).
+  even that (see above).
 * File modes: a file without a stored mode is shown as directories 755,
   files 644, read-only files without w, and `.exe`/`.bat`/`#!` scripts
   with x. `chmod` stores a mode the way WSL does (the extended attribute

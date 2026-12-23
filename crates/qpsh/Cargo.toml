@@ -9,6 +9,9 @@ license.workspace = true
 name = "qpsh"
 path = "src/main.rs"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(qpsh_profile)"] }
+
 [dependencies]
 qcore = { path = "../qcore" }
 qregex = { path = "../qregex" }
