@@ -303,6 +303,19 @@ fn git_branch(cwd: &Path) -> Option<String> {
     None
 }
 
+/// Text for a prompt that comes from elsewhere (a folder's or branch's
+/// name). A NUL keeps `$` and backquotes in it from being expanded, or
+/// entering a folder named `$(command)` would run it; control characters
+/// would reach the terminal as sequences.
+fn literal(out: &mut String, s: &str) {
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if matches!(c, '$' | '`' | '\\' | '"') {
+            out.push('\0');
+        }
+        out.push(c);
+    }
+}
+
 /// Expand bash prompt escapes, then parameters/command substitution.
 pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
     let mut out = String::new();
@@ -324,19 +337,19 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             break;
         };
         match e {
-            'u' => out.push_str(&global().user),
-            'h' => out.push_str(global().host.split('.').next().unwrap_or("")),
-            'H' => out.push_str(&global().host),
-            'w' => out.push_str(&tilde_cwd),
+            'u' => literal(&mut out, &global().user),
+            'h' => literal(&mut out, global().host.split('.').next().unwrap_or("")),
+            'H' => literal(&mut out, &global().host),
+            'w' => literal(&mut out, &tilde_cwd),
             'W' => {
                 if tilde_cwd == "~" {
                     out.push('~');
                 } else {
                     let t = cwd.trim_end_matches('/');
-                    out.push_str(t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&cwd));
+                    literal(&mut out, t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&cwd));
                 }
             }
-            '$' => out.push('$'),
+            '$' => literal(&mut out, "$"),
             'n' => out.push('\n'),
             'r' => out.push('\r'),
             'a' => out.push('\x07'),
@@ -344,14 +357,14 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             '[' => out.push('\x01'),
             ']' => out.push('\x02'),
             '\\' => out.push('\\'),
-            's' => out.push_str(&sh.arg0.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe").to_string()),
+            's' => literal(&mut out, sh.arg0.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe")),
             'v' | 'V' => out.push_str(env!("CARGO_PKG_VERSION")),
             'j' => out.push_str(&global().jobs.lock().unwrap().len().to_string()),
             '!' | '#' => out.push_str(&(global().history.lock().unwrap().len() + 1).to_string()),
             '?' => out.push_str(&sh.status.to_string()),
             'G' => {
                 if let Some(b) = git_branch(&sh.cwd) {
-                    out.push_str(&format!(" ({b})"));
+                    literal(&mut out, &format!(" ({b})"));
                 }
             }
             't' | 'T' | '@' | 'A' | 'd' => {
@@ -390,10 +403,23 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             }
         }
     }
-    if out.contains('$') || out.contains('`') {
-        // Parameter expansion and command substitution, as in "...".
-        let escaped = out.replace('\\', "\\\\").replace('"', "\\\"");
-        let src = format!("\"{escaped}\"");
+    // Parameter expansion and command substitution, as in "...".
+    let mut src = String::from("\"");
+    let (mut expand, mut lit) = (false, false);
+    for c in out.chars() {
+        if c == '\0' {
+            lit = true;
+            continue;
+        }
+        expand |= !lit && matches!(c, '$' | '`');
+        if lit || matches!(c, '\\' | '"') {
+            src.push('\\');
+        }
+        src.push(c);
+        lit = false;
+    }
+    src.push('"');
+    if expand {
         if let Ok(node) = Parser::new(&src, 1).parse_program() {
             if let Some(w) = first_word(&node) {
                 let st = sh.status;
@@ -405,6 +431,7 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             }
         }
     }
+    out.retain(|c| c != '\0');
     out
 }
 
@@ -653,6 +680,25 @@ impl Completer for ShellCompleter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a folder or branch is called is never run or expanded.
+    #[test]
+    fn prompts() {
+        let root = std::env::temp_dir().join(format!("qpsh-prompt-{}", std::process::id()));
+        let d = root.join("$(echo RAN) `echo RAN` $HOME 'q'");
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join(".git/HEAD"), "ref: refs/heads/$(echo RAN)`echo RAN`\x1b]2;title\x07\"\\\n").unwrap();
+        let mut sh = Shell::new();
+        sh.eval_string("x='two  words' HOME=C:/none").unwrap();
+        sh.cwd = d.clone();
+        let name = "$(echo RAN) `echo RAN` $HOME 'q'";
+        assert_eq!(expand_prompt(&mut sh, "\\W|"), format!("{name}|"));
+        let git = " ($(echo RAN)`echo RAN`]2;title\"\\)";
+        assert_eq!(expand_prompt(&mut sh, "$x \\W\\G $(echo ran)\\$ "), format!("two  words {name}{git} ran$ "));
+        assert_eq!(expand_prompt(&mut sh, "`echo ran` \\w"), format!("ran {}", qcore::display_path(&d)));
+        assert_eq!(expand_prompt(&mut sh, "\\\\ \"$x\" \\[\\e[1m\\]\\$x"), "\\ \"two  words\" \x01\x1b[1m\x02$x");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn programmable_completion() {
