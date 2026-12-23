@@ -1,6 +1,7 @@
 //! Dependency graph, implicit rules, the out-of-date decision and the
 //! parallel scheduler.
 
+use crate::ar;
 use crate::jobserver::{self, JobServer};
 use crate::state::*;
 use crate::{MakeHost, RunRequest};
@@ -69,6 +70,8 @@ struct Node {
     missing: Option<Vec<String>>,
     /// Needed only for makefiles that may be missing.
     optional: bool,
+    /// For an archive member: the archive.
+    archive: Option<String>,
 }
 
 impl Node {
@@ -108,11 +111,13 @@ pub struct Graph {
     pub makefile_goals: bool,
     /// Keys planned as prerequisites of implicit rules.
     implicit_prereqs: std::collections::HashSet<String>,
+    /// The time of each archive before its first member was made.
+    archives: HashMap<String, Option<i128>>,
 }
 
 impl Graph {
     pub fn new() -> Graph {
-        Graph { nodes: Vec::new(), index: HashMap::new(), mentioned: None, makefile_goals: false, implicit_prereqs: Default::default() }
+        Graph { nodes: Vec::new(), index: HashMap::new(), mentioned: None, makefile_goals: false, implicit_prereqs: Default::default(), archives: HashMap::new() }
     }
 }
 
@@ -301,9 +306,9 @@ impl Make {
         let mut v: Vec<PatternRule> = self.pattern_rules.iter().filter(|r| r.recipe.is_some()).cloned().collect();
         let taken = |t: &str, d: &str| self.pattern_rules.iter().any(|r| r.targets.len() == 1 && r.deps.len() == 1 && r.targets[0] == t && r.deps[0] == d);
         let mut order: HashMap<String, usize> = HashMap::from([(String::new(), 0)]);
-        for s in self.suffixes() {
+        for s in words(self.suffix_list()) {
             let n = order.len();
-            order.entry(s).or_insert(n);
+            order.entry(s.to_string()).or_insert(n);
         }
         // Two suffixes -> the rule, the makefile's last one first. One that
         // came before its suffixes were declared is among the targets.
@@ -321,6 +326,9 @@ impl Make {
         }
         let mut sorted: Vec<_> = found.into_iter().collect();
         sorted.sort_by_key(|(k, _)| *k);
+        // `.c.a` is also a rule for the members of archives.
+        let members: Vec<PatternRule> = sorted.iter().filter(|(_, (_, b, _))| *b == ".a").map(|(_, (a, _, r))| PatternRule { targets: vec!["(%.o)".into()], deps: vec![format!("%{a}")], order_only: Vec::new(), recipe: Some((*r).clone()), terminal: false, extra: false }).collect();
+        v.extend(members);
         let extra = self.extra_suffixes.iter().filter(|(a, b, _)| !self.opts.no_builtin_rules && order.contains_key(a) && order.contains_key(b)).map(|(a, b, r)| (a.as_str(), b.as_str(), r));
         let pattern = |(a, b, r): (&str, &str, &Recipe), extra: bool| {
             let (t, d) = (format!("%{b}"), format!("%{a}"));
@@ -366,21 +374,37 @@ impl Make {
         if depth > 4 {
             return None;
         }
-        let (dir, base) = match name.rfind('/') {
-            Some(i) => (&name[..=i], &name[i + 1..]),
-            None => ("", name),
-        };
+        // An archive member: rules for its whole name, then those for `(%.o)`.
+        if let Some((archive, _)) = ar::split(name) {
+            let inner = &name[archive.len()..];
+            return self.search_rules(rules, name, 0, "", depth, any_case, other_case).or_else(|| self.search_rules(rules, inner, 0, archive, depth, any_case, other_case));
+        }
+        let dir = name.rfind('/').map_or(0, |i| i + 1);
+        self.search_rules(rules, name, dir, "", depth, any_case, other_case)
+    }
+
+    /// The first `dir` bytes of `name` are its folder; `archive` comes before.
+    #[allow(clippy::too_many_arguments)]
+    fn search_rules(&self, rules: &[PatternRule], name: &str, dir: usize, archive: &str, depth: u32, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
+        let (dir, base) = name.split_at(dir);
+        let member = ar::split(name).is_some();
         // GNU make: a non-terminal match-anything rule never applies to a
         // prerequisite of an implicit rule (depth > 0), nor to a name that
         // another rule's target pattern says is a specific type of file.
         // GNU gives every suffix in .SUFFIXES a dummy rule `%.suf:` for this.
-        let specific = rules.iter().any(|r| r.targets.iter().any(|t| t != "%" && pattern_match(t, if t.contains('/') { name } else { base }).is_some_and(|s| !s.is_empty())))
-            || self.suffixes().iter().any(|s| base.len() > s.len() && base.ends_with(s.as_str()));
+        let specific = std::cell::LazyCell::new(|| {
+            words(self.suffix_list()).any(|s| base.len() > s.len() && base.ends_with(s))
+                || rules.iter().any(|r| r.targets.iter().any(|t| t != "%" && pattern_match(t, if t.contains('/') { name } else { base }).is_some_and(|s| !s.is_empty())))
+        });
         // (stem len, rule idx, stem, dir-prefixed?)
-        let mut cands: Vec<(usize, usize, String, bool)> = Vec::new();
+        let mut cands: Vec<(usize, usize, &str, bool)> = Vec::new();
         for (ri, r) in rules.iter().enumerate() {
             for tp in &r.targets {
-                if tp == "%" && !r.terminal && (depth > 0 || specific) {
+                if tp == "%" && !r.terminal && (depth > 0 || *specific) {
+                    continue;
+                }
+                // `%: %.o` doesn't link members.
+                if tp == "%" && member && r.recipe.as_ref().is_some_and(|r| r.line == 0) {
                     continue;
                 }
                 let has_slash = tp.contains('/');
@@ -392,7 +416,7 @@ impl Make {
                     if r.recipe.is_none() && r.deps.is_empty() {
                         continue;
                     }
-                    cands.push((stem.len(), ri, stem.to_string(), !has_slash));
+                    cands.push((stem.len(), ri, stem, !has_slash));
                 }
             }
         }
@@ -400,7 +424,7 @@ impl Make {
         let deps_of = |r: &PatternRule, stem: &str, pre: bool| -> (Vec<String>, Vec<String>) {
             let f = |d: &String| -> String {
                 let s = subst_percent(d, stem);
-                if pre && find_percent(d).is_some() && !dir.is_empty() && !s.contains('/') { format!("{dir}{s}") } else if pre && find_percent(d).is_some() && !dir.is_empty() { format!("{dir}{s}") } else { s }
+                if pre && !dir.is_empty() && find_percent(d).is_some() { format!("{dir}{s}") } else { s }
             };
             (r.deps.iter().map(f).collect(), r.order_only.iter().map(f).collect())
         };
@@ -420,11 +444,11 @@ impl Make {
                     pass == 1 && !r.terminal && self.search_implicit(rules, d, depth + 1, any_case, other_case).is_some()
                 });
                 if ok {
-                    let full_stem = if *pre { format!("{dir}{stem}") } else { stem.clone() };
+                    let full_stem = if *pre { format!("{dir}{stem}") } else { stem.to_string() };
                     let mut peers = Vec::new();
                     if r.targets.len() > 1 {
                         let key = Make::key(name);
-                        peers.extend(r.targets.iter().map(|t| if *pre { format!("{dir}{}", subst_percent(t, stem)) } else { subst_percent(t, stem) }).filter(|t| Make::key(t) != key));
+                        peers.extend(r.targets.iter().map(|t| if *pre { format!("{dir}{}", subst_percent(t, stem)) } else { subst_percent(t, stem) }).filter(|t| Make::key(t) != key).map(|t| format!("{archive}{t}")));
                     }
                     return Some(Implicit { deps, oo, recipe: r.recipe.clone(), stem: full_stem, pattern: r.targets[0].clone(), peers });
                 }
@@ -469,6 +493,7 @@ impl Make {
             peer_deps: Vec::new(),
             missing: None,
             optional: false,
+            archive: ar::split(name).map(|(a, _)| Make::file_key(a)),
         });
         g.index.insert(key, id);
         id
@@ -777,7 +802,7 @@ impl Make {
             return String::new();
         }
         let p = self.resolve_path(name);
-        let Some(dir) = p.parent() else { return String::new() };
+        let Some(dir) = p.parent().filter(|_| ar::split(name).is_none()) else { return String::new() };
         let base = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if !dir.is_dir() {
             return format!("\n{}:   (directory '{}' does not exist)", self.prefix(), qcore::display_path(dir));
@@ -824,8 +849,8 @@ impl Make {
             Some(t0) => t0,
             // A group is as old as its oldest file. (Not so for a pattern
             // rule's targets, as in GNU make.)
-            None if n.group.is_some() => n.peers.iter().chain([&n.file]).map(|f| self.mtime(f)).min().flatten(),
-            None => self.mtime(&n.file),
+            None if n.group.is_some() => n.peers.iter().chain([&n.file]).map(|f| self.target_time(f)).min().flatten(),
+            None => self.time_before(g, n, deps).unwrap_or_else(|| self.target_time(&n.file)),
         };
         let mut newer = Vec::new();
         for &d in deps {
@@ -840,6 +865,17 @@ impl Make {
         (need, newer)
     }
 
+    /// For `lib.a: lib.a(x.o)`: the archive's time before a recipe put
+    /// `x.o` in it, or `ranlib lib.a` would never be needed.
+    fn time_before(&self, g: &Graph, n: &Node, deps: &[usize]) -> Option<Option<i128>> {
+        if g.archives.is_empty() {
+            return None;
+        }
+        let key = Make::file_key(&n.file);
+        let t = g.archives.get(&key)?;
+        deps.iter().any(|&d| g.nodes[d].archive.as_ref() == Some(&key)).then_some(*t)
+    }
+
     /// Estimate how many recipes will run (for progress), bottom-up.
     fn estimate(&self, g: &Graph, order: &[usize]) -> usize {
         let mut will: Vec<bool> = vec![false; g.nodes.len()];
@@ -851,7 +887,7 @@ impl Make {
             if n.leaf || n.failed || self.considered.contains(&n.key) {
                 continue;
             }
-            let t = if n.phony { None } else { self.mtime(&n.file) };
+            let t = if n.phony { None } else { self.target_time(&n.file) };
             let mut need = n.phony || t.is_none() || self.opts.always_make;
             if !need {
                 for &d in &n.deps {
@@ -887,7 +923,7 @@ impl Make {
             deps: dep_names.to_vec(),
             newer,
             order_only: n.oo_names.clone(),
-            stem: if n.stem.is_empty() { infer_stem(&n.name, &self.suffixes()) } else { n.stem.clone() },
+            stem: if n.stem.is_empty() { infer_stem(ar::member(&n.name), self.suffix_list()) } else { n.stem.clone() },
         };
         self.auto = Some(Arc::new(auto));
         self.scope = n.scope.clone();
@@ -925,8 +961,8 @@ impl Make {
         out
     }
 
-    fn suffixes(&self) -> Vec<String> {
-        self.vars.get(".SUFFIXES").map(|v| words(&v.value).map(|s| s.to_string()).collect()).unwrap_or_default()
+    fn suffix_list(&self) -> &str {
+        self.vars.get(".SUFFIXES").map_or("", |v| &v.value)
     }
 
     /// Environment for recipes: process env + exported variables.
@@ -1162,8 +1198,12 @@ impl Make {
             // Dispatch.
             while !stop {
                 self.tell_goals(g, goals, &mut told, &mut counted, running > 0);
-                // A missing file waits for what comes before it.
-                let blocked = |o: usize, id: usize| g.nodes[id].missing.is_some() && busy.iter().any(|&r| g.nodes[r].order < o);
+                // A missing file waits for what comes before it. Two `ar`
+                // at once would spoil their archive.
+                let blocked = |o: usize, id: usize| {
+                    let n = &g.nodes[id];
+                    n.missing.is_some() && busy.iter().any(|&r| g.nodes[r].order < o) || n.archive.is_some() && busy.iter().any(|&r| g.nodes[r].archive == n.archive)
+                };
                 let Some(&(o, id)) = ready.iter().find(|&&(o, id)| !blocked(o, id)) else { break };
                 if g.nodes[id].missing.is_some() {
                     ready.remove(&(o, id));
@@ -1318,8 +1358,22 @@ impl Make {
                         if !self.opts.silent {
                             self.host.write_out(format!("touch {}\n", n.file).as_bytes());
                         }
-                        touch(&self.resolve_path(&n.file));
+                        let done = match ar::split(&n.file) {
+                            Some((archive, member)) => ar::touch(&self.resolve_path(archive), archive, member),
+                            None => {
+                                touch(&self.resolve_path(&n.file));
+                                Ok(())
+                            }
+                        };
                         self.forget_mtime(&n.file);
+                        if let Err(e) = done {
+                            self.err(&e);
+                            g.nodes[id].failed = true;
+                            status = 2;
+                            stop = !self.opts.keep_going;
+                            self.complete(g, id, &mut ready);
+                            continue;
+                        }
                     }
                     g.nodes[id].rebuilt = true;
                     g.nodes[id].ran = true;
@@ -1391,6 +1445,10 @@ impl Make {
                     prefix: prefix.clone(),
                 };
                 g.nodes[id].ran = true;
+                if let Some((archive, _)) = ar::split(&g.nodes[id].file) {
+                    let t = self.mtime(archive);
+                    g.archives.entry(Make::file_key(archive)).or_insert(t);
+                }
                 if !g.nodes[id].peers.is_empty() {
                     let n = &g.nodes[id];
                     if !n.dc_rule {
@@ -1442,6 +1500,7 @@ impl Make {
                         self.host.write_out(&r.output);
                     }
                     let n = &g.nodes[id];
+                    let member_was = n.archive.as_ref().and_then(|_| self.mtime(&n.file));
                     self.forget_mtime(&n.file);
                     for p in &n.peers {
                         self.forget_mtime(p);
@@ -1480,7 +1539,11 @@ impl Make {
                         let precious = self.is_precious(&n.key) || n.phony;
                         if (is_int || self.delete_on_error) && !precious && !self.opts.dry_run {
                             let p = self.resolve_path(&n.file);
-                            if p.is_file() {
+                            if n.archive.is_some() {
+                                if self.mtime(&n.file) != member_was {
+                                    self.err(&format!("*** Archive member '{}' may be bogus; not deleted", n.file));
+                                }
+                            } else if p.is_file() {
                                 self.host.write_err(format!("{prefix}: *** Deleting file '{}'\n", n.file).as_bytes());
                                 let _ = std::fs::remove_file(&p);
                                 self.forget_mtime(&n.file);
@@ -1625,7 +1688,7 @@ impl Make {
         let Some(v) = self.virtual_mtime(g, id) else { return false };
         n.parents.iter().all(|&p| {
             let pn = &g.nodes[p];
-            !pn.needed || (!pn.phony && self.mtime(&pn.file).is_some_and(|pm| pm >= v))
+            !pn.needed || (!pn.phony && self.target_time(&pn.file).is_some_and(|pm| pm >= v))
         })
     }
 
@@ -1662,6 +1725,7 @@ impl Make {
         if !self.second_expansion {
             return;
         }
+        let suffixes = self.suffix_list().to_string();
         for k in self.target_order.clone() {
             let Some(t) = self.targets.get(&k) else { continue };
             if !t.rules.iter().any(|r| r.deps.iter().chain(r.order_only.iter()).any(|d| d.contains('$'))) {
@@ -1670,19 +1734,21 @@ impl Make {
             let mut rules = t.rules.clone();
             for r in rules.iter_mut() {
                 let plain: Vec<String> = r.deps.iter().filter(|d| !d.contains('$')).cloned().collect();
-                self.auto = Some(Arc::new(Auto { target: k.clone(), deps: plain, newer: Vec::new(), order_only: Vec::new(), stem: r.stem.clone().unwrap_or_default() }));
+                self.auto = Some(Arc::new(Auto { target: k.clone(), deps: plain, newer: Vec::new(), order_only: Vec::new(), stem: r.stem.clone().unwrap_or_else(|| infer_stem(ar::member(&k), &suffixes)) }));
                 self.scope = self.scope_for(&k, &k, &[]);
                 for list in [&mut r.deps, &mut r.order_only] {
                     let mut out = Vec::with_capacity(list.len());
                     for d in list.iter() {
                         if d.contains('$') {
                             let e = self.expand(d);
-                            out.extend(words(&e).map(|s| s.to_string()));
+                            out.extend(words(&e).map(|s| Make::plain_name(s).to_string()));
+                        } else if d.contains('(') {
+                            out.extend(words(d).map(|s| s.to_string()));
                         } else {
                             out.push(d.clone());
                         }
                     }
-                    *list = out;
+                    *list = ar::join_groups(out);
                 }
                 self.auto = None;
                 self.scope.clear();
@@ -1793,9 +1859,9 @@ fn valid_env_name(k: &str) -> bool {
 }
 
 /// `$*` for explicit rules: the target minus a known suffix.
-fn infer_stem(name: &str, suffixes: &[String]) -> String {
-    for s in suffixes {
-        if let Some(b) = name.strip_suffix(s.as_str()) {
+fn infer_stem(name: &str, suffixes: &str) -> String {
+    for s in words(suffixes) {
+        if let Some(b) = name.strip_suffix(s) {
             return b.to_string();
         }
     }

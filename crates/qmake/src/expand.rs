@@ -1,5 +1,6 @@
 //! Variable references and built-in functions.
 
+use crate::ar;
 use crate::state::*;
 use std::sync::Arc;
 
@@ -739,9 +740,20 @@ impl Make {
         if !qcore::has_glob_meta(pat) {
             return if self.exists(pat) { vec![pat.to_string()] } else { Vec::new() };
         }
+        if let Some((archive, member)) = ar::split(pat) {
+            return self.glob(archive).iter().flat_map(|a| self.glob_members(a, member)).collect();
+        }
         let mut v = qcore::glob(&self.cwd, pat);
         v.sort();
         v
+    }
+
+    /// `lib.a(*.o)`: the members of `archive` that match.
+    fn glob_members(&self, archive: &str, pat: &str) -> Vec<String> {
+        let mut v: Vec<String> = ar::members(&self.resolve_path(archive)).unwrap_or_default().into_iter().map(|m| m.name).filter(|m| qcore::fnmatch(pat, m, Default::default())).collect();
+        v.sort();
+        v.dedup();
+        v.iter().map(|m| format!("{archive}({m})")).collect()
     }
 
     /// Run a command for `$(shell)` / `!=`: newlines become spaces.
@@ -764,18 +776,21 @@ pub fn auto_var(a: &Auto, name: &str) -> Option<String> {
         2 if name.ends_with('D') || name.ends_with('F') => (&name[..1], name.as_bytes()[1] as char),
         _ => return None,
     };
+    // Of an archive member, `$@` is the archive and `$%` the member. The
+    // others give the member, but `$<` both, as in GNU make.
+    let member = |w: &String| ar::member(w).to_string();
     let list: Vec<String> = match base {
-        "@" => vec![a.target.clone()],
+        "@" => vec![ar::split(&a.target).map_or(a.target.as_str(), |(archive, _)| archive).to_string()],
         "<" => a.deps.first().cloned().into_iter().collect(),
         "^" => {
             let mut seen = std::collections::HashSet::new();
-            a.deps.iter().filter(|d| seen.insert(d.as_str())).cloned().collect()
+            a.deps.iter().filter(|d| seen.insert(d.as_str())).map(member).collect()
         }
-        "+" => a.deps.clone(),
-        "?" => a.newer.clone(),
-        "|" => a.order_only.clone(),
+        "+" => a.deps.iter().map(member).collect(),
+        "?" => a.newer.iter().map(member).collect(),
+        "|" => a.order_only.iter().map(member).collect(),
         "*" => vec![a.stem.clone()],
-        "%" => vec![],
+        "%" => ar::split(&a.target).map(|(_, m)| m.to_string()).into_iter().collect(),
         _ => return None,
     };
     let f = |w: &String| -> String {

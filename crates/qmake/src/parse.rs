@@ -1,5 +1,6 @@
 //! Makefile reader.
 
+use crate::ar;
 use crate::state::*;
 use std::sync::Arc;
 
@@ -583,7 +584,11 @@ impl Make {
 
     fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
-        for w in name_words(s) {
+        let mut words = name_words(s);
+        if s.contains('(') {
+            words = ar::join_groups(words);
+        }
+        for w in words {
             let w = if w.starts_with("./") { Make::plain_name(&w).to_string() } else { w };
             if qcore::has_glob_meta(&w) && !w.contains('%') {
                 let g = self.glob(&w);
@@ -704,6 +709,9 @@ impl Make {
         } else {
             (self.split_words_glob(normal_s), self.split_words_glob(oo_s))
         };
+        if let Some(w) = targets.iter().chain(&deps).chain(&order_only).find(|w| w.ends_with("))") && w.find("((").is_some_and(|p| p > 0 && !w[..p].contains(['(', '$']))) {
+            return Err(MakeError(format!("*** attempt to use unsupported feature: '{w}'.  Stop.")));
+        }
         let recipe = inline_recipe.map(|r| Recipe { lines: vec![r.trim_start().to_string()], file: file.clone(), line: lineno });
 
         // Special targets.

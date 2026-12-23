@@ -2143,3 +2143,365 @@ try r
 make: *** [ms.mk:22: r.mk] Error 3
 status 2
 [exit 0]
+
+
+
+=== archive-members
+cmd: sh run.sh
+--- Makefile
+all: lib.a(a.o b.o) lib.a( b.o c.o ) d/lib.a(e/x.o) ; @echo 'all ^=$^ +=$+ <=$< ^D=$(^D) ^F=$(^F)'
+(%): % ; @echo '@=$@ %=$% *=$* <=$< ^=$^ ?=$? @D=$(@D) @F=$(@F) %D=$(%D) %F=$(%F)'
+lib.a(c.o): b.o | a.o ; @echo 'own @=$@ %=$% *=$* ^=$^ |=$|'
+a.o b.o e/x.o: ; @echo making $@
+--- suffix.mk
+all: lib.a(a.o b.o) lib.a(sub/a.o)
+.c.a: ; @echo '.c.a: @=$@ %=$% *=$* <=$<'
+a.c b.c sub/a.c: ;
+--- pattern.mk
+all: lib.a(a.o) d/lib.a(b.o) lib.a(e/a.o) m.a(foo.o) lib.a(y.o)
+lib.a(%.o): %.c ; @echo 'whole: @=$@ %=$% *=$* <=$<'
+d/lib.a(%.o): %.c ; @echo 'with a folder: @=$@ %=$% *=$* <=$<'
+(%.o): %.c ; @echo 'member: @=$@ %=$% *=$* <=$<'
+(e/%.o): %.c ; @echo 'folder in it: @=$@ %=$% *=$* <=$<'
+lib.a(y.o): x = own variable
+lib.a(y.o): a.c ; @echo "$x '$*' '$?'"
+a.c b.c foo.c e/a.c: ;
+--- static.mk
+lib.a(a.o b.o): lib.a(%.o): %.c | ord ; @echo '@=$@ %=$% *=$* <=$< |=$|'
+ord a.c b.c: ; @echo $@
+--- second.mk
+.SECONDEXPANSION:
+all: lib.a(a.o b.o) lib.a($$(X)) $$(Y) lib.a(z.o) y.o ; @echo '$^'
+X = c.o d.o
+Y = m.a(p q)
+(%): ; @echo '$@ $%'
+lib.a(z.o): $$*.c $$% $$(@D)/x ; @echo '$^'
+y.o: $$*.c ; @echo '$^'
+y.c z.c z.o ./x: ;
+--- run.sh
+for f in Makefile suffix.mk pattern.mk static.mk second.mk; do
+  echo "-- $f"; make -f $f; echo "status $?"
+done
+make -f second.mk 'lib.a(q.o)' 'm.a(n)'
+make 'lib.a(c.o)'
+--- expect
+-- Makefile
+making a.o
+@=lib.a %=a.o *=a.o <=a.o ^=a.o ?=a.o @D=. @F=lib.a %D=. %F=a.o
+making b.o
+@=lib.a %=b.o *=b.o <=b.o ^=b.o ?=b.o @D=. @F=lib.a %D=. %F=b.o
+own @=lib.a %=c.o *=c ^=b.o |=a.o
+making e/x.o
+@=d/lib.a %=e/x.o *=e/x.o <=e/x.o ^=e/x.o ?=e/x.o @D=d @F=lib.a %D=e %F=x.o
+all ^=a.o b.o c.o e/x.o +=a.o b.o b.o c.o e/x.o <=lib.a(a.o) ^D=. . . e ^F=a.o b.o c.o x.o
+status 0
+-- suffix.mk
+.c.a: @=lib.a %=a.o *=a <=a.c
+.c.a: @=lib.a %=b.o *=b <=b.c
+.c.a: @=lib.a %=sub/a.o *=sub/a <=sub/a.c
+status 0
+-- pattern.mk
+whole: @=lib.a %=a.o *=a <=a.c
+with a folder: @=d/lib.a %=b.o *=b <=b.c
+whole: @=lib.a %=e/a.o *=e/a <=e/a.c
+member: @=m.a %=foo.o *=foo <=foo.c
+own variable 'y' 'a.c'
+status 0
+-- static.mk
+a.c
+ord
+@=lib.a %=a.o *=a <=a.c |=ord
+status 0
+-- second.mk
+lib.a a.o
+lib.a b.o
+lib.a c.o
+lib.a d.o
+m.a p
+m.a q
+z.c z.o x
+y.c
+a.o b.o c.o d.o p q z.o y.o
+status 0
+lib.a q.o
+m.a n
+making b.o
+making a.o
+own @=lib.a %=c.o *=c ^=b.o |=a.o
+[exit 0]
+
+
+
+=== archive-members-are-kept-up-to-date
+cmd: sh run.sh
+--- Makefile
+AR = sh ar.sh
+ARFLAGS = rv
+lib.a: lib.a(a.o) lib.a(b.o) lib.a(a_long_member_name.o)
+> @echo ranlib $@ '($?)'
+%.o: %.c
+> cp $< $@
+.SECONDARY: a.o b.o a_long_member_name.o
+only.a: only.a(a.o b.o)
+prog: only.a ; @echo link; touch $@
+temp.a: temp.a(c.o)
+glob: lib.a(*.o) lib.a(z*) ; @echo '$(words $^)'
+lib.a(z*): ;
+--- ar.sh
+# ar.sh [flags] archive member...: an ar for members of 4 bytes.
+case $1 in *.a) ;; *) shift ;; esac
+a=$1; shift
+mkdir -p "$a.d"; cp -p "$@" "$a.d"
+long=; list=
+for f in "$a.d"/*; do
+  n=${f##*/}/
+  test ${#n} -gt 16 && { at=${#long}; long="$long$n
+"; n=/$at; }
+  list="$list $n:$f"
+done
+{
+  echo '!<arch>'
+  test -n "$long" && { test $((${#long} % 2)) = 0 || long="$long
+"; printf '%-48s%-10d`\n%s' // ${#long} "$long"; }
+  for e in $list; do
+    f=${e#*:}
+    printf '%-16s%-12s%-6s%-6s%-8s%-10s`\n' "${e%%:*}" $(stat -c %Y "$f") 0 0 644 4
+    cat "$f"
+  done
+} > "$a"
+--- run.sh
+for f in a b c a_long_member_name; do echo xyz > $f.c; done
+t() { echo "-- make $*"; make "$@"; echo "status $?"; }
+t; t; t -q
+sleep 1.1; echo abc > b.c
+t -q; t -n; t; t
+sleep 1.1; t -n -W a.c; t -t; t -B
+t -s prog; t prog; sleep 1.1; echo abc > a.c; t prog
+t 'only.a(b.o)' 'only.a(d.o)'
+t temp.a; t temp.a; sleep 1.1; echo abc > c.c; t temp.a; t temp.a
+t -W 'lib.a(a.o)' lib.a
+sleep 1.1; echo xyz > a.c; t 'lib.a(b.o)'; t
+--- expect
+-- make 
+cp a.c a.o
+sh ar.sh rv lib.a a.o
+cp b.c b.o
+sh ar.sh rv lib.a b.o
+cp a_long_member_name.c a_long_member_name.o
+sh ar.sh rv lib.a a_long_member_name.o
+ranlib lib.a (a.o b.o a_long_member_name.o)
+status 0
+-- make 
+make: 'lib.a' is up to date.
+status 0
+-- make -q
+status 0
+-- make -q
+status 1
+-- make -n
+cp b.c b.o
+sh ar.sh rv lib.a b.o
+echo ranlib lib.a '(b.o)'
+status 0
+-- make 
+cp b.c b.o
+sh ar.sh rv lib.a b.o
+ranlib lib.a (b.o)
+status 0
+-- make 
+make: 'lib.a' is up to date.
+status 0
+-- make -n -W a.c
+cp a.c a.o
+sh ar.sh rv lib.a a.o
+echo ranlib lib.a '(a.o)'
+status 0
+-- make -t
+make: 'lib.a' is up to date.
+status 0
+-- make -B
+cp a.c a.o
+sh ar.sh rv lib.a a.o
+cp b.c b.o
+sh ar.sh rv lib.a b.o
+cp a_long_member_name.c a_long_member_name.o
+sh ar.sh rv lib.a a_long_member_name.o
+ranlib lib.a (a.o b.o a_long_member_name.o)
+status 0
+-- make -s prog
+link
+status 0
+-- make prog
+make: 'prog' is up to date.
+status 0
+-- make prog
+cp a.c a.o
+sh ar.sh rv only.a a.o
+link
+status 0
+-- make only.a(b.o) only.a(d.o)
+make: 'only.a(b.o)' is up to date.
+make: *** No rule to make target 'only.a(d.o)'.  Stop.
+status 2
+-- make temp.a
+cp c.c c.o
+sh ar.sh rv temp.a c.o
+rm c.o
+status 0
+-- make temp.a
+make: Nothing to be done for 'temp.a'.
+status 0
+-- make temp.a
+cp c.c c.o
+sh ar.sh rv temp.a c.o
+rm c.o
+status 0
+-- make temp.a
+make: Nothing to be done for 'temp.a'.
+status 0
+-- make -W lib.a(a.o) lib.a
+ranlib lib.a (a.o)
+status 0
+-- make lib.a(b.o)
+make: 'lib.a(b.o)' is up to date.
+status 0
+-- make 
+cp a.c a.o
+sh ar.sh rv lib.a a.o
+ranlib lib.a (a.o)
+status 0
+[exit 0]
+
+
+
+=== archive-members-made-at-the-same-time
+cmd: sh run.sh
+--- Makefile
+AR = sh ar.sh
+ARFLAGS = rv
+N = 1 2 3 4 5 6 7 8 9
+all: lib.a($(N:%=m%.o))
+> @tr '\n' ' ' < order; echo
+.SECONDARY:
+(%): %
+> @echo in >> order; $(AR) $(ARFLAGS) $@ $<; echo out >> order
+m%.o:
+> @echo abc > $@
+--- ar.sh
+# ar.sh [flags] archive member...: an ar for members of 4 bytes.
+case $1 in *.a) ;; *) shift ;; esac
+a=$1; shift
+mkdir -p "$a.d"; cp -p "$@" "$a.d"
+long=; list=
+for f in "$a.d"/*; do
+  n=${f##*/}/
+  test ${#n} -gt 16 && { at=${#long}; long="$long$n
+"; n=/$at; }
+  list="$list $n:$f"
+done
+{
+  echo '!<arch>'
+  test -n "$long" && { test $((${#long} % 2)) = 0 || long="$long
+"; printf '%-48s%-10d`\n%s' // ${#long} "$long"; }
+  for e in $list; do
+    f=${e#*:}
+    printf '%-16s%-12s%-6s%-6s%-8s%-10s`\n' "${e%%:*}" $(stat -c %Y "$f") 0 0 644 4
+    cat "$f"
+  done
+} > "$a"
+--- run.sh
+# GNU make would run the ar of one archive at once with -j.
+make ${QPSH_VERSION:+-j8}; make -q; echo "status $?"
+--- expect
+in out in out in out in out in out in out in out in out in out 
+status 1
+[exit 0]
+
+
+
+=== archive-members-that-fail
+cmd: sh run.sh
+--- Makefile
+.DELETE_ON_ERROR:
+all: lib.a(a.o b.o)
+lib.a(a.o): ; false
+lib.a(b.o): ; echo abc > b.o; sh ar.sh $@ b.o; false
+--- touch.mk
+L = lib.a
+all: $L(b.o a.o)
+$L(a.o): x ;
+$L(b.o): x ;
+--- sym.mk
+all: lib.a((symbol))
+--- ar.sh
+# ar.sh [flags] archive member...: an ar for members of 4 bytes.
+case $1 in *.a) ;; *) shift ;; esac
+a=$1; shift
+mkdir -p "$a.d"; cp -p "$@" "$a.d"
+long=; list=
+for f in "$a.d"/*; do
+  n=${f##*/}/
+  test ${#n} -gt 16 && { at=${#long}; long="$long$n
+"; n=/$at; }
+  list="$list $n:$f"
+done
+{
+  echo '!<arch>'
+  test -n "$long" && { test $((${#long} % 2)) = 0 || long="$long
+"; printf '%-48s%-10d`\n%s' // ${#long} "$long"; }
+  for e in $list; do
+    f=${e#*:}
+    printf '%-16s%-12s%-6s%-6s%-8s%-10s`\n' "${e%%:*}" $(stat -c %Y "$f") 0 0 644 4
+    cat "$f"
+  done
+} > "$a"
+--- run.sh
+t() { echo "-- make $*"; make "$@"; echo "status $?"; }
+echo abc > z.o; sh ar.sh lib.a z.o
+t -k; t -k; t 'lib.a(c.o)'; t 'none.a(c.o)' ; t 'lib.a(b.o)'; t lib.a
+sleep 1.1; echo abc > x; t -f touch.mk -t
+echo 'no archive' > text.a; t -f touch.mk -t L=text.a; t -f touch.mk -t L=none.a
+t -f sym.mk
+--- expect
+-- make -k
+false
+make: *** [Makefile:3: lib.a(a.o)] Error 1
+echo abc > b.o; sh ar.sh lib.a b.o; false
+make: *** [Makefile:4: lib.a(b.o)] Error 1
+make: *** Archive member 'lib.a(b.o)' may be bogus; not deleted
+make: Target 'all' not remade because of errors.
+status 2
+-- make -k
+false
+make: *** [Makefile:3: lib.a(a.o)] Error 1
+make: Target 'all' not remade because of errors.
+status 2
+-- make lib.a(c.o)
+make: *** No rule to make target 'lib.a(c.o)'.  Stop.
+status 2
+-- make none.a(c.o)
+make: *** No rule to make target 'none.a(c.o)'.  Stop.
+status 2
+-- make lib.a(b.o)
+make: 'lib.a(b.o)' is up to date.
+status 0
+-- make lib.a
+make: Nothing to be done for 'lib.a'.
+status 0
+-- make -f touch.mk -t
+touch lib.a(b.o)
+touch lib.a(a.o)
+make: touch: Member 'a.o' does not exist in 'lib.a'
+status 2
+-- make -f touch.mk -t L=text.a
+touch text.a(b.o)
+make: touch: 'text.a' is not a valid archive
+status 2
+-- make -f touch.mk -t L=none.a
+touch none.a(b.o)
+make: touch: Archive 'none.a' does not exist
+status 2
+-- make -f sym.mk
+make: *** attempt to use unsupported feature: 'lib.a((symbol))'.  Stop.
+status 2
+[exit 0]

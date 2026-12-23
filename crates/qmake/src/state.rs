@@ -1,6 +1,6 @@
 //! Make's database: variables, rules, options.
 
-use crate::MakeHost;
+use crate::{ar, MakeHost};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -235,6 +235,9 @@ impl Make {
     /// Modification time in ns since the epoch, or None if missing. On
     /// Windows a target `foo` is also satisfied by `foo.exe`.
     pub fn mtime(&self, name: &str) -> Option<i128> {
+        if let Some((archive, member)) = ar::split(name) {
+            return self.member_time(name, archive, member);
+        }
         let k = Make::file_key(name);
         let mut cache = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = cache.files.get(&k) {
@@ -257,21 +260,46 @@ impl Make {
                 self.err(&format!("Warning: File '{name}' has modification time {s} s in the future"));
             }
         }
-        if self.opts.old_files.iter().any(|f| Make::key(f) == Make::key(name)) {
-            t = t.map(|_| i128::MIN + 1);
-        }
-        if self.opts.new_files.iter().any(|f| Make::key(f) == Make::key(name)) {
-            t = Some(i128::MAX - 1);
-        }
+        let t = self.pretended(name, t);
         self.mtimes.lock().unwrap_or_else(|e| e.into_inner()).files.insert(k, t);
         t
     }
 
+    /// The time that `-o` and `-W` say a file has.
+    fn pretended(&self, name: &str, t: Option<i128>) -> Option<i128> {
+        let has = |list: &[String]| list.iter().any(|f| Make::key(f) == Make::key(name));
+        if has(&self.opts.new_files) {
+            Some(i128::MAX - 1)
+        } else if has(&self.opts.old_files) {
+            t.map(|_| i128::MIN + 1)
+        } else {
+            t
+        }
+    }
+
+    /// The date an archive has for one of its members.
+    fn member_time(&self, name: &str, archive: &str, member: &str) -> Option<i128> {
+        let there = self.mtime(archive).is_some();
+        let p = self.resolve_path(archive);
+        let mut c = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        let date = if there { ar::date_in(c.archives.entry(path_key(&p)).or_insert_with(|| ar::dates(&p)), member) } else { None };
+        drop(c);
+        self.pretended(name, date.map(|d| d as i128 * 1_000_000_000))
+    }
+
+    /// The time of a target, to compare its prerequisites with.
+    pub fn target_time(&self, name: &str) -> Option<i128> {
+        let t = self.mtime(name);
+        if ar::split(name).is_some() { t.map(|t| t.saturating_add(ar::DATE_SLACK)) } else { t }
+    }
+
     pub fn forget_mtime(&self, name: &str) {
+        let name = ar::split(name).map_or(name, |(archive, _)| archive);
         let p = self.resolve_path(name);
         let mut c = self.mtimes.lock().unwrap_or_else(|e| e.into_inner());
         c.files.remove(&Make::file_key(name));
         let pk = path_key(&p);
+        c.archives.remove(&pk);
         c.stale.insert(format!("{pk}.exe"));
         c.stale.insert(pk);
     }
@@ -361,6 +389,8 @@ pub struct MtimeCache {
     misses: HashMap<String, u32>,
     /// Files changed since their directory was read.
     stale: HashSet<String>,
+    /// The dates of an archive's members.
+    archives: HashMap<String, HashMap<String, i64>>,
 }
 
 const REPARSE: i128 = i128::MIN;

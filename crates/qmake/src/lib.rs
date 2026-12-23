@@ -7,6 +7,7 @@
 //! terminal, Windows Terminal taskbar progress, hints for missing tools,
 //! and the dependency chain for missing prerequisites.
 
+mod ar;
 mod build;
 mod expand;
 mod jobserver;
@@ -175,6 +176,9 @@ const SUFFIX_RULES: &[(&str, &str, &str)] = &[
 
 /// Its built-in pattern rules, which .SUFFIXES doesn't touch.
 const PATTERN_RULES: &[(&str, &str, &str)] = &[
+    // GNU make's has no U, real dates in the archive. But the ar of MinGW and
+    // LLVM leaves dates out by default, and then make always does it again.
+    ("(%)", "%", "$(AR) $(ARFLAGS)$(if $(filter default,$(origin ARFLAGS)),U) $@ $<"),
     ("%.out", "%", "@rm -f $@ \n cp $< $@"),
     ("%.c", "%.w %.ch", "$(CTANGLE) $^ $@"),
     ("%.tex", "%.w %.ch", "$(CWEAVE) $^ $@"),
