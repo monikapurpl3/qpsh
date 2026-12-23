@@ -23,7 +23,7 @@ import subprocess
 
 G, M = 2 << 30, 512 << 20
 
-# name, command, bytes of input
+# name, command, bytes of input (0: as much as it writes)
 T = [
     ('cat to a pipe', 'cat big.txt | wc -c', G),
     ('cat to a file', 'cat big.txt > out', G),
@@ -38,8 +38,8 @@ T = [
     ('awk, count words', "awk '{for(i=4;i<=NF;i++)n[$i]++} END{print length(n)}' mid.txt", M),
     ('cut', "cut -d' ' -f2,3 big.txt > out", G),
     ('tr', 'tr a-z A-Z < big.txt > out', G),
-    ('tail -n', 'tail -n 10000000 big.txt > out', G),
-    ('head -n', 'head -n 10000000 big.txt > out', G),
+    ('tail -n', 'tail -n 10000000 big.txt > out', 0),
+    ('head -n', 'head -n 10000000 big.txt > out', 0),
     ('sort', 'sort mid.txt > out', M),
     ('sort -n -k3', 'sort -n -k3,3 mid.txt > out', M),
     ('uniq -c', 'uniq -c big.txt > out', G),
@@ -155,6 +155,7 @@ def main():
                         with open(f, 'r+b') as h:
                             os.fsync(h.fileno())
                         sizes.append(0 if name in ANY_SIZE else os.path.getsize(f))
+                size = size or sum(sizes)
                 # MSYS2's checksums say '*' for binary, which is the same there.
                 said[s] = (shown.strip().replace(' *', '  '), status, sizes)
         same = said['msys'] == said['qpsh']
