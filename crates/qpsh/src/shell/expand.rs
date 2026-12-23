@@ -3,7 +3,7 @@
 
 use super::ast::*;
 use super::exec::{Ctl, Shell};
-use super::vars::Value;
+use super::vars::{Value, Var};
 use std::sync::Arc;
 
 /// A field under construction. `pat` mirrors `s` with quoted glob
@@ -19,19 +19,24 @@ struct FieldBuf {
 impl FieldBuf {
     fn push_quoted(&mut self, t: &str) {
         self.s.push_str(t);
-        for c in t.chars() {
-            // Quoted text is literal in patterns, extended groups included.
-            if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '@' | '+' | '!') {
+        // Quoted text is literal in patterns, extended groups included.
+        const SPECIAL: &[u8; 11] = b"*?[]\\()|@+!";
+        let mut rest = t;
+        if qcore::glob::has_any(t, SPECIAL) {
+            while let Some(i) = rest.bytes().position(|c| SPECIAL.contains(&c)) {
+                self.pat.push_str(&rest[..i]);
                 self.pat.push('\\');
+                self.pat.push_str(&rest[i..=i]);
+                rest = &rest[i + 1..];
             }
-            self.pat.push(c);
         }
+        self.pat.push_str(rest);
         self.keep = true;
     }
     fn push_unquoted(&mut self, t: &str) {
         self.s.push_str(t);
         self.pat.push_str(t);
-        if !self.glob && t.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+        if !self.glob && qcore::glob::has_any(t, b"*?[") {
             self.glob = true;
         }
         if !t.is_empty() {
@@ -58,6 +63,11 @@ impl Exp {
     /// Add an unquoted expansion result, splitting on IFS.
     fn push_split(&mut self, text: &str, ifs: &str) {
         if !self.split || ifs.is_empty() {
+            self.cur.push_unquoted(text);
+            return;
+        }
+        let none = if ifs == " \t\n" { !qcore::glob::has_any(text, b" \t\n") } else { ifs.is_ascii() && !text.bytes().any(|c| ifs.as_bytes().contains(&c)) };
+        if none {
             self.cur.push_unquoted(text);
             return;
         }
@@ -233,14 +243,26 @@ impl Shell {
     /// Expand to a single string: no field splitting or globbing
     /// (assignments, case subjects, redirection targets, heredocs).
     pub fn expand_word_str(&mut self, w: &Word) -> Result<String, Ctl> {
-        if w.parts.len() == 1 {
-            match &w.parts[0] {
+        if let [part] = w.parts.as_slice() {
+            let part = match part {
+                WordPart::DQuoted(inner) if inner.len() == 1 => &inner[0],
+                p => p,
+            };
+            match part {
                 WordPart::Lit(s) | WordPart::Quoted(s) => return Ok(s.clone()),
+                WordPart::Param(pe) => {
+                    if let Some(v) = self.plain_value(pe) {
+                        return Ok(v.to_string());
+                    }
+                }
                 _ => {}
             }
         }
         let mut e = Exp::new(false);
         self.expand_parts(&w.parts, &mut e, false, "")?;
+        if e.fields.is_empty() {
+            return Ok(e.cur.s);
+        }
         let mut s = String::new();
         for (i, f) in e.fields.iter().enumerate() {
             if i > 0 {
@@ -377,6 +399,18 @@ impl Shell {
     }
 
     /// Values of a parameter as a list (for $@, ${a[@]} etc.).
+    /// The value of `$x` where x is an ordinary variable with one value:
+    /// most expansions, and nothing is copied. None: param_values knows.
+    fn plain_value(&self, pe: &ParamExp) -> Option<&str> {
+        if !matches!(pe.op, ParamOp::Plain) || pe.indirect || pe.index.is_some() || pe.name == "_" {
+            return None;
+        }
+        match self.vars.get(pe.name.as_str()) {
+            Some(Var { value: Some(Value::Str(s)), nameref: false, .. }) => Some(s),
+            _ => None,
+        }
+    }
+
     fn param_values(&mut self, pe: &ParamExp) -> Result<(Vec<String>, bool), Ctl> {
         // Returns (values, is_list). is_list = "@"-style multi-field.
         let name = pe.name.as_str();
@@ -643,6 +677,10 @@ impl Shell {
                 return Ok(());
             }
             ParamOp::Plain => {
+                if let Some(v) = self.plain_value(pe) {
+                    if in_dq { e.cur.push_quoted(v) } else { e.push_split(v, ifs) }
+                    return Ok(());
+                }
                 let (vals, is_list) = self.param_values(pe)?;
                 // bash 5.2: ${name[@]} is never "unbound", set or not.
                 let all_elems = pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
@@ -848,23 +886,32 @@ impl Shell {
                     };
                     self.push_list(e, &slice, is_list, in_dq, ifs, &star_sep(&ifs_var));
                 } else {
-                    let v = vals.first().cloned().unwrap_or_default();
-                    let chars: Vec<char> = v.chars().collect();
-                    let n = chars.len() as i64;
-                    let start = if off < 0 { (n + off).max(0) } else { off.min(n) } as usize;
+                    let v = vals.first().map_or("", |s| s.as_str());
+                    let ascii = v.is_ascii();
+                    let count = if ascii { v.len() } else { v.chars().count() };
+                    let n = count as i64;
+                    // An offset outside the text gives nothing, whatever the
+                    // length.
+                    let start = if off < 0 { n + off } else { off };
+                    let outside = start < 0 || start > n;
+                    let start = start.clamp(0, n) as usize;
                     if let Some(l) = len {
-                        if l < 0 && n + l < start as i64 {
+                        if l < 0 && n + l < start as i64 && !outside {
                             self.error(format!("{len_text}: substring expression < 0"));
                             return Err(self.soft_err());
                         }
                     }
                     let end = match len {
+                        _ if outside => start,
                         Some(l) if l < 0 => ((n + l).max(start as i64)) as usize,
-                        Some(l) => (start + l as usize).min(chars.len()),
-                        None => chars.len(),
+                        Some(l) => (start + l as usize).min(count),
+                        None => count,
                     };
-                    let t: String = chars[start..end.max(start)].iter().collect();
-                    if in_dq { e.cur.push_quoted(&t) } else { e.push_split(&t, ifs) }
+                    // Where the character is that `i` others precede.
+                    let at = |s: &str, i: usize| if ascii { i.min(s.len()) } else { s.char_indices().nth(i).map_or(s.len(), |(b, _)| b) };
+                    let t = &v[at(v, start)..];
+                    let t = &t[..at(t, end.max(start) - start)];
+                    if in_dq { e.cur.push_quoted(t) } else { e.push_split(t, ifs) }
                 }
             }
             ParamOp::Case(op, all, pw) => {

@@ -1825,7 +1825,7 @@ fn split_recipe_lines(s: &str) -> Vec<String> {
 }
 
 fn touch(p: &std::path::Path) {
-    let now = std::time::SystemTime::now();
+    let now = qcore::file_time_now();
     match std::fs::OpenOptions::new().write(true).open(p) {
         Ok(f) => {
             let _ = f.set_modified(now);

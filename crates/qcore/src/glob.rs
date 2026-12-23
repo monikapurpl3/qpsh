@@ -38,6 +38,13 @@ fn has_extglob_chars(c: &[char]) -> bool {
     false
 }
 
+/// Whether any of the ASCII characters `set` is in `s`. Looks at a block
+/// at a time, which the compiler turns into vector instructions: most
+/// strings have none, and are read to the end.
+pub fn has_any<const N: usize>(s: &str, set: &[u8; N]) -> bool {
+    s.as_bytes().chunks(64).any(|b| b.iter().fold(false, |found, c| found | set.iter().fold(false, |f, x| f | (c == x))))
+}
+
 /// Glob characters, and with `extglob` extended groups.
 pub fn has_glob_meta_ext(s: &str, extglob: bool) -> bool {
     has_glob_meta(s) || (extglob && has_extglob(s))
@@ -46,7 +53,7 @@ pub fn has_glob_meta_ext(s: &str, extglob: bool) -> bool {
 /// `*`, `?`, or a `[` with a `]` after it: as in bash, a lone `[` (the
 /// test command) is no pattern, and isn't looked up in the directory.
 pub fn has_glob_meta(s: &str) -> bool {
-    if !s.bytes().any(|c| matches!(c, b'*' | b'?' | b'[')) {
+    if !has_any(s, b"*?[") {
         return false;
     }
     let mut esc = false;

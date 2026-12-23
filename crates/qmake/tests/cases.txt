@@ -315,7 +315,7 @@ xx-three
 
 
 === order-only
-cmd: make; touch d; make; echo ---; touch dep; make
+cmd: make; touch d; make; echo ---; sleep 0.05; touch dep; make
 --- Makefile
 t: dep | d
 > @echo build t; touch t
@@ -1441,7 +1441,7 @@ old p.y half.y a.c a.h bad.y o.y e.y
 mid p.tab.c a.o
 echo "== header missing"; m need-c; m need-c
 echo "== header older"; touch -d '2000-01-01' p.tab.h; mid p.tab.c; m need-c; m need-h
-echo "== source newer, both"; touch p.y; m need-c need-h
+echo "== source newer, both"; sleep 0.05; touch p.y; m need-c need-h
 echo "== recipe makes one"; m partial; m partial; m partial
 echo "== dummy rule"; m obj; m -n obj; m -nB obj; m -n -W a.h obj; m -n -W a.c obj
 echo "== group"; m both; m both; mid g2; old g1; m g3; m -n -B both; m -j4 -B both
@@ -1561,7 +1561,7 @@ m use; m use
 m dd; m dd; m -n -W q.y dd; m -n -W p.y -W q.y dd; m -j3 -B dd
 m ss; m ss; m -n -W q.y ss; m -n -W q.y s1
 m dirs; m dirs
-m -t t; m -t t; m -q t; echo "q $?"; touch p.y; m -q t; echo "q $?"
+m -t t; m -t t; m -q t; echo "q $?"; sleep 0.05; touch p.y; m -q t; echo "q $?"
 echo "-- group that leaves one out"; make -f left.mk
 echo "-- plain file"; make -f left.mk p.y; make -f left.mk p.y n.y
 --- grp2.mk
@@ -1843,7 +1843,7 @@ cmd: sh ./run.sh
 --- run.sh
 mkdir dir; touch in1 in2 k.y; export ENVE=
 m() { echo "-- make $*"; make -f dn2.mk "$@" 2>&1; }
-m; m; m -B; m -n; m -n -B; m use2; m use2; m ./k.z k.z ./k.w; m ph; m ./ver.mk; m -s ./ph FORCE; m -q use2; m -t use2; m -k cfg ph
+m; m; sleep 0.05; m -B; m -n; m -n -B; m use2; m use2; m ./k.z k.z ./k.w; m ph; m ./ver.mk; m -s ./ph FORCE; m -q use2; m -t use2; m -k cfg ph
 m BAD=1 cfg; m BAD=1 -k cfg
 --- dn2.mk
 E =

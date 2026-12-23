@@ -198,7 +198,7 @@ fn is_root_path(norm: &str) -> bool {
 }
 
 fn sys_now() -> SystemTime {
-    SystemTime::now()
+    qcore::file_time_now()
 }
 
 /// Windows link-target text for a POSIX-ish target spelling.
@@ -1644,7 +1644,7 @@ pub fn touch(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let (at, mt) = stamp.unwrap_or_else(|| {
-        let t = SystemTime::now();
+        let t = sys_now();
         (t, t)
     });
     let (both_a, both_m) = if !a_only && !m_only { (true, true) } else { (a_only, m_only) };

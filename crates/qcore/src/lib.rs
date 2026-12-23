@@ -27,6 +27,21 @@ unsafe extern "system" {
     fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: *mut *mut u16) -> u32;
     fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut FileAttributeData) -> i32;
     fn GetShortPathNameW(long: *const u16, short: *mut u16, n: u32) -> u32;
+    fn GetSystemTimeAsFileTime(time: *mut [u32; 2]);
+}
+
+/// The time the file system gives a file that is written now. Its clock
+/// advances in steps of up to 16 ms and `SystemTime::now()` reads the exact
+/// time: a file touched with that looked newer than what was made from it
+/// right after.
+pub fn file_time_now() -> std::time::SystemTime {
+    let mut t = [0u32; 2];
+    // SAFETY: a FILETIME is two 32-bit halves, the low one first.
+    unsafe { GetSystemTimeAsFileTime(&mut t) };
+    let ticks = u64::from(t[1]) << 32 | u64::from(t[0]);
+    // 100 ns steps since 1601.
+    let since_1970 = ticks.saturating_sub(116_444_736_000_000_000);
+    std::time::UNIX_EPOCH + std::time::Duration::new(since_1970 / 10_000_000, (since_1970 % 10_000_000) as u32 * 100)
 }
 
 /// The 8.3 short name of an existing path (itself where the drive has

@@ -691,17 +691,18 @@ impl Od {
         Ok(())
     }
 
-    fn line_full(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        let blk: Vec<u8> = self.block.drain(..self.bpl).collect();
-        if !self.verbose && self.prev.as_deref() == Some(&blk[..]) {
+    fn line_full(&mut self, blk: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        if !self.verbose && self.prev.as_deref() == Some(blk) {
             if !self.in_dup {
                 out.write_all(b"*\n")?;
                 self.in_dup = true;
             }
         } else {
             self.in_dup = false;
-            self.print_block(&blk, out)?;
-            self.prev = Some(blk);
+            self.print_block(blk, out)?;
+            let prev = self.prev.get_or_insert_default();
+            prev.clear();
+            prev.extend_from_slice(blk);
         }
         self.offset += self.bpl as u64;
         Ok(())
@@ -710,10 +711,9 @@ impl Od {
 
 impl Sink for Od {
     fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
-        self.block.extend_from_slice(data);
-        while self.block.len() >= self.bpl {
-            self.line_full(out)?;
-        }
+        let mut left = std::mem::take(&mut self.block);
+        in_lines(&mut left, data, self.bpl, |blk| self.line_full(blk, out))?;
+        self.block = left;
         Ok(())
     }
     fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -942,6 +942,27 @@ enum HdFmt {
     Hex2,
 }
 
+/// Hex digits, two per byte. (`format!` for each byte took most of the
+/// time of a dump.)
+fn push_hex(s: &mut String, bytes: &[u8], upper: bool) {
+    let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    for b in bytes {
+        s.push(digits[usize::from(b >> 4)] as char);
+        s.push(digits[usize::from(b & 15)] as char);
+    }
+}
+
+/// Hand `data`, after what was left over last time, to `line` in pieces of
+/// `size` bytes; what remains stays in `left`.
+fn in_lines(left: &mut Vec<u8>, data: &[u8], size: usize, mut line: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut buf = std::mem::take(left);
+    buf.extend_from_slice(data);
+    let mut lines = buf.chunks_exact(size);
+    (&mut lines).try_for_each(&mut line)?;
+    *left = lines.remainder().to_vec();
+    Ok(())
+}
+
 struct Hexdump {
     fmts: Vec<HdFmt>,
     verbose: bool,
@@ -977,7 +998,10 @@ impl Hexdump {
                     s.push_str(&format!("{:08x}  ", self.offset));
                     for i in 0..16 {
                         match d.get(i) {
-                            Some(b) => s.push_str(&format!("{b:02x} ")),
+                            Some(&b) => {
+                                push_hex(&mut s, &[b], false);
+                                s.push(' ');
+                            }
                             None => s.push_str("   "),
                         }
                         if i == 7 {
@@ -999,18 +1023,24 @@ impl Hexdump {
                             s.push_str(&format!(" {:>3}", hd_char(b)));
                         }
                     }
+                    // (A short last line is as wide as the others.)
+                    s.extend(std::iter::repeat_n(' ', 4 * (16 - d.len())));
                 }
                 HdFmt::Default | HdFmt::Dec2 | HdFmt::Oct2 | HdFmt::Hex2 => {
                     s.push_str(&format!("{:07x}", self.offset));
                     for pair in d.chunks(2) {
                         let v = pair[0] as u16 | (*pair.get(1).unwrap_or(&0) as u16) << 8;
                         match f {
-                            HdFmt::Default => s.push_str(&format!(" {v:04x}")),
-                            HdFmt::Hex2 => s.push_str(&format!("    {v:04x}")),
+                            HdFmt::Default | HdFmt::Hex2 => {
+                                s.push_str(if *f == HdFmt::Default { " " } else { "    " });
+                                push_hex(&mut s, &v.to_be_bytes(), false);
+                            }
                             HdFmt::Dec2 => s.push_str(&format!("   {v:05}")),
                             _ => s.push_str(&format!("  {v:06o}")),
                         }
                     }
+                    let width = if *f == HdFmt::Default { 5 } else { 8 };
+                    s.extend(std::iter::repeat_n(' ', width * (8 - d.len().div_ceil(2))));
                 }
             }
             s.push('\n');
@@ -1022,22 +1052,25 @@ impl Hexdump {
 
 impl Sink for Hexdump {
     fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
-        self.block.extend_from_slice(data);
         self.total += data.len() as u64;
-        while self.block.len() >= 16 {
-            let blk: Vec<u8> = self.block.drain(..16).collect();
-            if !self.verbose && self.prev.as_deref() == Some(&blk[..]) {
+        let mut left = std::mem::take(&mut self.block);
+        in_lines(&mut left, data, 16, |blk| {
+            if !self.verbose && self.prev.as_deref() == Some(blk) {
                 if !self.in_dup {
                     out.write_all(b"*\n")?;
                     self.in_dup = true;
                 }
             } else {
                 self.in_dup = false;
-                self.print_block(&blk, out)?;
-                self.prev = Some(blk);
+                self.print_block(blk, out)?;
+                let prev = self.prev.get_or_insert_default();
+                prev.clear();
+                prev.extend_from_slice(blk);
             }
             self.offset += 16;
-        }
+            Ok(())
+        })?;
+        self.block = left;
         Ok(())
     }
     fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -1186,48 +1219,39 @@ struct Xxd {
     offset: u64,
     block: Vec<u8>,
     total: u64,
-    skipping: bool,
+    /// -a: how many lines of zeros in a row, and the second and last.
+    zeros: u64,
+    second: String,
+    last: String,
     first_inc: bool,
 }
 
 impl Xxd {
-    fn hex2(&self, b: u8, s: &mut String) {
-        if self.upper {
-            s.push_str(&format!("{b:02X}"));
-        } else {
-            s.push_str(&format!("{b:02x}"));
-        }
-    }
-
-    fn line(&mut self, d: &[u8], out: &mut dyn Write) -> io::Result<()> {
-        let mut s = String::with_capacity(128);
+    fn line(&mut self, d: &[u8], s: &mut String) {
         match self.mode {
             XMode::Plain => {
-                for &b in d {
-                    self.hex2(b, &mut s);
-                }
+                push_hex(s, d, self.upper);
                 s.push('\n');
             }
             XMode::Include => {
-                s.push_str("  ");
-                let items: Vec<String> =
-                    d.iter().map(|b| if self.upper { format!("0X{b:02X}") } else { format!("0x{b:02x}") }).collect();
-                s.push_str(&items.join(", "));
-                // Separator for the previous line is handled by `first_inc`.
                 if !self.first_inc {
-                    out.write_all(b",\n")?;
+                    s.push_str(",\n");
                 }
                 self.first_inc = false;
-                out.write_all(s.as_bytes())?;
-                return Ok(());
+                s.push_str("  ");
+                for (i, &b) in d.iter().enumerate() {
+                    s.push_str(match (i, self.upper) {
+                        (0, false) => "0x",
+                        (0, true) => "0X",
+                        (_, false) => ", 0x",
+                        (_, true) => ", 0X",
+                    });
+                    push_hex(s, &[b], self.upper);
+                }
             }
             XMode::Normal | XMode::Bits => {
                 let addr = self.offset + self.disp_off;
-                if self.upper && false {
-                    s.push_str(&format!("{addr:08X}:"));
-                } else {
-                    s.push_str(&format!("{addr:08x}:"));
-                }
+                s.push_str(&format!("{addr:08x}:"));
                 let g = if self.group == 0 { self.cols } else { self.group };
                 let per = if self.mode == XMode::Bits { 8 } else { 2 };
                 let mut i = 0;
@@ -1238,7 +1262,7 @@ impl Xxd {
                         // Bytes of the group in reverse order, right-aligned.
                         for k in (i..gend).rev() {
                             match d.get(k) {
-                                Some(&b) => self.hex2(b, &mut s),
+                                Some(&b) => push_hex(s, &[b], self.upper),
                                 None => s.push_str("  "),
                             }
                         }
@@ -1249,7 +1273,7 @@ impl Xxd {
                                     if per == 8 {
                                         s.push_str(&format!("{b:08b}"));
                                     } else {
-                                        self.hex2(b, &mut s)
+                                        push_hex(s, &[b], self.upper);
                                     }
                                 }
                                 None => s.extend(std::iter::repeat_n(' ', per)),
@@ -1265,75 +1289,63 @@ impl Xxd {
                 s.push('\n');
             }
         }
-        out.write_all(s.as_bytes())
     }
 
-    fn emit(&mut self, blk: Vec<u8>, out: &mut dyn Write) -> io::Result<()> {
-        if self.autoskip && matches!(self.mode, XMode::Normal | XMode::Bits) && blk.len() == self.cols && blk.iter().all(|&b| b == 0) {
-            if self.skipping {
-                self.offset += blk.len() as u64;
-                return Ok(());
-            }
-            // First nul line is printed; subsequent ones become '*'.
-            self.skipping = true;
-            self.line(&blk, out)?;
-            self.offset += blk.len() as u64;
-            return Ok(());
-        }
-        self.skipping = false;
-        self.line(&blk, out)?;
+    /// Print a line; with -a, like xxd: of a run of zero lines the first
+    /// and then `*` (or the second, if there are just two).
+    fn emit(&mut self, blk: &[u8], out: &mut dyn Write) -> io::Result<()> {
+        let zero = self.autoskip && blk.len() == self.cols && matches!(self.mode, XMode::Normal | XMode::Bits) && blk.iter().all(|&b| b == 0);
+        let mut s = std::mem::take(&mut self.last);
+        s.clear();
+        self.line(blk, &mut s);
         self.offset += blk.len() as u64;
+        if !zero {
+            self.end_zeros(out)?;
+            self.zeros = 0;
+        }
+        if !zero || self.zeros == 0 {
+            out.write_all(s.as_bytes())?;
+        }
+        if zero {
+            self.zeros += 1;
+            if self.zeros == 2 {
+                self.second.clone_from(&s);
+            }
+        }
+        self.last = s;
         Ok(())
+    }
+
+    fn end_zeros(&self, out: &mut dyn Write) -> io::Result<()> {
+        match self.zeros {
+            0 | 1 => Ok(()),
+            2 => out.write_all(self.second.as_bytes()),
+            _ => out.write_all(b"*\n"),
+        }
     }
 }
 
 impl Sink for Xxd {
     fn feed(&mut self, data: &[u8], out: &mut dyn Write) -> io::Result<()> {
         self.total += data.len() as u64;
-        self.block.extend_from_slice(data);
-        while self.block.len() >= self.cols {
-            let blk: Vec<u8> = self.block.drain(..self.cols).collect();
-            let was_skipping = self.skipping;
-            let zero = blk.iter().all(|&b| b == 0);
-            if self.autoskip && was_skipping && zero && matches!(self.mode, XMode::Normal | XMode::Bits) {
-                // Print '*' once when the run of nul lines starts repeating.
-                if self.skipping {
-                    out.write_all(b"*\n")?;
-                    self.skipping = false;
-                    // Mark as in-run without printing again.
-                    self.offset += blk.len() as u64;
-                    self.block_skip_run(out)?;
-                    continue;
-                }
-            }
-            self.emit(blk, out)?;
-        }
+        let mut left = std::mem::take(&mut self.block);
+        in_lines(&mut left, data, self.cols, |blk| self.emit(blk, out))?;
+        self.block = left;
         Ok(())
     }
     fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
         if !self.block.is_empty() {
             let blk = std::mem::take(&mut self.block);
-            self.skipping = false;
-            self.line(&blk, out)?;
-            self.offset += blk.len() as u64;
+            self.emit(&blk, out)?;
+        } else if self.zeros > 1 {
+            // Zeros up to the end: the last line shows where that is.
+            self.zeros -= 1;
+            self.end_zeros(out)?;
+            out.write_all(self.last.as_bytes())?;
         }
         if self.mode == XMode::Include && !self.first_inc {
             out.write_all(b"\n")?;
         }
-        Ok(())
-    }
-}
-
-impl Xxd {
-    /// Consume further all-nul full lines silently after a '*'.
-    fn block_skip_run(&mut self, _out: &mut dyn Write) -> io::Result<()> {
-        while self.block.len() >= self.cols && self.block[..self.cols].iter().all(|&b| b == 0) {
-            self.block.drain(..self.cols);
-            self.offset += self.cols as u64;
-        }
-        // Remain in "run" state so the next nul lines from later reads are
-        // also skipped.
-        self.skipping = true;
         Ok(())
     }
 }
@@ -1584,7 +1596,9 @@ pub fn xxd(args: &[String], ctx: &mut Ctx) -> i32 {
         offset: skip,
         block: Vec::new(),
         total: 0,
-        skipping: false,
+        zeros: 0,
+        second: String::new(),
+        last: String::new(),
         first_inc: true,
     };
     let cname = name.unwrap_or_else(|| xxd_c_name(&infile, cap));
@@ -1943,8 +1957,8 @@ mod tests {
             run(hexdump, &["hexdump", "-C"], b"abc\n").1,
             format!("00000000  61 62 63 0a{}|abc.|\n00000004\n", " ".repeat(39))
         );
-        assert_eq!(run(hexdump, &["hexdump"], b"abc\n").1, "0000000 6261 0a63\n0000004\n");
-        assert_eq!(run(hexdump, &["hexdump"], b"abc").1, "0000000 6261 0063\n0000003\n");
+        assert_eq!(run(hexdump, &["hexdump"], b"abc\n").1, format!("0000000 6261 0a63{}\n0000004\n", " ".repeat(30)));
+        assert_eq!(run(hexdump, &["hexdump"], b"abc").1, format!("0000000 6261 0063{}\n0000003\n", " ".repeat(30)));
         assert_eq!(run(hexdump, &["hexdump"], b"").1, "");
         let full = run(hexdump, &["hexdump", "-C"], b"Hello World\n\0\0\0\0").1;
         assert_eq!(full, "00000000  48 65 6c 6c 6f 20 57 6f  72 6c 64 0a 00 00 00 00  |Hello World.....|\n00000010\n");
@@ -1954,8 +1968,8 @@ mod tests {
             "00000000  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|\n*\n00000030\n"
         );
         assert_eq!(run(hexdump, &["hexdump", "-C", "-s", "1", "-n", "2"], b"abcd").1, format!("00000001  62 63{}|bc|\n00000003\n", " ".repeat(45)));
-        assert_eq!(run(hexdump, &["hexdump", "-c"], b"a\n").1, "0000000   a  \\n\n0000002\n");
-        assert_eq!(run(hexdump, &["hexdump", "-x"], b"ab").1, "0000000    6261\n0000002\n");
+        assert_eq!(run(hexdump, &["hexdump", "-c"], b"a\n").1, format!("0000000   a  \\n{}\n0000002\n", " ".repeat(56)));
+        assert_eq!(run(hexdump, &["hexdump", "-x"], b"ab").1, format!("0000000    6261{}\n0000002\n", " ".repeat(56)));
     }
 
     #[test]
@@ -1967,6 +1981,15 @@ mod tests {
         assert_eq!(run(xxd, &["xxd", "-ps"], &[0u8; 31]).1, format!("{}\n00\n", "00".repeat(30)));
         assert_eq!(run(xxd, &["xxd", "-u", "-p"], b"\xab").1, "AB\n");
         assert_eq!(run(xxd, &["xxd", "-r", "-p"], b"6162 630a\n").1, "abc\n");
+        // -a: two lines of zeros stay, of more one, `*` and at the end the last.
+        for (zeros, text, want) in [(1, "", "00 10"), (2, "", "00 10 20"), (3, "", "00 10 20 30"), (4, "", "00 10 * 40"), (3, "end", "00 10 * 40"), (2, "end", "00 10 20 30"), (9000, "end", "00 10 * 23290")] {
+            let mut d = vec![0u8; 16 + 16 * zeros];
+            d[0] = b'x';
+            d.extend_from_slice(text.as_bytes());
+            let o = run(xxd, &["xxd", "-a"], &d).1;
+            let at: Vec<&str> = o.lines().map(|l| l.split(':').next().unwrap().trim_start_matches("000000").trim_start_matches("000")).collect();
+            assert_eq!(at.join(" "), want, "{zeros} {text}");
+        }
         let dump = run(xxd, &["xxd"], b"The quick brown fox jumps over the lazy dog\n").1;
         assert_eq!(run(xxd, &["xxd", "-r"], dump.as_bytes()).1, "The quick brown fox jumps over the lazy dog\n");
         assert_eq!(run(xxd, &["xxd", "-c", "4", "-g", "1"], b"abcde").1, "00000000: 61 62 63 64  abcd\n00000004: 65           e\n");

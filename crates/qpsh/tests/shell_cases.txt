@@ -1943,3 +1943,205 @@ its own 124: 124
 INT 124
 INT, background 124
 [exit 0]
+
+=== substring-and-split-edges
+--- script
+LC_ALL=C.UTF-8
+p() { printf '<%s>' "$@"; echo; }
+for s in abcdef 'čć日x' '' 'a*b?[c]\(d)|@+!' $'t\ta\nb  c'; do
+  for o in 0 2 -1 -3 50 -50; do
+    p "${s:o}" "${s:o:1}" "${s: o:0}" "${s: o:50}"
+    x=$(p "${s:o:-2}" 2>&1); p "${x##*: }"
+  done
+  case x$s in *"${s:1:3}"*) echo part ;; esac
+  p "${s#"${s:0:2}"}" "${s//"${s:1:1}"/_}" ${#s}
+  [[ $s == "$s" ]] && echo eq; [[ x == "$s" ]] || echo ne
+  for IFS in $' \t\n' , ab $' \t' ''; do p $s; p "$s" x$s$s; done; IFS=$' \t\n'
+done
+v='a,b,,c'; IFS=,; p $v; p $v,; IFS=$' \t\n'; e=; p $e; p "$e"; p $e"$e"; p a$e
+touch 'a@b' a1b; s='a?b'; p $s; p "$s"; p a"?"b; p ${s:0:2}*
+--- expect
+<abcdef><a><><abcdef>
+<<abcd>>
+<cdef><c><><cdef>
+<<cd>>
+<f><f><><f>
+case.sh: line 6: -2: substring expression < 0
+<>
+<def><d><><def>
+<<d>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+part
+<cdef><a_cdef><6>
+eq
+ne
+<abcdef>
+<abcdef><xabcdefabcdef>
+<abcdef>
+<abcdef><xabcdefabcdef>
+<><><cdef>
+<abcdef><x><><cdef><><cdef>
+<abcdef>
+<abcdef><xabcdefabcdef>
+<abcdef>
+<abcdef><xabcdefabcdef>
+<čć日x><č><><čć日x>
+<<čć>>
+<日x><日><><日x>
+<<>>
+<x><x><><x>
+case.sh: line 6: -2: substring expression < 0
+<>
+<ć日x><ć><><ć日x>
+<<ć>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+part
+<日x><č_日x><4>
+eq
+ne
+<čć日x>
+<čć日x><xčć日xčć日x>
+<čć日x>
+<čć日x><xčć日xčć日x>
+<čć日x>
+<čć日x><xčć日xčć日x>
+<čć日x>
+<čć日x><xčć日xčć日x>
+<čć日x>
+<čć日x><xčć日xčć日x>
+<><><><>
+case.sh: line 6: -2: substring expression < 0
+<>
+<><><><>
+<<>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+part
+<><><0>
+eq
+ne
+<>
+<><x>
+<>
+<><x>
+<>
+<><x>
+<>
+<><x>
+<>
+<><x>
+<a*b?[c]\(d)|@+!><a><><a*b?[c]\(d)|@+!>
+<<a*b?[c]\(d)|@>>
+<b?[c]\(d)|@+!><b><><b?[c]\(d)|@+!>
+<<b?[c]\(d)|@>>
+<!><!><><!>
+case.sh: line 6: -2: substring expression < 0
+<>
+<@+!><@><><@+!>
+<<@>>
+<><><><>
+<<>>
+<><><><>
+<<>>
+part
+<b?[c]\(d)|@+!><a_b?[c]\(d)|@+!><15>
+eq
+ne
+<a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!><xa*b?[c]\(d)|@+!a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!><xa*b?[c]\(d)|@+!a*b?[c]\(d)|@+!>
+<><case.sh><?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!><x><case.sh><?[c]\(d)|@+!><case.sh><?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!><xa*b?[c]\(d)|@+!a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!>
+<a*b?[c]\(d)|@+!><xa*b?[c]\(d)|@+!a*b?[c]\(d)|@+!>
+<t	a
+b  c><t><><t	a
+b  c>
+<<t	a
+b >>
+<a
+b  c><a><><a
+b  c>
+<<a
+b >>
+<c><c><><c>
+case.sh: line 6: -2: substring expression < 0
+<>
+<  c>< ><><  c>
+<< >>
+<><><><>
+<<>>
+<><><><>
+<<>>
+part
+<a
+b  c><t_a
+b  c><8>
+eq
+ne
+<t><a><b><c>
+<t	a
+b  c><xt><a><b><ct><a><b><c>
+<t	a
+b  c>
+<t	a
+b  c><xt	a
+b  ct	a
+b  c>
+<t	><
+><  c>
+<t	a
+b  c><xt	><
+><  ct	><
+><  c>
+<t><a
+b><c>
+<t	a
+b  c><xt><a
+b><ct><a
+b><c>
+<t	a
+b  c>
+<t	a
+b  c><xt	a
+b  ct	a
+b  c>
+<a><b><><c>
+<a><b><><c,>
+<>
+<>
+<>
+<a>
+<a1b><a@b>
+<a?b>
+<a?b>
+<a1b><a@b>
+[exit 0]
+
+=== touched-file-is-not-newer-than-one-written-after
+--- script
+# (From bash on Linux: the touch of MSYS2 is ahead of its file system.)
+n=0; m=0
+for ((i = 0; i < 60; i++)); do
+  echo old > a; touch a; echo x > b$i; [ a -nt b$i ] && n=$((n + 1))
+  touch a; touch c$i; [ a -nt c$i ] && m=$((m + 1))
+done
+echo "$n $m"
+--- expect
+0 0
+[exit 0]
