@@ -552,6 +552,11 @@ fn install(args: &[String]) -> i32 {
     for n in names {
         // link.exe would shadow MSVC's linker for CMake, meson, ...
         if shell::lookup::WEAK_APPLETS.contains(&n) {
+            // Early versions did install it.
+            let old = dir.join(format!("{n}.exe"));
+            if std::fs::read(&old).is_ok_and(|b| b.windows(14).any(|w| w == b"QPSH_NOARGCONV")) {
+                let _ = std::fs::remove_file(&old);
+            }
             continue;
         }
         if !all && sys32.join(format!("{n}.exe")).exists() {

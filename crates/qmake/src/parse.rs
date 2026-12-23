@@ -585,7 +585,7 @@ impl Make {
     fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
         let mut words = name_words(s);
-        if s.contains('(') {
+        if ar::has_group(s) {
             words = ar::join_groups(words);
         }
         for w in words {

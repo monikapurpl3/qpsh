@@ -27,6 +27,12 @@ pub fn member(name: &str) -> &str {
     split(name).map_or(name, |(_, m)| m)
 }
 
+/// Whether [`join_groups`] has something to do: a `(` with a blank before
+/// its `)`. The `.d` files of compilers are full of `Program Files (x86)`.
+pub fn has_group(s: &str) -> bool {
+    s.match_indices('(').any(|(p, _)| p > 0 && s[p + 1..].find([')', ' ', '\t']).is_some_and(|e| s.as_bytes()[p + 1 + e] != b')'))
+}
+
 /// Put `lib.a(x.o y.o)`, which was split at the blanks, together as
 /// `lib.a(x.o)` and `lib.a(y.o)`.
 pub fn join_groups(words: Vec<String>) -> Vec<String> {
@@ -166,6 +172,9 @@ mod tests {
         assert_eq!(groups("lib.a( x.o y.o ) l(z)"), "lib.a(x.o) lib.a(y.o) l(z)");
         assert_eq!(groups("lib.a(x.o y.o"), "lib.a(x.o y.o");
         assert_eq!(groups("(%.o %.p)"), "(%.o %.p)");
+        for (s, want) in [("a.a(x y)", true), ("a.a( x)", true), ("b a.a(x) c", false), ("C:/Program\\ Files\\ (x86)/a.h b.h", false), ("(%.o %.p)", false)] {
+            assert_eq!(has_group(s), want, "{s}");
+        }
     }
 
     #[test]
