@@ -126,7 +126,7 @@ node, cargo. `.bat`, `.cmd` and `.ps1` files run directly.
 
 `perl` is used if it is installed. If not, its first use gets perl from
 conda-forge into organic's global environment, with one line on stderr
-(`QPSH_AUTO_ENV=0` disables this); `qpsh --install` links a `perl.exe`
+(`QPSH_AUTO_PERL=0` disables this); `qpsh --install` links a `perl.exe`
 stand-in, so configure scripts that look for perl find it. Perl's
 `system()`, backticks and pipes run in qpsh when the command has a
 redirection or a pipe (`PERL5SHELL`); without one, Windows perl splits
@@ -217,10 +217,13 @@ pkg-config --cflags --libs libpng zlib
   project with `pixi.toml`, it uses pixi.
 * Tools go global: `organic add -g ninja nasm`.
 * Downloads are checked against the SHA-256 in the channel's index and in
-  `organic.lock`; packages aren't signed. A project's own `.organic`,
-  `.pixi` or `vcpkg_installed` folder goes in front of `PATH` on `cd`, so in a
-  project you don't trust set `ORGANIC_AUTO=0` first, in the environment
-  or before the `cd`.
+  `organic.lock`; packages aren't signed.
+* A project's folders go in front of `PATH` on `cd`, but only those organic
+  made on this PC. For a `.organic`, `.pixi` or `vcpkg_installed` from
+  elsewhere qpsh says `organic: not using ...`. `organic allow` in the
+  project uses it from then on. That lets the project's programs replace the
+  user's, so don't run it unasked: tell the user, or delete `.organic`
+  and let `organic sync` make a new one.
 * Python packages are refused: use pip or uv.
 * organic adds the `-devel` package by itself when a library ships its
   headers separately, and makes `-lfoo` find `libfoo.lib`.

@@ -113,6 +113,8 @@ pub fn get(url: &str, if_none_match: Option<&str>, progress: &mut dyn FnMut(u64,
         match get_once(s, host, port, path, secure, if_none_match, progress) {
             Ok(r) if r.status >= 500 => last_err = format!("HTTP {} for {url}", r.status),
             Ok(r) => return Ok(r),
+            // ERROR_WINHTTP_INVALID_URL, _UNRECOGNIZED_SCHEME: always so.
+            Err(e) if e.contains("(error 12005)") || e.contains("(error 12006)") => return Err(format!("{e} ({url})")),
             Err(e) => last_err = format!("{e} ({url})"),
         }
     }

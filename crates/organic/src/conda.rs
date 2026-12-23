@@ -453,6 +453,21 @@ pub struct Channel {
     records: Mutex<HashMap<String, Arc<Vec<Record>>>>,
 }
 
+/// What the user should know, for whoever has their stderr. (The process's
+/// own isn't: qpsh runs organic in shells whose stderr is redirected.)
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn warn(s: String) {
+    let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.contains(&s) {
+        w.push(s);
+    }
+}
+
+pub fn take_warnings() -> Vec<String> {
+    std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 static HOME: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Take ORGANIC_HOME from the caller's environment (qpsh's variables are
@@ -504,7 +519,7 @@ impl Channel {
             let etag = std::fs::read_to_string(&etag_file).ok();
             let url = format!("{}/{subdir}/repodata_shards.msgpack.zst", self.base);
             if url.starts_with("http://") && self.subdirs.first().is_some_and(|s| s == subdir) {
-                eprintln!("organic: warning: {} isn't encrypted: anyone on the way can change its packages and their hashes", self.base);
+                warn(format!("{} isn't encrypted: anyone on the way can change its packages and their hashes", self.base));
             }
             match net::get(&url, if data.is_some() { etag.as_deref() } else { None }, &mut |_, _| {}) {
                 Ok(r) if r.status == 304 => {
@@ -517,9 +532,9 @@ impl Channel {
                     }
                     data = Some(r.body);
                 }
-                Ok(r) if data.is_some() => eprintln!("organic: warning: HTTP {} refreshing {url}; using the cached index", r.status),
+                Ok(r) if data.is_some() => warn(format!("HTTP {} refreshing {url}; using the cached index", r.status)),
                 Ok(r) => return Err(format!("HTTP {} for {url}", r.status)),
-                Err(e) if data.is_some() => eprintln!("organic: warning: {e}; using the cached index"),
+                Err(e) if data.is_some() => warn(format!("{e}; using the cached index")),
                 Err(e) => return Err(e),
             }
         }

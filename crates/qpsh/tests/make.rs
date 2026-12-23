@@ -132,6 +132,7 @@ fn run_case(c: &Case, root: &Path, bless: Option<&str>) -> String {
             .current_dir(&dir)
             .env("QMAKE_PROGRESS", "0")
             .env("QPSH_AUTO_ENV", "0")
+            .env("QPSH_AUTO_PERL", "0")
             .env("QMAKE_HINTS", "0")
             .env_remove("MAKEFLAGS")
             .env_remove("MAKELEVEL")

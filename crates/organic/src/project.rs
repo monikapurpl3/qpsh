@@ -325,7 +325,11 @@ pub struct Ui<'a> {
 
 impl Ui<'_> {
     pub fn say(&self, s: &str) {
-        let _ = writeln!(self.err.lock().unwrap(), "organic: {s}");
+        let mut err = self.err.lock().unwrap();
+        for w in crate::conda::take_warnings() {
+            let _ = writeln!(err, "organic: warning: {w}");
+        }
+        let _ = writeln!(err, "organic: {s}");
     }
 }
 

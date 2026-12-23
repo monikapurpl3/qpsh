@@ -256,13 +256,13 @@ static PROVISIONED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// `tool` now resolves in `sh`.
 pub fn provision(sh: &mut Shell, tool: &str) -> bool {
     let Some(&(_, pkg)) = PROVIDED_TOOLS.iter().find(|(c, _)| *c == tool) else { return false };
-    if sh.get("QPSH_AUTO_ENV").as_deref() == Some("0") {
+    if sh.get("QPSH_AUTO_PERL").as_deref() == Some("0") {
         return false;
     }
     let mut done = PROVISIONED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.iter().any(|p| p == pkg) {
         done.push(pkg.to_string());
-        let _ = writeln!(sh.stderr(), "qpsh: {tool} is not installed; getting {pkg} from conda-forge into organic's global environment (once; set QPSH_AUTO_ENV=0 to disable)");
+        let _ = writeln!(sh.stderr(), "qpsh: {tool} is not installed; getting {pkg} from conda-forge into organic's global environment (once; set QPSH_AUTO_PERL=0 to disable)");
         let Some((f, canon)) = crate::applets::find("organic") else { return false };
         let argv: Vec<String> = ["organic", "add", "-g", pkg].iter().map(|s| s.to_string()).collect();
         if crate::host::run_applet(sh, f, canon, &argv) != 0 {
@@ -311,11 +311,14 @@ pub fn family_env(sh: &Shell) -> Vec<(String, String)> {
 /// was found (None = not found). Returns true if the environment changed,
 /// in which case the caller should resolve the command again.
 pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
+    if path.is_none() && PROVIDED_TOOLS.iter().any(|(c, _)| *c == base) {
+        return provision(sh, &base);
+    }
     if sh.get("QPSH_AUTO_ENV").as_deref() == Some("0") {
         return false;
     }
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
     // The MSVC environment is loaded when vcvars' marker is missing (LIB
     // alone may hold organic's prefix directories).
     let lib_unset = sh.get("VCToolsInstallDir").is_none_or(|v| v.trim().is_empty());
@@ -365,9 +368,6 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
             let _ = writeln!(sh.stderr(), "qpsh: loaded the MSVC x64 environment for '{base}' (set QPSH_AUTO_ENV=0 to disable)");
         }
         return true;
-    }
-    if path.is_none() && PROVIDED_TOOLS.iter().any(|(c, _)| *c == base) {
-        return provision(sh, &base);
     }
     if intel && !ONEAPI_FAILED.load(Ordering::Relaxed) {
         let st = oneapi(sh, &["-q".to_string()]);
@@ -556,9 +556,29 @@ pub fn organic_refresh(sh: &mut Shell) {
     // Only the variables detection reads (building the whole environment
     // on every cd costs more than the lookups).
     let env: Vec<(String, String)> = organic::DETECT_VARS.iter().filter_map(|&k| sh.get(k).map(|v| (k.to_string(), v))).collect();
-    let act = if off { std::sync::Arc::new((Vec::new(), organic::entries(&[]))) } else { organic::activation(&sh.cwd, &env) };
+    let act = if off { std::sync::Arc::new((Vec::new(), organic::entries(&[]), Vec::new())) } else { organic::activation(&sh.cwd, &env) };
     let (prefixes, wanted) = (&act.0, act.1.clone());
     let key: String = wanted.iter().map(|(v, e)| format!("{v}={}", e.join(";"))).collect::<Vec<_>>().join("|");
+    // Said on entering it at a prompt; by scripts once, whatever shells
+    // and subshells they start.
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let blocked = act.2.first().map(|p| p.source.clone()).unwrap_or_default();
+    if blocked != sh.organic_blocked {
+        let prompt = sh.interactive && sh.subshell == 0;
+        let first = || {
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            let new = !said.contains(&blocked) && sh.get("ORGANIC_BLOCKED").as_deref() != Some(&blocked);
+            said.push(blocked.clone());
+            new
+        };
+        if !blocked.is_empty() && (first() || prompt) {
+            let (on, off) = if prompt { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
+            let labels: Vec<String> = act.2.iter().map(|p| p.label()).collect();
+            let _ = writeln!(sh.stderr(), "{on}organic: not using {} in {blocked}: {}{off}", labels.join(", "), organic::UNTRUSTED);
+            let _ = sh.set_exported("ORGANIC_BLOCKED", blocked.clone());
+        }
+        sh.organic_blocked = blocked;
+    }
     if key == sh.organic_key {
         return;
     }

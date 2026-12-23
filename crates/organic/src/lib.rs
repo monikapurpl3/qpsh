@@ -15,10 +15,11 @@ pub mod prefix;
 pub mod project;
 pub mod scan;
 pub mod toolchain;
+pub mod trust;
 pub mod value;
 
 pub use toolchain::{family_from, Family};
-pub use prefix::{activation, generation, detect, entries, invalidate, prepend, remove, split_list, Activation, Kind, Prefix, DETECT_VARS};
+pub use prefix::{activation, generation, detect, untrusted, entries, invalidate, prepend, remove, split_list, Activation, Kind, Prefix, DETECT_VARS};
 
 use std::io::Write;
 use std::path::Path;
@@ -60,6 +61,10 @@ Usage: organic [COMMAND]
   organic pkg-config ARGS...
                        same as pkg-config
 
+  organic allow [DIR]  use the libraries and programs that came with this
+                       project, or that pixi or vcpkg put there
+  organic deny [DIR]   don't, also not those organic installed
+
   organic toolchain [NAME]
                        whose C++ libraries this project uses: msvc (MSVC,
                        clang, Intel), gnu (MinGW gcc), llvm-mingw or zig;
@@ -83,7 +88,8 @@ Prefixes come from, nearest project first: organic.toml + .organic/env,
 .pixi/envs/<env>, vcpkg.json with vcpkg_installed/<triplet>, then
 CONDA_PREFIX, VCPKG_ROOT/installed/<triplet>, ORGANIC_PREFIX (a ;-list) and
 the global environment. qpsh applies them when you cd into a project
-(ORGANIC_AUTO=0 turns that off).
+(ORGANIC_AUTO=0 turns that off), if organic made them on this PC or you
+allowed them: their programs come before yours in PATH.
 ";
 
 /// Installed packages: conda-meta records, vcpkg's info lists, else .pc files.
@@ -137,6 +143,9 @@ pub fn organic_main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     // Prefixes may appear or change: the shell's cached detection is stale.
     invalidate();
     let st = organic_cmd(args, ctx);
+    for w in conda::take_warnings() {
+        let _ = writeln!(ctx.stderr, "organic: warning: {w}");
+    }
     invalidate();
     st
 }
@@ -162,10 +171,17 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         }
         "status" => {
             let ps = detect(cwd, env);
+            let blocked = untrusted(cwd, env);
             let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
+            for p in &blocked {
+                let _ = writeln!(out, "{:<22} {}  (not used: `organic allow` if you trust this project)", p.label(), rel(&p.root, cwd));
+            }
             let (family, why) = family_from(cwd, env);
             if family.mingw() {
                 let _ = writeln!(out, "Libraries for {} ({why})", family.compiler());
+            }
+            if ps.is_empty() && !blocked.is_empty() {
+                return 0;
             }
             if ps.is_empty() {
                 let _ = writeln!(out, "No library prefixes here.");
@@ -251,6 +267,9 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             // shell may already have the entries applied).
             let style = args.get(2).map(|s| s.as_str()).unwrap_or("--sh");
             let ps = detect(cwd, env);
+            for p in untrusted(cwd, env) {
+                let _ = writeln!(ctx.stderr, "organic: leaving out {} ({UNTRUSTED})", rel(&p.root, cwd));
+            }
             let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
             for (var, add) in entries(&ps) {
                 if add.is_empty() {
@@ -274,6 +293,7 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         "scan" => scan_cmd(&args[2..], ctx),
         "info" | "show" => info(&args[2..], ctx),
         "toolchain" => toolchain_cmd(&args[2..], ctx),
+        "allow" | "deny" => trust_cmd(cmd, &args[2..], ctx),
         "clean" => clean(ctx),
         other => {
             let _ = writeln!(ctx.stderr, "organic: unknown command '{other}' (try `organic help`)");
@@ -361,6 +381,24 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     let natural = project::find(&cwd, global, None);
     let vcpkg_flag = force == Some(Backend::Vcpkg) && natural.backend == Backend::Conda;
     let p = if vcpkg_flag { natural } else { project::find(&cwd, global, force) };
+    let made = p.root.join(match p.backend {
+        Backend::Conda => ".organic",
+        Backend::Vcpkg => "vcpkg_installed",
+        Backend::Pixi => ".pixi",
+    });
+    // What organic makes here is used from now on; what was there already
+    // doesn't become trusted by adding to it.
+    let _new = match if p.global { Ok(None) } else { trust::make(&made).map(Some) } {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = writeln!(ctx.stderr, "organic: {e}");
+            return 1;
+        }
+    };
+    if !p.global && p.backend == Backend::Conda && !trust::trusted(&trust::deciding(&made, &p.root)) {
+        let _ = writeln!(ctx.stderr, "organic: not using {}: {UNTRUSTED}\norganic: or delete it, and `organic {cmd}` makes a new one", rel(&made, &cwd));
+        return 1;
+    }
     let res = match p.backend {
         Backend::Vcpkg => project::vcpkg_cmd(ctx, &p, action, &names),
         Backend::Pixi => project::pixi_cmd(ctx, &p, action, &names),
@@ -497,6 +535,67 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             let _ = writeln!(ctx.stderr, "organic: {e}");
+            1
+        }
+    }
+}
+
+/// Why a project's libraries aren't used.
+pub const UNTRUSTED: &str = "no record that organic made it on this PC; `organic allow` if you trust this project";
+
+/// `organic allow [DIR]`, `organic deny [DIR]`.
+fn trust_cmd(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
+    let dir = args.first().map(|d| ctx.path(d)).unwrap_or_else(|| ctx.cwd.to_path_buf());
+    if args.len() > 1 || args.first().is_some_and(|a| a.starts_with('-')) {
+        let _ = writeln!(ctx.stderr, "Usage: organic {cmd} [DIR]");
+        return 2;
+    }
+    if !dir.is_dir() {
+        let _ = writeln!(ctx.stderr, "organic: {cmd}: {}: not a directory", qcore::display_path(&dir));
+        return 1;
+    }
+    let new = || Some(project::find(&dir, false, None).root).filter(|r| r.join("pixi.toml").is_file());
+    let Some(root) = prefix::project_root(&dir).or_else(new) else {
+        let _ = writeln!(ctx.stderr, "organic: {cmd}: no project here (organic.toml, vcpkg.json or pixi.toml)");
+        return 1;
+    };
+    let name = qcore::display_path(&root);
+    let made = [".organic", ".pixi", "vcpkg_installed"].map(|d| root.join(d));
+    let res = if cmd == "deny" {
+        let mut dirs: Vec<&Path> = made.iter().map(|d| d.as_path()).collect();
+        dirs.push(&root);
+        trust::deny(&dirs).map(|was| if was { format!("no longer using the libraries in {name}") } else { format!("{name} wasn't allowed") })
+    } else {
+        let before = untrusted(&dir, ctx.env);
+        trust::allow(&root).map(|_| {
+            // Programs that now replace others: what to look at.
+            let bins: Vec<std::path::PathBuf> = before.iter().flat_map(|p| p.bin_dirs()).collect();
+            let path: Vec<String> = prefix::split_list(getenv(ctx.env, "PATH").unwrap_or(""));
+            let mut same: Vec<String> = bins
+                .iter()
+                .filter_map(|d| std::fs::read_dir(d).ok())
+                .flat_map(|rd| rd.flatten())
+                .filter_map(|e| Some(e.file_name().to_string_lossy().to_ascii_lowercase().strip_suffix(".exe")?.to_string()))
+                .filter(|n| path.iter().any(|d| !bins.iter().any(|b| prefix::same_path(b, Path::new(d))) && Path::new(d).join(format!("{n}.exe")).is_file()))
+                .collect();
+            same.sort();
+            same.dedup();
+            let more = same.len().saturating_sub(12);
+            same.truncate(12);
+            let mut s = format!("using the libraries and programs in {name}");
+            if !same.is_empty() {
+                s.push_str(&format!("\norganic: these programs there now come before yours: {}{}", same.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+            }
+            s
+        })
+    };
+    match res {
+        Ok(s) => {
+            let _ = writeln!(ctx.stdout, "organic: {s}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(ctx.stderr, "organic: {cmd}: {e}");
             1
         }
     }

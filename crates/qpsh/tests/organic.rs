@@ -32,6 +32,16 @@ fn msys(p: &Path) -> String {
     format!("/{}{}", s[..1].to_lowercase(), &s[2..])
 }
 
+fn organic_home() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("organic-home")
+}
+
+/// These tests' projects come with libraries, which have to be allowed.
+fn allow(project: &Path) {
+    let out = qpsh("organic allow", project);
+    assert!(out.starts_with(&format!("organic: using the libraries and programs in {}\n", slash(project))), "{out}");
+}
+
 fn qpsh(script: &str, cwd: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_qpsh"))
         .arg("-c")
@@ -51,7 +61,8 @@ fn qpsh(script: &str, cwd: &Path) -> String {
         .env_remove("CXX")
         .env_remove("CONFIG_SITE")
         .env_remove("ORGANIC_TOOLCHAIN")
-        .env("ORGANIC_HOME", Path::new(env!("CARGO_TARGET_TMPDIR")).join("organic-home"))
+        .env_remove("ORGANIC_BLOCKED")
+        .env("ORGANIC_HOME", organic_home())
         .output()
         .unwrap();
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -123,6 +134,7 @@ fn prefix_activation_follows_cd() {
         "prefix=${pcfiledir}/../..\nName: zz\nDescription: test\nVersion: 4.2\nCflags: -I${prefix}/include\nLibs: -L${prefix}/lib -lzz\n",
     )
     .unwrap();
+    allow(&proj);
     let script = "show() { echo \"PKG=${PKG_CONFIG_PATH:-none}\"; echo \"INC=${INCLUDE:-none}\"; echo \"CMAKE=${CMAKE_PREFIX_PATH:-none}\"; }\n\
         show\n\
         cd proj/src; show; pkg-config --modversion zz; pkg-config --libs zz\n\
@@ -147,6 +159,9 @@ fn activation_sees_new_markers_at_once() {
     let root = tmp("organic-marks");
     std::fs::create_dir_all(root.join("p2/vcpkg_installed/x64-windows/include")).unwrap();
     std::fs::create_dir_all(root.join("p2/sub")).unwrap();
+    std::fs::write(root.join("p2/vcpkg.json"), "{}").unwrap();
+    allow(&root.join("p2"));
+    std::fs::remove_file(root.join("p2/vcpkg.json")).unwrap();
     let script = "cd p2/sub; echo \"a ${INCLUDE:-none}\"\n\
         echo '{}' > ../vcpkg.json; cd .; echo \"b ${INCLUDE:-none}\"\n\
         rm ../vcpkg.json; cd .; echo \"c ${INCLUDE:-none}\"\n\
@@ -169,6 +184,7 @@ fn conda_env_path_and_shell_variables() {
         std::fs::create_dir_all(env.join(d)).unwrap();
     }
     std::fs::write(root.join("proj/organic.toml"), "[dependencies]\n").unwrap();
+    allow(&root.join("proj"));
     let script = "cd proj\n\
         IFS=';'; for d in $PATH; do case $d in *proj*) echo \"$d\";; esac; done; unset IFS\n\
         case $PATH in *\\\\*) echo backslash;; *) echo no-backslash;; esac\n\
@@ -197,6 +213,7 @@ fn libraries_follow_the_compiler() {
     std::fs::write(proj.join("show.sh"), "echo \"$1 $C_INCLUDE_PATH\"\n").unwrap();
     std::fs::write(proj.join("cl.sh"), "export CC=cl\necho \"$1 $C_INCLUDE_PATH\"\n").unwrap();
     std::fs::write(proj.join("Makefile"), "all:\n\t@echo \"$(N) $$C_INCLUDE_PATH\"\n").unwrap();
+    allow(&proj);
     let script = "cd proj; echo \"default $C_INCLUDE_PATH\"\n\
         CC=gcc sh show.sh one-command; echo \"after $C_INCLUDE_PATH\"\n\
         make -s N=make-CC CC=gcc; make -s N=make\n\
@@ -230,6 +247,65 @@ fn libraries_follow_the_compiler() {
     assert_eq!(got, want);
 }
 
+/// A project's own programs don't come before the user's until the user
+/// says so: only what organic made on this PC, or `organic allow`.
+#[test]
+fn projects_have_to_be_allowed() {
+    let root = tmp("organic-trust");
+    let make = |p: &Path| {
+        std::fs::create_dir_all(p.join(".organic/env/bin")).unwrap();
+        std::fs::create_dir_all(p.join(".organic/env/Library/include")).unwrap();
+        std::fs::create_dir_all(p.join("sub")).unwrap();
+        std::fs::write(p.join("organic.toml"), "[dependencies]\n").unwrap();
+        std::fs::copy("C:/Windows/System32/whoami.exe", p.join(".organic/env/bin/whoami.exe")).unwrap();
+        std::fs::copy("C:/Windows/System32/whoami.exe", p.join(".organic/env/bin/zzz.exe")).unwrap();
+    };
+    let p = root.join("p");
+    make(&p);
+    let run = |s: &str| qpsh(s, &root).replace(&slash(&root), "<ROOT>");
+    let why = "no record that organic made it on this PC; `organic allow` if you trust this project";
+    // Said once, also with shells started in it.
+    let q = slash(Path::new(env!("CARGO_BIN_EXE_qpsh")));
+    let look = "type -p zzz || echo no zzz";
+    let note = format!("organic: not using organic in <ROOT>/p: {why}\n");
+    assert_eq!(run(&format!("(cd p; {look}); (cd p; true); cd p; {look}; cd sub; {look}; '{q}' -c '{look}'")), format!("{}{note}", "no zzz\n".repeat(4)));
+    assert_eq!(run("cd p; organic"), format!("organic                ./.organic/env/Library  (not used: `organic allow` if you trust this project)\n{note}"));
+    // organic doesn't go on with one it didn't make, or it would count as its own.
+    let out = run("cd p; organic add zlib; echo $?; cat organic.toml; organic env > e; test -s e || echo empty");
+    assert!(out.starts_with("1\n[dependencies]\nempty\n") && out.contains("organic: not using ./.organic: no record") && out.contains("organic: leaving out ./.organic/env/Library"), "{out}");
+    // Allowed: at once, from anywhere in it, and for new shells.
+    let zzz = "<ROOT>/p/.organic/env/bin/zzz";
+    let out = run(&format!("cd p/sub; organic allow 2>&1; {look}; '{q}' -c '{look}'"));
+    let using = "organic: using the libraries and programs in <ROOT>/p\n";
+    assert_eq!(out.replace(".exe", ""), format!("{using}organic: these programs there now come before yours: whoami\n{zzz}\n{zzz}\n{note}"));
+    // The folder counts, not its name: renamed it stays, a new one doesn't.
+    std::fs::rename(&p, root.join("p2")).unwrap();
+    make(&p);
+    assert_eq!(run(&format!("cd p2; {look}")).replace(".exe", ""), zzz.replace("/p/", "/p2/") + "\n");
+    assert_eq!(run(&format!("cd p; {look}")), format!("no zzz\n{note}"));
+    assert_eq!(run(&format!("cd p2; organic deny; {look}; organic deny")), format!(
+        "organic: no longer using the libraries in <ROOT>/p2\nno zzz\norganic: <ROOT>/p2 wasn't allowed\n{}", note.replace("/p:", "/p2:")));
+    // What organic makes itself is in the list from the start, also when
+    // the work fails; and an empty folder doesn't stay.
+    std::fs::create_dir_all(root.join("new")).unwrap();
+    std::fs::write(root.join("new/organic.toml"), "[organic]\nchannel = \"https:///none\"\n\n[dependencies]\nzlib = \"*\"\n").unwrap();
+    let out = run("cd new; organic sync 2> /dev/null; echo $?; organic sync 2> e; echo $?; grep -c record e; test -e .organic || echo gone; grep -c /new/ $ORGANIC_HOME/trusted");
+    assert_eq!(out, "1\n1\n0\ngone\n0\n");
+    assert_eq!(run("organic allow; echo $?; organic allow nowhere; echo $?"), "1\n1\n\
+        organic: allow: no project here (organic.toml, vcpkg.json or pixi.toml)\norganic: allow: <ROOT>/nowhere: not a directory\n");
+}
+
+/// QPSH_AUTO_PERL=0 is what keeps perl from being fetched.
+#[test]
+fn perl_is_not_fetched_when_switched_off() {
+    let root = tmp("no-perl");
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", "perl -v; echo $?"]).current_dir(&root)
+        .env("PATH", "C:/Windows/System32").env("QPSH_AUTO_PERL", "0").env("ORGANIC_HOME", root.join("home")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "127\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("command not found"));
+    assert!(!root.join("home").exists());
+}
+
 /// clang-cl takes INCLUDE for complete when it is set, so where organic's
 /// folders are in it cargo's build scripts need MSVC's there too.
 #[test]
@@ -237,9 +313,10 @@ fn cargo_gets_msvc_next_to_libraries() {
     let root = tmp("organic-cargo");
     std::fs::create_dir_all(root.join("proj/.organic/env/Library/include")).unwrap();
     std::fs::write(root.join("proj/organic.toml"), "[dependencies]\n").unwrap();
+    allow(&root.join("proj"));
     let script = "show() { cargo --version > v.txt 2> /dev/null; case $INCLUDE in *organic*MSVC*|*MSVC*organic*) echo $1 both;; *organic*) echo $1 organic;; '') echo $1 none;; *) echo $1 msvc;; esac; }\n\
         show outside; cd proj; (export CC=gcc; show gcc); show inside";
-    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", script]).current_dir(&root).env_remove("INCLUDE").env_remove("LIB").env_remove("CC").env_remove("CXX").env_remove("VCToolsInstallDir").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", script]).current_dir(&root).env("ORGANIC_HOME", organic_home()).env_remove("INCLUDE").env_remove("LIB").env_remove("CC").env_remove("CXX").env_remove("VCToolsInstallDir").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "outside none\ngcc organic\ninside both\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 

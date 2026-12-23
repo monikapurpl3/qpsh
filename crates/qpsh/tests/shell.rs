@@ -95,7 +95,7 @@ fn run_case(c: &Case, root: &Path, bless: Option<&str>) -> String {
                 Some(bash) => Command::new(bash),
                 None => Command::new(env!("CARGO_BIN_EXE_qpsh")),
             };
-            cmd.arg("-c").arg("bash case.sh 2>&1; echo \"[exit $?]\"").current_dir(&dir).env("QPSH_AUTO_ENV", "0");
+            cmd.arg("-c").arg("bash case.sh 2>&1; echo \"[exit $?]\"").current_dir(&dir).env("QPSH_AUTO_ENV", "0").env("QPSH_AUTO_PERL", "0");
             cmd.output().unwrap().stdout
         }
     };

@@ -201,12 +201,22 @@ fn walk_up(cwd: &Path) -> impl Iterator<Item = PathBuf> {
     })
 }
 
-/// All prefixes that apply in `cwd`, most specific first.
-pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
-    detect_with(cwd, env, false)
+/// The project `cwd` is in, for detection.
+pub fn project_root(cwd: &Path) -> Option<PathBuf> {
+    walk_up(cwd).find(|d| marks(d) != 0)
 }
 
-fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix> {
+/// All prefixes that apply in `cwd`, most specific first.
+pub fn detect(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
+    detect_with(cwd, env, false).0
+}
+
+/// Those of a project that are not used because it isn't trusted.
+pub fn untrusted(cwd: &Path, env: &[(String, String)]) -> Vec<Prefix> {
+    detect_with(cwd, env, false).1
+}
+
+fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> (Vec<Prefix>, Vec<Prefix>) {
     crate::conda::set_home_from_env(env);
     let family = toolchain::find_family(cwd, env, &|d| (if cached { marks_cached(d) } else { marks(d) }) & MARK_ORGANIC != 0).0;
     let mut out: Vec<Prefix> = Vec::new();
@@ -223,6 +233,7 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix
             }
         }
     }
+    let mut blocked = Vec::new();
     // The nearest project wins; stop at the first directory with a marker.
     for dir in walk_up(cwd) {
         let m = if cached { marks_cached(&dir) } else { marks(&dir) };
@@ -230,12 +241,13 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix
             continue;
         }
         let mut found = false;
+        let mut project = Vec::new();
         let pixi_envs = dir.join(".pixi").join("envs");
         if m & MARK_PIXI != 0 && pixi_envs.fast_dir() {
             let name = getenv(env, "PIXI_ENVIRONMENT_NAME").unwrap_or("default").to_string();
             let lib = pixi_envs.join(&name).join("Library");
             if lib.fast_dir() {
-                push(Prefix { kind: Kind::Pixi, root: lib, detail: name, source: qcore::display_path(&dir) });
+                project.push(Prefix { kind: Kind::Pixi, root: lib, detail: name, source: qcore::display_path(&dir) });
                 found = true;
             }
         }
@@ -247,13 +259,19 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix
             }
             dirs.extend(manifest_installed_dirs(&dir));
             if let Some((root, t)) = dirs.iter().find_map(|d| pick_triplet(d, env, family)) {
-                push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
+                project.push(Prefix { kind: Kind::VcpkgManifest, root, detail: t, source: qcore::display_path(&dir) });
             }
         }
         if m & MARK_ORGANIC != 0 {
             found = true;
-            for p in own_prefixes(&dir.join(".organic"), Kind::Organic, &qcore::display_path(&dir), env, family) {
+            project.extend(own_prefixes(&dir.join(".organic"), Kind::Organic, &qcore::display_path(&dir), env, family));
+        }
+        for p in project {
+            // (VCPKG_INSTALLED_DIR may name a folder of the user's.)
+            if !p.root.starts_with(&dir) || crate::trust::trusted(&crate::trust::deciding(&p.root, &dir)) {
                 push(p);
+            } else {
+                blocked.push(p);
             }
         }
         if found {
@@ -264,7 +282,7 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> Vec<Prefix
     for p in globals {
         push(p);
     }
-    out
+    (out, blocked)
 }
 
 /// What organic installed in `dir` (a project's .organic, or the global
@@ -444,10 +462,10 @@ fn globals_cached(env: &[(String, String)], family: Family) -> Vec<Prefix> {
     v
 }
 
-/// What the shell activates in `cwd`: the prefixes and the directories
-/// each variable gets ([`entries`]). Cached per directory for a second;
-/// project markers are always checked.
-pub type Activation = std::sync::Arc<(Vec<Prefix>, Vec<(&'static str, Vec<String>)>)>;
+/// What the shell activates in `cwd`: the prefixes, the directories each
+/// variable gets ([`entries`]), and the prefixes that aren't trusted.
+/// Cached per directory for a second; project markers are always checked.
+pub type Activation = std::sync::Arc<(Vec<Prefix>, Vec<(&'static str, Vec<String>)>, Vec<Prefix>)>;
 
 pub fn activation(cwd: &Path, env: &[(String, String)]) -> Activation {
     static CACHE: std::sync::Mutex<Vec<Timed<(Vec<u8>, Activation)>>> = std::sync::Mutex::new(Vec::new());
@@ -461,9 +479,9 @@ pub fn activation(cwd: &Path, env: &[(String, String)]) -> Activation {
         }
     }
     let generation = generation();
-    let prefixes = detect_with(cwd, env, true);
+    let (prefixes, blocked) = detect_with(cwd, env, true);
     let wanted = entries(&prefixes);
-    let a: Activation = std::sync::Arc::new((prefixes, wanted));
+    let a: Activation = std::sync::Arc::new((prefixes, wanted, blocked));
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     c.retain(|t| t.alive() && t.key != key);
     if c.len() > 64 {
@@ -623,8 +641,10 @@ mod tests {
         std::fs::create_dir_all(proj.join("src/deep")).unwrap();
         std::fs::write(proj.join("vcpkg.json"), "{}").unwrap();
         let env = vec![];
-        // The machine's global environment may exist; it isn't part of this.
-        let p: Vec<Prefix> = detect(&proj.join("src/deep"), &env).into_iter().filter(|p| p.kind != Kind::Global).collect();
+        // Found, but not used: nobody allowed it. (The machine's global
+        // environment may exist; it isn't part of this.)
+        assert!(detect(&proj.join("src/deep"), &env).iter().all(|p| p.kind == Kind::Global));
+        let p = untrusted(&proj.join("src/deep"), &env);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].kind, Kind::VcpkgManifest);
         assert_eq!(p[0].detail, "x64-windows");

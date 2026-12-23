@@ -527,6 +527,8 @@ pub struct Shell {
     /// to each variable (removed again when leaving the project).
     pub organic_key: String,
     pub organic_added: Vec<(String, Vec<String>)>,
+    /// The project whose libraries aren't used, as the user was told.
+    pub organic_blocked: String,
     /// CC or ORGANIC_TOOLCHAIN changed: other libraries may be the ones to
     /// use (see `organic::toolchain`).
     pub organic_stale: bool,
@@ -629,6 +631,7 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            organic_blocked: String::new(),
             organic_stale: false,
             organic_gen: organic::generation(),
             path_front: Default::default(),
@@ -712,6 +715,7 @@ impl Shell {
             dirstack: Vec::new(),
             organic_key: String::new(),
             organic_added: Vec::new(),
+            organic_blocked: String::new(),
             organic_stale: false,
             organic_gen: organic::generation(),
             path_front: Default::default(),
