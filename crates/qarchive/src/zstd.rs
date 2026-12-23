@@ -2,6 +2,9 @@
 
 use std::ffi::c_void;
 
+use qcore::stream::{in_memory, Error, PIECE};
+use std::io::{BufRead, Write};
+
 type R<T> = Result<T, String>;
 
 #[repr(C)]
@@ -19,18 +22,17 @@ struct OutBuffer {
 }
 
 unsafe extern "C" {
-    fn ZSTD_compressBound(src_size: usize) -> usize;
     fn ZSTD_createCCtx() -> *mut c_void;
     fn ZSTD_freeCCtx(c: *mut c_void) -> usize;
     fn ZSTD_CCtx_setParameter(c: *mut c_void, param: i32, value: i32) -> usize;
-    fn ZSTD_compress2(c: *mut c_void, dst: *mut c_void, cap: usize, src: *const c_void, size: usize) -> usize;
+    fn ZSTD_compressStream2(c: *mut c_void, out: *mut OutBuffer, input: *mut InBuffer, end: i32) -> usize;
+    fn ZSTD_CCtx_setPledgedSrcSize(c: *mut c_void, size: u64) -> usize;
     fn ZSTD_createDCtx() -> *mut c_void;
     fn ZSTD_freeDCtx(d: *mut c_void) -> usize;
     fn ZSTD_DCtx_setParameter(d: *mut c_void, param: i32, value: i32) -> usize;
     fn ZSTD_decompressStream(d: *mut c_void, out: *mut OutBuffer, input: *mut InBuffer) -> usize;
     fn ZSTD_isError(code: usize) -> u32;
     fn ZSTD_getErrorName(code: usize) -> *const i8;
-    fn ZSTD_findDecompressedSize(src: *const c_void, size: usize) -> u64;
 }
 
 const C_COMPRESSION_LEVEL: i32 = 100;
@@ -49,77 +51,125 @@ fn error_name(code: usize) -> String {
 }
 
 /// Compress at `level` (1-22) on all cores, with content size and checksum.
-pub fn compress(data: &[u8], level: i32) -> Vec<u8> {
-    compress_threads(data, level, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+pub fn compress(data: &[u8], level: i32) -> R<Vec<u8>> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (out, r) = in_memory(data, |r, w| compress_stream(r, w, level, threads, Some(data.len() as u64)));
+    r.map(|_| out)
 }
 
-pub fn compress_threads(data: &[u8], level: i32, threads: usize) -> Vec<u8> {
-    // SAFETY: plain zstd API use; the context is freed below.
+/// Frees a context at the end of its scope.
+struct Free(*mut c_void, unsafe extern "C" fn(*mut c_void) -> usize);
+
+impl Drop for Free {
+    fn drop(&mut self) {
+        // SAFETY: the function for this kind of context, called once.
+        unsafe { (self.1)(self.0) };
+    }
+}
+
+/// Compress in pieces; `size` is the size of the data if it is known, for
+/// the frame's header. With no `threads`, everything is done in this one.
+/// Returns the sizes before and after.
+pub fn compress_stream(src: &mut dyn BufRead, dst: &mut dyn Write, level: i32, threads: usize, size: Option<u64>) -> Result<(u64, u64), Error> {
+    // SAFETY: plain zstd API use; the buffers are valid for the given sizes.
     unsafe {
-        let c = ZSTD_createCCtx();
-        if c.is_null() {
-            return Vec::new();
+        let c = Free(ZSTD_createCCtx(), ZSTD_freeCCtx);
+        if c.0.is_null() {
+            return Err(Error::Data("cannot allocate memory".into()));
         }
-        ZSTD_CCtx_setParameter(c, C_COMPRESSION_LEVEL, level.clamp(1, 22));
-        ZSTD_CCtx_setParameter(c, C_CHECKSUM, 1);
-        ZSTD_CCtx_setParameter(c, C_CONTENT_SIZE, 1);
-        if threads > 1 {
-            ZSTD_CCtx_setParameter(c, C_NB_WORKERS, threads.min(200) as i32);
+        ZSTD_CCtx_setParameter(c.0, C_COMPRESSION_LEVEL, level.clamp(1, 22));
+        ZSTD_CCtx_setParameter(c.0, C_CHECKSUM, 1);
+        ZSTD_CCtx_setParameter(c.0, C_CONTENT_SIZE, 1);
+        // One thread is one that compresses, beside this one, which reads,
+        // writes and checksums (as in the zstd program).
+        if threads > 0 {
+            ZSTD_CCtx_setParameter(c.0, C_NB_WORKERS, threads.min(200) as i32);
         }
-        let cap = ZSTD_compressBound(data.len());
-        let mut out: Vec<u8> = Vec::with_capacity(cap);
-        let n = ZSTD_compress2(c, out.as_mut_ptr() as *mut c_void, cap, data.as_ptr() as *const c_void, data.len());
-        ZSTD_freeCCtx(c);
-        if ZSTD_isError(n) != 0 {
-            return Vec::new();
+        if let Some(n) = size {
+            ZSTD_CCtx_setPledgedSrcSize(c.0, n);
         }
-        out.set_len(n);
-        out
+        let mut buf = vec![0u8; PIECE];
+        let (mut all, mut made) = (0u64, 0u64);
+        loop {
+            let b = src.fill_buf().map_err(Error::Read)?;
+            let n = b.len();
+            let end = n == 0;
+            let mut input = InBuffer { src: b.as_ptr() as *const c_void, size: n, pos: 0 };
+            loop {
+                let mut ob = OutBuffer { dst: buf.as_mut_ptr() as *mut c_void, size: buf.len(), pos: 0 };
+                let r = ZSTD_compressStream2(c.0, &mut ob, &mut input, if end { 2 } else { 0 });
+                if ZSTD_isError(r) != 0 {
+                    return Err(Error::Data(error_name(r)));
+                }
+                if ob.pos > 0 {
+                    dst.write_all(&buf[..ob.pos]).map_err(Error::Write)?;
+                    made += ob.pos as u64;
+                }
+                if if end { r == 0 } else { input.pos == input.size } {
+                    break;
+                }
+            }
+            if end {
+                return Ok((all, made));
+            }
+            src.consume(n);
+            all += n as u64;
+            if qcore::interrupted() {
+                return Err(Error::Data("interrupted".into()));
+            }
+        }
+    }
+}
+
+/// Decompress all frames in pieces. Returns the sizes before and after.
+/// What was decompressed before an error has been written.
+pub fn decompress_stream(src: &mut dyn BufRead, dst: &mut dyn Write) -> Result<(u64, u64), Error> {
+    // SAFETY: as above.
+    unsafe {
+        let d = Free(ZSTD_createDCtx(), ZSTD_freeDCtx);
+        if d.0.is_null() {
+            return Err(Error::Data("cannot allocate memory".into()));
+        }
+        ZSTD_DCtx_setParameter(d.0, D_WINDOW_LOG_MAX, 31);
+        let mut buf = vec![0u8; PIECE];
+        let (mut all, mut made, mut last) = (0u64, 0u64, 0usize);
+        loop {
+            let b = src.fill_buf().map_err(Error::Read)?;
+            let n = b.len();
+            let mut input = InBuffer { src: b.as_ptr() as *const c_void, size: n, pos: 0 };
+            // At the end, what is still held back.
+            loop {
+                let mut ob = OutBuffer { dst: buf.as_mut_ptr() as *mut c_void, size: buf.len(), pos: 0 };
+                if n == 0 && last == 0 {
+                    return Ok((all, made));
+                }
+                let r = ZSTD_decompressStream(d.0, &mut ob, &mut input);
+                if ob.pos > 0 {
+                    dst.write_all(&buf[..ob.pos]).map_err(Error::Write)?;
+                    made += ob.pos as u64;
+                }
+                if ZSTD_isError(r) != 0 {
+                    return Err(Error::Data(error_name(r)));
+                }
+                last = r;
+                if input.pos == input.size && ob.pos < ob.size {
+                    break;
+                }
+            }
+            if n == 0 {
+                return if last == 0 { Ok((all, made)) } else { Err(Error::Data("unexpected end of input".into())) };
+            }
+            src.consume(n);
+            all += n as u64;
+            if qcore::interrupted() {
+                return Err(Error::Data("interrupted".into()));
+            }
+        }
     }
 }
 
 /// Decompress all frames (skippable frames are skipped).
 pub fn decompress(src: &[u8]) -> R<Vec<u8>> {
-    let mut out = Vec::new();
-    decompress_into(src, &mut out).map(|_| out).map_err(|e| format!("zstd: {e}"))
-}
-
-/// What was decompressed before an error stays in `out`.
-pub fn decompress_into(src: &[u8], out: &mut Vec<u8>) -> R<()> {
-    // SAFETY: plain zstd API use; buffers are valid for the given sizes.
-    unsafe {
-        let hint = ZSTD_findDecompressedSize(src.as_ptr() as *const c_void, src.len());
-        out.reserve(if hint < (1u64 << 40) { hint as usize } else { src.len() * 4 });
-        let d = ZSTD_createDCtx();
-        if d.is_null() {
-            return Err("cannot allocate memory".into());
-        }
-        ZSTD_DCtx_setParameter(d, D_WINDOW_LOG_MAX, 31);
-        let mut input = InBuffer { src: src.as_ptr() as *const c_void, size: src.len(), pos: 0 };
-        let mut last = 0usize;
-        let r = loop {
-            if out.capacity() - out.len() < 1 << 17 {
-                out.reserve((out.len() / 2).max(1 << 20));
-            }
-            let spare = out.capacity() - out.len();
-            let mut ob = OutBuffer { dst: out.as_mut_ptr().add(out.len()) as *mut c_void, size: spare, pos: 0 };
-            let ret = ZSTD_decompressStream(d, &mut ob, &mut input);
-            out.set_len(out.len() + ob.pos);
-            if ZSTD_isError(ret) != 0 {
-                break Err(error_name(ret));
-            }
-            last = ret;
-            // Done: frame(s) complete and input used up. Stuck: no input
-            // left and nothing more comes out (truncated if ret != 0).
-            if input.pos == input.size && (ret == 0 || ob.pos == 0) {
-                break Ok(());
-            }
-        };
-        ZSTD_freeDCtx(d);
-        r?;
-        if last != 0 {
-            return Err("unexpected end of input".into());
-        }
-        Ok(())
-    }
+    let (out, r) = in_memory(src, decompress_stream);
+    r.map(|_| out).map_err(|e| format!("zstd: {e}"))
 }

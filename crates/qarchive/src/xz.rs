@@ -2,7 +2,9 @@
 //! compression and decompression on all cores, as xz does. The index walk
 //! for `xz --list` is ours.
 
+use qcore::stream::{in_memory, Error, PIECE};
 use std::ffi::c_void;
+use std::io::{BufRead, Write};
 
 type R<T> = Result<T, String>;
 
@@ -146,6 +148,7 @@ unsafe extern "C" {
     fn lzma_code(strm: *mut Stream, action: u32) -> u32;
     fn lzma_end(strm: *mut Stream);
     fn lzma_stream_encoder(strm: *mut Stream, filters: *const Filter, check: u32) -> u32;
+    fn lzma_stream_encoder_mt_memusage(options: *const Mt) -> u64;
     fn lzma_stream_encoder_mt(strm: *mut Stream, options: *const Mt) -> u32;
     fn lzma_alone_encoder(strm: *mut Stream, options: *const OptionsLzma) -> u32;
     fn lzma_stream_decoder(strm: *mut Stream, memlimit: u64, flags: u32) -> u32;
@@ -173,34 +176,47 @@ fn ret_message(r: u32) -> &'static str {
     }
 }
 
-/// Run an initialised coder over all of `input`, then finish. On error,
-/// what was produced so far stays in `out`.
-fn run(strm: &mut Stream, input: &[u8], out: &mut Vec<u8>) -> R<()> {
-    strm.next_in = input.as_ptr();
-    strm.avail_in = input.len();
+/// Run an initialised coder from `src` to `dst`. Returns the sizes before
+/// and after; what was made before an error has been written.
+fn run_stream(strm: &mut Stream, src: &mut dyn BufRead, dst: &mut dyn Write) -> Result<(u64, u64), Error> {
+    let mut buf = vec![0u8; PIECE];
     loop {
-        if out.capacity() - out.len() < 1 << 16 {
-            out.reserve((out.len() / 2).max(1 << 20));
+        let b = src.fill_buf().map_err(Error::Read)?;
+        let n = b.len();
+        strm.next_in = b.as_ptr();
+        strm.avail_in = n;
+        loop {
+            strm.next_out = buf.as_mut_ptr();
+            strm.avail_out = buf.len();
+            // SAFETY: both buffers are valid for the given sizes.
+            let r = unsafe { lzma_code(strm, if n == 0 { FINISH } else { 0 }) };
+            let made = buf.len() - strm.avail_out;
+            if made > 0 {
+                dst.write_all(&buf[..made]).map_err(Error::Write)?;
+            }
+            match r {
+                OK => {}
+                STREAM_END => {
+                    let left = strm.avail_in;
+                    src.consume(n - left);
+                    return Ok((strm.total_in, strm.total_out));
+                }
+                e => return Err(Error::Data(ret_message(e).into())),
+            }
+            if qcore::interrupted() {
+                return Err(Error::Data("interrupted".into()));
+            }
+            if n > 0 && strm.avail_in == 0 && strm.avail_out > 0 {
+                break;
+            }
         }
-        let spare = out.capacity() - out.len();
-        // SAFETY: next_out points at `spare` writable bytes past len, and
-        // liblzma reports how many it wrote through avail_out.
-        let r = unsafe {
-            strm.next_out = out.as_mut_ptr().add(out.len());
-            strm.avail_out = spare;
-            let r = lzma_code(strm, FINISH);
-            out.set_len(out.len() + (spare - strm.avail_out));
-            r
-        };
-        match r {
-            OK => {}
-            STREAM_END => return Ok(()),
-            e => return err(ret_message(e)),
-        }
-        if qcore::interrupted() {
-            return err("interrupted");
-        }
+        src.consume(n);
     }
+}
+
+/// A quarter of the PC's memory, as xz allows its threads by default.
+fn memory() -> u64 {
+    qcore::stream::ram() / 4
 }
 
 fn check_ok(r: u32) -> R<()> {
@@ -311,78 +327,88 @@ fn chain(o: &EncodeOptions) -> R<Chain> {
 // ------------------------------------------------------------ encoding
 
 /// Compress `data` into one `.xz` stream.
-pub fn encode(data: &[u8], o: &EncodeOptions) -> Vec<u8> {
-    try_encode(data, o).unwrap_or_default()
+pub fn encode(data: &[u8], o: &EncodeOptions) -> R<Vec<u8>> {
+    let (out, r) = in_memory(data, |r, w| encode_stream(r, w, o));
+    r.map(|_| out)
 }
 
-pub fn try_encode(data: &[u8], o: &EncodeOptions) -> R<Vec<u8>> {
-    let c = chain(o)?;
+fn encoder(o: &EncodeOptions, c: &Chain) -> R<Stream> {
     let mut strm = Stream::new();
     let r = if o.threads > 1 {
         let mut mt = Mt::new(o.threads as u32, 0);
         mt.block_size = o.block_size.unwrap_or(0) as u64;
         mt.filters = c.filters.as_ptr();
         mt.check = o.check as u32;
-        // SAFETY: valid stream and options; the filters outlive the call.
+        // Fewer threads rather than too much memory, as xz -T0.
+        // SAFETY: valid options.
+        while mt.threads > 1 && unsafe { lzma_stream_encoder_mt_memusage(&mt) } > memory() {
+            mt.threads -= 1;
+        }
+        // SAFETY: valid stream and options; the filters outlive the coder.
         unsafe { lzma_stream_encoder_mt(&mut strm, &mt) }
     } else {
         // SAFETY: as above.
         unsafe { lzma_stream_encoder(&mut strm, c.filters.as_ptr(), o.check as u32) }
     };
     check_ok(r)?;
-    let mut out = Vec::with_capacity(data.len() / 4 + 4096);
-    run(&mut strm, data, &mut out)?;
-    Ok(out)
+    Ok(strm)
 }
 
-/// Compress into the legacy `.lzma` format.
-pub fn encode_alone(data: &[u8], o: &LzmaOptions) -> Vec<u8> {
-    let Ok(opt) = o.raw() else { return Vec::new() };
+/// [`encode`] in pieces. Returns the sizes before and after.
+pub fn encode_stream(src: &mut dyn BufRead, dst: &mut dyn Write, o: &EncodeOptions) -> Result<(u64, u64), Error> {
+    let c = chain(o)?;
+    let mut strm = encoder(o, &c)?;
+    run_stream(&mut strm, src, dst)
+}
+
+/// Compress into the legacy `.lzma` format, in pieces.
+pub fn encode_alone_stream(src: &mut dyn BufRead, dst: &mut dyn Write, o: &LzmaOptions) -> Result<(u64, u64), Error> {
+    let opt = o.raw()?;
     let mut strm = Stream::new();
     // SAFETY: valid stream and options.
-    if unsafe { lzma_alone_encoder(&mut strm, &opt) } != OK {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(data.len() / 4 + 4096);
-    let _ = run(&mut strm, data, &mut out);
-    out
+    check_ok(unsafe { lzma_alone_encoder(&mut strm, &opt) })?;
+    run_stream(&mut strm, src, dst)
 }
 
 // ------------------------------------------------------------ decoding
 
 /// Decode every stream (concatenated, padded), on all cores when the file
 /// has several blocks. With `verify`, checks are compared.
-pub fn decode(src: &[u8], verify: bool) -> R<(Vec<u8>, Vec<StreamInfo>)> {
-    let mut out = Vec::new();
-    let infos = decode_into(src, verify, &mut out)?;
-    Ok((out, infos))
+pub fn decode(src: &[u8], verify: bool) -> R<Vec<u8>> {
+    let (out, r) = in_memory(src, |r, w| decode_stream(r, w, What::All, verify));
+    r.map(|_| out)
 }
 
-/// Like `decode`, but what was decoded before an error stays in `out`.
-pub fn decode_into(src: &[u8], verify: bool, out: &mut Vec<u8>) -> R<Vec<StreamInfo>> {
-    if !is_xz(src) {
-        return err("file format not recognized");
-    }
-    out.reserve(total_uncompressed(src).map(|n| n as usize).unwrap_or(src.len() * 4));
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as u32;
-    let mut mt = Mt::new(threads, CONCATENATED | if verify { 0 } else { IGNORE_CHECK });
-    mt.memlimit_threading = u64::MAX;
-    mt.memlimit_stop = u64::MAX;
+/// Which streams [`decode_stream`] reads.
+#[derive(Clone, Copy, PartialEq)]
+pub enum What {
+    /// Every `.xz` stream, on all cores.
+    All,
+    /// The first `.xz` stream.
+    First,
+    /// The old `.lzma` format.
+    Alone,
+}
+
+/// Decode in pieces. Returns the sizes before and after; what was decoded
+/// before an error has been written.
+pub fn decode_stream(src: &mut dyn BufRead, dst: &mut dyn Write, what: What, verify: bool) -> Result<(u64, u64), Error> {
     let mut strm = Stream::new();
+    let ignore = if verify { 0 } else { IGNORE_CHECK };
     // SAFETY: valid stream and options.
-    check_ok(unsafe { lzma_stream_decoder_mt(&mut strm, &mt) })?;
-    run(&mut strm, src, out)?;
-    Ok(list_info(src).unwrap_or_default())
-}
-
-/// Decode only the first stream (`xz --single-stream`).
-pub fn decode_first(src: &[u8], verify: bool) -> R<Vec<u8>> {
-    let mut strm = Stream::new();
-    // SAFETY: valid stream.
-    check_ok(unsafe { lzma_stream_decoder(&mut strm, u64::MAX, if verify { 0 } else { IGNORE_CHECK }) })?;
-    let mut out = Vec::new();
-    run(&mut strm, src, &mut out)?;
-    Ok(out)
+    check_ok(unsafe {
+        match what {
+            What::All => {
+                let mut mt = Mt::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as u32, CONCATENATED | ignore);
+                mt.memlimit_threading = memory();
+                mt.memlimit_stop = u64::MAX;
+                lzma_stream_decoder_mt(&mut strm, &mt)
+            }
+            What::First => lzma_stream_decoder(&mut strm, u64::MAX, ignore),
+            What::Alone => lzma_alone_decoder(&mut strm, u64::MAX),
+        }
+    })?;
+    run_stream(&mut strm, src, dst)
 }
 
 /// Does this look like a `.lzma` file? (No magic; xz uses these checks.)
@@ -398,16 +424,6 @@ pub fn is_lzma_alone(b: &[u8]) -> bool {
         d == 1 << n || d == (1 << n) | (1 << (n - 1))
     };
     pow_ok && (size == u64::MAX || size < (1 << 38))
-}
-
-/// Decode a whole `.lzma` file.
-pub fn decode_alone(src: &[u8]) -> R<Vec<u8>> {
-    let mut strm = Stream::new();
-    // SAFETY: valid stream.
-    check_ok(unsafe { lzma_alone_decoder(&mut strm, u64::MAX) })?;
-    let mut out = Vec::new();
-    run(&mut strm, src, &mut out)?;
-    Ok(out)
 }
 
 /// Is this an `.xz` file?
@@ -444,46 +460,50 @@ fn read_varint(b: &[u8], i: &mut usize) -> R<u64> {
 /// Streams of a file, read from their footers and indexes (back to
 /// front) without decompressing.
 pub fn list_info(src: &[u8]) -> R<Vec<StreamInfo>> {
-    let mut end = src.len();
+    list_info_at(src.len() as u64, &mut |at, n| Ok(src[at as usize..at as usize + n].to_vec()))
+}
+
+/// [`list_info`] of `len` bytes, of which `read` gets the parts needed.
+pub fn list_info_at(len: u64, read: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>) -> R<Vec<StreamInfo>> {
+    let mut end = len;
     let mut out = Vec::new();
     while end > 0 {
         let mut pad = 0u64;
-        while end >= 4 && src[end - 4..end] == [0, 0, 0, 0] {
+        while end >= 4 && read(end - 4, 4)? == [0, 0, 0, 0] {
             end -= 4;
             pad += 4;
         }
-        if end < 24 || &src[end - 2..end] != FOOTER_MAGIC {
+        if end < 24 {
             return err("corrupt data (bad stream footer)");
         }
-        let f = &src[end - 12..end];
+        let f = read(end - 12, 12)?;
+        if &f[10..] != FOOTER_MAGIC {
+            return err("corrupt data (bad stream footer)");
+        }
         let check = f[9] & 0x0F;
-        let backward = (u32::from_le_bytes(f[4..8].try_into().unwrap()) as usize + 1) * 4;
+        let backward = (u32::from_le_bytes(f[4..8].try_into().unwrap()) as u64 + 1) * 4;
         let idx = end.checked_sub(12 + backward).ok_or("corrupt data (bad index)")?;
-        if src.get(idx) != Some(&0) {
+        let index = read(idx, backward as usize)?;
+        if index.first() != Some(&0) {
             return err("corrupt data (bad index)");
         }
-        let mut i = idx + 1;
-        let n = read_varint(src, &mut i)? as usize;
+        let mut i = 1;
+        let n = read_varint(&index, &mut i)? as usize;
         let mut info = StreamInfo { check, blocks: n, padding: pad, ..Default::default() };
         let mut blocks = 0u64;
         for _ in 0..n {
-            let unpadded = read_varint(src, &mut i)?;
-            info.uncompressed += read_varint(src, &mut i)?;
-            blocks += unpadded.div_ceil(4) * 4;
+            let unpadded = read_varint(&index, &mut i)?;
+            info.uncompressed += read_varint(&index, &mut i)?;
+            blocks = unpadded.div_ceil(4).checked_mul(4).and_then(|b| blocks.checked_add(b)).ok_or("corrupt data (bad index)")?;
         }
-        let start = idx.checked_sub(blocks as usize).and_then(|x| x.checked_sub(12)).ok_or("corrupt data (bad index)")?;
-        if src.get(start..start + 6) != Some(&MAGIC[..]) {
+        let start = idx.checked_sub(blocks).and_then(|x| x.checked_sub(12)).ok_or("corrupt data (bad index)")?;
+        if read(start, 6)? != MAGIC {
             return err("corrupt data (bad stream header)");
         }
-        info.compressed = (end - start) as u64;
+        info.compressed = end - start;
         out.push(info);
         end = start;
     }
     out.reverse();
     Ok(out)
-}
-
-/// Uncompressed size of all streams, from their indexes.
-pub fn total_uncompressed(src: &[u8]) -> Option<u64> {
-    list_info(src).ok().map(|v| v.iter().map(|s| s.uncompressed).sum())
 }

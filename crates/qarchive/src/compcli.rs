@@ -1,7 +1,8 @@
 //! `bzip2`/`bunzip2`/`bzcat` (bzip2 1.0.8 messages) and
-//! `zstd`/`unzstd`/`zstdcat` (zstd 1.5 messages).
+//! `zstd`/`unzstd`/`zstdcat` (zstd 1.6 messages).
 
 use crate::cli::{self, InputKind};
+use qcore::stream::{self, Error, OutFile, To};
 use qcore::Ctx;
 
 fn prog_of(a0: &str) -> String {
@@ -127,13 +128,13 @@ pub fn bzip2(args: &[String], ctx: &mut Ctx) -> i32 {
                 }
             }
         }
-        let (data, meta) = if from_stdin {
+        let (mut input, meta) = if from_stdin {
             if !decompress && !test && ctx.stdout_tty {
                 let _ = writeln!(ctx.stderr, "{prog}: I won't write compressed data to a terminal.");
                 let _ = writeln!(ctx.stderr, "{prog}: For help, type: `{prog} --help'.");
                 return 1;
             }
-            (cli::read_all(ctx).unwrap_or_default(), None)
+            (None, None)
         } else {
             match cli::input_kind(&path) {
                 InputKind::Dir => {
@@ -146,8 +147,8 @@ pub fn bzip2(args: &[String], ctx: &mut Ctx) -> i32 {
                     status = status.max(1);
                     continue;
                 }
-                InputKind::File(m) => match std::fs::read(&path) {
-                    Ok(d) => (d, Some(m)),
+                InputKind::File(m) => match std::fs::File::open(&path) {
+                    Ok(f) => (Some(f), Some(m)),
                     Err(e) => {
                         let _ = writeln!(ctx.stderr, "{prog}: Can't open input file {name}: {}.", cli::os_msg(&e));
                         status = status.max(1);
@@ -157,79 +158,111 @@ pub fn bzip2(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         };
         let to_stdout = stdout || from_stdin;
+        let bail = |ctx: &mut Ctx, e: std::io::Error| {
+            let _ = writeln!(ctx.stderr, "{prog}: I/O or other error, bailing out.  Possible reason follows.\n{prog}: {}", cli::os_msg(&e));
+            1
+        };
         if test || decompress {
-            let mut out = Vec::new();
-            let r = crate::bzip2::decompress_into(&data, &mut out);
-            let bad = match &r {
-                Ok(()) => None,
-                Err(e) if e.starts_with("trailing garbage") => {
-                    if !quiet {
-                        let _ = writeln!(ctx.stderr, "{prog}: {shown}: trailing garbage after EOF ignored");
-                    }
-                    None
-                }
-                Err(e) => Some(e.clone()),
-            };
-            if let Some(e) = bad {
-                if e.contains("not a bzip2") {
+            let mut out_name = None;
+            let mut to = if test {
+                To::Nowhere
+            } else if to_stdout {
+                To::Stdout
+            } else {
+                // Looked at before anything is made of it.
+                if !stream::peek(input.as_mut().unwrap(), 4).is_ok_and(|h| h.starts_with(b"BZh")) {
                     let _ = writeln!(ctx.stderr, "{prog}: {shown} is not a bzip2 file.");
-                } else if e.contains("unexpected end") {
-                    if to_stdout && !test {
-                        let _ = cli::write_stdout(ctx, &out);
-                    }
-                    let _ = write!(ctx.stderr, "\n{prog}: Compressed file ends unexpectedly;\n\tperhaps it is corrupted?  *Possible* reason follows.\n{prog}: No error\n\tInput file = {shown}, output file = {}\n\nIt is possible that the compressed file(s) have become corrupted.\nYou can use the -tvv option to test integrity of such files.\n\nYou can use the `bzip2recover' program to attempt to recover\ndata from undamaged sections of corrupted files.\n\n", if to_stdout { "(stdout)" } else { "(none)" });
-                } else {
-                    let _ = write!(ctx.stderr, "\n{prog}: Data integrity error when decompressing.\n\tInput file = {shown}, output file = {}\n\nIt is possible that the compressed file(s) have become corrupted.\nYou can use the -tvv option to test integrity of such files.\n\nYou can use the `bzip2recover' program to attempt to recover\ndata from undamaged sections of corrupted files.\n\n", if to_stdout { "(stdout)" } else { "(none)" });
+                    status = 2;
+                    continue;
                 }
-                status = 2;
-                continue;
-            }
-            if test {
-                if verbose > 0 {
-                    let _ = writeln!(ctx.stderr, "  {shown}: {pad}ok");
-                }
-                continue;
-            }
-            if to_stdout {
-                if let Err(e) = cli::write_stdout(ctx, &out) {
-                    let _ = writeln!(ctx.stderr, "{prog}: I/O or other error, bailing out.  Possible reason follows.\n{prog}: {}", cli::os_msg(&e));
-                    return 1;
-                }
-                continue;
-            }
-            let out_name = [(".bz2", ""), (".bz", ""), (".tbz2", ".tar"), (".tbz", ".tar")].iter().find(|(s, _)| name.len() > s.len() && name.ends_with(s)).map(|(s, r)| format!("{}{r}", &name[..name.len() - s.len()]));
-            let out_name = match out_name {
-                Some(n) => n,
-                None => {
+                let n = [(".bz2", ""), (".bz", ""), (".tbz2", ".tar"), (".tbz", ".tar")].iter().find(|(s, _)| name.len() > s.len() && name.ends_with(s)).map(|(s, r)| format!("{}{r}", &name[..name.len() - s.len()]));
+                let n = n.unwrap_or_else(|| {
                     let n = format!("{name}.out");
                     let _ = writeln!(ctx.stderr, "{prog}: Can't guess original name for {name} -- using {n}");
                     n
+                });
+                match open_output(ctx, &prog, &n, force, "bz") {
+                    Ok(f) => {
+                        out_name = Some(n);
+                        To::File(f)
+                    }
+                    Err(e) => {
+                        status = status.max(e);
+                        continue;
+                    }
                 }
             };
-            if let Err(e) = finish_output(ctx, &prog, name, &out_name, &out, force, keep, meta.as_ref(), "bz") {
-                status = status.max(e);
+            let (r, failed) = stream::filter(ctx, &mut input, &mut to, crate::bzip2::decompress_stream);
+            let e = match (r, failed) {
+                (Ok((_, _, garbage)), None) => {
+                    if garbage && !quiet {
+                        let _ = writeln!(ctx.stderr, "\n{prog}: {shown}: trailing garbage after EOF ignored");
+                    }
+                    if test {
+                        if verbose > 0 {
+                            let _ = writeln!(ctx.stderr, "  {shown}: {pad}ok");
+                        }
+                        continue;
+                    }
+                    let To::File(f) = to else { continue };
+                    f.finish(meta.as_ref());
+                    drop(input);
+                    if !keep {
+                        let _ = cli::remove_input(&path);
+                    }
+                    if verbose > 0 {
+                        let _ = writeln!(ctx.stderr, "  {name}: {pad}done");
+                    }
+                    continue;
+                }
+                (_, Some(e)) | (Err(Error::Read(e) | Error::Write(e)), None) => return bail(ctx, e),
+                (Err(Error::Data(e)), None) => e,
+            };
+            if e == "interrupted" {
+                return 130;
+            }
+            status = 2;
+            if e.contains("not a bzip2") {
+                let _ = writeln!(ctx.stderr, "{prog}: {shown} is not a bzip2 file.");
                 continue;
             }
-            if verbose > 0 {
-                let _ = writeln!(ctx.stderr, "  {name}: {pad}done");
+            let why = if e.contains("unexpected end") { format!("Compressed file ends unexpectedly;\n\tperhaps it is corrupted?  *Possible* reason follows.\n{prog}: No error") } else { "Data integrity error when decompressing.".to_string() };
+            let dst = out_name.as_deref().unwrap_or(if test { "(none)" } else { "(stdout)" });
+            let _ = write!(ctx.stderr, "\n{prog}: {why}\n\tInput file = {shown}, output file = {dst}\n\nIt is possible that the compressed file(s) have become corrupted.\nYou can use the -tvv option to test integrity of such files.\n\nYou can use the `bzip2recover' program to attempt to recover\ndata from undamaged sections of corrupted files.\n\n");
+            if out_name.is_some() {
+                let _ = writeln!(ctx.stderr, "{prog}: Deleting output file {dst}, if it exists.");
             }
         } else {
-            let c = crate::bzip2::compress(&data, level);
-            if to_stdout {
-                if let Err(e) = cli::write_stdout(ctx, &c) {
-                    let _ = writeln!(ctx.stderr, "{prog}: I/O or other error, bailing out.  Possible reason follows.\n{prog}: {}", cli::os_msg(&e));
-                    return 1;
+            let mut to = if to_stdout {
+                To::Stdout
+            } else {
+                match open_output(ctx, &prog, &format!("{name}.bz2"), force, "bz") {
+                    Ok(f) => To::File(f),
+                    Err(e) => {
+                        status = status.max(e);
+                        continue;
+                    }
                 }
-            } else if let Err(e) = finish_output(ctx, &prog, name, &format!("{name}.bz2"), &c, force, keep, meta.as_ref(), "bz") {
-                status = status.max(e);
-                continue;
+            };
+            let (r, failed) = stream::filter(ctx, &mut input, &mut to, |r, w| crate::bzip2::compress_stream(r, w, level, cli::cores()));
+            let (before, after) = match (r, failed) {
+                (Ok(sizes), None) => sizes,
+                (_, Some(e)) | (Err(Error::Read(e) | Error::Write(e)), None) => return bail(ctx, e),
+                (Err(Error::Data(_)), None) => return 130,
+            };
+            if let To::File(f) = to {
+                f.finish(meta.as_ref());
+                drop(input);
+                if !keep {
+                    let _ = cli::remove_input(&path);
+                }
             }
             if verbose > 0 {
-                let (i, o) = (data.len() as f64, c.len() as f64);
-                if data.is_empty() {
+                let (i, o) = (before as f64, after as f64);
+                if before == 0 {
                     let _ = writeln!(ctx.stderr, "  {shown}: {pad}no data compressed.");
                 } else {
-                    let _ = writeln!(ctx.stderr, "  {shown}: {pad}{:6.3}:1, {:6.3} bits/byte, {:5.2}% saved, {} in, {} out.", i / o, 8.0 * o / i, 100.0 * (1.0 - o / i), data.len(), c.len());
+                    let _ = writeln!(ctx.stderr, "  {shown}: {pad}{:6.3}:1, {:6.3} bits/byte, {:5.2}% saved, {before} in, {after} out.", i / o, 8.0 * o / i, 100.0 * (1.0 - o / i));
                 }
             }
         }
@@ -237,15 +270,18 @@ pub fn bzip2(args: &[String], ctx: &mut Ctx) -> i32 {
     status
 }
 
-/// Write a (de)compressed file next to the input; remove the input
-/// unless `keep`. Returns the exit status on failure.
-#[allow(clippy::too_many_arguments)]
-fn finish_output(ctx: &mut Ctx, prog: &str, input: &str, out_name: &str, data: &[u8], force: bool, keep: bool, meta: Option<&std::fs::Metadata>, style: &str) -> Result<(), i32> {
+/// The file next to the input that gets the result; the exit status if it
+/// can't be made.
+fn open_output(ctx: &mut Ctx, prog: &str, out_name: &str, force: bool, style: &str) -> Result<OutFile, i32> {
     let op = cli::resolve(ctx, out_name);
     let mut force = force;
     if op.exists() && !force {
         if style == "bz" {
             let _ = writeln!(ctx.stderr, "{prog}: Output file {out_name} already exists.");
+            return Err(1);
+        }
+        if style == "quiet" {
+            let _ = writeln!(ctx.stderr, "zstd: {out_name} already exists; not overwritten  ");
             return Err(1);
         }
         // zstd asks; without a terminal to answer, the answer is no.
@@ -269,18 +305,14 @@ fn finish_output(ctx: &mut Ctx, prog: &str, input: &str, out_name: &str, data: &
         }
         force = true;
     }
-    if let Err(e) = cli::write_output(&op, data, force, meta) {
+    OutFile::create(&op, force).map_err(|e| {
         if style == "bz" {
             let _ = writeln!(ctx.stderr, "{prog}: Can't create output file {out_name}: {}.", cli::os_msg(&e));
         } else {
             let _ = writeln!(ctx.stderr, "zstd: {out_name}: {}", cli::os_msg(&e));
         }
-        return Err(1);
-    }
-    if !keep {
-        let _ = cli::remove_input(&cli::resolve(ctx, input));
-    }
-    Ok(())
+        1
+    })
 }
 
 // ------------------------------------------------------------ zstd
@@ -354,15 +386,16 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
             "--quiet" => quiet += 1,
             "--verbose" => verbose += 1,
             "--fast" => level = 1,
-            "--ultra" | "--long" | "--no-progress" | "--progress" | "--check" | "--no-check" | "--sparse" | "--no-sparse" | "--content-size" | "--no-content-size" | "--single-thread" | "--adapt" | "--rsyncable" => {}
+            "--ultra" | "--long" | "--no-progress" | "--progress" | "--check" | "--no-check" | "--sparse" | "--no-sparse" | "--content-size" | "--no-content-size" | "--adapt" | "--rsyncable" => {}
             "--version" => {
-                let _ = writeln!(ctx.stdout, "*** Zstandard CLI (64-bit) v1.5.7 (qpsh) ***");
+                let _ = writeln!(ctx.stdout, "*** Zstandard CLI (64-bit) v1.6.0 (qpsh) ***");
                 return 0;
             }
             "--help" => {
                 let _ = ctx.stdout.write_all(ZSTD_HELP.as_bytes());
                 return 0;
             }
+            "--single-thread" => threads = 0,
             s if s.starts_with("--threads=") => threads = s[10..].parse::<usize>().ok().filter(|&n| n > 0).unwrap_or_else(cli::cores),
             s if s.starts_with("--long=") || s.starts_with("--memory=") || s.starts_with("--format=") || s.starts_with("--output-dir-flat=") => {}
             s if s.starts_with("--") => {
@@ -390,7 +423,7 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
                             return 0;
                         }
                         'V' => {
-                            let _ = writeln!(ctx.stdout, "*** Zstandard CLI (64-bit) v1.5.7 (qpsh) ***");
+                            let _ = writeln!(ctx.stdout, "*** Zstandard CLI (64-bit) v1.6.0 (qpsh) ***");
                             return 0;
                         }
                         '0'..='9' => {
@@ -444,12 +477,12 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
         let from_stdin = name == "-";
         let shown = if from_stdin { "/*stdin*\\".to_string() } else { name.clone() };
         let path = cli::resolve(ctx, name);
-        let (data, meta) = if from_stdin {
+        let (mut input, meta) = if from_stdin {
             if !decompress && !test && ctx.stdout_tty && !stdout && !force && output.is_none() {
                 let _ = writeln!(ctx.stderr, "zstd: stdout is a console, aborting");
                 return 1;
             }
-            (cli::read_all(ctx).unwrap_or_default(), None)
+            (None, None)
         } else {
             match cli::input_kind(&path) {
                 InputKind::Dir => {
@@ -462,8 +495,8 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
                     status = 1;
                     continue;
                 }
-                InputKind::File(m) => match std::fs::read(&path) {
-                    Ok(d) => (d, Some(m)),
+                InputKind::File(m) => match std::fs::File::open(&path) {
+                    Ok(f) => (Some(f), Some(m)),
                     Err(e) => {
                         let _ = writeln!(ctx.stderr, "zstd: {name}: {}", cli::os_msg(&e));
                         status = 1;
@@ -473,105 +506,128 @@ pub fn zstd(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         };
         let to_stdout = stdout || (from_stdin && output.is_none());
-        if decompress || test {
-            if !data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let unpack = decompress || test;
+        if let (Some(f), true) = (&mut input, unpack) {
+            if !stream::peek(f, 4).is_ok_and(|h| known(&h)) {
                 let _ = writeln!(ctx.stderr, "zstd: {shown}: unsupported format ");
                 status = 1;
                 continue;
             }
-            let out = match crate::zstd::decompress(&data) {
-                Ok(o) => o,
-                Err(e) => {
-                    let _ = writeln!(ctx.stderr, "zstd: {shown}: {}", e.trim_start_matches("zstd: "));
-                    status = 1;
-                    continue;
-                }
-            };
-            if test {
-                if quiet == 0 {
-                    let _ = writeln!(ctx.stderr, "{shown:<20}: {} bytes ", out.len());
-                }
-                continue;
-            }
-            if to_stdout {
-                if let Err(e) = cli::write_stdout(ctx, &out) {
-                    let _ = writeln!(ctx.stderr, "zstd: {}", cli::os_msg(&e));
-                    return 1;
-                }
-                continue;
-            }
-            let out_name = output.clone().or_else(|| [".zst", ".tzst"].iter().find(|s| name.len() > s.len() && name.ends_with(*s)).map(|s| {
+        }
+        let out_name = match &output {
+            Some(o) => o.clone(),
+            None if !unpack => format!("{name}.zst"),
+            None => [".zst", ".tzst"].iter().find(|s| name.len() > s.len() && name.ends_with(*s)).map(|s| {
                 let stem = &name[..name.len() - s.len()];
                 if *s == ".tzst" { format!("{stem}.tar") } else { stem.to_string() }
-            }));
-            let Some(out_name) = out_name else {
+            }).unwrap_or_default(),
+        };
+        let mut to = if test {
+            To::Nowhere
+        } else if to_stdout {
+            To::Stdout
+        } else {
+            if out_name.is_empty() {
                 let _ = writeln!(ctx.stderr, "zstd: {name}: unknown suffix -- ignored ");
                 status = 1;
                 continue;
-            };
-            if let Err(e) = finish_output(ctx, &prog, name, &out_name, &out, force, !rm, meta.as_ref(), "zstd") {
-                status = status.max(e);
+            }
+            if !unpack && !force && !from_stdin && name.ends_with(".zst") && output.is_none() {
+                let _ = writeln!(ctx.stderr, "zstd: {name} already has .zst suffix -- ignored ");
                 continue;
             }
-            if quiet == 0 {
-                let _ = writeln!(ctx.stderr, "{shown:<20}: {} bytes ", out.len());
-            }
-        } else {
-            let c = crate::zstd::compress_threads(&data, level.min(22), threads);
-            let out_name = output.clone().unwrap_or_else(|| format!("{name}.zst"));
-            if to_stdout {
-                if let Err(e) = cli::write_stdout(ctx, &c) {
-                    let _ = writeln!(ctx.stderr, "zstd: {}", cli::os_msg(&e));
-                    return 1;
-                }
-            } else {
-                if !force && !from_stdin && name.ends_with(".zst") && output.is_none() {
-                    let _ = writeln!(ctx.stderr, "zstd: {name} already has .zst suffix -- ignored ");
-                    continue;
-                }
-                if let Err(e) = finish_output(ctx, &prog, name, &out_name, &c, force, !rm || from_stdin, meta.as_ref(), "zstd") {
+            match open_output(ctx, &prog, &out_name, force, if quiet > 0 { "quiet" } else { "zstd" }) {
+                Ok(f) => To::File(f),
+                Err(e) => {
                     status = status.max(e);
                     continue;
                 }
             }
-            if quiet == 0 && (!to_stdout || verbose > 0) {
-                let pct = if data.is_empty() { 0.0 } else { c.len() as f64 * 100.0 / data.len() as f64 };
-                let dest = if to_stdout { "/*stdout*\\".to_string() } else { out_name };
-                let _ = writeln!(ctx.stderr, "{shown:<20} :{pct:6.2}%   ({} => {}, {dest}) ", hr(data.len() as u64), hr(c.len() as u64));
+        };
+        let size = meta.as_ref().map(|m| m.len());
+        let (r, failed) = stream::filter(ctx, &mut input, &mut to, |r, w| {
+            if !unpack {
+                return crate::zstd::compress_stream(r, w, level.min(22), threads, size);
             }
+            if !known(r.fill_buf().map_err(Error::Read)?) {
+                return Err(Error::Data("unsupported format ".into()));
+            }
+            crate::zstd::decompress_stream(r, w)
+        });
+        let (before, after) = match (r, failed) {
+            (Ok(sizes), None) => sizes,
+            (_, Some(e)) | (Err(Error::Write(e)), None) => {
+                let _ = writeln!(ctx.stderr, "zstd: {}", cli::os_msg(&e));
+                return 1;
+            }
+            (Err(Error::Read(e)), None) => {
+                let _ = writeln!(ctx.stderr, "zstd: {shown}: {}", cli::os_msg(&e));
+                status = 1;
+                continue;
+            }
+            (Err(Error::Data(e)), None) => {
+                let _ = match e.as_str() {
+                    "unexpected end of input" => writeln!(ctx.stderr, "{shown} : Read error (39) : premature end "),
+                    "Unknown frame descriptor" => writeln!(ctx.stderr, "zstd: {shown}: unsupported format "),
+                    _ => writeln!(ctx.stderr, "zstd: {shown}: {e}"),
+                };
+                status = 1;
+                continue;
+            }
+        };
+        if let To::File(f) = to {
+            f.finish(meta.as_ref());
+            drop(input);
+            if rm && !from_stdin {
+                let _ = cli::remove_input(&path);
+            }
+        }
+        if unpack {
+            if quiet == 0 && (test || !to_stdout) {
+                let _ = writeln!(ctx.stderr, "{shown:<20}: {after} bytes ");
+            }
+        } else if quiet == 0 && (!to_stdout || verbose > 0) {
+            let pct = if before == 0 { 0.0 } else { after as f64 * 100.0 / before as f64 };
+            let dest = if to_stdout { "/*stdout*\\".to_string() } else { out_name };
+            let _ = writeln!(ctx.stderr, "{shown:<20} :{pct:6.2}%   ({} => {}, {dest}) ", hr(before), hr(after));
         }
     }
     status
+}
+
+/// Does it start like a zstd frame, or one to skip?
+fn known(b: &[u8]) -> bool {
+    b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || (b.len() >= 4 && b[0] & 0xf0 == 0x50 && b[1..4] == [0x2a, 0x4d, 0x18])
 }
 
 fn zstd_list(ctx: &mut Ctx, files: &[String]) -> i32 {
     let mut status = 0;
     let _ = writeln!(ctx.stdout, "Frames  Skips  Compressed  Uncompressed  Ratio  Check  Filename");
     for name in files {
-        let data = match std::fs::read(cli::resolve(ctx, name)) {
-            Ok(d) => d,
+        let mut file = match std::fs::File::open(cli::resolve(ctx, name)) {
+            Ok(f) => Some(f),
             Err(e) => {
                 let _ = writeln!(ctx.stderr, "zstd: {name}: {}", cli::os_msg(&e));
                 status = 1;
                 continue;
             }
         };
-        let unc = match crate::zstd::decompress(&data) {
-            Ok(d) => d.len(),
+        let (packed, unc) = match stream::filter(ctx, &mut file, &mut To::Nowhere, crate::zstd::decompress_stream).0 {
+            Ok(sizes) => sizes,
             Err(_) => {
                 let _ = writeln!(ctx.stderr, "zstd: {name}: not a zstd file");
                 status = 1;
                 continue;
             }
         };
-        let ratio = if data.is_empty() { 0.0 } else { unc as f64 / data.len() as f64 };
-        let sz = |v: usize| -> String {
-            let s = hr(v as u64);
+        let ratio = if packed == 0 { 0.0 } else { unc as f64 / packed as f64 };
+        let sz = |v: u64| -> String {
+            let s = hr(v);
             let s = s.trim().to_string();
             let (num, unit) = s.split_once(' ').unwrap_or((&s, "B"));
             format!("{num:>7} {unit:>3}")
         };
-        let _ = writeln!(ctx.stdout, "{:>6} {:>6} {} {:>9} {:>6.3}  {:<5}  {name}", 1, 0, sz(data.len()), sz(unc), ratio, "XXH64");
+        let _ = writeln!(ctx.stdout, "{:>6} {:>6} {} {:>9} {:>6.3}  {:<5}  {name}", 1, 0, sz(packed), sz(unc), ratio, "XXH64");
     }
     status
 }

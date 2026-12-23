@@ -219,8 +219,7 @@ fn main() {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let (stdin_tty, stdout_tty) = (stdin.is_terminal(), stdout.is_terminal());
-    let mut sin = stdin.lock();
-    let mut sout = stdout.lock();
+    let (mut sin, mut sout) = (stdin, stdout);
     let mut serr = stderr.lock();
     let code = {
         let mut ctx = qcore::Ctx {

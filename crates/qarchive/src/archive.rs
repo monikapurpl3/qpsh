@@ -38,7 +38,7 @@ fn pax(data: &[u8]) -> (Option<String>, Option<String>) {
     while i < data.len() {
         let Some(sp) = data[i..].iter().position(|&b| b == b' ') else { break };
         let n: usize = std::str::from_utf8(&data[i..i + sp]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        if n == 0 || i + n > data.len() {
+        if n < sp + 2 || i + n > data.len() {
             break;
         }
         let rec = &data[i + sp + 1..i + n - 1];

@@ -1,6 +1,6 @@
 # liblzma (vendored)
 
-liblzma from XZ Utils 5.8.2 (git tag v5.8.2,
+liblzma from XZ Utils 5.8.5 (the release's xz-5.8.5.tar.gz,
 https://github.com/tukaani-project/xz), licensed under 0BSD (see
 COPYING.0BSD). Only the library's C sources are here: `liblzma/` and the
 tuklib helpers in `common/`. No build scripts from upstream are used;

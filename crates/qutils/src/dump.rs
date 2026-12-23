@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 
 use crate::cat::open_in;
 use crate::common::*;
+use qcore::stream::Error;
 use qcore::Ctx;
 
 pub const APPLETS: &[(&str, Applet)] = &[
@@ -33,6 +34,16 @@ enum Fail {
     W(io::Error),
     Int,
     Invalid,
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Fail {
+        match e {
+            Error::Read(e) => Fail::R(e),
+            Error::Write(e) => Fail::W(e),
+            Error::Data(_) => Fail::Int,
+        }
+    }
 }
 
 // ===========================================================================
@@ -85,28 +96,57 @@ impl Codec {
     }
 }
 
-fn codec_encode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, wrap: usize) -> Result<(), Fail> {
-    let mut inbuf = vec![0u8; c.in_grp * 16384];
-    let mut have = 0usize;
-    let mut enc: Vec<u8> = Vec::with_capacity(inbuf.len() * 2);
+/// Two base64 characters for every 12 bits.
+static B64_PAIRS: [[u8; 2]; 4096] = {
+    let mut t = [[0; 2]; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        t[i] = [B64.alpha[i >> 6], B64.alpha[i & 63]];
+        i += 1;
+    }
+    t
+};
+
+/// Whole groups of three bytes.
+fn b64_groups(inp: &[u8], out: &mut Vec<u8>) {
+    let at = out.len();
+    out.resize(at + inp.len() / 3 * 4, 0);
+    let out = &mut out[at..];
+    let (mut a, mut b) = (inp.chunks_exact(6), out.chunks_exact_mut(8));
+    for (g, o) in (&mut a).zip(&mut b) {
+        let v = u64::from_be_bytes([0, 0, g[0], g[1], g[2], g[3], g[4], g[5]]) as usize;
+        o[..2].copy_from_slice(&B64_PAIRS[v >> 36]);
+        o[2..4].copy_from_slice(&B64_PAIRS[v >> 24 & 4095]);
+        o[4..6].copy_from_slice(&B64_PAIRS[v >> 12 & 4095]);
+        o[6..].copy_from_slice(&B64_PAIRS[v & 4095]);
+    }
+    if let (&[x, y, z], o) = (a.remainder(), b.into_remainder()) {
+        let v = (x as usize) << 16 | (y as usize) << 8 | z as usize;
+        o[..2].copy_from_slice(&B64_PAIRS[v >> 12]);
+        o[2..].copy_from_slice(&B64_PAIRS[v & 4095]);
+    }
+}
+
+fn codec_encode(c: &Codec, src: &mut (dyn Read + Send), out: &mut dyn Write, wrap: usize) -> Result<(), Fail> {
     let mut col = 0usize;
-    let mut eof = false;
-    while !eof {
-        if qcore::interrupted() {
-            return Err(Fail::Int);
+    // Encode whole groups, or at the end what is left.
+    let mut encode = |data: &[u8], out: &mut dyn Write| -> io::Result<()> {
+        let mut enc: Vec<u8> = Vec::with_capacity(data.len() / c.in_grp * c.out_grp * 78 / 76 + 100);
+        let mut data = data;
+        if c.bits == 6 && wrap > 0 && wrap % 4 == 0 && col == 0 {
+            // Whole lines.
+            let lines = data.chunks_exact(wrap / 4 * 3);
+            let rest = lines.remainder();
+            for l in lines {
+                b64_groups(l, &mut enc);
+                enc.push(b'\n');
+            }
+            data = rest;
         }
-        let n = read_some(src, &mut inbuf[have..]).map_err(Fail::R)?;
-        if n == 0 {
-            eof = true;
-        }
-        have += n;
-        let usable = if eof { have } else { have / c.in_grp * c.in_grp };
-        if usable == 0 {
-            continue;
-        }
-        enc.clear();
-        let mut chars = Vec::with_capacity(usable / c.in_grp * c.out_grp + c.out_grp);
-        for g in inbuf[..usable].chunks(c.in_grp) {
+        let mut chars = Vec::with_capacity(data.len() / c.in_grp * c.out_grp + c.out_grp);
+        let whole = if c.bits == 6 { data.len() / 3 * 3 } else { 0 };
+        b64_groups(&data[..whole], &mut chars);
+        for g in data[whole..].chunks(c.in_grp) {
             c.encode_group(g, &mut chars);
         }
         if wrap == 0 {
@@ -124,10 +164,32 @@ fn codec_encode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, wrap: usize)
                 }
             }
         }
-        out.write_all(&enc).map_err(Fail::W)?;
-        inbuf.copy_within(usable..have, 0);
-        have -= usable;
-    }
+        out.write_all(&enc)
+    };
+    // Lines (or groups) that aren't whole wait for the next piece.
+    let unit = if c.bits == 6 && wrap % 4 == 0 && (1..1 << 16).contains(&wrap) { wrap / 4 * 3 } else { c.in_grp };
+    let mut left: Vec<u8> = Vec::new();
+    let r = qcore::stream::pieces(src, &mut |b| {
+        let mut b = b;
+        if !left.is_empty() {
+            let n = b.len().min(unit - left.len());
+            left.extend_from_slice(&b[..n]);
+            b = &b[n..];
+            if left.len() < unit {
+                return Ok(());
+            }
+            encode(&left, out).map_err(Error::Write)?;
+            left.clear();
+        }
+        let n = b.len() / unit * unit;
+        if n > 0 {
+            encode(&b[..n], out).map_err(Error::Write)?;
+        }
+        left.extend_from_slice(&b[n..]);
+        Ok(())
+    });
+    r.map_err(Fail::from)?;
+    encode(&left, out).map_err(Fail::W)?;
     if wrap > 0 && col > 0 {
         out.write_all(b"\n").map_err(Fail::W)?;
     }
@@ -163,7 +225,25 @@ fn codec_decode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, ignore_garba
             break;
         }
         dec.clear();
-        for &b in &buf[..n] {
+        let mut at = 0;
+        while at < n {
+            // Whole groups of base64.
+            if c.bits == 6 && ng == 0 && pad == 0 {
+                while let Some(&[p, q, r, s]) = buf[at..n].first_chunk::<4>() {
+                    let (p, q, r, s) = (table[p as usize], table[q as usize], table[r as usize], table[s as usize]);
+                    if p | q | r | s > 63 {
+                        break;
+                    }
+                    let v = (p as u32) << 18 | (q as u32) << 12 | (r as u32) << 6 | s as u32;
+                    dec.extend_from_slice(&v.to_be_bytes()[1..]);
+                    at += 4;
+                }
+                if at == n {
+                    break;
+                }
+            }
+            let b = buf[at];
+            at += 1;
             if b == b'\n' || b == b'\r' {
                 continue;
             }
@@ -1606,11 +1686,10 @@ pub fn xxd(args: &[String], ctx: &mut Ctx) -> i32 {
     if let Some(of) = outfile {
         // Render to memory, then write the output file.
         let mut buf: Vec<u8> = Vec::new();
-        let mut tmp_out: &mut dyn Write = &mut buf;
         let code = {
             let mut sub = Ctx {
                 stdin: &mut *ctx.stdin,
-                stdout: &mut tmp_out,
+                stdout: &mut buf,
                 stderr: &mut *ctx.stderr,
                 cwd: ctx.cwd,
                 env: ctx.env,
@@ -1888,6 +1967,25 @@ mod tests {
         let partial = run(base64, &["base64", "-d"], b"YQ");
         assert_eq!((partial.0, partial.1.as_str()), (1, "a"));
         assert_eq!(run(base64, &["base64", "-d"], b"YQ==\nYWI=\n").1, "aab");
+    }
+
+    #[test]
+    fn base64_lines() {
+        let t = TempDir::new("b64l");
+        let data: Vec<u8> = (0..700_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for n in [1, 56, 57, 58, 114, 5000, 262_144, 262_145, data.len()] {
+            let mut plain = String::new();
+            for g in data[..n].chunks(3) {
+                let v = (0..3).fold(0, |v, i| v << 8 | *g.get(i).unwrap_or(&0) as usize);
+                (0..4).for_each(|k| plain.push(if k <= g.len() { B64.alpha[v >> (18 - 6 * k) & 63] as char } else { '=' }));
+            }
+            for wrap in [0, 1, 3, 4, 10, 64, 76, 77, 100_000, 500_000] {
+                let want = if wrap == 0 { plain.clone() } else { plain.as_bytes().chunks(wrap).map(|l| format!("{}\n", std::str::from_utf8(l).unwrap())).collect() };
+                let r = run(base64, &["base64", "-w", &wrap.to_string()], &data[..n]);
+                assert!(r.1 == want, "{n} {wrap}");
+                assert!(run_in(base64, &["base64", "-d"], want.as_bytes(), t.path()).out == data[..n], "{n} {wrap}");
+            }
+        }
     }
 
     #[test]

@@ -2,10 +2,13 @@
 //! compression detected on read and chosen by -z/-j/-J/--zstd/-a.
 
 use crate::cli;
-use crate::tar::{self, Entry, Format, Kind};
+use crate::tar::{self, Entry, Format, Kind, ReadError, Reader, Source};
+use qcore::stream::{self, Error, PIECE};
 use qcore::Ctx;
-use std::io::Write;
+use std::collections::{HashSet, VecDeque};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Op {
@@ -177,7 +180,7 @@ pub fn tar(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     // Names from -T files.
     for f in o.files_from.clone() {
-        let data = if f == "-" { cli::read_all(ctx).unwrap_or_default() } else {
+        let data = if f == "-" { cli::read_all(ctx) } else {
             match std::fs::read(cli::resolve(ctx, &f)) {
                 Ok(d) => d,
                 Err(e) => {
@@ -614,49 +617,84 @@ fn comp_from_suffix(name: &str) -> Comp {
     }
 }
 
-/// Compress a finished archive.
-pub fn compress(data: &[u8], c: Comp) -> Result<Vec<u8>, String> {
+/// Compress an archive.
+fn compress(src: &mut dyn BufRead, dst: &mut dyn Write, c: Comp) -> Result<(), Error> {
     let threads = cli::cores();
-    Ok(match c {
-        Comp::None => data.to_vec(),
-        Comp::Gzip => qcore::gzip::compress(data, 6, None, 0, threads),
+    let lzma = crate::xz::LzmaOptions::preset(6, false);
+    match c {
+        Comp::None => loop {
+            let b = src.fill_buf().map_err(Error::Read)?;
+            if b.is_empty() {
+                return Ok(());
+            }
+            dst.write_all(b).map_err(Error::Write)?;
+            let n = b.len();
+            src.consume(n);
+        },
+        Comp::Gzip => qcore::gzip::compress_stream(src, dst, 6, None, 0, threads).map(drop),
         Comp::Xz => {
-            let o = crate::xz::EncodeOptions { lzma: crate::xz::LzmaOptions::preset(6, false), check: crate::xz::CHECK_CRC64, threads, block_size: None, filters: Vec::new() };
-            crate::xz::encode(data, &o)
+            let o = crate::xz::EncodeOptions { lzma, check: crate::xz::CHECK_CRC64, threads, block_size: None, filters: Vec::new() };
+            crate::xz::encode_stream(src, dst, &o).map(drop)
         }
-        Comp::Lzma => crate::xz::encode_alone(data, &crate::xz::LzmaOptions::preset(6, false)),
-        Comp::Bzip2 => crate::bzip2::compress(data, 9),
-        Comp::Zstd => crate::zstd::compress(data, 3),
+        Comp::Lzma => crate::xz::encode_alone_stream(src, dst, &lzma).map(drop),
+        Comp::Bzip2 => crate::bzip2::compress_stream(src, dst, 9, threads).map(drop),
+        Comp::Zstd => crate::zstd::compress_stream(src, dst, 3, threads, None).map(drop),
+    }
+}
+
+/// Undo what [`detect`] found.
+fn decompress(src: &mut dyn BufRead, dst: &mut dyn Write, c: Comp) -> Result<(), Error> {
+    use crate::xz::What;
+    match c {
+        Comp::None => compress(src, dst, c),
+        Comp::Gzip => qcore::gzip::decompress_stream(src, dst).map(drop),
+        Comp::Xz => crate::xz::decode_stream(src, dst, What::All, true).map(drop),
+        Comp::Lzma => crate::xz::decode_stream(src, dst, What::Alone, true).map(drop),
+        Comp::Bzip2 => crate::bzip2::decompress_stream(src, dst).map(drop),
+        Comp::Zstd => crate::zstd::decompress_stream(src, dst).map(drop),
+    }
+}
+
+/// How a file that starts with `head` is compressed.
+fn detect(head: &[u8]) -> Result<Comp, String> {
+    let is = |m: &[u8]| head.starts_with(m);
+    Ok(if is(&[0x1f, 0x8b]) {
+        Comp::Gzip
+    } else if is(b"BZh") {
+        Comp::Bzip2
+    } else if crate::xz::is_xz(head) {
+        Comp::Xz
+    } else if is(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Comp::Zstd
+    } else if is(&[0x1f, 0x9d]) {
+        return Err("compress (.Z) archives are not supported".into());
+    } else if tar::is_header(head) || !crate::xz::is_lzma_alone(head) {
+        // .lzma has no magic number.
+        Comp::None
+    } else {
+        let mut start = Small { b: Vec::new(), max: tar::BLOCK };
+        let _ = decompress(&mut &head[..], &mut start, Comp::Lzma);
+        if tar::is_header(&start.b) || start.b.len() >= tar::BLOCK && start.b[..tar::BLOCK].iter().all(|&b| b == 0) { Comp::Lzma } else { Comp::None }
     })
 }
 
-/// Detect and undo any compression (as GNU tar does on read).
-pub fn decompress_auto(data: Vec<u8>) -> Result<(Vec<u8>, Comp), String> {
-    if data.starts_with(&[0x1f, 0x8b]) {
-        return qcore::gzip::decompress_all(&data).map(|r| (r.0, Comp::Gzip)).map_err(|e| format!("gzip: {e}"));
-    }
-    if data.starts_with(b"BZh") {
-        return crate::bzip2::decompress(&data).map(|d| (d, Comp::Bzip2));
-    }
-    if crate::xz::is_xz(&data) {
-        return crate::xz::decode(&data, true).map(|r| (r.0, Comp::Xz)).map_err(|e| format!("xz: {e}"));
-    }
-    if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        return crate::zstd::decompress(&data).map(|d| (d, Comp::Zstd));
-    }
-    if data.starts_with(&[0x1f, 0x9d]) {
-        return Err("compress (.Z) archives are not supported".into());
-    }
-    // A tar header has its checksum field; .lzma has no magic, so test it last.
-    if data.len() >= 512 && tar::read(&data[..512]).is_ok() {
-        return Ok((data, Comp::None));
-    }
-    if crate::xz::is_lzma_alone(&data) {
-        if let Ok(d) = crate::xz::decode_alone(&data) {
-            return Ok((d, Comp::Lzma));
+/// Takes about `max` bytes, then fails.
+struct Small {
+    b: Vec<u8>,
+    max: usize,
+}
+
+impl Write for Small {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.b.len() >= self.max {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
+        self.b.extend_from_slice(b);
+        Ok(b.len())
     }
-    Ok((data, Comp::None))
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 // ------------------------------------------------------------ names
@@ -765,43 +803,204 @@ impl Lister {
 
 // ------------------------------------------------------------ reading
 
-fn read_input(ctx: &mut Ctx, o: &Opts) -> Result<Vec<u8>, i32> {
+/// Where the archive's bytes come from.
+enum Raw<'a> {
+    File(std::fs::File),
+    Stream(&'a mut (dyn Read + Send)),
+}
+
+impl<'a> Raw<'a> {
+    fn reader(&mut self) -> &mut (dyn Read + Send + 'a) {
+        match self {
+            Raw::File(f) => f,
+            Raw::Stream(s) => *s,
+        }
+    }
+}
+
+/// An uncompressed archive, read on this thread; passes over what isn't
+/// needed without reading it if the source can do that.
+struct Direct<'a> {
+    raw: Raw<'a>,
+    /// The size, if it can seek.
+    size: Option<u64>,
+    buf: Vec<u8>,
+    at: usize,
+    len: usize,
+    /// How much to read next: little after seeking, for a header.
+    step: usize,
+    pos: u64,
+}
+
+impl<'a> Direct<'a> {
+    /// `first` is what was read of `raw` already.
+    fn new(raw: Raw<'a>, first: Vec<u8>) -> Direct<'a> {
+        let size = match &raw {
+            Raw::File(f) => f.metadata().ok().filter(|m| m.is_file() && m.len() >= first.len() as u64).map(|m| m.len()),
+            _ => None,
+        };
+        Direct { raw, size, len: first.len(), buf: first, at: 0, step: PIECE, pos: 0 }
+    }
+}
+
+impl Read for Direct<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let have = self.fill_buf()?;
+        let n = have.len().min(b.len());
+        b[..n].copy_from_slice(&have[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Direct<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.at >= self.len {
+            if self.buf.len() < PIECE {
+                self.buf.resize(PIECE, 0);
+            }
+            self.at = 0;
+            self.len = 0;
+            self.len = loop {
+                match self.raw.reader().read(&mut self.buf[..self.step]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    r => break r?,
+                }
+            };
+            self.step = (self.step * 4).min(PIECE);
+        }
+        Ok(&self.buf[self.at..self.len])
+    }
+    fn consume(&mut self, n: usize) {
+        self.at += n;
+        self.pos += n as u64;
+    }
+}
+
+impl Source for Direct<'_> {
+    fn skip(&mut self, n: u64) -> io::Result<u64> {
+        let have = (self.len - self.at) as u64;
+        let k = n.min(have);
+        self.consume(k as usize);
+        let mut left = n - k;
+        if let (Some(size), Raw::File(f)) = (self.size, &mut self.raw) {
+            left = left.min(size.saturating_sub(self.pos));
+            if left > 0 {
+                self.pos += left;
+                f.seek(SeekFrom::Start(self.pos))?;
+                self.step = PIECE / 16;
+            }
+            return Ok(k + left);
+        }
+        let mut done = k;
+        while left > 0 {
+            let have = self.fill_buf()?.len();
+            if have == 0 {
+                break;
+            }
+            let k = left.min(have as u64);
+            self.consume(k as usize);
+            left -= k;
+            done += k;
+        }
+        Ok(done)
+    }
+}
+
+fn open_input<'a>(ctx: &mut Ctx<'a>, o: &Opts) -> Result<Raw<'a>, i32> {
     match o.file.as_deref() {
         None | Some("-") => {
             if ctx.stdin_tty {
                 prog_err(ctx, "Refusing to read archive contents from terminal (missing -f option?)");
-                prog_err(ctx, "Error is not recoverable: exiting now");
-                return Err(FATAL);
+                return Err(fatal(ctx));
             }
-            cli::read_all(ctx).map_err(|e| {
-                prog_err(ctx, format!("-: Read error: {}", cli::os_msg(&e)));
-                2
-            })
+            // (Nothing else reads it, and it may be read on another thread.)
+            Ok(Raw::Stream(std::mem::replace(&mut ctx.stdin, Box::leak(Box::new(io::empty())))))
         }
-        Some(f) => std::fs::read(cli::resolve(ctx, f)).map_err(|e| {
+        Some(f) => std::fs::File::open(cli::resolve(ctx, f)).map(Raw::File).map_err(|e| {
             prog_err(ctx, format!("{f}: Cannot open: {}", cli::os_msg(&e)));
-            prog_err(ctx, "Error is not recoverable: exiting now");
-            FATAL
+            fatal(ctx)
         }),
     }
 }
 
-fn run_program(ctx: &mut Ctx, prog: &str, input: &[u8], decompress: bool) -> Result<Vec<u8>, String> {
-    let dir = std::env::temp_dir();
-    let id = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let inp = dir.join(format!("qpsh-tar-{id}.in"));
-    let outp = dir.join(format!("qpsh-tar-{id}.out"));
-    std::fs::write(&inp, input).map_err(|e| e.to_string())?;
-    let q = |p: &Path| format!("'{}'", qcore::display_path(p).replace('\'', "'\\''"));
-    let cmd = format!("{prog}{} < {} > {}", if decompress { " -d" } else { "" }, q(&inp), q(&outp));
-    let st = ctx.host.system(&cmd);
-    let r = std::fs::read(&outp);
-    let _ = std::fs::remove_file(&inp);
-    let _ = std::fs::remove_file(&outp);
-    if st != 0 {
-        return Err(format!("Child returned status {st}"));
+fn fatal(ctx: &mut Ctx) -> i32 {
+    prog_err(ctx, "Error is not recoverable: exiting now");
+    FATAL
+}
+
+fn quoted(ctx: &Ctx, f: &str) -> String {
+    format!("'{}'", qcore::display_path(&cli::resolve(ctx, f)).replace('\'', "'\\''"))
+}
+
+/// Open the archive and run `work` on it, uncompressed. `all`: every byte
+/// is going to be read. `work` is told whether it was compressed.
+fn reading(ctx: &mut Ctx, o: &Opts, all: bool, work: impl FnOnce(&mut Ctx, &mut dyn Source, bool) -> i32) -> i32 {
+    if let Some(p) = &o.program {
+        let cmd = match o.file.as_deref() {
+            None | Some("-") => format!("{p} -d"),
+            Some(f) => format!("{p} -d < {}", quoted(ctx, f)),
+        };
+        let mut child = match ctx.host.popen_read(&cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                prog_err(ctx, format!("{p}: Cannot exec: {}", cli::os_msg(&e)));
+                return fatal(ctx);
+            }
+        };
+        let st = work(ctx, &mut Direct::new(Raw::Stream(&mut child), Vec::new()), true);
+        let code = child.wait();
+        if code != 0 && st != FATAL {
+            prog_err(ctx, format!("Child returned status {code}"));
+            return fatal(ctx);
+        }
+        return st;
     }
-    r.map_err(|e| e.to_string())
+    let mut raw = match open_input(ctx, o) {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    let found = stream::first_piece(raw.reader()).map_err(|e| format!("{}: Cannot read: {}", o.file.as_deref().unwrap_or("-"), cli::os_msg(&e))).and_then(|(first, whole)| Ok((detect(&first)?, first, whole)));
+    let (comp, first, whole) = match found {
+        Ok(x) => x,
+        Err(e) => {
+            prog_err(ctx, e);
+            return fatal(ctx);
+        }
+    };
+    if comp == Comp::None && (whole || !all) {
+        return work(ctx, &mut Direct::new(raw, first), false);
+    }
+    if whole {
+        // On this thread, unless it turns out to be large.
+        let mut small = Small { b: Vec::new(), max: 16 << 20 };
+        if decompress(&mut &first[..], &mut small, comp).is_ok() {
+            return work(ctx, &mut &small.b[..], true);
+        }
+    }
+    std::thread::scope(|s| {
+        let mut packed = stream::ahead(s, first, raw.reader());
+        if comp == Comp::None {
+            return work(ctx, &mut packed, false);
+        }
+        let (mut w, mut r) = stream::pipe();
+        s.spawn(move || {
+            let e = match decompress(&mut packed, &mut w, comp) {
+                Ok(()) | Err(Error::Write(_)) => return,
+                Err(Error::Read(e)) => cli::os_msg(&e),
+                Err(Error::Data(e)) => match comp {
+                    Comp::Gzip => format!("gzip: {e}"),
+                    Comp::Xz | Comp::Lzma => format!("xz: {e}"),
+                    _ => e,
+                },
+            };
+            w.fail(io::Error::other(e));
+        });
+        let st = work(ctx, &mut r, true);
+        // (Which ends the other threads if there is more.)
+        drop(r);
+        st
+    })
 }
 
 /// Does `member` match one of the requested names?
@@ -828,51 +1027,124 @@ fn wanted(o: &Opts, names: &[String], member: &str, hit: &mut [bool]) -> bool {
 
 struct FileJob {
     path: PathBuf,
-    range: std::ops::Range<usize>,
+    data: Vec<u8>,
     mode: u32,
-    mtime: i64,
+    mtime: Option<i64>,
+}
+
+/// Writes files on several threads: creating and closing them dominates on
+/// Windows (a virus scanner looks at each), and that still gets faster up
+/// to 32 threads.
+struct Pool {
+    q: Mutex<Queue>,
+    /// There is something to write.
+    more: Condvar,
+    /// Something was written.
+    done: Condvar,
+    unlink: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<FileJob>,
+    /// Of files waiting and being written.
+    bytes: usize,
+    busy: usize,
+    threads: usize,
+    closed: bool,
+    errors: Vec<String>,
+}
+
+/// Larger files are written as they are read.
+const LARGE: u64 = 8 << 20;
+/// What may wait to be written.
+const WAITING: usize = 128 << 20;
+
+impl Pool {
+    fn new(unlink: bool) -> Pool {
+        Pool { q: Mutex::default(), more: Condvar::new(), done: Condvar::new(), unlink }
+    }
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self, j: FileJob) -> Option<String> {
+        if qcore::interrupted() {
+            return None;
+        }
+        let r = open_new(&j.path, self.unlink).and_then(|mut f| {
+            f.write_all(&j.data)?;
+            finish_file(f, &j.path, j.data.starts_with(b"#!"), j.mode, j.mtime);
+            Ok(())
+        });
+        r.err().map(|e| format!("{}: Cannot open: {}", qcore::display_path(&j.path), cli::os_msg(&e)))
+    }
+    fn push<'s>(&'s self, s: &'s std::thread::Scope<'s, '_>, j: FileJob) {
+        let mut q = self.lock();
+        while q.bytes > WAITING {
+            q = self.done.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        q.bytes += j.data.len();
+        q.jobs.push_back(j);
+        // The first file waits for a second one: a single one needs no thread.
+        if q.threads + q.jobs.len() < 2 {
+            return;
+        }
+        while q.threads < 32.min(cli::cores()) && q.jobs.len() > q.threads - q.busy {
+            q.threads += 1;
+            s.spawn(|| self.run());
+        }
+        drop(q);
+        self.more.notify_one();
+    }
+    fn run(&self) {
+        let mut q = self.lock();
+        loop {
+            let Some(j) = q.jobs.pop_front() else {
+                if q.closed {
+                    return;
+                }
+                q = self.more.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            q.busy += 1;
+            drop(q);
+            let n = j.data.len();
+            let e = self.write(j);
+            q = self.lock();
+            q.busy -= 1;
+            q.bytes -= n;
+            q.errors.extend(e);
+            self.done.notify_one();
+        }
+    }
+    /// Until everything is written.
+    fn wait(&self) {
+        let mut q = self.lock();
+        if q.threads == 0 {
+            while let Some(j) = q.jobs.pop_front() {
+                q.bytes -= j.data.len();
+                q.errors.extend(self.write(j));
+            }
+        }
+        while q.busy > 0 || !q.jobs.is_empty() {
+            q = self.done.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    fn close(&self) {
+        self.wait();
+        self.lock().closed = true;
+        self.more.notify_all();
+    }
+}
+
+/// What is left to do at the end of extracting.
+#[derive(Default)]
+struct Later {
+    dirs: Vec<(PathBuf, i64, u32)>,
+    links: Vec<(PathBuf, String, Kind, Option<PathBuf>)>,
 }
 
 fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
-    let raw = match read_input(ctx, o) {
-        Ok(d) => d,
-        Err(c) => return c,
-    };
-    let data = if let Some(p) = &o.program {
-        match run_program(ctx, p, &raw, true) {
-            Ok(d) => d,
-            Err(e) => {
-                prog_err(ctx, e);
-                return 2;
-            }
-        }
-    } else {
-        match decompress_auto(raw) {
-            Ok((d, _)) => d,
-            Err(e) => {
-                prog_err(ctx, e);
-                prog_err(ctx, "Error is not recoverable: exiting now");
-                return FATAL;
-            }
-        }
-    };
-    let entries = match tar::read(&data) {
-        Ok(e) => e,
-        Err(tar::ReadError::NotTar) => {
-            prog_err(ctx, "This does not look like a tar archive");
-            return 2;
-        }
-        Err(tar::ReadError::Corrupt(_)) => {
-            prog_err(ctx, "Skipping to next header");
-            return 2;
-        }
-        Err(tar::ReadError::Truncated) => {
-            prog_err(ctx, "Unexpected EOF in archive");
-            prog_err(ctx, "Error is not recoverable: exiting now");
-            return FATAL;
-        }
-    };
-    let mut status = 0;
     // The names asked for, and where to extract.
     let mut names: Vec<String> = Vec::new();
     let mut base = ctx.cwd.to_path_buf();
@@ -882,24 +1154,48 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
             Arg::Chdir(d) => base = qcore::resolve(&base, d),
         }
     }
-    if op == Op::Extract && !o.to_stdout && !base.is_dir() {
-        let shown = o.args.iter().rev().find_map(|a| if let Arg::Chdir(d) = a { Some(d.clone()) } else { None }).unwrap_or_default();
-        prog_err(ctx, format!("{shown}: Cannot open: No such file or directory"));
-        prog_err(ctx, "Error is not recoverable: exiting now");
-        return FATAL;
-    }
+    let all = op == Op::Extract && names.is_empty() && o.excludes.is_empty();
+    reading(ctx, o, all, |ctx, src, packed| {
+        if op == Op::Extract && !o.to_stdout && !base.is_dir() {
+            let shown = o.args.iter().rev().find_map(|a| if let Arg::Chdir(d) = a { Some(d.clone()) } else { None }).unwrap_or_default();
+            prog_err(ctx, format!("{shown}: Cannot open: No such file or directory"));
+            return fatal(ctx);
+        }
+        let pool = Pool::new(o.unlink_first || o.old == Old::Overwrite);
+        let mut later = Later::default();
+        let mut st = std::thread::scope(|s| {
+            let st = members(ctx, o, op, src, &names, &base, packed, &mut later, &mut |j| match j {
+                Some(j) => pool.push(s, j),
+                None => pool.wait(),
+            });
+            pool.close();
+            st
+        });
+        for e in std::mem::take(&mut pool.lock().errors) {
+            prog_err(ctx, e);
+            st = st.max(2);
+        }
+        st.max(finish_extract(ctx, o, later))
+    })
+}
+
+/// Go through the archive. `write` gets the files, or None to wait until
+/// those it has are written.
+#[allow(clippy::too_many_arguments)]
+fn members(ctx: &mut Ctx, o: &Opts, op: Op, src: &mut dyn Source, names: &[String], base: &Path, packed: bool, later: &mut Later, write: &mut dyn FnMut(Option<FileJob>)) -> i32 {
+    let mut status = 0;
     let mut hit = vec![false; names.len()];
     let mut lister = Lister { ugswidth: 19 };
     let mut warned_prefix: Vec<String> = Vec::new();
     let mut out = String::new();
-    let mut jobs: Vec<FileJob> = Vec::new();
-    // Path -> index into jobs (a later entry for the same path wins).
-    let mut job_index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    // Files written so far. (Names that differ in case are one file.)
+    let mut seen: HashSet<String> = HashSet::new();
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
     // Directories known to exist.
-    let mut made: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut dirs: Vec<(PathBuf, i64, u32)> = Vec::new();
-    let mut links: Vec<(PathBuf, String, Kind, Option<PathBuf>)> = Vec::new();
-    let mut total: u64 = 0;
+    let mut made: HashSet<PathBuf> = HashSet::new();
+    // Without -p, as GNU tar for ordinary users: the umask (022), and no
+    // setuid/setgid/sticky bits.
+    let umask = if o.same_perms { 0o7777 } else { 0o755 };
     let verbose_to = |ctx: &mut Ctx, s: &str| {
         // With the archive on stdout (-O), verbose output goes to stderr.
         if o.to_stdout {
@@ -908,11 +1204,57 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
             let _ = writeln!(ctx.stdout, "{s}");
         }
     };
-    for e in &entries {
-        if !wanted(o, &names, &e.path, &mut hit) || excluded(o, &e.path) {
+    let mut ar = Reader::new(src);
+    ar.ignore_zeros = o.ignore_zeros;
+    // In the middle of blocks that are no headers.
+    let mut lost = false;
+    let stopped = |ctx: &mut Ctx, e: ReadError| {
+        match e {
+            ReadError::Io(e) => prog_err(ctx, if e.raw_os_error().is_some() { format!("{}: Cannot read: {}", o.file.as_deref().unwrap_or("-"), cli::os_msg(&e)) } else { e.to_string() }),
+            _ => prog_err(ctx, "Unexpected EOF in archive"),
+        }
+        fatal(ctx)
+    };
+    loop {
+        if qcore::interrupted() {
+            return 130;
+        }
+        let e = match ar.next() {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e @ (ReadError::Io(_) | ReadError::Truncated)) => {
+                let _ = ctx.stdout.write_all(out.as_bytes());
+                return stopped(ctx, e);
+            }
+            // (Compressed, nothing is fine.)
+            Err(ReadError::Short) if packed => break,
+            Err(ReadError::Short) => {
+                prog_err(ctx, "This does not look like a tar archive");
+                status = 2;
+                break;
+            }
+            Err(ReadError::LoneZero(n)) => {
+                let _ = ctx.stdout.write_all(std::mem::take(&mut out).as_bytes());
+                prog_err(ctx, format!("A lone zero block at {n}"));
+                break;
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut lost, true) {
+                    let _ = ctx.stdout.write_all(std::mem::take(&mut out).as_bytes());
+                    if matches!(e, ReadError::NotTar) {
+                        prog_err(ctx, "This does not look like a tar archive");
+                    }
+                    prog_err(ctx, "Skipping to next header");
+                }
+                status = 2;
+                continue;
+            }
+        };
+        lost = false;
+        let e = &e;
+        if !wanted(o, names, &e.path, &mut hit) || excluded(o, &e.path) {
             continue;
         }
-        total += e.size;
         // Name on disk: strip components, transform, make safe.
         let mut name = e.path.clone();
         if o.strip > 0 {
@@ -943,18 +1285,18 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                 continue;
             }
             Op::Diff => {
-                let p = qcore::join_name(&base, &name);
                 if e.kind == Kind::File {
-                    match std::fs::read(&p) {
-                        Ok(d) if d == data[e.data.clone()] => {}
-                        Ok(_) => {
-                            let _ = writeln!(ctx.stdout, "{name}: Contents differ");
+                    match differs(&mut ar, e, &qcore::join_name(base, &name)) {
+                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some(what))) => {
+                            let _ = writeln!(ctx.stdout, "{name}: {what}");
                             status = status.max(1);
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             let _ = writeln!(ctx.stdout, "{name}: Warning: Cannot stat: {}", cli::os_msg(&err));
                             status = status.max(1);
                         }
+                        Err(e) => return stopped(ctx, e),
                     }
                 }
                 continue;
@@ -982,20 +1324,31 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
             verbose_to(ctx, &s);
         }
         if o.to_stdout {
-            if e.kind == Kind::File {
-                if let Err(err) = ctx.stdout.write_all(&data[e.data.clone()]) {
-                    prog_err(ctx, format!("-: Cannot write: {}", cli::os_msg(&err)));
-                    return 2;
-                }
+            while e.kind == Kind::File {
+                let n = match ar.data() {
+                    Ok([]) => break,
+                    Ok(b) => {
+                        if let Err(err) = ctx.stdout.write_all(b) {
+                            prog_err(ctx, format!("-: Cannot write: {}", cli::os_msg(&err)));
+                            return 2;
+                        }
+                        b.len()
+                    }
+                    Err(e) => return stopped(ctx, e),
+                };
+                ar.used(n);
             }
             continue;
         }
-        let path = qcore::join_name(&base, safe.trim_end_matches('/'));
+        let path = qcore::join_name(base, safe.trim_end_matches('/'));
         match e.kind {
             Kind::Dir => {
                 if made.contains(&path) {
-                    dirs.push((path, e.mtime, e.mode));
+                    later.dirs.push((path, e.mtime, e.mode));
                     continue;
+                }
+                if seen.contains(&key(&path)) {
+                    write(None);
                 }
                 if let Err(err) = std::fs::create_dir_all(&path) {
                     prog_err(ctx, format!("{safe}: Cannot mkdir: {}", cli::os_msg(&err)));
@@ -1003,7 +1356,7 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                     continue;
                 }
                 made.insert(path.clone());
-                dirs.push((path, e.mtime, e.mode));
+                later.dirs.push((path, e.mtime, e.mode));
             }
             Kind::File | Kind::Other(_) => {
                 if let Some(parent) = path.parent() {
@@ -1011,6 +1364,10 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                         let _ = std::fs::create_dir_all(parent);
                         made.insert(parent.to_path_buf());
                     }
+                }
+                // A later member of the same name wins.
+                if !seen.insert(key(&path)) {
+                    write(None);
                 }
                 // Only the keep/skip modes need to know what is there.
                 if o.old != Old::Overwrite && path.symlink_metadata().is_ok() {
@@ -1031,18 +1388,32 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                         Old::Overwrite => {}
                     }
                 }
-                let job = FileJob { path: path.clone(), range: e.data.clone(), mode: e.mode, mtime: e.mtime };
-                match job_index.get(&path) {
-                    Some(&k) => jobs[k] = job,
-                    None => {
-                        job_index.insert(path, jobs.len());
-                        jobs.push(job);
+                let (mode, mtime) = (e.mode & umask, (!o.touch).then_some(e.mtime));
+                if e.size <= LARGE {
+                    let mut data = Vec::new();
+                    let r = ar.all(&mut data);
+                    // (Of a damaged archive, what there is.)
+                    write(Some(FileJob { path, data, mode, mtime }));
+                    if let Err(e) = r {
+                        return stopped(ctx, e);
                     }
+                    continue;
+                }
+                match write_large(&mut ar, &path, mode, mtime, o.unlink_first || o.old == Old::Overwrite) {
+                    Ok(Ok(())) => {}
+                    Ok(Err((what, err))) => {
+                        prog_err(ctx, format!("{}: Cannot {what}: {}", qcore::display_path(&path), cli::os_msg(&err)));
+                        status = 2;
+                    }
+                    Err(e) => return stopped(ctx, e),
                 }
             }
             Kind::Symlink | Kind::Hardlink => {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
+                }
+                if seen.contains(&key(&path)) {
+                    write(None);
                 }
                 if path.symlink_metadata().is_ok() && o.old == Old::Keep {
                     prog_err(ctx, format!("{safe}: Cannot open: File exists"));
@@ -1058,53 +1429,89 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
                     if !o.transforms.is_empty() {
                         t = apply_transforms(&t, &o.transforms);
                     }
-                    Some(qcore::join_name(&base, &safe_name(&t, o.absolute).0))
+                    Some(qcore::join_name(base, &safe_name(&t, o.absolute).0))
                 } else {
                     None
                 };
-                links.push((path, e.link.clone(), e.kind, target));
+                later.links.push((path, e.link.clone(), e.kind, target));
             }
             Kind::CharDev | Kind::BlockDev | Kind::Fifo => {
                 prog_err(ctx, format!("{safe}: Cannot create special file on Windows"));
             }
         }
     }
-    if op == Op::List && !out.is_empty() {
+    if !out.is_empty() {
         let _ = ctx.stdout.write_all(out.as_bytes());
     }
-    // Write the files on several threads: creating and closing them
-    // dominates on Windows (a virus scanner looks at each), and that still
-    // gets faster up to 32 threads.
-    if !jobs.is_empty() {
-        let threads = cli::cores().min(jobs.len()).clamp(1, 32);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let touch = o.touch;
-        let unlink = o.unlink_first || o.old == Old::Overwrite;
-        // Without -p, as GNU tar for ordinary users: the umask (022), and no
-        // setuid/setgid/sticky bits.
-        let umask = if o.same_perms { 0o7777 } else { 0o755 };
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= jobs.len() || qcore::interrupted() {
-                        break;
-                    }
-                    let j = &jobs[k];
-                    if let Err(e) = write_file(&j.path, &data[j.range.clone()], j.mode & umask, if touch { None } else { Some(j.mtime) }, unlink) {
-                        errors.lock().unwrap().push(format!("{}: Cannot open: {}", qcore::display_path(&j.path), cli::os_msg(&e)));
-                    }
-                });
-            }
-        });
-        for e in errors.into_inner().unwrap() {
-            prog_err(ctx, e);
+    // (An error after the last member is one of the compression.)
+    let total = match ar.finish() {
+        Ok(n) => n,
+        Err(e) => return stopped(ctx, e),
+    };
+    for (k, n) in names.iter().enumerate() {
+        if !hit[k] {
+            prog_err(ctx, format!("{n}: Not found in archive"));
             status = 2;
         }
     }
-    // Links once their targets exist.
-    for (path, link, kind, target) in &links {
+    if o.totals {
+        let _ = writeln!(ctx.stderr, "Total bytes read: {total} ({})", human_total(total));
+    }
+    status
+}
+
+/// How the file differs from the member, if it does.
+fn differs(ar: &mut Reader, e: &Entry, p: &Path) -> Result<io::Result<Option<&'static str>>, ReadError> {
+    let opened = std::fs::File::open(p).and_then(|f| f.metadata().map(|m| (m, f)));
+    let (m, mut f) = match opened {
+        Ok(x) => x,
+        Err(e) => return Ok(Err(e)),
+    };
+    if m.len() != e.size {
+        return Ok(Ok(Some("Size differs")));
+    }
+    let mut buf = vec![0; PIECE];
+    loop {
+        let b = ar.data()?;
+        if b.is_empty() {
+            return Ok(Ok(None));
+        }
+        let n = b.len().min(PIECE);
+        if f.read_exact(&mut buf[..n]).is_err() || buf[..n] != b[..n] {
+            return Ok(Ok(Some("Contents differ")));
+        }
+        ar.used(n);
+    }
+}
+
+/// Write a file as it is read; what failed, if writing did.
+fn write_large(ar: &mut Reader, p: &Path, mode: u32, mtime: Option<i64>, unlink: bool) -> Result<Result<(), (&'static str, io::Error)>, ReadError> {
+    let mut f = match open_new(p, unlink) {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(("open", e))),
+    };
+    let mut script = None;
+    loop {
+        let b = ar.data()?;
+        if b.is_empty() || qcore::interrupted() {
+            break;
+        }
+        script.get_or_insert(b.starts_with(b"#!"));
+        if let Err(e) = f.write_all(b) {
+            return Ok(Err(("write", e)));
+        }
+        let n = b.len();
+        ar.used(n);
+    }
+    finish_file(f, p, script == Some(true), mode, mtime);
+    Ok(Ok(()))
+}
+
+/// Links once their targets exist, then what the contents of directories
+/// would change.
+fn finish_extract(ctx: &mut Ctx, o: &Opts, later: Later) -> i32 {
+    let mut status = 0;
+    for (path, link, kind, target) in &later.links {
         let _ = remove_existing(path);
         let r = match kind {
             Kind::Hardlink => {
@@ -1123,9 +1530,9 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
             status = 2;
         }
     }
-    // Directory modes other than the derived 755 are stored (see write_file).
+    // Directory modes other than the derived 755 are stored (see finish_file).
     let umask = if o.same_perms { 0o7777 } else { 0o755 };
-    for (p, _, m) in &dirs {
+    for (p, _, m) in &later.dirs {
         let m = m & umask & 0o7777;
         if m != 0o755 {
             let _ = qcore::lxmeta::set_mode(p, Some(0o040000 | m));
@@ -1133,20 +1540,10 @@ fn read_archive(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
     }
     // Directory times last (deepest first), so contents don't touch them.
     if !o.touch {
-        for (p, t, _) in dirs.iter().rev() {
+        for (p, t, _) in later.dirs.iter().rev() {
             set_mtime_dir(p, *t);
         }
     }
-    for (k, n) in names.iter().enumerate() {
-        if !hit[k] {
-            prog_err(ctx, format!("{n}: Not found in archive"));
-            status = 2;
-        }
-    }
-    if o.totals {
-        let _ = writeln!(ctx.stderr, "Total bytes read: {} ({})", data.len(), human_total(data.len() as u64));
-    }
-    let _ = total;
     status
 }
 
@@ -1177,23 +1574,25 @@ fn remove_existing(p: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_file(p: &Path, data: &[u8], mode: u32, mtime: Option<i64>, unlink: bool) -> std::io::Result<()> {
-    // A new file in one call; if something is in the way, remove it first
-    // (never write through an existing symlink).
+/// A new file in one call; if something is in the way, remove it first
+/// (never write through an existing symlink).
+fn open_new(p: &Path, unlink: bool) -> io::Result<std::fs::File> {
     let open = || std::fs::OpenOptions::new().write(true).create_new(true).open(p);
-    let mut f = match open() {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    match open() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             if unlink {
                 remove_existing(p)?;
-                open()?
+                open()
             } else {
-                std::fs::File::create(p)?
+                std::fs::File::create(p)
             }
         }
-        Err(e) => return Err(e),
-    };
-    f.write_all(data)?;
+        r => r,
+    }
+}
+
+/// Mode and time of a file that is written. `script`: it starts with `#!`.
+fn finish_file(f: std::fs::File, p: &Path, script: bool, mode: u32, mtime: Option<i64>) {
     // The archive's mode is stored (WSL's $LXMOD, as chmod does) only when
     // qpsh would derive another one, decided from the name and data in hand:
     // a source tarball's 644 files and 755 `#!` scripts get no EAs.
@@ -1206,7 +1605,7 @@ fn write_file(p: &Path, data: &[u8], mode: u32, mtime: Option<i64>, unlink: bool
         (false, true) => 0o555,
     };
     let x_ext = qutils::meta::is_exec_ext(&p.to_string_lossy());
-    let x_derived = x_ext || data.starts_with(b"#!");
+    let x_derived = x_ext || script;
     if !(m == base && x_ext == x && x_derived == x) {
         let _ = qcore::lxmeta::set_mode(p, Some(0o100000 | m));
     }
@@ -1222,7 +1621,6 @@ fn write_file(p: &Path, data: &[u8], mode: u32, mtime: Option<i64>, unlink: bool
             let _ = std::fs::set_permissions(p, perm);
         }
     }
-    Ok(())
 }
 
 fn set_mtime_dir(p: &Path, t: i64) {
@@ -1271,22 +1669,41 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 // ------------------------------------------------------------ creating
 
+/// What the archive is written to.
+trait Out: Write {
+    /// Up to `max` bytes of `src`; how many there were.
+    fn read_from(&mut self, src: &mut dyn Read, max: u64) -> Result<u64, Error>;
+}
+
+impl<'s, F: FnOnce(&mut dyn BufRead) -> R + Send + 's, R: Send + 's> Out for stream::Behind<'s, '_, F, R> {
+    fn read_from(&mut self, src: &mut dyn Read, max: u64) -> Result<u64, Error> {
+        stream::Behind::read_from(self, src, max)
+    }
+}
+
 struct Builder<'a> {
     o: &'a Opts,
-    out: Vec<u8>,
+    out: &'a mut dyn Out,
+    /// Bytes of the archive so far.
+    len: u64,
+    /// Writing failed: `out` knows why.
+    broken: bool,
     status: i32,
     warned: Vec<String>,
     lister: Lister,
     user: String,
     removed: Vec<PathBuf>,
     to_stdout: bool,
+    /// The archive itself, and its name in lower case.
+    own: Option<(PathBuf, String)>,
 }
 
 fn unix_time(t: std::io::Result<std::time::SystemTime>) -> i64 {
     t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-fn guess_mode(p: &Path, m: &std::fs::Metadata) -> u32 {
+/// `head` is how the file starts, if that was read.
+fn guess_mode(p: &Path, m: &std::fs::Metadata, head: Option<&[u8]>) -> u32 {
     // A mode chmod stored (WSL's $LXMOD) wins.
     if let Some(sm) = qcore::lxmeta::get_mode(p) {
         let mut mode = sm & 0o7777;
@@ -1300,14 +1717,9 @@ fn guess_mode(p: &Path, m: &std::fs::Metadata) -> u32 {
     }
     let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mut mode = if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "sh" | "dll") { 0o755 } else { 0o644 };
-    if mode == 0o644 {
-        // Scripts with a #! line are executable.
-        if let Ok(mut f) = std::fs::File::open(p) {
-            let mut b = [0u8; 2];
-            if std::io::Read::read(&mut f, &mut b).unwrap_or(0) == 2 && &b == b"#!" {
-                mode = 0o755;
-            }
-        }
+    // Scripts with a #! line are executable.
+    if head.is_some_and(|h| h.starts_with(b"#!")) {
+        mode = 0o755;
     }
     if m.permissions().readonly() {
         mode &= !0o222;
@@ -1316,7 +1728,18 @@ fn guess_mode(p: &Path, m: &std::fs::Metadata) -> u32 {
 }
 
 impl Builder<'_> {
+    fn put(&mut self, b: &[u8]) {
+        self.len += b.len() as u64;
+        self.broken |= self.out.write_all(b).is_err();
+    }
+    fn is_own(&self, p: &Path) -> bool {
+        let Some((own, name)) = &self.own else { return false };
+        p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == *name) && p.canonicalize().is_ok_and(|p| p == *own)
+    }
     fn add(&mut self, ctx: &mut Ctx, base: &Path, name: &str) {
+        if self.broken || qcore::interrupted() {
+            return;
+        }
         let p = qcore::resolve(base, name);
         let meta = if self.o.deref { std::fs::metadata(&p) } else { std::fs::symlink_metadata(&p) };
         let meta = match meta {
@@ -1348,43 +1771,79 @@ impl Builder<'_> {
         } else {
             Kind::File
         };
-        let mut e = Entry {
-            path: if kind == Kind::Dir && !member.ends_with('/') { format!("{member}/") } else { member.clone() },
-            kind,
-            mode: if is_link { 0o777 } else { guess_mode(&p, &meta) },
-            uid: self.o.owner.as_ref().map(|x| x.1).unwrap_or(1000),
-            gid: self.o.group.as_ref().map(|x| x.1).unwrap_or(1000),
-            size: if kind == Kind::File { meta.len() } else { 0 },
-            mtime: self.o.mtime.unwrap_or_else(|| unix_time(meta.modified())),
-            link: if is_link { std::fs::read_link(&p).map(|l| l.to_string_lossy().replace('\\', "/")).unwrap_or_default() } else { String::new() },
-            uname: if self.o.numeric { String::new() } else { self.o.owner.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
-            gname: if self.o.numeric { String::new() } else { self.o.group.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
-            devmajor: 0,
-            devminor: 0,
-            data: 0..0,
-        };
-        let content = if kind == Kind::File {
-            match std::fs::read(&p) {
-                Ok(d) => {
-                    e.size = d.len() as u64;
-                    Some(d)
-                }
+        // Open it once, for the mode and the contents.
+        let mut head = [0; 2];
+        let mut got = 0;
+        let mut content = None;
+        if kind == Kind::File {
+            if self.is_own(&p) {
+                prog_err(ctx, format!("{name}: archive cannot contain itself; not dumped"));
+                return;
+            }
+            let opened = std::fs::File::open(&p).and_then(|mut f| {
+                got = f.read(&mut head)?;
+                Ok(f)
+            });
+            match opened {
+                Ok(f) => content = Some(f),
                 Err(err) => {
                     prog_err(ctx, format!("{name}: Cannot open: {}", cli::os_msg(&err)));
                     self.status = 2;
                     return;
                 }
             }
-        } else {
-            None
+        }
+        // (Of a link followed, or a file that is being written, the open file knows better.)
+        let size = content.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len()).max(got as u64);
+        let e = Entry {
+            path: if kind == Kind::Dir && !member.ends_with('/') { format!("{member}/") } else { member.clone() },
+            kind,
+            mode: if is_link { 0o777 } else { guess_mode(&p, &meta, Some(&head[..got])) },
+            uid: self.o.owner.as_ref().map(|x| x.1).unwrap_or(1000),
+            gid: self.o.group.as_ref().map(|x| x.1).unwrap_or(1000),
+            size,
+            mtime: self.o.mtime.unwrap_or_else(|| unix_time(meta.modified())),
+            link: if is_link { std::fs::read_link(&p).map(|l| l.to_string_lossy().replace('\\', "/")).unwrap_or_default() } else { String::new() },
+            uname: if self.o.numeric { String::new() } else { self.o.owner.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
+            gname: if self.o.numeric { String::new() } else { self.o.group.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
+            devmajor: 0,
+            devminor: 0,
         };
-        if let Err(tar::WriteError::TooLong(n)) = tar::write_header(&mut self.out, &e, self.o.format) {
+        let mut h = Vec::new();
+        if let Err(tar::WriteError::TooLong(n)) = tar::write_header(&mut h, &e, self.o.format) {
             prog_err(ctx, format!("{n}: file name is too long (max 256); not dumped"));
             self.status = 2;
             return;
         }
-        if let Some(d) = &content {
-            tar::write_data(&mut self.out, d);
+        self.put(&h);
+        if let Some(mut f) = content {
+            self.put(&head[..got]);
+            let want = size - got as u64;
+            let n = match self.out.read_from(&mut f, want) {
+                Ok(n) => n,
+                Err(Error::Read(err)) => {
+                    prog_err(ctx, format!("{name}: Read error at byte {got}, while reading: {}", cli::os_msg(&err)));
+                    self.status = 2;
+                    0
+                }
+                Err(_) => {
+                    self.broken = true;
+                    return;
+                }
+            };
+            self.len += n;
+            let mut short = want - n;
+            if short > 0 && self.status < 2 {
+                prog_err(ctx, format!("{name}: File shrank by {short} bytes; padding with zeros"));
+                self.status = 1;
+            }
+            short += size.wrapping_neg() % tar::BLOCK as u64;
+            let zeros = [0; 4096];
+            while short > 0 && !self.broken {
+                let n = short.min(4096);
+                self.put(&zeros[..n as usize]);
+                short -= n;
+            }
         }
         if self.o.verbose > 0 {
             let s = if self.o.verbose > 1 { self.lister.line(ctx, &e, &e.path, self.o.numeric) } else { e.path.clone() };
@@ -1420,7 +1879,6 @@ impl Builder<'_> {
 }
 
 fn create(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
-    let names: Vec<&Arg> = o.args.iter().collect();
     if !o.args.iter().any(|a| matches!(a, Arg::Name(_))) {
         prog_err(ctx, "Cowardly refusing to create an empty archive");
         let _ = writeln!(ctx.stderr, "Try 'tar --help' or 'tar --usage' for more information.");
@@ -1437,85 +1895,141 @@ fn create(ctx: &mut Ctx, o: &Opts, op: Op) -> i32 {
         (None, true, Some(f)) => comp_from_suffix(f),
         _ => Comp::None,
     };
-    let user = ctx.var("USERNAME").or_else(|| ctx.var("USER")).unwrap_or("user").to_string();
-    let mut b = Builder { o, out: Vec::new(), status: 0, warned: Vec::new(), lister: Lister { ugswidth: 19 }, user, removed: Vec::new(), to_stdout };
-    // Appending: start from the existing archive, without its end blocks.
+    let shown = o.file.clone().unwrap_or_else(|| "-".into());
+    let mut len = 0;
+    let mut child = None;
+    let mut file = None;
     if op == Op::Append {
         let Some(f) = o.file.as_deref().filter(|f| *f != "-") else {
             prog_err(ctx, "Options '-Aru' are incompatible with '-f -'");
             return 2;
         };
-        if let Ok(old) = std::fs::read(cli::resolve(ctx, f)) {
-            if decompress_auto(old.clone()).map(|r| r.1 != Comp::None).unwrap_or(false) {
-                prog_err(ctx, "Cannot update compressed archives");
-                prog_err(ctx, "Error is not recoverable: exiting now");
-                return FATAL;
+        match append_to(ctx, &cli::resolve(ctx, f)) {
+            Ok((f, at)) => {
+                file = Some(f);
+                len = at;
             }
-            match tar::read(&old) {
-                Ok(entries) => {
-                    let end = entries.last().map(|e| e.data.start + (e.size as usize).div_ceil(tar::BLOCK) * tar::BLOCK).unwrap_or(0);
-                    b.out.extend_from_slice(&old[..end.min(old.len())]);
-                }
-                Err(_) => {
-                    prog_err(ctx, "This does not look like a tar archive");
-                    return 2;
-                }
+            Err(st) => return st,
+        }
+    } else if let Some(p) = &o.program {
+        let cmd = if to_stdout { p.clone() } else { format!("{p} > {}", quoted(ctx, &shown)) };
+        match ctx.host.popen_write(&cmd) {
+            Ok(c) => child = Some(c),
+            Err(e) => {
+                prog_err(ctx, format!("{p}: Cannot exec: {}", cli::os_msg(&e)));
+                return fatal(ctx);
+            }
+        }
+    } else if !to_stdout {
+        match std::fs::File::create(cli::resolve(ctx, &shown)) {
+            Ok(f) => file = Some(f),
+            Err(e) => {
+                prog_err(ctx, format!("{shown}: Cannot open: {}", cli::os_msg(&e)));
+                return fatal(ctx);
             }
         }
     }
-    let mut base = ctx.cwd.to_path_buf();
-    for a in names {
-        match a {
-            Arg::Chdir(d) => {
-                base = qcore::resolve(&base, d);
-                if !base.is_dir() {
-                    prog_err(ctx, format!("{d}: Cannot open: No such file or directory"));
-                    prog_err(ctx, "Error is not recoverable: exiting now");
-                    return FATAL;
+    let own = if to_stdout { None } else { cli::resolve(ctx, &shown).canonicalize().ok() };
+    let own = own.and_then(|p| Some((p.clone(), p.file_name()?.to_string_lossy().to_lowercase())));
+    let user = ctx.var("USERNAME").or_else(|| ctx.var("USER")).unwrap_or("user").to_string();
+    let lister = Lister { ugswidth: 19 };
+    let packing = if o.program.is_some() || op == Op::Append { Comp::None } else { comp };
+    let (st, wrote, len, removed) = std::thread::scope(|s| {
+        // (Only the archive goes there, maybe from another thread.)
+        let mut stdout = to_stdout.then(|| std::mem::replace(&mut ctx.stdout, Box::leak(Box::new(io::sink()))));
+        let (child, file) = (&mut child, &mut file);
+        let mut out = stream::Behind::new(s, move |r| {
+            let dst: &mut dyn Write = match (child, file, &mut stdout) {
+                (Some(c), ..) => c,
+                (_, Some(f), _) => f,
+                (_, _, Some(o)) => o,
+                _ => &mut io::sink(),
+            };
+            compress(r, dst, packing).and_then(|_| dst.flush().map_err(Error::Write))
+        });
+        let mut b = Builder { o, out: &mut out, len, broken: false, status: 0, warned: Vec::new(), lister, user, removed: Vec::new(), to_stdout, own };
+        let mut base = ctx.cwd.to_path_buf();
+        for a in &o.args {
+            match a {
+                Arg::Chdir(d) => {
+                    base = qcore::resolve(&base, d);
+                    if !base.is_dir() {
+                        prog_err(ctx, format!("{d}: Cannot open: No such file or directory"));
+                        b.status = fatal(ctx);
+                        break;
+                    }
                 }
-            }
-            Arg::Name(n) => {
-                let base2 = base.clone();
-                b.add(ctx, &base2, n);
+                Arg::Name(n) => b.add(ctx, &base, n),
             }
         }
-        if qcore::interrupted() {
-            return 130;
+        if b.status != FATAL && !qcore::interrupted() {
+            let end = tar::end(b.len);
+            b.put(&end);
+        }
+        let r = (b.status, b.len, std::mem::take(&mut b.removed));
+        let wrote = out.finish().unwrap_or(Err(Error::Data("internal error".into())));
+        (r.0, wrote, r.1, r.2)
+    });
+    if st == FATAL {
+        return st;
+    }
+    if qcore::interrupted() {
+        return 130;
+    }
+    if let Some(c) = child {
+        let code = c.wait();
+        if code != 0 {
+            prog_err(ctx, format!("Child returned status {code}"));
+            return fatal(ctx);
         }
     }
-    tar::finish(&mut b.out);
-    let archive = if let Some(p) = &o.program {
-        match run_program(ctx, p, &b.out, false) {
-            Ok(d) => d,
-            Err(e) => {
-                prog_err(ctx, e);
-                return 2;
-            }
+    match wrote {
+        Ok(()) => {}
+        Err(Error::Read(e) | Error::Write(e)) => {
+            prog_err(ctx, format!("{shown}: Cannot write: {}", cli::os_msg(&e)));
+            return fatal(ctx);
         }
-    } else {
-        match compress(&b.out, comp) {
-            Ok(d) => d,
-            Err(e) => {
-                prog_err(ctx, e);
-                return 2;
-            }
+        Err(Error::Data(e)) => {
+            prog_err(ctx, e);
+            return fatal(ctx);
         }
-    };
-    let r = if to_stdout {
-        ctx.stdout.write_all(&archive).and_then(|_| ctx.stdout.flush())
-    } else {
-        let f = o.file.as_deref().unwrap();
-        std::fs::write(cli::resolve(ctx, f), &archive)
-    };
-    if let Err(e) = r {
-        prog_err(ctx, format!("{}: Cannot write: {}", o.file.as_deref().unwrap_or("-"), cli::os_msg(&e)));
-        return 2;
     }
     if o.totals {
-        let _ = writeln!(ctx.stderr, "Total bytes written: {} ({})", b.out.len(), human_total(b.out.len() as u64));
+        let _ = writeln!(ctx.stderr, "Total bytes written: {len} ({})", human_total(len));
     }
-    for p in b.removed.iter().rev() {
+    for p in removed.iter().rev() {
         let _ = std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p));
     }
-    b.status
+    st
+}
+
+/// The archive open where its last member ends, and that place.
+fn append_to(ctx: &mut Ctx, p: &Path) -> Result<(std::fs::File, u64), i32> {
+    let bad = |ctx: &mut Ctx, m: String| {
+        prog_err(ctx, m);
+        fatal(ctx)
+    };
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p).map_err(|e| bad(ctx, format!("{}: Cannot open: {}", qcore::display_path(p), cli::os_msg(&e))))?;
+    let head = stream::peek(&mut f, PIECE).map_err(|e| bad(ctx, cli::os_msg(&e)))?;
+    if detect(&head) != Ok(Comp::None) {
+        return Err(bad(ctx, "Cannot update compressed archives".into()));
+    }
+    let copy = f.try_clone().map_err(|e| bad(ctx, cli::os_msg(&e)))?;
+    let mut src = Direct::new(Raw::File(copy), Vec::new());
+    let mut ar = Reader::new(&mut src);
+    let mut end = 0;
+    loop {
+        match ar.next() {
+            Ok(Some(_)) => end = ar.next_at(),
+            Ok(None) | Err(ReadError::LoneZero(_) | ReadError::Short) => break,
+            Err(ReadError::NotTar) => {
+                prog_err(ctx, "This does not look like a tar archive");
+                return Err(2);
+            }
+            Err(ReadError::Io(e)) => return Err(bad(ctx, cli::os_msg(&e))),
+            Err(_) => return Err(bad(ctx, "Unexpected EOF in archive".into())),
+        }
+    }
+    f.seek(SeekFrom::Start(end)).and_then(|_| f.set_len(end)).map_err(|e| bad(ctx, cli::os_msg(&e)))?;
+    Ok((f, end))
 }

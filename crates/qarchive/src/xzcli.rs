@@ -4,7 +4,9 @@
 use crate::cli::{self, InputKind, Status};
 use crate::xz::LzmaOptions as Options;
 use crate::xz;
+use qcore::stream::{self, Error, OutFile, To};
 use qcore::Ctx;
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -158,7 +160,7 @@ fn run(args: &[String], ctx: &mut Ctx) -> i32 {
                     return 0;
                 }
                 "version" => {
-                    let _ = writeln!(ctx.stdout, "xz (XZ Utils) 5.8.2 (qpsh)\nliblzma 5.8.2 (qpsh)");
+                    let _ = writeln!(ctx.stdout, "xz (XZ Utils) 5.8.5 (qpsh)\nliblzma 5.8.5 (qpsh)");
                     return 0;
                 }
                 "format" => {
@@ -191,7 +193,7 @@ fn run(args: &[String], ctx: &mut Ctx) -> i32 {
                 "memlimit" | "memlimit-compress" | "memlimit-decompress" | "memory" => {}
                 "files" | "files0" => {
                     let sep = if name == "files0" { '\0' } else { '\n' };
-                    let list = if v.is_empty() || v == "-" { cli::read_all(ctx).unwrap_or_default() } else { std::fs::read(cli::resolve(ctx, &v)).unwrap_or_default() };
+                    let list = if v.is_empty() || v == "-" { cli::read_all(ctx) } else { std::fs::read(cli::resolve(ctx, &v)).unwrap_or_default() };
                     for f in String::from_utf8_lossy(&list).split(sep).filter(|s| !s.is_empty()) {
                         files.push(f.to_string());
                     }
@@ -235,7 +237,7 @@ fn run(args: &[String], ctx: &mut Ctx) -> i32 {
                     return 0;
                 }
                 'V' => {
-                    let _ = writeln!(ctx.stdout, "xz (XZ Utils) 5.8.2 (qpsh)\nliblzma 5.8.2 (qpsh)");
+                    let _ = writeln!(ctx.stdout, "xz (XZ Utils) 5.8.5 (qpsh)\nliblzma 5.8.5 (qpsh)");
                     return 0;
                 }
                 'T' | 'C' | 'S' | 'F' | 'M' => {
@@ -338,41 +340,28 @@ fn lzma_options(o: &Opts) -> Result<Options, String> {
     Ok(lz)
 }
 
-fn compress(data: &[u8], o: &Opts, lz: &Options, threads: usize) -> Vec<u8> {
-    if o.format == Format::Lzma {
-        return xz::encode_alone(data, lz);
+/// What is in a file that starts with `head`.
+fn format_of(head: &[u8], o: &Opts) -> Option<xz::What> {
+    let all = if o.single_stream { xz::What::First } else { xz::What::All };
+    match o.format {
+        Format::Lzma => xz::is_lzma_alone(head).then_some(xz::What::Alone),
+        Format::Xz => xz::is_xz(head).then_some(all),
+        Format::Auto if xz::is_xz(head) => Some(all),
+        Format::Auto => xz::is_lzma_alone(head).then_some(xz::What::Alone),
     }
-    let eo = xz::EncodeOptions { lzma: *lz, check: o.check, threads, block_size: o.block_size, filters: o.filters.clone() };
-    xz::encode(data, &eo)
 }
 
-/// Decode by format; errors in xz's words, with what was decoded before
-/// the error (xz writes that out first).
-fn decompress(data: &[u8], o: &Opts) -> Result<Vec<u8>, (Vec<u8>, String)> {
-    let xz_partial = |data: &[u8]| -> Result<Vec<u8>, (Vec<u8>, String)> {
-        if o.single_stream {
-            return xz::decode_first(data, !o.ignore_check).map_err(|e| (Vec::new(), e));
+/// Compress or decompress; the sizes before and after.
+fn work(r: &mut dyn BufRead, w: &mut dyn Write, o: &Opts, lz: &Options, threads: usize) -> Result<(u64, u64), Error> {
+    if o.mode == Mode::Compress {
+        if o.format == Format::Lzma {
+            return xz::encode_alone_stream(r, w, lz);
         }
-        let mut out = Vec::new();
-        match xz::decode_into(data, !o.ignore_check, &mut out) {
-            Ok(_) => Ok(out),
-            Err(e) => Err((out, e)),
-        }
-    };
-    let r = match o.format {
-        Format::Lzma => xz::decode_alone(data).map_err(|e| (Vec::new(), e)),
-        Format::Xz => xz_partial(data),
-        Format::Auto => {
-            if xz::is_xz(data) {
-                xz_partial(data)
-            } else if xz::is_lzma_alone(data) {
-                xz::decode_alone(data).map_err(|e| (Vec::new(), e))
-            } else {
-                Err((Vec::new(), "file format not recognized".into()))
-            }
-        }
-    };
-    r.map_err(|(d, e)| (d, xz_message(&e)))
+        let eo = xz::EncodeOptions { lzma: *lz, check: o.check, threads, block_size: o.block_size, filters: o.filters.clone() };
+        return xz::encode_stream(r, w, &eo);
+    }
+    let what = format_of(r.fill_buf().map_err(Error::Read)?, o).ok_or_else(|| Error::Data("file format not recognized".into()))?;
+    xz::decode_stream(r, w, what, !o.ignore_check)
 }
 
 fn xz_message(e: &str) -> String {
@@ -430,7 +419,7 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
     let shown = if from_stdin { "(stdin)".to_string() } else { name.to_string() };
     // Input.
     let path = cli::resolve(ctx, name);
-    let (data, meta) = if from_stdin {
+    let (mut input, meta) = if from_stdin {
         if o.mode == Mode::Compress && ctx.stdout_tty && !o.force {
             err(ctx, st, "Compressed data cannot be written to a terminal".into());
             return;
@@ -439,13 +428,7 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
             err(ctx, st, "Compressed data cannot be read from a terminal".into());
             return;
         }
-        match cli::read_all(ctx) {
-            Ok(d) => (d, None),
-            Err(e) => {
-                err(ctx, st, format!("{shown}: {}", cli::os_msg(&e)));
-                return;
-            }
-        }
+        (None, None)
     } else {
         match cli::input_kind(&path) {
             InputKind::Dir => {
@@ -456,8 +439,8 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
                 err(ctx, st, format!("{name}: {}", cli::os_msg(&e)));
                 return;
             }
-            InputKind::File(m) => match std::fs::read(&path) {
-                Ok(d) => (d, Some(m)),
+            InputKind::File(m) => match std::fs::File::open(&path) {
+                Ok(f) => (Some(f), Some(m)),
                 Err(e) => {
                     err(ctx, st, format!("{name}: {}", cli::os_msg(&e)));
                     return;
@@ -465,6 +448,17 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
             },
         }
     };
+    // A file is looked at before anything is made of it.
+    let mut known = true;
+    if let (Some(f), true) = (&mut input, o.mode != Mode::Compress) {
+        match stream::peek(f, 16) {
+            Ok(h) => known = format_of(&h, o).is_some(),
+            Err(e) => {
+                err(ctx, st, format!("{name}: {}", cli::os_msg(&e)));
+                return;
+            }
+        }
+    }
     let to_stdout = o.stdout || from_stdin;
     // Output name.
     let out_name = if to_stdout || o.mode == Mode::Test {
@@ -480,12 +474,6 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
         match suffixes(o).into_iter().find(|(s, _)| name.len() > s.len() && name.ends_with(s.as_str())) {
             Some((s, rep)) => Some(format!("{}{rep}", &name[..name.len() - s.len()])),
             None => {
-                // xz looks at the data first: not compressed data is an error.
-                let known = match o.format {
-                    Format::Xz => xz::is_xz(&data),
-                    Format::Lzma => xz::is_lzma_alone(&data),
-                    Format::Auto => xz::is_xz(&data) || xz::is_lzma_alone(&data),
-                };
                 if known {
                     warn(ctx, st, format!("{name}: Filename has an unknown suffix, skipping"));
                 } else {
@@ -495,49 +483,55 @@ fn one(ctx: &mut Ctx, prog: &str, name: &str, o: &Opts, lz: &Options, threads: u
             }
         }
     };
-    if let Some(out) = &out_name {
-        if !o.force && cli::resolve(ctx, out).exists() {
-            err(ctx, st, format!("{out}: File exists"));
+    if !known {
+        err(ctx, st, format!("{name}: File format not recognized"));
+        return;
+    }
+    let mut to = match &out_name {
+        None if o.mode == Mode::Test => To::Nowhere,
+        None => To::Stdout,
+        Some(out) => {
+            let op = cli::resolve(ctx, out);
+            if !o.force && op.exists() {
+                err(ctx, st, format!("{out}: File exists"));
+                return;
+            }
+            match OutFile::create(&op, o.force) {
+                Ok(f) => To::File(f),
+                Err(e) => {
+                    err(ctx, st, format!("{out}: {}", cli::os_msg(&e)));
+                    return;
+                }
+            }
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let (r, failed) = stream::filter(ctx, &mut input, &mut to, |r, w| work(r, w, o, lz, threads));
+    let (before, after) = match (r, failed) {
+        (Ok(sizes), None) => sizes,
+        (_, Some(e)) | (Err(Error::Write(e)), None) => {
+            err(ctx, st, format!("{}: {}", out_name.as_deref().unwrap_or("(stdout)"), cli::os_msg(&e)));
             return;
         }
-    }
-    let t0 = std::time::Instant::now();
-    let result = match o.mode {
-        Mode::Compress => Ok(compress(&data, o, lz, threads)),
-        _ => decompress(&data, o),
-    };
-    let outdata = match result {
-        Ok(d) => d,
-        Err((partial, m)) => {
-            // To standard output, what was decoded goes out first.
-            if out_name.is_none() && o.mode == Mode::Decompress && !partial.is_empty() {
-                let _ = cli::write_stdout(ctx, &partial);
-            }
-            err(ctx, st, format!("{shown}: {m}"));
+        (Err(Error::Read(e)), None) => {
+            err(ctx, st, format!("{shown}: {}", cli::os_msg(&e)));
+            return;
+        }
+        (Err(Error::Data(e)), None) => {
+            err(ctx, st, format!("{shown}: {}", if o.mode == Mode::Compress { e } else { xz_message(&e) }));
             return;
         }
     };
     if o.mode == Mode::Test {
         return;
     }
-    let (comp, unc) = if o.mode == Mode::Compress { (outdata.len() as u64, data.len() as u64) } else { (data.len() as u64, outdata.len() as u64) };
-    match &out_name {
-        None => {
-            if let Err(e) = cli::write_stdout(ctx, &outdata) {
-                err(ctx, st, format!("(stdout): {}", cli::os_msg(&e)));
-                return;
-            }
-        }
-        Some(out) => {
-            let op = cli::resolve(ctx, out);
-            if let Err(e) = cli::write_output(&op, &outdata, o.force, meta.as_ref()) {
-                err(ctx, st, format!("{out}: {}", cli::os_msg(&e)));
-                return;
-            }
-            if !o.keep {
-                if let Err(e) = cli::remove_input(&path) {
-                    err(ctx, st, format!("{name}: Cannot remove: {}", cli::os_msg(&e)));
-                }
+    let (comp, unc) = if o.mode == Mode::Compress { (after, before) } else { (before, after) };
+    if let To::File(f) = to {
+        f.finish(meta.as_ref());
+        drop(input);
+        if !o.keep {
+            if let Err(e) = cli::remove_input(&path) {
+                err(ctx, st, format!("{name}: Cannot remove: {}", cli::os_msg(&e)));
             }
         }
     }
@@ -561,20 +555,25 @@ fn list(ctx: &mut Ctx, prog: &str, files: &[String], o: &Opts) -> i32 {
             continue;
         }
         let p = cli::resolve(ctx, name);
-        let data = match std::fs::read(&p) {
-            Ok(d) => d,
+        let opened = std::fs::File::open(&p).and_then(|mut f| Ok((stream::peek(&mut f, 6)?, f.metadata()?.len(), f)));
+        let (head, len, mut file) = match opened {
+            Ok(x) => x,
             Err(e) => {
                 st.error();
                 let _ = writeln!(ctx.stderr, "{prog}: {name}: {}", cli::os_msg(&e));
                 continue;
             }
         };
-        if !xz::is_xz(&data) {
+        if !xz::is_xz(&head) {
             st.error();
             let _ = writeln!(ctx.stderr, "{prog}: {name}: File format not recognized");
             continue;
         }
-        let infos = match xz::list_info(&data) {
+        let mut read = |at: u64, n: usize| {
+            let mut b = vec![0; n];
+            file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut b)).map(|_| b).map_err(|_| "unexpected end of input".to_string())
+        };
+        let infos = match xz::list_info_at(len, &mut read) {
             Ok(i) => i,
             Err(e) => {
                 st.error();
@@ -584,7 +583,7 @@ fn list(ctx: &mut Ctx, prog: &str, files: &[String], o: &Opts) -> i32 {
         };
         let streams = infos.len();
         let blocks: usize = infos.iter().map(|i| i.blocks).sum();
-        let comp = data.len() as u64;
+        let comp = len;
         let unc: u64 = infos.iter().map(|i| i.uncompressed).sum();
         let pad: u64 = infos.iter().map(|i| i.padding).sum();
         let mut checks: Vec<&str> = infos.iter().map(|i| xz::check_name(i.check)).collect();

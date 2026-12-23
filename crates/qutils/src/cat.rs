@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::common::*;
+use qcore::stream::{self, Error};
 use qcore::Ctx;
 
 pub const APPLETS: &[(&str, Applet)] = &[
@@ -43,7 +44,7 @@ fn wr<T>(r: io::Result<T>) -> FR<T> {
 
 /// `open_input` that reports directories as "Is a directory" (Windows
 /// refuses to open them with "Access is denied").
-pub(crate) fn open_in<'b>(stdin: &'b mut dyn Read, cwd: &std::path::Path, name: &str) -> io::Result<Input<'b>> {
+pub(crate) fn open_in<'b>(stdin: &'b mut (dyn Read + Send), cwd: &std::path::Path, name: &str) -> io::Result<Input<'b>> {
     match open_input(stdin, cwd, name) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && qcore::resolve(cwd, name).is_dir() => {
             Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"))
@@ -53,7 +54,7 @@ pub(crate) fn open_in<'b>(stdin: &'b mut dyn Read, cwd: &std::path::Path, name: 
 }
 
 /// `read_input` with the same directory handling.
-pub(crate) fn read_in(stdin: &mut dyn Read, cwd: &std::path::Path, name: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn read_in(stdin: &mut (dyn Read + Send), cwd: &std::path::Path, name: &str) -> io::Result<Vec<u8>> {
     match read_input(stdin, cwd, name) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && qcore::resolve(cwd, name).is_dir() => {
             Err(io::Error::new(io::ErrorKind::IsADirectory, "Is a directory"))
@@ -331,7 +332,6 @@ pub fn cat(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut status = 0;
     let mut st = CatState { lineno: 0, at_bol: true, prev_blank: false };
     if simple {
-        let mut buf = vec![0u8; 256 * 1024];
         for f in &files {
             let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
                 Ok(s) => s,
@@ -341,7 +341,12 @@ pub fn cat(args: &[String], ctx: &mut Ctx) -> i32 {
                     continue;
                 }
             };
-            if let Err(fl) = copy_all(&mut src, &mut *ctx.stdout, &mut buf) {
+            let r = stream::pieces(&mut src, &mut |b| ctx.stdout.write_all(b).map_err(Error::Write)).map_err(|e| match e {
+                Error::Read(e) => Fail::R(e),
+                Error::Write(e) => Fail::W(e),
+                Error::Data(_) => Fail::Int,
+            });
+            if let Err(fl) = r {
                 if let Some(code) = handle_fail(ctx.stderr, "cat", f, fl) {
                     return code;
                 }

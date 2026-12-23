@@ -146,11 +146,13 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
         .iter()
         .map(|s| {
             let src = root.join(s);
-            let obj = obj_dir.join(s.replace(['/', '\\'], "_").replace(".c", ".obj"));
+            let obj = obj_dir.join(s.replace(['/', '\\'], "_").replace(".c", ".obj").replace(".S", ".obj"));
             objs.push(obj.clone());
             (src, obj)
         })
         .collect();
+    let native = env("CARGO_ENCODED_RUSTFLAGS").is_some_and(|f| f.contains("target-cpu=native"));
+    let avx2 = env("CARGO_CFG_TARGET_FEATURE").is_some_and(|f| f.split(',').any(|f| f == "avx2"));
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::new());
@@ -164,6 +166,8 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
                 let (src, obj) = &jobs[k];
                 let mut c = Command::new(&tc.cc);
                 c.args(["/nologo", "/c", "/O2", "/W0", "/std:c11", "/utf-8"]);
+                // clang-cl leaves the preprocessed .S where it runs.
+                c.current_dir(&obj_dir);
                 // Same C runtime as the Rust side (+crt-static: static).
                 c.arg(if crt_static() { "/MT" } else { "/MD" });
                 if tc.clang {
@@ -179,6 +183,17 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
                 // own intrinsics headers first.
                 for i in &tc.include {
                     c.arg(format!("{}{}", if tc.clang { "/imsvc" } else { "/I" }, i.display()));
+                }
+                // zstd keeps its assembly and its hints about branches for
+                // compilers that say they are GCC.
+                if tc.clang && name == "qzstd" {
+                    c.arg("/clang:-fgnuc-version=11.0");
+                }
+                // For this processor, if the Rust side is.
+                if tc.clang && native {
+                    c.arg("/clang:-march=native");
+                } else if !tc.clang && avx2 {
+                    c.arg("/arch:AVX2");
                 }
                 c.arg(format!("/Fo{}", obj.display())).arg(src);
                 match c.output() {
@@ -365,9 +380,11 @@ const ZSTD_SOURCES: &[&str] = &[
     "lib/decompress/zstd_decompress_block.c",
 ];
 
-// The GNU-syntax amd64 assembly is not built (zstd enables it for GCC
-// only); legacy formats (before v0.8) are not decoded.
-const ZSTD_DEFINES: &[&str] = &["NDEBUG", "ZSTD_MULTITHREAD", "ZSTD_DISABLE_ASM", "ZSTD_LEGACY_SUPPORT=0", "XXH_NAMESPACE=ZSTD_"];
+/// The Huffman decoder's loops for processors with BMI2.
+const ZSTD_ASM: &str = "lib/decompress/huf_decompress_amd64.S";
+
+// Legacy formats (before v0.8) are not decoded.
+const ZSTD_DEFINES: &[&str] = &["NDEBUG", "ZSTD_MULTITHREAD", "ZSTD_LEGACY_SUPPORT=0", "XXH_NAMESPACE=ZSTD_"];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -386,5 +403,9 @@ fn main() {
     build_lib(&tc, "qlzma", &lz, LZMA_SOURCES, &inc, &defs, &out);
     let zs = manifest.join("vendor").join("zstd");
     let zinc: Vec<PathBuf> = ["lib", "lib/common"].iter().map(|d| zs.join(d)).collect();
-    build_lib(&tc, "qzstd", &zs, ZSTD_SOURCES, &zinc, ZSTD_DEFINES, &out);
+    let mut sources = ZSTD_SOURCES.to_vec();
+    if tc.clang && env("CARGO_CFG_TARGET_ARCH").as_deref() == Some("x86_64") {
+        sources.push(ZSTD_ASM);
+    }
+    build_lib(&tc, "qzstd", &zs, &sources, &zinc, ZSTD_DEFINES, &out);
 }

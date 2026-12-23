@@ -318,7 +318,7 @@ impl<'a> Getopt<'a> {
 
 /// An input source: a file, the applet's stdin, or a synthetic device.
 pub enum Input<'b> {
-    Stdin(&'b mut dyn Read),
+    Stdin(&'b mut (dyn Read + Send)),
     File(File),
     Null,
     Zero,
@@ -388,7 +388,7 @@ fn is_dir_err() -> io::Error {
 /// Open an input operand. `-`, `/dev/stdin`, `/dev/fd/0` read the applet's
 /// stdin; `/dev/null`, `/dev/zero`, `/dev/urandom` are synthetic; anything
 /// else is resolved against `cwd`. Directories yield `Is a directory`.
-pub fn open_input<'b>(stdin: &'b mut dyn Read, cwd: &Path, name: &str) -> io::Result<Input<'b>> {
+pub fn open_input<'b>(stdin: &'b mut (dyn Read + Send), cwd: &Path, name: &str) -> io::Result<Input<'b>> {
     if name == "-" {
         return Ok(Input::Stdin(stdin));
     }
@@ -414,7 +414,7 @@ pub fn open_input<'b>(stdin: &'b mut dyn Read, cwd: &Path, name: &str) -> io::Re
 }
 
 /// Read an entire input operand into memory (fast path for files).
-pub fn read_input(stdin: &mut dyn Read, cwd: &Path, name: &str) -> io::Result<Vec<u8>> {
+pub fn read_input(stdin: &mut (dyn Read + Send), cwd: &Path, name: &str) -> io::Result<Vec<u8>> {
     let mut src = open_input(stdin, cwd, name)?;
     match &mut src {
         Input::Zero | Input::Random(_) => Err(io::Error::new(io::ErrorKind::OutOfMemory, "memory exhausted")),

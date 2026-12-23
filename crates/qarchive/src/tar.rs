@@ -1,6 +1,8 @@
 //! tar archives: reading (v7, ustar, GNU long names, pax extended
 //! headers, base-256 numbers) and writing (GNU, ustar or pax format).
 
+use std::io::{self, BufRead};
+
 pub const BLOCK: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +46,6 @@ pub struct Entry {
     pub gname: String,
     pub devmajor: u32,
     pub devminor: u32,
-    /// Byte range of the contents within the archive.
-    pub data: std::ops::Range<usize>,
 }
 
 fn octal(f: &[u8]) -> Option<u64> {
@@ -86,7 +86,7 @@ fn pax_records(data: &[u8]) -> Vec<(String, String)> {
     while i < data.len() {
         let Some(sp) = data[i..].iter().position(|&b| b == b' ') else { break };
         let n: usize = std::str::from_utf8(&data[i..i + sp]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        if n == 0 || i + n > data.len() {
+        if n < sp + 2 || i + n > data.len() {
             break;
         }
         let rec = &data[i + sp + 1..i + n - 1];
@@ -98,149 +98,257 @@ fn pax_records(data: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-#[derive(Debug)]
-pub enum ReadError {
-    /// Not a tar archive at all (first header bad).
-    NotTar,
-    /// A header in the middle is bad.
-    Corrupt(usize),
-    Truncated,
+/// Could this block be a member's header?
+pub fn is_header(h: &[u8]) -> bool {
+    h.len() >= BLOCK && checksum_ok(&h[..BLOCK])
 }
 
-/// All entries of an archive. Stops at the end-of-archive blocks.
-pub fn read(b: &[u8]) -> Result<Vec<Entry>, ReadError> {
-    if !b.is_empty() && b.len() < BLOCK {
-        return Err(ReadError::NotTar);
+/// What an archive is read from.
+pub trait Source: BufRead {
+    /// Pass over `n` bytes; returns how many there were.
+    fn skip(&mut self, n: u64) -> io::Result<u64> {
+        let mut left = n;
+        while left > 0 {
+            let have = self.fill_buf()?.len();
+            if have == 0 {
+                break;
+            }
+            let k = left.min(have as u64);
+            self.consume(k as usize);
+            left -= k;
+        }
+        Ok(n - left)
     }
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut long_name: Option<String> = None;
-    let mut long_link: Option<String> = None;
-    let mut pax: Vec<(String, String)> = Vec::new();
-    let mut global: Vec<(String, String)> = Vec::new();
-    while i + BLOCK <= b.len() {
-        let h = &b[i..i + BLOCK];
-        if h.iter().all(|&c| c == 0) {
-            break;
+}
+
+impl Source for &[u8] {}
+impl Source for qcore::stream::PipeReader {}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Io(io::Error),
+    /// Not a tar archive at all (first header bad).
+    NotTar,
+    /// Not even a block long.
+    Short,
+    /// This block is no header; the next one may be.
+    Bad,
+    Truncated,
+    /// One block of zeros, which ends it, instead of two. (Its number.)
+    LoneZero(u64),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> ReadError {
+        ReadError::Io(e)
+    }
+}
+
+/// Reads members one after the other.
+pub struct Reader<'a> {
+    src: &'a mut dyn Source,
+    /// Bytes read or passed over.
+    pos: u64,
+    /// Of this member: contents not read yet, and what fills up its last block.
+    left: u64,
+    pad: u64,
+    global: Vec<(String, String)>,
+    found: bool,
+    /// Go on after blocks of zeros (tar -i).
+    pub ignore_zeros: bool,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(src: &'a mut dyn Source) -> Reader<'a> {
+        Reader { src, pos: 0, left: 0, pad: 0, global: Vec::new(), found: false, ignore_zeros: false }
+    }
+
+    /// Where the next header is.
+    pub fn next_at(&self) -> u64 {
+        self.pos + self.left + self.pad
+    }
+
+    /// The next piece of the contents; empty at their end.
+    pub fn data(&mut self) -> Result<&[u8], ReadError> {
+        if self.left == 0 {
+            return Ok(&[]);
         }
-        if !checksum_ok(h) {
-            return Err(if i == 0 { ReadError::NotTar } else { ReadError::Corrupt(i) });
-        }
-        let size = octal(&h[124..136]).ok_or(ReadError::Corrupt(i))?;
-        let flag = h[156];
-        let data_start = i + BLOCK;
-        let data_end = data_start.checked_add(size as usize).ok_or(ReadError::Truncated)?;
-        if data_end > b.len() {
+        let b = self.src.fill_buf()?;
+        if b.is_empty() {
             return Err(ReadError::Truncated);
         }
-        let next = data_start + (size as usize).div_ceil(BLOCK) * BLOCK;
-        let data = &b[data_start..data_end];
-        match flag {
-            b'L' => {
-                long_name = Some(cstr(data));
-                i = next;
-                continue;
-            }
-            b'K' => {
-                long_link = Some(cstr(data));
-                i = next;
-                continue;
-            }
-            b'x' => {
-                pax = pax_records(data);
-                i = next;
-                continue;
-            }
-            b'g' => {
-                global = pax_records(data);
-                i = next;
-                continue;
-            }
-            _ => {}
-        }
-        let magic = &h[257..263];
-        let ustar = magic == b"ustar\0" || magic == b"ustar ";
-        let mut path = cstr(&h[0..100]);
-        if ustar && magic == b"ustar\0" {
-            let prefix = cstr(&h[345..500]);
-            if !prefix.is_empty() {
-                path = format!("{prefix}/{path}");
-            }
-        }
-        let mut e = Entry {
-            path,
-            kind: match flag {
-                b'0' | 0 | b'7' => Kind::File,
-                b'1' => Kind::Hardlink,
-                b'2' => Kind::Symlink,
-                b'3' => Kind::CharDev,
-                b'4' => Kind::BlockDev,
-                b'5' => Kind::Dir,
-                b'6' => Kind::Fifo,
-                c => Kind::Other(c),
-            },
-            mode: octal(&h[100..108]).unwrap_or(0) as u32,
-            uid: octal(&h[108..116]).unwrap_or(0),
-            gid: octal(&h[116..124]).unwrap_or(0),
-            size,
-            mtime: octal(&h[136..148]).unwrap_or(0) as i64,
-            link: cstr(&h[157..257]),
-            uname: if ustar { cstr(&h[265..297]) } else { String::new() },
-            gname: if ustar { cstr(&h[297..329]) } else { String::new() },
-            devmajor: if ustar { octal(&h[329..337]).unwrap_or(0) as u32 } else { 0 },
-            devminor: if ustar { octal(&h[337..345]).unwrap_or(0) as u32 } else { 0 },
-            data: data_start..data_end,
-        };
-        // Old archives mark directories with a trailing slash.
-        if e.kind == Kind::File && e.path.ends_with('/') {
-            e.kind = Kind::Dir;
-        }
-        if let Some(n) = long_name.take() {
-            e.path = n;
-        }
-        if let Some(l) = long_link.take() {
-            e.link = l;
-        }
-        for (k, v) in global.iter().chain(pax.iter()) {
-            match k.as_str() {
-                "path" => e.path = v.clone(),
-                "linkpath" => e.link = v.clone(),
-                "size" => {
-                    if let Ok(s) = v.parse::<u64>() {
-                        e.size = s;
-                    }
-                }
-                "mtime" => {
-                    if let Ok(t) = v.split('.').next().unwrap_or("0").parse::<i64>() {
-                        e.mtime = t;
-                    }
-                }
-                "uid" => e.uid = v.parse().unwrap_or(e.uid),
-                "gid" => e.gid = v.parse().unwrap_or(e.gid),
-                "uname" => e.uname = v.clone(),
-                "gname" => e.gname = v.clone(),
-                _ => {}
-            }
-        }
-        pax.clear();
-        // A pax size overrides the header's: recompute the data range.
-        let next = if e.size != size {
-            let end = data_start + e.size as usize;
-            if end > b.len() {
-                return Err(ReadError::Truncated);
-            }
-            e.data = data_start..end;
-            data_start + (e.size as usize).div_ceil(BLOCK) * BLOCK
-        } else {
-            next
-        };
-        if matches!(e.kind, Kind::Dir | Kind::Symlink | Kind::Hardlink) {
-            e.data = data_start..data_start;
-        }
-        out.push(e);
-        i = next;
+        Ok(&b[..b.len().min(self.left.min(1 << 30) as usize)])
     }
-    Ok(out)
+
+    /// `n` bytes of that piece are dealt with.
+    pub fn used(&mut self, n: usize) {
+        self.src.consume(n);
+        self.pos += n as u64;
+        self.left -= n as u64;
+    }
+
+    /// The contents, or what is left of them. After an error `v` has what
+    /// there was.
+    pub fn all(&mut self, v: &mut Vec<u8>) -> Result<(), ReadError> {
+        v.reserve(self.left.min(16 << 20) as usize);
+        while self.left > 0 {
+            let b = self.data()?;
+            let n = b.len();
+            v.extend_from_slice(b);
+            self.used(n);
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, n: u64) -> Result<(), ReadError> {
+        let k = self.src.skip(n)?;
+        self.pos += k;
+        if k < n { Err(ReadError::Truncated) } else { Ok(()) }
+    }
+
+    /// Up to a block; less only at the end.
+    fn block(&mut self) -> Result<([u8; BLOCK], usize), ReadError> {
+        let mut h = [0; BLOCK];
+        let mut n = 0;
+        while n < BLOCK {
+            let b = self.src.fill_buf()?;
+            if b.is_empty() {
+                break;
+            }
+            let k = b.len().min(BLOCK - n);
+            h[n..n + k].copy_from_slice(&b[..k]);
+            self.src.consume(k);
+            n += k;
+        }
+        self.pos += n as u64;
+        Ok((h, n))
+    }
+
+    /// Read the rest after the last member, so that what sends it isn't cut
+    /// off and its errors are noticed. Returns the archive's size.
+    pub fn finish(&mut self) -> Result<u64, ReadError> {
+        self.pos += self.src.skip(u64::MAX - self.pos)?;
+        Ok(self.pos)
+    }
+
+    /// The next member, passing over what is left of this one. After an
+    /// error other than `Io` and `Truncated` it can go on.
+    pub fn next(&mut self) -> Result<Option<Entry>, ReadError> {
+        let mut long_name: Option<String> = None;
+        let mut long_link: Option<String> = None;
+        let mut pax: Vec<(String, String)> = Vec::new();
+        loop {
+            let left = std::mem::take(&mut self.left) + std::mem::take(&mut self.pad);
+            self.skip(left)?;
+            let at = self.pos;
+            let (h, n) = self.block()?;
+            if n < BLOCK {
+                return if at == 0 { Err(ReadError::Short) } else { Ok(None) };
+            }
+            if h == [0; BLOCK] {
+                if self.ignore_zeros {
+                    continue;
+                }
+                let (h, n) = self.block()?;
+                return if n < BLOCK || h != [0; BLOCK] { Err(ReadError::LoneZero(at / BLOCK as u64 + 1)) } else { Ok(None) };
+            }
+            let bad = if self.found { ReadError::Bad } else { ReadError::NotTar };
+            if !checksum_ok(&h) {
+                return Err(bad);
+            }
+            let Some(size) = octal(&h[124..136]) else { return Err(bad) };
+            self.found = true;
+            let flag = h[156];
+            self.left = size;
+            self.pad = size.wrapping_neg() % BLOCK as u64;
+            if matches!(flag, b'L' | b'K' | b'x' | b'g') {
+                if size > 64 << 20 {
+                    self.left = 0;
+                    self.pad = 0;
+                    return Err(ReadError::Bad);
+                }
+                let mut data = Vec::new();
+                self.all(&mut data)?;
+                match flag {
+                    b'L' => long_name = Some(cstr(&data)),
+                    b'K' => long_link = Some(cstr(&data)),
+                    b'x' => pax = pax_records(&data),
+                    _ => self.global = pax_records(&data),
+                }
+                continue;
+            }
+            let magic = &h[257..263];
+            let ustar = magic == b"ustar\0" || magic == b"ustar ";
+            let mut path = cstr(&h[0..100]);
+            if ustar && magic == b"ustar\0" {
+                let prefix = cstr(&h[345..500]);
+                if !prefix.is_empty() {
+                    path = format!("{prefix}/{path}");
+                }
+            }
+            let mut e = Entry {
+                path,
+                kind: match flag {
+                    b'0' | 0 | b'7' => Kind::File,
+                    b'1' => Kind::Hardlink,
+                    b'2' => Kind::Symlink,
+                    b'3' => Kind::CharDev,
+                    b'4' => Kind::BlockDev,
+                    b'5' => Kind::Dir,
+                    b'6' => Kind::Fifo,
+                    c => Kind::Other(c),
+                },
+                mode: octal(&h[100..108]).unwrap_or(0) as u32,
+                uid: octal(&h[108..116]).unwrap_or(0),
+                gid: octal(&h[116..124]).unwrap_or(0),
+                size,
+                mtime: octal(&h[136..148]).unwrap_or(0) as i64,
+                link: cstr(&h[157..257]),
+                uname: if ustar { cstr(&h[265..297]) } else { String::new() },
+                gname: if ustar { cstr(&h[297..329]) } else { String::new() },
+                devmajor: if ustar { octal(&h[329..337]).unwrap_or(0) as u32 } else { 0 },
+                devminor: if ustar { octal(&h[337..345]).unwrap_or(0) as u32 } else { 0 },
+            };
+            // Old archives mark directories with a trailing slash.
+            if e.kind == Kind::File && e.path.ends_with('/') {
+                e.kind = Kind::Dir;
+            }
+            if let Some(n) = long_name.take() {
+                e.path = n;
+            }
+            if let Some(l) = long_link.take() {
+                e.link = l;
+            }
+            for (k, v) in self.global.iter().chain(pax.iter()) {
+                match k.as_str() {
+                    "path" => e.path = v.clone(),
+                    "linkpath" => e.link = v.clone(),
+                    "size" => {
+                        if let Ok(s) = v.parse::<u64>() {
+                            e.size = s;
+                        }
+                    }
+                    "mtime" => {
+                        if let Ok(t) = v.split('.').next().unwrap_or("0").parse::<i64>() {
+                            e.mtime = t;
+                        }
+                    }
+                    "uid" => e.uid = v.parse().unwrap_or(e.uid),
+                    "gid" => e.gid = v.parse().unwrap_or(e.gid),
+                    "uname" => e.uname = v.clone(),
+                    "gname" => e.gname = v.clone(),
+                    _ => {}
+                }
+            }
+            // A link's size, if any, is that of what it links to.
+            if e.kind == Kind::Hardlink {
+                e.size = 0;
+            }
+            self.left = e.size;
+            self.pad = e.size.wrapping_neg() % BLOCK as u64;
+            return Ok(Some(e));
+        }
+    }
 }
 
 // ------------------------------------------------------------ writing
@@ -429,18 +537,9 @@ pub fn write_header(out: &mut Vec<u8>, e: &Entry, fmt: Format) -> Result<(), Wri
     Ok(())
 }
 
-/// Append file contents padded to a block.
-pub fn write_data(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(data);
-    let pad = (BLOCK - data.len() % BLOCK) % BLOCK;
-    out.resize(out.len() + pad, 0);
-}
-
-/// End of archive: two zero blocks, then padding to the record size
-/// (GNU tar's default 10 KiB record).
-pub fn finish(out: &mut Vec<u8>) {
-    out.resize(out.len() + 2 * BLOCK, 0);
-    let rec = 20 * BLOCK;
-    let pad = (rec - out.len() % rec) % rec;
-    out.resize(out.len() + pad, 0);
+/// What ends an archive of `len` bytes: two blocks of zeros, then more up
+/// to the record size (GNU tar's default of 10 KiB).
+pub fn end(len: u64) -> Vec<u8> {
+    let rec = 20 * BLOCK as u64;
+    vec![0; ((len + 2 * BLOCK as u64).next_multiple_of(rec) - len) as usize]
 }

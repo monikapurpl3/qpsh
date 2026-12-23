@@ -17,6 +17,7 @@ pub mod glob;
 pub mod gzip;
 pub mod hash;
 pub mod lxmeta;
+pub mod stream;
 pub mod term;
 pub mod width;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
@@ -309,10 +310,10 @@ impl Host for NullHost {
 /// Execution context handed to every applet.
 pub struct Ctx<'a> {
     /// Unbuffered stdin. Wrap in `BufReader` yourself.
-    pub stdin: &'a mut dyn Read,
+    pub stdin: &'a mut (dyn Read + Send),
     /// Unbuffered stdout (each `write` may be a syscall). Wrap in
     /// `BufWriter` for many small writes and flush before returning.
-    pub stdout: &'a mut dyn Write,
+    pub stdout: &'a mut (dyn Write + Send),
     /// Unbuffered stderr.
     pub stderr: &'a mut dyn Write,
     /// Virtual working directory (absolute).

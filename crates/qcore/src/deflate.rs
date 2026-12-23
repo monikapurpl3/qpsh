@@ -4,6 +4,8 @@
 //! window, lazy matching from level 4 up, and per block the cheapest of
 //! dynamic Huffman, fixed Huffman or stored encoding.
 
+use crate::stream::{fill, Error, PIECE};
+use std::io::BufRead;
 use std::sync::OnceLock;
 
 // ------------------------------------------------------------ CRC-32
@@ -31,6 +33,80 @@ fn crc_tables() -> &'static [[u32; 256]; 8] {
 
 /// Continue a CRC-32 (start with 0).
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
+        let n = data.len() & !15;
+        // SAFETY: the processor has the instructions; at least 64 bytes, a multiple of 16.
+        let c = unsafe { crc32_fold(!crc, &data[..n]) };
+        return crc32_table(!c, &data[n..]);
+    }
+    crc32_table(crc, data)
+}
+
+/// 64 bytes at a time with carry-less multiplication: Intel's "Fast CRC
+/// Computation for Generic Polynomials Using PCLMULQDQ Instruction", with
+/// the constants for this polynomial (bit-reflected).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse4.1")]
+unsafe fn crc32_fold(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: every load is of 16 bytes in `data`.
+    unsafe {
+        let at = |i: usize| _mm_loadu_si128(data.as_ptr().add(i) as *const __m128i);
+        let fold = |x: __m128i, k: __m128i, y: __m128i| _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11)), y);
+        let mut x = [_mm_xor_si128(at(0), _mm_cvtsi32_si128(crc as i32)), at(16), at(32), at(48)];
+        let k = _mm_set_epi64x(0x01_c6e4_1596, 0x01_5444_2bd4);
+        let mut i = 64;
+        while i + 64 <= data.len() {
+            x = [fold(x[0], k, at(i)), fold(x[1], k, at(i + 16)), fold(x[2], k, at(i + 32)), fold(x[3], k, at(i + 48))];
+            i += 64;
+        }
+        let k = _mm_set_epi64x(0x00_ccaa_009e, 0x01_7519_97d0);
+        let mut x = fold(fold(fold(x[0], k, x[1]), k, x[2]), k, x[3]);
+        while i < data.len() {
+            x = fold(x, k, at(i));
+            i += 16;
+        }
+        // 128 bits to 64, to 32 (Barrett).
+        let low = _mm_setr_epi32(!0, 0, !0, 0);
+        x = _mm_xor_si128(_mm_srli_si128(x, 8), _mm_clmulepi64_si128(x, k, 0x10));
+        x = _mm_xor_si128(_mm_srli_si128(x, 4), _mm_clmulepi64_si128(_mm_and_si128(x, low), _mm_set_epi64x(0, 0x01_63cd_6124), 0x00));
+        let p = _mm_set_epi64x(0x01_f701_1641, 0x01_db71_0641);
+        let q = _mm_and_si128(_mm_clmulepi64_si128(_mm_and_si128(x, low), p, 0x10), low);
+        _mm_extract_epi32(_mm_xor_si128(x, _mm_clmulepi64_si128(q, p, 0x00)), 1) as u32
+    }
+}
+
+/// The CRC of two pieces from the CRCs of each, for second pieces of one
+/// length (zlib's crc32_combine).
+pub struct CrcJoin([u32; 32]);
+
+impl CrcJoin {
+    pub fn new(len: usize) -> CrcJoin {
+        let times = |m: &[u32; 32], v: u32| (0..32).filter(|b| v >> b & 1 != 0).fold(0, |a, b| a ^ m[b as usize]);
+        let square = |m: &[u32; 32]| -> [u32; 32] { std::array::from_fn(|i| times(m, m[i])) };
+        // One zero bit, then a byte of them, then what `len` needs.
+        let mut bit: [u32; 32] = std::array::from_fn(|i| if i == 0 { 0xEDB8_8320 } else { 1 << (i - 1) });
+        for _ in 0..3 {
+            bit = square(&bit);
+        }
+        let mut all: [u32; 32] = std::array::from_fn(|i| 1 << i);
+        let mut n = len;
+        while n > 0 {
+            if n & 1 != 0 {
+                all = std::array::from_fn(|i| times(&bit, all[i]));
+            }
+            bit = square(&bit);
+            n >>= 1;
+        }
+        CrcJoin(all)
+    }
+    pub fn join(&self, a: u32, b: u32) -> u32 {
+        (0..32).filter(|i| a >> i & 1 != 0).fold(b, |c, i| c ^ self.0[i as usize])
+    }
+}
+
+fn crc32_table(crc: u32, data: &[u8]) -> u32 {
     let t = crc_tables();
     let mut c = !crc;
     let mut chunks = data.chunks_exact(8);
@@ -234,6 +310,167 @@ impl Bits<'_> {
     }
 }
 
+/// The tables for one block's codes.
+fn dynamic(br: &mut Bits) -> Result<(Huff, Huff), String> {
+    let hlit = br.get(5)? as usize + 257;
+    let hdist = br.get(5)? as usize + 1;
+    let hclen = br.get(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        return Err("inflate: bad code counts".into());
+    }
+    let mut cl = [0u8; 19];
+    for &i in CL_ORDER.iter().take(hclen) {
+        cl[i] = br.get(3)? as u8;
+    }
+    let clh = Huff::new(&cl)?;
+    let mut lens = vec![0u8; hlit + hdist];
+    let mut i = 0;
+    while i < lens.len() {
+        let sym = br.decode(&clh)?;
+        let (val, rep) = match sym {
+            0..=15 => (sym as u8, 1),
+            16 => {
+                if i == 0 {
+                    return Err("inflate: repeat with no previous length".into());
+                }
+                (lens[i - 1], 3 + br.get(2)? as usize)
+            }
+            17 => (0, 3 + br.get(3)? as usize),
+            18 => (0, 11 + br.get(7)? as usize),
+            _ => return Err("inflate: bad code length symbol".into()),
+        };
+        if i + rep > lens.len() {
+            return Err("inflate: too many code lengths".into());
+        }
+        lens[i..i + rep].fill(val);
+        i += rep;
+    }
+    if lens[256] == 0 {
+        return Err("inflate: no end-of-block code".into());
+    }
+    Ok((Huff::new(&lens[..hlit])?, Huff::new(&lens[hlit..])?))
+}
+
+/// Compressed input in pieces, for [`Inflate`] and what frames it.
+pub struct Input<'a> {
+    src: &'a mut dyn BufRead,
+    pub buf: Vec<u8>,
+    /// The next byte in `buf`.
+    pub pos: usize,
+    /// Bytes read in all.
+    pub total: u64,
+}
+
+impl<'a> Input<'a> {
+    pub fn new(src: &'a mut dyn BufRead) -> Input<'a> {
+        Input { src, buf: Vec::new(), pos: 0, total: 0 }
+    }
+    /// Have `want` bytes from `pos` on, or all that are left.
+    pub fn need(&mut self, want: usize) -> Result<&[u8], Error> {
+        let have = self.buf.len() - self.pos;
+        if have < want {
+            // (A bit reader is up to 8 bytes ahead, and goes back at the end.)
+            let gone = self.pos.saturating_sub(8);
+            self.buf.drain(..gone);
+            self.pos -= gone;
+            fill(self.src, &mut self.buf, self.pos + want.max(PIECE)).map_err(Error::Read)?;
+            self.total += (self.buf.len() - self.pos - have) as u64;
+        }
+        Ok(&self.buf[self.pos..])
+    }
+}
+
+/// Decompress a raw DEFLATE stream in pieces: `out` gets the data. The
+/// input is then at the byte after the stream.
+pub fn inflate_stream(input: &mut Input, out: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+    // More than a stored block or a header takes.
+    const AHEAD: usize = 70_000;
+    let fixed = (Huff::new(&fixed_lit_lengths())?, Huff::new(&[5u8; 30])?);
+    let mut data: Vec<u8> = Vec::with_capacity(WSIZE + PIECE + 600);
+    // What of `data` is passed on; the window before that stays.
+    let mut done = 0;
+    let (mut buf, mut cnt) = (0u64, 0u32);
+    // The tables of the block it is in, and whether that is the last one.
+    let mut codes_of: Option<Option<(Huff, Huff)>> = None;
+    let mut last = false;
+    loop {
+        input.need(AHEAD)?;
+        let end = input.buf.len();
+        let all = end - input.pos < AHEAD;
+        let mut br = Bits { b: &input.buf, pos: input.pos, buf, cnt, over: 0 };
+        // Stop where a symbol could need what isn't read yet.
+        let limit = if all { usize::MAX } else { end - 64 };
+        let r = (|| -> Result<bool, String> {
+            while data.len() < WSIZE + PIECE && br.pos < limit {
+                let tables = match &codes_of {
+                    Some(t) => t.as_ref().unwrap_or(&fixed),
+                    None => {
+                        if last {
+                            return Ok(true);
+                        }
+                        if !all && end - br.pos < AHEAD {
+                            break;
+                        }
+                        last = br.get(1)? == 1;
+                        match br.get(2)? {
+                            0 => {
+                                stored(&mut br, &mut data)?;
+                                continue;
+                            }
+                            1 => codes_of = Some(None),
+                            2 => codes_of = Some(Some(dynamic(&mut br)?)),
+                            _ => return Err("inflate: invalid block type".into()),
+                        }
+                        continue;
+                    }
+                };
+                if codes(&mut br, &mut data, &tables.0, &tables.1, limit, WSIZE + PIECE)? {
+                    codes_of = None;
+                }
+            }
+            Ok(last && codes_of.is_none())
+        })();
+        let finished = matches!(r, Ok(true));
+        if finished {
+            br.align();
+        }
+        (input.pos, buf, cnt) = (br.pos, br.buf, br.cnt);
+        out(&data[done..])?;
+        if finished {
+            return Ok(());
+        }
+        r?;
+        if data.len() > WSIZE {
+            let keep = data.len() - WSIZE;
+            data.copy_within(keep.., 0);
+            data.truncate(WSIZE);
+        }
+        done = data.len();
+        if crate::interrupted() {
+            return Err(Error::Data("interrupted".into()));
+        }
+    }
+}
+
+fn stored(br: &mut Bits, out: &mut Vec<u8>) -> Result<(), String> {
+    let p = br.align();
+    let data = br.b;
+    if p + 4 > data.len() {
+        return Err("inflate: truncated stored block (unexpected end)".into());
+    }
+    let len = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
+    let nlen = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+    if len != !nlen & 0xffff {
+        return Err("inflate: stored block length mismatch".into());
+    }
+    if p + 4 + len > data.len() {
+        return Err("inflate: truncated stored block (unexpected end)".into());
+    }
+    out.extend_from_slice(&data[p + 4..p + 4 + len]);
+    br.pos = p + 4 + len;
+    Ok(())
+}
+
 /// Decompress a raw DEFLATE stream. Returns the data and how many input
 /// bytes the stream used (a gzip trailer follows it).
 pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
@@ -248,63 +485,11 @@ pub fn inflate_with_capacity(data: &[u8], expected: usize) -> Result<(Vec<u8>, u
     loop {
         let last = br.get(1)? == 1;
         match br.get(2)? {
-            0 => {
-                let p = br.align();
-                if p + 4 > data.len() {
-                    return Err("inflate: truncated stored block".into());
-                }
-                let len = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
-                let nlen = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
-                if len != !nlen & 0xffff {
-                    return Err("inflate: stored block length mismatch".into());
-                }
-                if p + 4 + len > data.len() {
-                    return Err("inflate: truncated stored block".into());
-                }
-                out.extend_from_slice(&data[p + 4..p + 4 + len]);
-                br.pos = p + 4 + len;
-            }
-            1 => codes(&mut br, &mut out, &fixed.0, &fixed.1)?,
+            0 => stored(&mut br, &mut out)?,
+            1 => drop(codes(&mut br, &mut out, &fixed.0, &fixed.1, usize::MAX, usize::MAX)?),
             2 => {
-                let hlit = br.get(5)? as usize + 257;
-                let hdist = br.get(5)? as usize + 1;
-                let hclen = br.get(4)? as usize + 4;
-                if hlit > 286 || hdist > 30 {
-                    return Err("inflate: bad code counts".into());
-                }
-                let mut cl = [0u8; 19];
-                for &i in CL_ORDER.iter().take(hclen) {
-                    cl[i] = br.get(3)? as u8;
-                }
-                let clh = Huff::new(&cl)?;
-                let mut lens = vec![0u8; hlit + hdist];
-                let mut i = 0;
-                while i < lens.len() {
-                    let sym = br.decode(&clh)?;
-                    let (val, rep) = match sym {
-                        0..=15 => (sym as u8, 1),
-                        16 => {
-                            if i == 0 {
-                                return Err("inflate: repeat with no previous length".into());
-                            }
-                            (lens[i - 1], 3 + br.get(2)? as usize)
-                        }
-                        17 => (0, 3 + br.get(3)? as usize),
-                        18 => (0, 11 + br.get(7)? as usize),
-                        _ => return Err("inflate: bad code length symbol".into()),
-                    };
-                    if i + rep > lens.len() {
-                        return Err("inflate: too many code lengths".into());
-                    }
-                    lens[i..i + rep].fill(val);
-                    i += rep;
-                }
-                if lens[256] == 0 {
-                    return Err("inflate: no end-of-block code".into());
-                }
-                let lh = Huff::new(&lens[..hlit])?;
-                let dh = Huff::new(&lens[hlit..])?;
-                codes(&mut br, &mut out, &lh, &dh)?;
+                let (lh, dh) = dynamic(&mut br)?;
+                codes(&mut br, &mut out, &lh, &dh, usize::MAX, usize::MAX)?;
             }
             _ => return Err("inflate: invalid block type".into()),
         }
@@ -316,8 +501,13 @@ pub fn inflate_with_capacity(data: &[u8], expected: usize) -> Result<(Vec<u8>, u
     Ok((out, used))
 }
 
-fn codes(br: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> Result<(), String> {
+/// One block's symbols; false when it stopped at a limit of the input or
+/// the output instead of the block's end.
+fn codes(br: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff, in_limit: usize, out_limit: usize) -> Result<bool, String> {
     loop {
+        if br.pos >= in_limit || out.len() >= out_limit {
+            return Ok(false);
+        }
         // Room for a whole match plus an 8-byte over-copy.
         if out.capacity() - out.len() < 258 + 16 {
             out.reserve(out.len().max(1 << 16));
@@ -333,7 +523,7 @@ fn codes(br: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> Result<()
             continue;
         }
         if sym == 256 {
-            return Ok(());
+            return Ok(true);
         }
         let li = sym - 257;
         if li >= 29 {
@@ -907,6 +1097,63 @@ pub fn deflate_parallel(data: &[u8], level: u32, threads: usize) -> Vec<u8> {
         out.extend_from_slice(&r.into_inner().unwrap());
     }
     out
+}
+
+/// A chunk of a longer stream, with the up to 32 KiB before it, as
+/// [`deflate_parallel`] makes them.
+pub struct Chunk {
+    /// The dictionary and the data, then room to read past the end.
+    pub data: Vec<u8>,
+    pub start: usize,
+    pub last: bool,
+}
+
+/// What a thread needs to compress chunks.
+pub struct Tables(Vec<u32>, Vec<u32>);
+
+impl Tables {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Tables {
+        Tables(vec![NIL; 1 << HBITS], vec![NIL; WSIZE])
+    }
+}
+
+/// Cut `src` (whose first bytes are in `have`) into chunks.
+pub struct Chunks<'a> {
+    pub src: &'a mut dyn BufRead,
+    pub have: Vec<u8>,
+    pub dict: Vec<u8>,
+    pub ended: bool,
+}
+
+impl Chunks<'_> {
+    pub fn next(&mut self) -> Result<Option<Chunk>, Error> {
+        if self.ended {
+            return Ok(None);
+        }
+        // One byte more tells whether it is the last one.
+        fill(self.src, &mut self.have, CHUNK + 1).map_err(Error::Read)?;
+        let n = self.have.len().min(CHUNK);
+        self.ended = self.have.len() <= CHUNK;
+        let mut data = Vec::with_capacity(self.dict.len() + n + PAD);
+        data.extend_from_slice(&self.dict);
+        data.extend_from_slice(&self.have[..n]);
+        let start = self.dict.len();
+        self.dict.clear();
+        self.dict.extend_from_slice(&data[data.len().saturating_sub(WSIZE)..]);
+        self.have.drain(..n);
+        data.resize(data.len() + PAD, 0);
+        Ok(Some(Chunk { data, start, last: self.ended }))
+    }
+}
+
+/// The chunk's part of the stream, its CRC-32 and its length.
+pub fn deflate_chunk(t: &mut Tables, c: Chunk, level: u32) -> (Vec<u8>, u32, usize) {
+    let end = c.data.len() - PAD;
+    let mut tabs = (std::mem::take(&mut t.0), std::mem::take(&mut t.1));
+    let out = compress_chunk(&c.data, c.start, end, level.clamp(1, 9) as usize, c.last, &mut tabs);
+    (t.0, t.1) = tabs;
+    (out, crc32(&c.data[c.start..end]), end - c.start)
 }
 
 fn pad(data: &[u8]) -> Vec<u8> {

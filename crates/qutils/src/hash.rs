@@ -6,6 +6,7 @@ use std::io::{self, BufWriter, Read, Write};
 
 use crate::cat::open_in;
 use crate::common::*;
+use qcore::stream::{self, Error};
 use qcore::Ctx;
 
 pub const APPLETS: &[(&str, Applet)] = &[
@@ -195,7 +196,22 @@ const MD5_K: [u32; 64] = [
     0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
     0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
-const MD5_R: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+
+/// The same value, computed before what follows: the compiler would put
+/// sums in another order, and MD5 and SHA-512 are slower that way (MD5 by a
+/// quarter).
+macro_rules! hold {
+    ($x:expr, $reg:literal) => {{
+        #[allow(unused_mut)]
+        let mut x = $x;
+        // SAFETY: no instruction, only a comment that names the register.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!($reg, inout(reg) x, options(pure, nomem, nostack, preserves_flags))
+        };
+        x
+    }};
+}
 
 impl BlockFn for Md5 {
     const BLOCK: usize = 64;
@@ -208,19 +224,55 @@ impl BlockFn for Md5 {
                 *w = u32::from_le_bytes([blk[4 * i], blk[4 * i + 1], blk[4 * i + 2], blk[4 * i + 3]]);
             }
             let [mut a, mut b, mut c, mut d] = self.s;
-            for i in 0..64 {
-                let (f, g) = match i / 16 {
-                    0 => ((b & c) | (!b & d), i),
-                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                    _ => (c ^ (b | !d), (7 * i) % 16),
+            // Each step waits for the one before: what doesn't need its
+            // result (`b`) is added first.
+            macro_rules! step {
+                ($f:ident, $a:ident, $b:ident, $c:ident, $d:ident, $i:expr, $g:expr, $r:expr) => {
+                    let t = hold!($a.wrapping_add(MD5_K[$i]).wrapping_add(m[$g % 16]), "/* {0:e} */");
+                    $a = $f!(t, $b, $c, $d).rotate_left($r).wrapping_add($b);
                 };
-                let f = f.wrapping_add(a).wrapping_add(MD5_K[i]).wrapping_add(m[g]);
-                a = d;
-                d = c;
-                c = b;
-                b = b.wrapping_add(f.rotate_left(MD5_R[(i / 16) * 4 + i % 4]));
             }
+            macro_rules! four {
+                ($f:ident, $i:expr, $mul:expr, $add:expr, $r:expr) => {
+                    step!($f, a, b, c, d, $i, $mul * $i + $add, $r[0]);
+                    step!($f, d, a, b, c, $i + 1, $mul * ($i + 1) + $add, $r[1]);
+                    step!($f, c, d, a, b, $i + 2, $mul * ($i + 2) + $add, $r[2]);
+                    step!($f, b, c, d, a, $i + 3, $mul * ($i + 3) + $add, $r[3]);
+                };
+            }
+            macro_rules! round {
+                ($f:ident, $i:expr, $mul:expr, $add:expr, $r:expr) => {
+                    four!($f, $i, $mul, $add, $r);
+                    four!($f, $i + 4, $mul, $add, $r);
+                    four!($f, $i + 8, $mul, $add, $r);
+                    four!($f, $i + 12, $mul, $add, $r);
+                };
+            }
+            macro_rules! f {
+                ($t:expr, $b:expr, $c:expr, $d:expr) => {
+                    $t.wrapping_add($d ^ ($b & ($c ^ $d)))
+                };
+            }
+            // (The halves have no bits in common, so they can be added.)
+            macro_rules! g {
+                ($t:expr, $b:expr, $c:expr, $d:expr) => {
+                    hold!($t.wrapping_add($c & !$d), "/* {0:e} */").wrapping_add($b & $d)
+                };
+            }
+            macro_rules! h {
+                ($t:expr, $b:expr, $c:expr, $d:expr) => {
+                    $t.wrapping_add($b ^ ($c ^ $d))
+                };
+            }
+            macro_rules! i {
+                ($t:expr, $b:expr, $c:expr, $d:expr) => {
+                    $t.wrapping_add($c ^ ($b | !$d))
+                };
+            }
+            round!(f, 0, 1, 0, [7, 12, 17, 22]);
+            round!(g, 16, 5, 1, [5, 9, 14, 20]);
+            round!(h, 32, 3, 5, [4, 11, 16, 23]);
+            round!(i, 48, 7, 0, [6, 10, 15, 21]);
             self.s[0] = self.s[0].wrapping_add(a);
             self.s[1] = self.s[1].wrapping_add(b);
             self.s[2] = self.s[2].wrapping_add(c);
@@ -251,6 +303,11 @@ impl BlockFn for Sha1 {
     const LEN_BYTES: usize = 8;
     const BIG_ENDIAN: bool = true;
     fn blocks(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if sha_ni_available() {
+            // SAFETY: the features were just checked; `data` is whole blocks.
+            return unsafe { sha1_ni(&mut self.s, data) };
+        }
         let mut w = [0u32; 80];
         for blk in data.chunks_exact(64) {
             for i in 0..16 {
@@ -283,6 +340,58 @@ impl BlockFn for Sha1 {
     }
     fn output(&self) -> Vec<u8> {
         self.s.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+}
+
+/// SHA-1 compression with the x86 SHA extensions.
+///
+/// # Safety
+/// The CPU must support SHA, SSSE3 and SSE4.1; `data.len()` must be a
+/// multiple of 64.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha1_ni(state: &mut [u32; 5], data: &[u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_set_epi64x(0x00010203_04050607, 0x08090a0b_0c0d0e0f);
+    // SAFETY: unaligned loads/stores on valid arrays/slices; feature gate
+    // guaranteed by the caller.
+    unsafe {
+        let mut abcd = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr() as *const __m128i), 0x1B);
+        let mut e0 = _mm_set_epi32(state[4] as i32, 0, 0, 0);
+        for blk in data.chunks_exact(64) {
+            let (abcd_save, e_save) = (abcd, e0);
+            let p = blk.as_ptr() as *const __m128i;
+            let mut w = [_mm_setzero_si128(); 4];
+            for (i, w) in w.iter_mut().enumerate() {
+                *w = _mm_shuffle_epi8(_mm_loadu_si128(p.add(i)), mask);
+            }
+            let mut e = _mm_add_epi32(e0, w[0]);
+            // Four rounds, then `e` for the next four.
+            macro_rules! rounds {
+                ($f:literal, $($i:literal)*) => { $(
+                    let before = abcd;
+                    abcd = _mm_sha1rnds4_epu32(abcd, e, $f);
+                    if $i < 19 {
+                        let n = $i + 1;
+                        if n >= 4 {
+                            let x = _mm_xor_si128(_mm_sha1msg1_epu32(w[n % 4], w[(n + 1) % 4]), w[(n + 2) % 4]);
+                            w[n % 4] = _mm_sha1msg2_epu32(x, w[(n + 3) % 4]);
+                        }
+                        e = _mm_sha1nexte_epu32(before, w[n % 4]);
+                    } else {
+                        e = before;
+                    }
+                )* };
+            }
+            rounds!(0, 0 1 2 3 4);
+            rounds!(1, 5 6 7 8 9);
+            rounds!(2, 10 11 12 13 14);
+            rounds!(3, 15 16 17 18 19);
+            e0 = _mm_sha1nexte_epu32(e, e_save);
+            abcd = _mm_add_epi32(abcd, abcd_save);
+        }
+        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, _mm_shuffle_epi32(abcd, 0x1B));
+        state[4] = _mm_extract_epi32(e0, 3) as u32;
     }
 }
 
@@ -511,39 +620,54 @@ impl BlockFn for Sha512 {
     const LEN_BYTES: usize = 16;
     const BIG_ENDIAN: bool = true;
     fn blocks(&mut self, data: &[u8]) {
-        let mut w = [0u64; 80];
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.s;
         for blk in data.chunks_exact(128) {
-            for (i, wi) in w.iter_mut().take(16).enumerate() {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&blk[8 * i..8 * i + 8]);
-                *wi = u64::from_be_bytes(b);
+            let before = [a, b, c, d, e, f, g, h];
+            let mut w = [0u64; 16];
+            for (w, b) in w.iter_mut().zip(blk.chunks_exact(8)) {
+                *w = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             }
-            for i in 16..80 {
-                let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-                let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            for k in K512.chunks_exact(16).enumerate() {
+                // The names move round instead of the values.
+                macro_rules! round {
+                    ($a:ident $b:ident $c:ident $d:ident $e:ident $f:ident $g:ident $h:ident, $i:literal) => {
+                        if k.0 > 0 {
+                            let (x, y) = (w[($i + 1) % 16], w[($i + 14) % 16]);
+                            w[$i] = w[$i]
+                                .wrapping_add(w[($i + 9) % 16])
+                                .wrapping_add(x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7))
+                                .wrapping_add(y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6));
+                        }
+                        let t = $h.wrapping_add(k.1[$i]).wrapping_add(w[$i]);
+                        let t = hold!(t.wrapping_add($g ^ ($e & ($f ^ $g))), "/* {0} */");
+                        let t = t.wrapping_add($e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41));
+                        $d = $d.wrapping_add(t);
+                        let s = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
+                        $h = t.wrapping_add(($a & $b) | ($c & ($a | $b))).wrapping_add(s);
+                    };
+                }
+                round!(a b c d e f g h, 0);
+                round!(h a b c d e f g, 1);
+                round!(g h a b c d e f, 2);
+                round!(f g h a b c d e, 3);
+                round!(e f g h a b c d, 4);
+                round!(d e f g h a b c, 5);
+                round!(c d e f g h a b, 6);
+                round!(b c d e f g h a, 7);
+                round!(a b c d e f g h, 8);
+                round!(h a b c d e f g, 9);
+                round!(g h a b c d e f, 10);
+                round!(f g h a b c d e, 11);
+                round!(e f g h a b c d, 12);
+                round!(d e f g h a b c, 13);
+                round!(c d e f g h a b, 14);
+                round!(b c d e f g h a, 15);
             }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.s;
-            for i in 0..80 {
-                let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-                let ch = (e & f) ^ (!e & g);
-                let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K512[i]).wrapping_add(w[i]);
-                let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-                h = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(t1);
-                d = c;
-                c = b;
-                b = a;
-                a = t1.wrapping_add(t2);
-            }
-            for (x, v) in self.s.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            for (x, v) in [&mut a, &mut b, &mut c, &mut d, &mut e, &mut f, &mut g, &mut h].into_iter().zip(before) {
                 *x = x.wrapping_add(v);
             }
         }
+        self.s = [a, b, c, d, e, f, g, h];
     }
     fn output(&self) -> Vec<u8> {
         self.s[..self.out_words].iter().flat_map(|w| w.to_be_bytes()).collect()
@@ -697,20 +821,17 @@ enum HashErr {
     Int,
 }
 
-fn hash_reader(r: &mut dyn Read, algo: Algo, buf: &mut [u8]) -> Result<Vec<u8>, HashErr> {
+fn hash_reader(r: &mut (dyn Read + Send), algo: Algo) -> Result<Vec<u8>, HashErr> {
     let mut h = algo.hasher();
-    loop {
-        if qcore::interrupted() {
-            return Err(HashErr::Int);
-        }
-        match r.read(buf) {
-            Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(HashErr::Io(e)),
-        }
+    let r = stream::pieces(r, &mut |b| {
+        h.update(b);
+        Ok(())
+    });
+    match r {
+        Ok(()) => Ok(h.finish()),
+        Err(Error::Read(e) | Error::Write(e)) => Err(HashErr::Io(e)),
+        Err(Error::Data(_)) => Err(HashErr::Int),
     }
-    Ok(h.finish())
 }
 
 /// GNU file name escaping: returns (needs_backslash_prefix, escaped).
@@ -864,10 +985,9 @@ pub fn hashsum(args: &[String], ctx: &mut Ctx, prog: &str, mut algo: Algo) -> i3
     if files.is_empty() {
         files.push("-".into());
     }
-    let mut buf = vec![0u8; 1 << 20];
     if check {
         let co = CheckOpts { ign, quiet, status_only, strict, warn };
-        return check_files(&files, ctx, prog, algo, &co, &mut buf);
+        return check_files(&files, ctx, prog, algo, &co);
     }
     let mut status = 0;
     let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
@@ -880,7 +1000,7 @@ pub fn hashsum(args: &[String], ctx: &mut Ctx, prog: &str, mut algo: Algo) -> i3
                 continue;
             }
         };
-        let d = match hash_reader(&mut src, algo, &mut buf) {
+        let d = match hash_reader(&mut src, algo) {
             Ok(d) => d,
             Err(HashErr::Int) => {
                 let _ = out.flush();
@@ -989,7 +1109,7 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
 }
 
-fn check_files(files: &[String], ctx: &mut Ctx, prog: &str, algo: Algo, o: &CheckOpts, buf: &mut [u8]) -> i32 {
+fn check_files(files: &[String], ctx: &mut Ctx, prog: &str, algo: Algo, o: &CheckOpts) -> i32 {
     let mut status = 0;
     let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
     for cf in files {
@@ -1025,7 +1145,7 @@ fn check_files(files: &[String], ctx: &mut Ctx, prog: &str, algo: Algo, o: &Chec
             let (esc, shown) = escape_name(&name);
             let shown = if esc { format!("\\{shown}") } else { shown };
             let res = match open_in(&mut *ctx.stdin, ctx.cwd, &name) {
-                Ok(mut src) => match hash_reader(&mut src, a, buf) {
+                Ok(mut src) => match hash_reader(&mut src, a) {
                     Ok(d) => Ok(d),
                     Err(HashErr::Int) => {
                         let _ = out.flush();

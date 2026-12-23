@@ -2,6 +2,10 @@
 //! encoder (RLE1, BWT by SA-IS suffix sorting, MTF/RLE2, multi-table
 //! Huffman as bzip2 1.0 builds it; blocks compressed on all cores).
 
+use qcore::deflate::Input;
+use qcore::stream::{in_memory, ordered, Error};
+use std::io::{BufRead, Write};
+
 type R<T> = Result<T, String>;
 
 fn err<T>(m: &str) -> R<T> {
@@ -391,83 +395,110 @@ fn invert(mut p: Parsed) -> R<Vec<u8>> {
     Ok(out)
 }
 
-/// Decompress all streams. What was decoded before an error is in `out`.
-pub fn decompress_into(src: &[u8], out: &mut Vec<u8>) -> R<()> {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let mut r = BitReader::new(src);
-    let mut first = true;
-    loop {
-        let p = r.bit_pos() / 8;
-        if p + 4 > src.len() {
-            if first {
-                return err("not a bzip2 stream");
-            }
-            break;
-        }
-        if &src[p..p + 3] != b"BZh" || !(b'1'..=b'9').contains(&src[p + 3]) {
-            if first {
-                return err("not a bzip2 stream");
-            }
-            return err("trailing garbage after EOF ignored");
-        }
-        first = false;
-        let max_block = (src[p + 3] - b'0') as usize * 100_000;
-        r.bits(32);
-        let mut combined = 0u32;
-        loop {
-            // Parse a batch of blocks, then invert them in parallel.
-            let mut batch: Vec<Parsed> = Vec::new();
-            let mut ended = None;
-            while batch.len() < threads.max(1) * 2 {
-                let magic = ((r.bits(24) as u64) << 24) | r.bits(24) as u64;
-                if r.overrun() {
-                    return err("unexpected end of input");
-                }
-                if magic == END_MAGIC {
-                    ended = Some(r.bits(32));
-                    r.align();
-                    break;
-                }
-                if magic != BLOCK_MAGIC {
-                    return err("bad block magic");
-                }
-                match parse_block(&mut r, max_block) {
-                    Ok(b) => batch.push(b),
-                    // Running out of input shows up as any kind of garbage.
-                    Err(e) => return Err(if r.overrun() { "unexpected end of input".into() } else { e }),
-                }
-            }
-            let crcs: Vec<u32> = batch.iter().map(|b| b.crc).collect();
-            let results: Vec<R<Vec<u8>>> = if batch.len() > 1 {
-                std::thread::scope(|s| {
-                    let hs: Vec<_> = batch.into_iter().map(|b| s.spawn(move || invert(b))).collect();
-                    hs.into_iter().map(|h| h.join().unwrap_or_else(|_| err("internal error"))).collect()
-                })
-            } else {
-                batch.into_iter().map(invert).collect()
-            };
-            for (res, c) in results.into_iter().zip(crcs) {
-                out.extend_from_slice(&res?);
-                combined = combined.rotate_left(1) ^ c;
-            }
-            if let Some(stored) = ended {
-                if stored != combined {
-                    return err("data integrity error (stream CRC)");
-                }
-                break;
-            }
-        }
+/// Decompress all streams in pieces. Returns the sizes before and after,
+/// and whether something else followed the last stream; what was decoded
+/// before an error has been written.
+pub fn decompress_stream(src: &mut dyn BufRead, dst: &mut dyn Write) -> Result<(u64, u64, bool), Error> {
+    // More than one block takes, whatever is in it.
+    const BLOCK: usize = 5 << 19;
+    enum Job {
+        Block(Parsed),
+        /// The end of a stream and its CRC.
+        End(u32),
     }
-    Ok(())
+    let bad = |s: &str| Error::Data(s.into());
+    let mut input = Input::new(src);
+    // Bits of the next byte that are used already.
+    let mut skip = 0u32;
+    let mut max_block = None;
+    let (mut first, mut garbage) = (true, false);
+    let next = || -> Result<Option<Job>, Error> {
+        input.need(BLOCK)?;
+        let mut r = BitReader::new(&input.buf);
+        r.pos = input.pos;
+        let max = match max_block {
+            Some(m) => m,
+            None => {
+                let b = &input.buf[input.pos..];
+                if b.len() < 4 || !b.starts_with(b"BZh") || !(b'1'..=b'9').contains(&b[3]) {
+                    if first {
+                        return Err(bad("not a bzip2 stream"));
+                    }
+                    garbage = b.len() >= 4;
+                    while !input.need(1)?.is_empty() {
+                        input.pos = input.buf.len();
+                    }
+                    return Ok(None);
+                }
+                first = false;
+                r.bits(32);
+                (b[3] - b'0') as usize * 100_000
+            }
+        };
+        r.bits(skip);
+        let magic = ((r.bits(24) as u64) << 24) | r.bits(24) as u64;
+        if r.overrun() {
+            return Err(bad("unexpected end of input"));
+        }
+        let job = match magic {
+            END_MAGIC => {
+                let crc = r.bits(32);
+                r.align();
+                if r.overrun() {
+                    return Err(bad("unexpected end of input"));
+                }
+                max_block = None;
+                Job::End(crc)
+            }
+            BLOCK_MAGIC => {
+                max_block = Some(max);
+                match parse_block(&mut r, max) {
+                    Ok(b) if !r.overrun() => Job::Block(b),
+                    // Running out of input shows up as any kind of garbage.
+                    Err(e) if !r.overrun() => return Err(Error::Data(e)),
+                    _ => return Err(bad("unexpected end of input")),
+                }
+            }
+            _ => return Err(bad("bad block magic")),
+        };
+        let at = r.bit_pos();
+        input.pos = at / 8;
+        skip = (at % 8) as u32;
+        Ok(Some(job))
+    };
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (mut combined, mut made) = (0u32, 0u64);
+    ordered(
+        threads,
+        next,
+        || (),
+        |_, j| match j {
+            Job::Block(b) => {
+                let crc = b.crc;
+                invert(b).map(|d| (Some(d), crc))
+            }
+            Job::End(crc) => Ok((None, crc)),
+        },
+        |r| {
+            match r? {
+                (Some(d), crc) => {
+                    combined = combined.rotate_left(1) ^ crc;
+                    made += d.len() as u64;
+                    dst.write_all(&d).map_err(Error::Write)?;
+                }
+                (None, crc) if crc != combined => return Err(Error::Data("data integrity error (stream CRC)".into())),
+                _ => combined = 0,
+            }
+            Ok(())
+        },
+    )?;
+    Ok((input.total, made, garbage))
 }
 
+/// Decompress all streams; other data after them is ignored.
 pub fn decompress(src: &[u8]) -> R<Vec<u8>> {
-    let mut out = Vec::with_capacity(src.len() * 5);
-    match decompress_into(src, &mut out) {
-        Ok(()) => Ok(out),
-        Err(e) if e.starts_with("trailing garbage") => Ok(out),
-        Err(e) => Err(format!("bzip2: {e}")),
-    }
+    let (out, r) = in_memory(src, decompress_stream);
+    r.map(|_| out).map_err(|e| format!("bzip2: {e}"))
 }
 
 // ------------------------------------------------------------ bit writer
@@ -750,13 +781,17 @@ fn assign_codes(lens: &[u8]) -> Vec<u32> {
 
 /// Apply RLE1 from `data[start..]` into `out` until it would pass `max`.
 /// Returns the input bytes consumed.
-fn rle1(data: &[u8], start: usize, max: usize, out: &mut Vec<u8>) -> usize {
+fn rle1(data: &[u8], start: usize, max: usize, out: &mut Vec<u8>, ended: bool) -> usize {
     let mut i = start;
     while i < data.len() {
         let b = data[i];
         let mut r = 1;
         while r < 255 && i + r < data.len() && data[i + r] == b {
             r += 1;
+        }
+        // With more to come, a run at the end may be longer.
+        if !ended && r < 255 && i + r == data.len() {
+            break;
         }
         let emit = if r < 4 { r } else { 5 };
         if out.len() + emit > max {
@@ -954,55 +989,63 @@ fn compress_block(orig: &[u8], block: &[u8]) -> (Vec<u8>, usize, u32) {
     (bytes, nbits, crc)
 }
 
-/// Compress `data` (level 1-9 = block size in 100k) using all cores.
-pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
-    compress_threads(data, level, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
-}
-
-pub fn compress_threads(data: &[u8], level: u32, threads: usize) -> Vec<u8> {
+/// Compress in pieces (level 1-9 = block size in 100k). Returns the sizes
+/// before and after.
+pub fn compress_stream(src: &mut dyn BufRead, dst: &mut dyn Write, level: u32, threads: usize) -> Result<(u64, u64), Error> {
     let level = level.clamp(1, 9);
     let max = level as usize * 100_000 - 19;
-    // Cut blocks (RLE1 decides where each ends).
-    let mut blocks: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
-    let mut i = 0;
-    while i < data.len() {
-        let mut b = Vec::with_capacity(max);
-        let used = rle1(data, i, max, &mut b);
-        blocks.push((i..i + used, b));
-        i += used;
-    }
-    let n = blocks.len();
-    let results: Vec<(Vec<u8>, usize, u32)> = if threads > 1 && n > 1 {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<std::sync::Mutex<Option<(Vec<u8>, usize, u32)>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..threads.min(n) {
-                s.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= n || qcore::interrupted() {
-                        break;
-                    }
-                    let (r, b) = &blocks[k];
-                    *slots[k].lock().unwrap() = Some(compress_block(&data[r.clone()], b));
-                });
-            }
-        });
-        slots.into_iter().map(|s| s.into_inner().unwrap().unwrap_or_default()).collect()
-    } else {
-        blocks.iter().map(|(r, b)| compress_block(&data[r.clone()], b)).collect()
-    };
     let mut w = BitWriter::new();
-    w.put(8, b'B' as u32);
-    w.put(8, b'Z' as u32);
-    w.put(8, b'h' as u32);
-    w.put(8, (b'0' + level as u8) as u32);
-    let mut combined = 0u32;
-    for (bytes, nbits, crc) in &results {
-        w.append(bytes, *nbits);
-        combined = combined.rotate_left(1) ^ crc;
+    for b in [b'B', b'Z', b'h', b'0' + level as u8] {
+        w.put(8, b as u32);
     }
+    let mut input = Input::new(src);
+    let next = || -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
+        let mut block = Vec::with_capacity(max);
+        let (mut used, mut want) = (0, max + 255);
+        loop {
+            let data = input.need(want)?;
+            let ended = data.len() < want;
+            used += rle1(data, used, max, &mut block, ended);
+            // Full, or at the end; else the last run may go on.
+            if ended || data.len() - used >= 255 {
+                break;
+            }
+            want = data.len() + max;
+        }
+        if used == 0 {
+            return Ok(None);
+        }
+        let orig = input.buf[input.pos..input.pos + used].to_vec();
+        input.pos += used;
+        Ok(Some((orig, block)))
+    };
+    let (mut combined, mut all, mut made) = (0u32, 0u64, 0u64);
+    ordered(
+        threads,
+        next,
+        || (),
+        |_, (orig, block)| (compress_block(&orig, &block), orig.len()),
+        |((bytes, nbits, crc), n)| {
+            w.append(&bytes, nbits);
+            combined = combined.rotate_left(1) ^ crc;
+            all += n as u64;
+            made += w.out.len() as u64;
+            dst.write_all(&w.out).map_err(Error::Write)?;
+            w.out.clear();
+            Ok(())
+        },
+    )?;
     w.put(24, (END_MAGIC >> 24) as u32);
     w.put(24, (END_MAGIC & 0xFF_FFFF) as u32);
     w.put(32, combined);
-    w.finish().0
+    let tail = w.finish().0;
+    dst.write_all(&tail).map_err(Error::Write)?;
+    Ok((all, made + tail.len() as u64))
+}
+
+/// Compress `data` (level 1-9 = block size in 100k) using all cores.
+pub fn compress(data: &[u8], level: u32) -> R<Vec<u8>> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (out, r) = in_memory(data, |r, w| compress_stream(r, w, level, threads));
+    r.map(|_| out)
 }

@@ -2,7 +2,6 @@
 //! naming and writing outputs (-c/-k/-f), sizes and ratios.
 
 use qcore::Ctx;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Exit status of a run: 0 ok, 1 error, 2 warning (errors win).
@@ -63,20 +62,16 @@ pub fn ratio(comp: u64, uncomp: u64) -> String {
     if r > 9.999 { "---".into() } else { format!("{r:.3}") }
 }
 
-pub fn read_all(ctx: &mut Ctx) -> std::io::Result<Vec<u8>> {
+/// A list of names from stdin.
+pub fn read_all(ctx: &mut Ctx) -> Vec<u8> {
     let mut v = Vec::new();
-    ctx.stdin.read_to_end(&mut v)?;
-    Ok(v)
+    let _ = ctx.stdin.read_to_end(&mut v);
+    v
 }
 
 /// The OS error text without Rust's " (os error N)".
 pub fn os_msg(e: &std::io::Error) -> String {
     qcore::strerror(e)
-}
-
-pub fn write_stdout(ctx: &mut Ctx, data: &[u8]) -> std::io::Result<()> {
-    ctx.stdout.write_all(data)?;
-    ctx.stdout.flush()
 }
 
 /// What kind of input path this is.
@@ -92,48 +87,6 @@ pub fn input_kind(p: &Path) -> InputKind {
         Ok(m) => InputKind::File(m),
         Err(e) => InputKind::Missing(e),
     }
-}
-
-/// Write `data` to `out` (refusing to replace an existing file unless
-/// `force`), then copy the input's times and read-only flag.
-pub fn write_output(out: &Path, data: &[u8], force: bool, meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true);
-    if force {
-        o.create(true).truncate(true);
-        // A read-only target cannot be truncated: drop the flag first.
-        if let Ok(m) = std::fs::metadata(out) {
-            if m.permissions().readonly() {
-                let mut p = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                p.set_readonly(false);
-                let _ = std::fs::set_permissions(out, p);
-            }
-        }
-    } else {
-        o.create_new(true);
-    }
-    let mut f = o.open(out)?;
-    if let Err(e) = f.write_all(data) {
-        drop(f);
-        let _ = std::fs::remove_file(out);
-        return Err(e);
-    }
-    if let Some(m) = meta {
-        let mut t = std::fs::FileTimes::new();
-        if let Ok(a) = m.accessed() {
-            t = t.set_accessed(a);
-        }
-        if let Ok(w) = m.modified() {
-            t = t.set_modified(w);
-        }
-        let _ = f.set_times(t);
-        drop(f);
-        if m.permissions().readonly() {
-            let _ = std::fs::set_permissions(out, m.permissions());
-        }
-    }
-    Ok(())
 }
 
 /// Remove an input after it was replaced by its (de)compressed copy.

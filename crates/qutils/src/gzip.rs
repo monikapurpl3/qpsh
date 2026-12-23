@@ -1,9 +1,10 @@
 //! gzip, gunzip, zcat (GNU gzip compatible), on qcore's DEFLATE.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::common::*;
-use qcore::gzip::{compress as gzip_bytes, decompress_all as gunzip_all};
+use qcore::gzip::{compress_stream, decompress_stream, parse_header, Header};
+use qcore::stream::{self, Error, OutFile, To};
 use qcore::Ctx;
 
 pub const APPLETS: &[(&str, Applet)] = &[("gzip", gzip), ("gunzip", gunzip), ("zcat", zcat)];
@@ -232,22 +233,15 @@ fn one(f: &str, o: &Opts, ctx: &mut Ctx, prog: &str, totals: &mut (u64, u64, usi
             err(ctx.stderr, prog, m);
         }
     };
-    // Read the input.
-    let input: Vec<u8> = if is_stdin {
+    let mut input = if is_stdin {
         if o.decompress && ctx.stdin_tty && !o.force {
             err(ctx.stderr, prog, "compressed data not read from a terminal. Use -f to force decompression.");
             return 1;
         }
-        let mut v = Vec::new();
-        if let Err(e) = ctx.stdin.read_to_end(&mut v) {
-            err(ctx.stderr, prog, format!("stdin: {e}"));
-            return 1;
-        }
-        v
+        None
     } else {
-        let p = ctx.path(f);
-        match std::fs::read(&p) {
-            Ok(v) => v,
+        match std::fs::File::open(ctx.path(f)) {
+            Ok(v) => Some(v),
             Err(e) => {
                 // gunzip foo -> try foo.gz
                 if o.decompress && e.kind() == std::io::ErrorKind::NotFound && strip_suffix(f, &o.suffix).is_none() {
@@ -261,6 +255,7 @@ fn one(f: &str, o: &Opts, ctx: &mut Ctx, prog: &str, totals: &mut (u64, u64, usi
             }
         }
     };
+    let meta = input.as_ref().and_then(|f| f.metadata().ok());
     let to_stdout = o.stdout || is_stdin;
     let disp = if is_stdin { "stdin" } else { f };
 
@@ -277,27 +272,29 @@ fn one(f: &str, o: &Opts, ctx: &mut Ctx, prog: &str, totals: &mut (u64, u64, usi
         let save_name = o.no_name != Some(true) && !is_stdin;
         let base = f.rsplit(['/', '\\']).next().unwrap_or(f);
         let mtime = if save_name { mtime_secs(&ctx.path(f)).unwrap_or(0) } else { 0 };
-        let out = gzip_bytes(&input, o.level, if save_name { Some(base) } else { None }, mtime, o.threads);
+        let dst = format!("{f}{}", o.suffix);
+        let mut to = match open_output(ctx, prog, &dst, o.force, to_stdout) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let (r, failed) = stream::filter(ctx, &mut input, &mut to, |r, w| compress_stream(r, w, o.level, save_name.then_some(base), mtime, o.threads));
+        let (before, after) = match (r, failed) {
+            (Ok(sizes), None) => sizes,
+            (r, failed) => return stopped(ctx, prog, disp, if to_stdout { None } else { Some(&dst) }, r.err(), failed),
+        };
         // Like GNU, the ratio counts the compressed payload only.
-        let hdr_len = 10 + if save_name { base.len() + 1 } else { 0 };
-        let pct = ratio(out.len().saturating_sub(hdr_len + 8) as u64, input.len() as u64);
-        if to_stdout {
-            if let Err(e) = ctx.stdout.write_all(&out) {
-                return write_failed(ctx.stderr, prog, &e);
-            }
+        let hdr_len = 10 + if save_name { base.len() as u64 + 1 } else { 0 };
+        let pct = ratio(after.saturating_sub(hdr_len + 8), before);
+        let To::File(out) = to else {
             if o.verbose {
                 let _ = writeln!(ctx.stderr, "{disp}:\t{pct}");
             }
             return 0;
-        }
-        let dst = format!("{f}{}", o.suffix);
-        let w = write_file(ctx, prog, &dst, &out, o.force);
-        if w != 0 {
-            return w;
-        }
-        set_mtime(&ctx.path(&dst), mtime_secs(&ctx.path(f)).unwrap_or(0));
+        };
+        out.finish(meta.as_ref());
+        drop(input);
         if !o.keep {
-            let _ = std::fs::remove_file(ctx.path(f));
+            remove_input(&ctx.path(f));
         }
         if o.verbose {
             let what = if o.keep { "created" } else { "replaced with" };
@@ -311,107 +308,152 @@ fn one(f: &str, o: &Opts, ctx: &mut Ctx, prog: &str, totals: &mut (u64, u64, usi
         warn(ctx, format!("{f}: unknown suffix -- ignored"));
         return 2;
     }
-    let gz = input.len() >= 2 && input[0] == 0x1f && input[1] == 0x8b;
-    if !gz {
-        if o.force && to_stdout && !o.test && !o.list {
-            // gzip -cdf passes other data through (zcat -f is cat).
-            if let Err(e) = ctx.stdout.write_all(&input) {
-                return write_failed(ctx.stderr, prog, &e);
-            }
-            return 0;
-        }
-        err(ctx.stderr, prog, format!("{disp}: not in gzip format"));
-        return 1;
-    }
-    let (data, hdr, warning) = match gunzip_all(&input) {
-        Ok(x) => x,
-        Err(e) => {
-            // GNU starts mid-stream errors on a fresh line.
-            let _ = writeln!(ctx.stderr, "\n{prog}: {disp}: {e}");
-            return 1;
-        }
-    };
-    let st = if warning.is_some() { 2 } else { 0 };
-    let late_warning = |ctx: &mut Ctx| {
-        if let Some(w) = &warning {
-            if !o.quiet {
-                let _ = writeln!(ctx.stderr, "\n{prog}: {disp}: {w}");
-            }
-        }
-    };
-    if o.list {
-        let name = if is_stdin { String::new() } else { strip_suffix(f, &o.suffix).unwrap_or_else(|| f.to_string()) };
-        let (c, u) = (input.len() as u64, data.len() as u64);
-        // The ratio counts the compressed payload, without header and trailer.
-        let payload = c.saturating_sub(hdr.len as u64 + 8);
-        let _ = writeln!(ctx.stdout, "{c:>19} {u:>19} {} {name}", ratio(payload, u));
-        totals.0 += c;
-        totals.1 += u;
-        totals.2 += 1;
-        return st;
-    }
-    if o.test {
-        late_warning(ctx);
-        if o.verbose {
-            let _ = writeln!(ctx.stderr, "{disp}:\t OK");
-        }
-        return st;
-    }
-    if to_stdout {
-        if let Err(e) = ctx.stdout.write_all(&data) {
-            return write_failed(ctx.stderr, prog, &e);
-        }
-        let _ = ctx.stdout.flush();
-        late_warning(ctx);
-        return st;
-    }
-    let Some(mut dst) = strip_suffix(f, &o.suffix) else {
-        warn(ctx, format!("{f}: unknown suffix -- ignored"));
-        return 2;
-    };
-    // -N: restore the stored name (in the same directory) and time.
+    let pass = o.force && to_stdout && !o.test && !o.list;
+    // A file is looked at before anything is made of it.
     let restore = o.no_name == Some(false);
+    let mut stored: Option<Header> = None;
+    if let Some(file) = &mut input {
+        match stream::peek(file, if restore { 1 << 16 } else { 2 }) {
+            Ok(h) if !pass && !h.starts_with(&[0x1f, 0x8b]) => {
+                err(ctx.stderr, prog, format!("{disp}: not in gzip format"));
+                return 1;
+            }
+            Ok(h) => stored = parse_header(&h).ok(),
+            Err(e) => {
+                file_err(ctx.stderr, prog, f, &e);
+                return 1;
+            }
+        }
+    }
+    let mut dst = strip_suffix(f, &o.suffix).unwrap_or_default();
+    // -N: restore the stored name (in the same directory) and time.
     if restore {
-        if let Some(n) = hdr.name.as_deref().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
+        if let Some(n) = stored.as_ref().and_then(|h| h.name.as_deref()).filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
             dst = match f.rfind(['/', '\\']) {
                 Some(i) => format!("{}{n}", &f[..=i]),
                 None => n.to_string(),
             };
         }
     }
-    let w = write_file(ctx, prog, &dst, &data, o.force);
-    if w != 0 {
-        return w;
+    let mut to = if o.test || o.list {
+        To::Nowhere
+    } else {
+        match open_output(ctx, prog, &dst, o.force, to_stdout) {
+            Ok(t) => t,
+            Err(st) => return st,
+        }
+    };
+    let (r, failed) = stream::filter(ctx, &mut input, &mut to, |r, w| {
+        if !r.fill_buf().map_err(Error::Read)?.starts_with(&[0x1f, 0x8b]) {
+            if pass {
+                // gzip -cdf passes other data through (zcat -f is cat).
+                return std::io::copy(r, w).map(|_| None).map_err(Error::Read);
+            }
+            return Err(Error::Data(String::new()));
+        }
+        decompress_stream(r, w).map(Some)
+    });
+    let done = match (r, failed) {
+        (Ok(Some(d)), None) => d,
+        (Ok(None), None) => return 0,
+        (Err(Error::Data(e)), None) if e.is_empty() => {
+            err(ctx.stderr, prog, format!("{disp}: not in gzip format"));
+            return 1;
+        }
+        (r, failed) => return stopped(ctx, prog, disp, if matches!(to, To::File(_)) { Some(&dst) } else { None }, r.err(), failed),
+    };
+    let st = if let Some(w) = &done.warning {
+        if !o.quiet && !o.list {
+            let _ = writeln!(ctx.stderr, "\n{prog}: {disp}: {w}");
+        }
+        2
+    } else {
+        0
+    };
+    // The ratio counts the compressed payload, without header and trailer.
+    let payload = done.input.saturating_sub(done.header.len as u64 + 8);
+    if o.list {
+        let name = if is_stdin { String::new() } else { strip_suffix(f, &o.suffix).unwrap_or_else(|| f.to_string()) };
+        let (c, u) = (done.input, done.output);
+        let _ = writeln!(ctx.stdout, "{c:>19} {u:>19} {} {name}", ratio(payload, u));
+        totals.0 += c;
+        totals.1 += u;
+        totals.2 += 1;
+        return st;
     }
-    let t = if restore && hdr.mtime != 0 { hdr.mtime } else { mtime_secs(&ctx.path(f)).unwrap_or(0) };
-    set_mtime(&ctx.path(&dst), t);
+    if o.test && o.verbose {
+        let _ = writeln!(ctx.stderr, "{disp}:\t OK");
+    }
+    let To::File(out) = to else { return st };
+    out.finish(meta.as_ref());
+    if restore {
+        set_mtime(&ctx.path(&dst), done.header.mtime);
+    }
+    drop(input);
     if !o.keep {
-        let _ = std::fs::remove_file(ctx.path(f));
+        remove_input(&ctx.path(f));
     }
     if o.verbose {
         let what = if o.keep { "created" } else { "replaced with" };
-        let _ = writeln!(ctx.stderr, "{f}:\t{} -- {what} {dst}", ratio(input.len().saturating_sub(hdr.len + 8) as u64, data.len() as u64));
+        let _ = writeln!(ctx.stderr, "{f}:\t{} -- {what} {dst}", ratio(payload, done.output));
     }
     st
 }
 
-/// 0 written, 2 skipped because it exists (a warning, as in GNU), 1 error.
-fn write_file(ctx: &mut Ctx, prog: &str, dst: &str, data: &[u8], force: bool) -> i32 {
-    let p: PathBuf = ctx.path(dst);
+/// Say why it stopped. `dst` is the output file's name.
+fn stopped(ctx: &mut Ctx, prog: &str, disp: &str, dst: Option<&str>, e: Option<Error>, failed: Option<std::io::Error>) -> i32 {
+    match (failed, e) {
+        (Some(e), _) | (None, Some(Error::Write(e))) => match dst {
+            None => return write_failed(ctx.stderr, prog, &e),
+            Some(d) => file_err(ctx.stderr, prog, d, &e),
+        },
+        (None, Some(Error::Read(e))) => file_err(ctx.stderr, prog, disp, &e),
+        // GNU starts mid-stream errors on a fresh line.
+        (None, Some(Error::Data(e))) => drop(writeln!(ctx.stderr, "\n{prog}: {disp}: {e}")),
+        (None, None) => {}
+    }
+    1
+}
+
+/// Stdout or a new file. The status if not: 2 when it exists (a warning,
+/// as in GNU), 1 for an error.
+fn open_output(ctx: &mut Ctx, prog: &str, dst: &str, force: bool, to_stdout: bool) -> Result<To, i32> {
+    if to_stdout {
+        return Ok(To::Stdout);
+    }
+    let p = ctx.path(dst);
     if p.exists() && !force {
         err(ctx.stderr, prog, format!("{dst} already exists;\tnot overwritten"));
-        return 2;
+        return Err(2);
     }
-    if let Err(e) = std::fs::write(&p, data) {
+    OutFile::create(&p, force).map(To::File).map_err(|e| {
         file_err(ctx.stderr, prog, dst, &e);
-        return 1;
+        1
+    })
+}
+
+fn remove_input(p: &Path) {
+    if std::fs::remove_file(p).is_err() {
+        // A read-only file goes too, as in GNU.
+        if let Ok(m) = std::fs::metadata(p) {
+            let mut perm = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+            let _ = std::fs::remove_file(p);
+        }
     }
-    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qcore::gzip::compress as gzip_bytes;
+
+    fn gunzip_all(b: &[u8]) -> Result<(Vec<u8>, Header, Option<String>), String> {
+        let (out, r) = stream::in_memory(b, decompress_stream);
+        r.map(|d| (out, d.header, d.warning))
+    }
 
     #[test]
     fn gzip_format() {

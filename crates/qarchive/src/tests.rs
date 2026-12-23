@@ -1,6 +1,7 @@
 //! Differential tests against the reference tools in MSYS2 (skipped when
 //! they are not installed).
 
+use qcore::stream::{in_memory, Error};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,9 +70,9 @@ fn xz_decode_matches_reference() {
             args.extend_from_slice(o);
             let comp = compress_with(&xz, &args, &data);
             let got = if o.contains(&"--format=lzma") {
-                crate::xz::decode_alone(&comp).unwrap_or_else(|e| panic!("{name} {o:?}: {e}"))
+                decode_alone(&comp).unwrap_or_else(|e| panic!("{name} {o:?}: {e}"))
             } else {
-                crate::xz::decode(&comp, true).unwrap_or_else(|e| panic!("{name} {o:?}: {e}")).0
+                crate::xz::decode(&comp, true).unwrap_or_else(|e| panic!("{name} {o:?}: {e}"))
             };
             assert!(got == data, "{name} {o:?}: output differs");
         }
@@ -82,14 +83,59 @@ fn xz_decode_matches_reference() {
     let mut cat = a.clone();
     cat.extend_from_slice(&[0, 0, 0, 0]);
     cat.extend_from_slice(&b);
-    let (out, infos) = crate::xz::decode(&cat, true).unwrap();
-    assert_eq!(out, b"first\nsecond\n");
-    assert_eq!(infos.len(), 2);
+    assert_eq!(crate::xz::decode(&cat, true).unwrap(), b"first\nsecond\n");
+    assert_eq!(crate::xz::list_info(&cat).unwrap().len(), 2);
     // Corruption is detected.
     let mut bad = a.clone();
     let n = bad.len();
     bad[n / 2] ^= 0x55;
     assert!(crate::xz::decode(&bad, true).is_err());
+}
+
+fn decode_alone(b: &[u8]) -> Result<Vec<u8>, String> {
+    let (out, r) = in_memory(b, |r, w| crate::xz::decode_stream(r, w, crate::xz::What::Alone, true));
+    r.map(|_| out)
+}
+
+/// The same result however few bytes at a time there are; of a stream that
+/// is cut off, what was there, and an error.
+#[test]
+fn in_pieces() {
+    use std::io::{BufRead, Write};
+    type Filter = Box<dyn Fn(&mut dyn BufRead, &mut dyn Write) -> Result<(u64, u64), Error> + Sync>;
+    let mt = xz_opts(1, crate::xz::CHECK_CRC64, 4);
+    let mt = crate::xz::EncodeOptions { block_size: Some(200_000), ..mt };
+    let all: Vec<(&str, Filter, Filter)> = vec![
+        ("bzip2", Box::new(|r, w| crate::bzip2::compress_stream(r, w, 1, 4)), Box::new(|r, w| crate::bzip2::decompress_stream(r, w).map(|d| (d.0, d.1)))),
+        ("xz", Box::new(move |r, w| crate::xz::encode_stream(r, w, &mt)), Box::new(|r, w| crate::xz::decode_stream(r, w, crate::xz::What::All, true))),
+        ("zstd", Box::new(|r, w| crate::zstd::compress_stream(r, w, 3, 4, None)), Box::new(crate::zstd::decompress_stream)),
+    ];
+    let mut data = samples();
+    // Runs that end where blocks and buffers do.
+    data.push(("runs", (0..700_000u32).map(|i| (i / 255 % 3 + (i / 4099) % 2) as u8).collect()));
+    std::thread::scope(|s| {
+        for (tool, pack, unpack) in &all {
+            for (name, data) in &data {
+                s.spawn(move || {
+                    let (whole, r) = in_memory(data, pack);
+                    assert_eq!(r.unwrap(), (data.len() as u64, whole.len() as u64), "{tool} {name}");
+                    for step in [1009, 65_536] {
+                        let mut out = Vec::new();
+                        pack(&mut std::io::BufReader::with_capacity(step, &data[..]), &mut out).unwrap();
+                        assert!(out == whole || *tool == "zstd", "{tool} {name} {step}");
+                        let mut back = Vec::new();
+                        let n = unpack(&mut std::io::BufReader::with_capacity(step, &out[..]), &mut back).unwrap();
+                        assert!(back == *data && n == (out.len() as u64, data.len() as u64), "{tool} {name} {step}");
+                    }
+                    for cut in [whole.len() * 2 / 3, whole.len() - 1] {
+                        let (out, r) = in_memory(&whole[..cut], unpack);
+                        assert!(r.is_err() && data.starts_with(&out), "{tool} {name} {cut}");
+                        assert!(cut < whole.len() - 1 || data.len() < 900_000 || out.len() > data.len() / 2, "{tool} {name}: {} of {}", out.len(), data.len());
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn xz_opts(level: u32, check: u8, threads: usize) -> crate::xz::EncodeOptions {
@@ -102,8 +148,8 @@ fn xz_encode_roundtrip_and_reference() {
     for (name, data) in samples() {
         for (level, check, threads) in [(0, 4, 1), (1, 1, 1), (6, 4, 1), (6, 10, 4), (9, 0, 1)] {
             let o = xz_opts(level, check, threads);
-            let c = crate::xz::encode(&data, &o);
-            let (d, _) = crate::xz::decode(&c, true).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
+            let c = crate::xz::encode(&data, &o).unwrap();
+            let d = crate::xz::decode(&c, true).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
             assert!(d == data, "{name} -{level}: roundtrip differs");
             if let Some(xz) = &xz {
                 // The reference decoder must accept it.
@@ -113,10 +159,10 @@ fn xz_encode_roundtrip_and_reference() {
         }
         let mut o = xz_opts(6, 4, 1);
         o.filters = vec![(crate::xz::FILTER_X86, Vec::new())];
-        let c = crate::xz::encode(&data, &o);
-        assert!(crate::xz::decode(&c, true).unwrap().0 == data, "{name} x86");
-        let a = crate::xz::encode_alone(&data, &crate::xz::LzmaOptions::preset(6, false));
-        assert!(crate::xz::decode_alone(&a).unwrap() == data, "{name} lzma alone");
+        let c = crate::xz::encode(&data, &o).unwrap();
+        assert!(crate::xz::decode(&c, true).unwrap() == data, "{name} x86");
+        let a = in_memory(&data, |r, w| crate::xz::encode_alone_stream(r, w, &crate::xz::LzmaOptions::preset(6, false))).0;
+        assert!(decode_alone(&a).unwrap() == data, "{name} lzma alone");
         if let Some(xz) = &xz {
             assert!(compress_with(xz, &["-dc", "--format=lzma"], &a) == data, "{name}: xz -d --format=lzma differs");
         }
@@ -138,10 +184,10 @@ fn bench_xz() {
     for level in levels {
         let o = xz_opts(level, 4, 1);
         let t = std::time::Instant::now();
-        let c = crate::xz::encode(&data, &o);
+        let c = crate::xz::encode(&data, &o).unwrap();
         let ours = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let d = crate::xz::decode(&c, true).unwrap().0;
+        let d = crate::xz::decode(&c, true).unwrap();
         let dt = t.elapsed().as_secs_f64();
         assert!(d == data);
         let mut line = format!("-{level}: ours {:>10} B {:6.2}s (decode {:5.3}s)", c.len(), ours, dt);
@@ -168,7 +214,7 @@ fn bench_decode() {
     let mut n = 0;
     for _ in 0..15 {
         let t = std::time::Instant::now();
-        let (d, _) = crate::xz::decode(&data, true).unwrap();
+        let d = crate::xz::decode(&data, true).unwrap();
         best = best.min(t.elapsed().as_secs_f64());
         n = d.len();
     }
@@ -181,7 +227,7 @@ fn bzip2_roundtrip_and_reference() {
     let bz = tool("bzip2");
     for (name, data) in samples() {
         for level in [1u32, 9] {
-            let c = crate::bzip2::compress(&data, level);
+            let c = crate::bzip2::compress(&data, level).unwrap();
             let d = crate::bzip2::decompress(&c).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
             assert!(d == data, "{name} -{level}: roundtrip differs");
             if let Some(bz) = &bz {
@@ -191,7 +237,7 @@ fn bzip2_roundtrip_and_reference() {
             }
         }
     }
-    let mut bad = crate::bzip2::compress(b"hello hello hello world", 9);
+    let mut bad = crate::bzip2::compress(b"hello hello hello world", 9).unwrap();
     let n = bad.len();
     bad[n / 2] ^= 1;
     assert!(crate::bzip2::decompress(&bad).is_err());
@@ -202,7 +248,7 @@ fn zstd_roundtrip_and_reference() {
     let zs = tool("zstd");
     for (name, data) in samples() {
         for level in [1i32, 3, 19] {
-            let c = crate::zstd::compress(&data, level);
+            let c = crate::zstd::compress(&data, level).unwrap();
             let d = crate::zstd::decompress(&c).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
             assert!(d == data, "{name} -{level}: roundtrip differs");
             if let Some(zs) = &zs {
@@ -229,7 +275,7 @@ fn bench_bz_zst() {
         let r = f();
         (r, t.elapsed().as_secs_f64())
     };
-    let (c, t) = time(&|| crate::bzip2::compress(&data, 9));
+    let (c, t) = time(&|| crate::bzip2::compress(&data, 9).unwrap());
     let (_, dt) = time(&|| crate::bzip2::decompress(&c).unwrap());
     let mut line = format!("bzip2 -9: ours {:>10} B {:6.2}s (decode {:5.2}s)", c.len(), t, dt);
     if let Some(bz) = tool("bzip2") {
@@ -239,7 +285,7 @@ fn bench_bz_zst() {
     }
     println!("{line}");
     for level in [3, 9] {
-        let (c, t) = time(&|| crate::zstd::compress(&data, level));
+        let (c, t) = time(&|| crate::zstd::compress(&data, level).unwrap());
         let (_, dt) = time(&|| crate::zstd::decompress(&c).unwrap());
         let mut line = format!("zstd -{level}: ours {:>10} B {:6.2}s (decode {:5.2}s)", c.len(), t, dt);
         if let Some(zs) = tool("zstd") {
@@ -261,7 +307,7 @@ fn zstd_parallel_jobs() {
         data.extend_from_slice(format!("record {} value {} tag{}\n", x % 100_000, x >> 20, x % 7).as_bytes());
     }
     for level in [1, 6] {
-        let c = crate::zstd::compress_threads(&data, level, 8);
+        let c = crate::zstd::compress(&data, level).unwrap();
         assert!(crate::zstd::decompress(&c).unwrap() == data, "level {level}");
         if let Some(zs) = tool("zstd") {
             assert!(compress_with(&zs, &["-dcq"], &c) == data, "level {level}: zstd -d");
