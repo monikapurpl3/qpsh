@@ -98,12 +98,15 @@ pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> Result<(), String> {
 pub fn fetch(pin: &Pin, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let dir = pkgs_dir().join(pin.stem());
     let marker = dir.join(".organic-ok");
-    if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == pin.sha256 || pin.sha256.is_empty()) {
+    if pin.sha256.is_empty() {
+        return Err(format!("{}: the channel lists no SHA-256 for it, so the download can't be checked", pin.filename()));
+    }
+    if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == pin.sha256) {
         return Ok(dir);
     }
     log(&format!("downloading {} {} ({})", pin.name, pin.version, human(pin.size)));
     let data = net::fetch(&pin.url)?;
-    if !pin.sha256.is_empty() && net::hex(&net::sha256(&data)) != pin.sha256 {
+    if net::hex(&net::sha256(&data)) != pin.sha256 {
         return Err(format!("{}: checksum mismatch (download corrupted?)", pin.filename()));
     }
     let tmp = pkgs_dir().join(format!("{}.partial-{}", pin.stem(), std::process::id()));
@@ -540,6 +543,12 @@ pub fn fmt_time(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_hash_no_install() {
+        let pin = Pin { name: "x".into(), version: "1".into(), build: "0".into(), url: "https://localhost:1/win-64/x-1-0.conda".into(), sha256: String::new(), size: 1 };
+        assert!(fetch(&pin, &|_| panic!("must not download")).unwrap_err().contains("lists no SHA-256"));
+    }
 
     #[test]
     fn ignore_flags() {

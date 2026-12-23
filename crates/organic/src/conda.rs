@@ -503,6 +503,9 @@ impl Channel {
         if data.is_none() || !fresh || self.refresh {
             let etag = std::fs::read_to_string(&etag_file).ok();
             let url = format!("{}/{subdir}/repodata_shards.msgpack.zst", self.base);
+            if url.starts_with("http://") && self.subdirs.first().is_some_and(|s| s == subdir) {
+                eprintln!("organic: warning: {} isn't encrypted: anyone on the way can change its packages and their hashes", self.base);
+            }
             match net::get(&url, if data.is_some() { etag.as_deref() } else { None }, &mut |_, _| {}) {
                 Ok(r) if r.status == 304 => {
                     let _ = std::fs::write(&file, data.as_deref().unwrap_or_default()); // touch
