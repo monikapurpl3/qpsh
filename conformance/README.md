@@ -32,13 +32,14 @@ a MINGW64 environment vs qpsh:
 |---|---|---|---|
 | expat 2.7.1 | 78.0 s | 9.7 s | identical (43 entries) |
 | m4 1.4.19 | 283.5 s | 72.8 s | identical but `SYSCMD_SHELL` (`/bin/sh` in MSYS2, `cmd` natively) |
-| make 4.4.1 | 100.1 s | 21.6 s | build triple differs (see below), so `WINDOWS32` and `PATH_SEPARATOR_CHAR` |
+| make 4.4.1 | 109.6 s | 17.4 s | identical but `PATH_SEPARATOR_CHAR` (`:` in MSYS2, `;` natively) |
 | pcre2 10.45 | 64.2 s | 9.5 s | identical (109 entries) |
 | sed 4.9 | 246.4 s | 58.3 s | identical (640 entries) |
 | xz 5.8.1 | 144.4 s | 17.2 s | identical (183 entries) |
 
-MSYS2 sets the build triple to `x86_64-w64-mingw32` through its
-`config.site`; under qpsh `config.guess` answers `x86_64-pc-mingw64`.
+Both set the build triple to `x86_64-w64-mingw32` through a `config.site`
+(`config.guess` alone says `x86_64-pc-mingw64`). make was measured again on
+2026-12-23.
 
 ## What still differs
 
