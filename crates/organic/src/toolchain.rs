@@ -29,6 +29,9 @@ pub enum Family {
 /// The variable that chooses a family, above all else.
 pub const VAR: &str = "ORGANIC_TOOLCHAIN";
 
+/// The variables that name a compiler, in the order they are looked at.
+pub const COMPILERS: [&str; 3] = ["CC", "CXX", "FC"];
+
 impl Family {
     pub const ALL: [Family; 4] = [Family::Msvc, Family::Gnu, Family::Llvm, Family::Zig];
 
@@ -119,11 +122,20 @@ pub fn of_compiler(cc: &str, env: &[(String, String)]) -> Option<Family> {
                 return if is_mingw { mingw(Family::Gnu) } else { Some(Family::Msvc) };
             }
             // llvm-mingw has a gcc too, which is clang.
+            // Without a gcc qpsh runs clang for it, whose family isn't gcc's.
+            "gcc" | "g++" | "gfortran" | "c++" if getenv(env, "PATH").is_some() && find_program(env, word).is_none() => {}
             _ if ["gcc", "g++", "gfortran", "c++"].iter().any(|g| named(g)) => return mingw(Family::Gnu),
             _ => {}
         }
     }
     None
+}
+
+/// Whether `program` would be the wrong stand-in for a compiler that isn't
+/// here: LLVM's flang for gfortran in a project that uses gcc. Their C++ and
+/// Fortran objects don't link with each other.
+pub fn wrong_substitute(cwd: &Path, env: &[(String, String)], program: &Path) -> bool {
+    family_from(cwd, env).0.mingw() && of_compiler(&qcore::display_path(program), env) == Some(Family::Msvc)
 }
 
 /// `toolchain = "..."` of a manifest, or the GNU family when gcc is one of
@@ -153,11 +165,11 @@ fn have_msvc() -> bool {
 
 /// Whether the answer depends on PATH.
 pub fn reads_path(env: &[(String, String)]) -> bool {
-    getenv(env, "CC").is_some() || getenv(env, "CXX").is_some() || !have_msvc()
+    COMPILERS.iter().any(|k| getenv(env, k).is_some()) || !have_msvc()
 }
 
-/// The family for a directory: ORGANIC_TOOLCHAIN, the compiler in CC (or CXX), the
-/// project's organic.toml, else MSVC's (gcc's where there is a gcc and no
+/// The family for a directory: ORGANIC_TOOLCHAIN, the compiler in CC (or CXX, or
+/// FC), the project's organic.toml, else MSVC's (gcc's where there is a gcc and no
 /// Visual Studio). With where it comes from.
 pub fn family_from(cwd: &Path, env: &[(String, String)]) -> (Family, String) {
     find_family(cwd, env, &|d| qcore::is_file(&d.join(crate::project::MANIFEST)))
@@ -169,7 +181,7 @@ pub fn find_family(cwd: &Path, env: &[(String, String)], has_manifest: &dyn Fn(&
     if let Some(f) = getenv(env, VAR).and_then(Family::parse) {
         return (f, format!("{VAR}={}", getenv(env, VAR).unwrap_or("")));
     }
-    for k in ["CC", "CXX"] {
+    for k in COMPILERS {
         if let Some((cc, f)) = getenv(env, k).and_then(|cc| Some((cc, of_compiler(cc, env)?))) {
             return (f, format!("{k}={cc}"));
         }

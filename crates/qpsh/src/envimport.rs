@@ -279,6 +279,11 @@ static ONEAPI_FAILED: AtomicBool = AtomicBool::new(false);
 static NOTED_VS: AtomicBool = AtomicBool::new(false);
 static NOTED_ONEAPI: AtomicBool = AtomicBool::new(false);
 
+/// The variables that say which compilers are used, for organic.
+pub fn family_env(sh: &Shell) -> Vec<(String, String)> {
+    organic::toolchain::COMPILERS.iter().chain(&["PATH", organic::toolchain::VAR]).filter_map(|&k| Some((k.to_string(), sh.get(k)?))).collect()
+}
+
 /// Load a toolchain environment on demand. `path` is where the command
 /// was found (None = not found). Returns true if the environment changed,
 /// in which case the caller should resolve the command again.
@@ -298,8 +303,7 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     let build_tool = matches!(base.as_str(), "cmake" | "meson" | "ninja" | "nvcc") && path.is_some();
     // They get the environment of the compiler they will use: with CC=icx
     // Intel's, and none for gcc.
-    let env = || -> Vec<(String, String)> { ["CC", "CXX", "PATH", organic::toolchain::VAR].iter().filter_map(|&k| Some((k.to_string(), sh.get(k)?))).collect() };
-    let finds_compiler = build_tool && (base == "nvcc" || !organic::family_from(&sh.cwd, &env()).0.mingw());
+    let finds_compiler = build_tool && (base == "nvcc" || !organic::family_from(&sh.cwd, &family_env(sh)).0.mingw());
     let is_intel = |b: &str| matches!(b, "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp");
     if build_tool {
         let named = ["CC", "CXX", "FC"].iter().filter_map(|k| sh.get(k)).find_map(|v| v.split_whitespace().map(|w| w.trim_end_matches(".exe")).find(|w| is_intel(w)).map(|w| w.to_string()));

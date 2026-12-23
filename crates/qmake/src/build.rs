@@ -56,6 +56,37 @@ struct Node {
     dc_mtime: Option<Option<i128>>,
     /// A double-colon target whose rules are `dc_rule` sub-nodes.
     dc_parent: bool,
+    /// The other files one run of the recipe makes: a pattern rule with
+    /// several targets, or `a b &: c`.
+    peers: Vec<String>,
+    /// Names the rule, for `&:`.
+    group: Option<String>,
+    /// What the peers' own rules add: made first, and newer ones count.
+    peer_deps: Vec<usize>,
+    /// No file and no rule when the graph was planned: the path to it from
+    /// the goal. Looked at again when its turn comes, since a recipe that
+    /// ran before may have made it.
+    missing: Option<Vec<String>>,
+    /// Needed only for makefiles that may be missing.
+    optional: bool,
+}
+
+impl Node {
+    /// Every node that has to be done before this one.
+    fn kids(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.deps.iter().chain(&self.oo).chain(self.dcolon.iter().flat_map(|(d, _, _)| d)).chain(&self.peer_deps).copied().collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn set_group(&mut self, r: &Rule) {
+        if let (false, Some(rc)) = (r.group.is_empty(), &r.recipe) {
+            let key = Make::key(&self.name);
+            self.peers = r.group.iter().filter(|t| Make::key(t) != key).cloned().collect();
+            self.group = Some(format!("{}:{}:{}", rc.file, rc.line, r.group.join(" ")));
+        }
+    }
 }
 
 struct Implicit {
@@ -64,12 +95,13 @@ struct Implicit {
     recipe: Option<Recipe>,
     stem: String,
     pattern: String,
+    /// The rule's other targets.
+    peers: Vec<String>,
 }
 
 pub struct Graph {
     nodes: Vec<Node>,
     index: HashMap<String, usize>,
-    pub errors: Vec<String>,
     /// Keys of every prerequisite named in an explicit rule.
     mentioned: Option<std::collections::HashSet<String>>,
     /// Planning makefiles: goals never use match-anything rules.
@@ -80,7 +112,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn new() -> Graph {
-        Graph { nodes: Vec::new(), index: HashMap::new(), errors: Vec::new(), mentioned: None, makefile_goals: false, implicit_prereqs: Default::default() }
+        Graph { nodes: Vec::new(), index: HashMap::new(), mentioned: None, makefile_goals: false, implicit_prereqs: Default::default() }
     }
 }
 
@@ -234,6 +266,16 @@ pub fn which(env: &[(String, String)], name: &str) -> Option<String> {
     None
 }
 
+/// Whether a recipe line starts a sub-make, as written.
+fn calls_make(line: &str) -> bool {
+    line.contains("$(MAKE)") || line.contains("${MAKE}")
+}
+
+/// Whether a recipe line runs even under `-n`.
+fn is_recursive(line: &str) -> bool {
+    calls_make(line) || line.chars().take_while(|c| matches!(c, '@' | '-' | '+' | ' ' | '\t')).any(|c| c == '+')
+}
+
 impl Make {
     // ------------------------------------------------------------ planning
 
@@ -242,40 +284,85 @@ impl Make {
         if let Some(t) = self.target_vars.get(key) {
             s.push(t.clone());
         }
-        // Pattern-specific: shortest stem first (more specific).
-        let mut pv: Vec<(usize, &Arc<VarTable>)> = self.pattern_vars.iter().filter_map(|(p, t)| pattern_match(p, name).map(|st| (st.len(), t))).collect();
+        // Pattern-specific: shortest stem first (more specific), never empty.
+        let mut pv: Vec<(usize, &Arc<VarTable>)> = self.pattern_vars.iter().filter_map(|(p, t)| pattern_match(p, name).filter(|st| !st.is_empty()).map(|st| (st.len(), t))).collect();
         pv.sort_by_key(|(l, _)| *l);
         s.extend(pv.into_iter().map(|(_, t)| t.clone()));
         s.extend(parent.iter().cloned());
         s
     }
 
-    fn all_pattern_rules(&self) -> Vec<PatternRule> {
+    /// The implicit rules in the order they are tried: the makefile's
+    /// pattern rules, suffix rules in the order of .SUFFIXES (its own in
+    /// place of built-in ones), built-in pattern rules, qpsh's own.
+    pub fn all_pattern_rules(&self) -> Vec<PatternRule> {
         // Rules without a recipe only cancel rules with the same targets
         // and prerequisites.
-        let cancels: Vec<&PatternRule> = self.pattern_rules.iter().filter(|r| r.recipe.is_none()).collect();
-        let cancelled = |r: &PatternRule| cancels.iter().any(|c| c.targets == r.targets && c.deps == r.deps);
         let mut v: Vec<PatternRule> = self.pattern_rules.iter().filter(|r| r.recipe.is_some()).cloned().collect();
-        let known = |s: &str| self.vars.get(".SUFFIXES").map(|v| words(&v.value).any(|x| x == s)).unwrap_or(false);
-        for (s1, s2, r) in self.suffix_rules.iter().rev() {
-            if !known(s1) || (!s2.is_empty() && !known(s2)) {
-                continue;
+        let taken = |t: &str, d: &str| self.pattern_rules.iter().any(|r| r.targets.len() == 1 && r.deps.len() == 1 && r.targets[0] == t && r.deps[0] == d);
+        let mut order: HashMap<String, usize> = HashMap::from([(String::new(), 0)]);
+        for s in self.suffixes() {
+            let n = order.len();
+            order.entry(s).or_insert(n);
+        }
+        // Two suffixes -> the rule, the makefile's last one first. One that
+        // came before its suffixes were declared is among the targets.
+        let mut found: HashMap<(usize, usize), (&str, &str, &Recipe)> = HashMap::new();
+        let own = self.suffix_rules.iter().rev().filter_map(|(a, b, r)| Some((a.as_str(), b.as_str(), r.as_ref()?)));
+        let late = self.targets.iter().filter(|(k, t)| k.starts_with('.') && !t.double_colon && t.rules.len() == 1 && t.rules[0].deps.is_empty()).filter_map(|(k, t)| {
+            let at = k[1..].find('.').map(|p| p + 1).unwrap_or(k.len());
+            Some((&k[..at], &k[at..], t.rules[0].recipe.as_ref()?))
+        });
+        let builtin = self.builtin_suffixes.iter().map(|(a, b, r)| (a.as_str(), b.as_str(), r));
+        for (a, b, r) in own.chain(late).chain(builtin.filter(|_| !self.opts.no_builtin_rules)) {
+            if let (Some(&i), Some(&j)) = (order.get(a), order.get(b)) {
+                found.entry((i, j)).or_insert((a, b, r));
             }
-            let (t, d) = if s2.is_empty() { ("%".to_string(), format!("%{s1}")) } else { (format!("%{s2}"), format!("%{s1}")) };
-            v.push(PatternRule { targets: vec![t], deps: vec![d], order_only: Vec::new(), recipe: r.clone(), terminal: false });
         }
+        let mut sorted: Vec<_> = found.into_iter().collect();
+        sorted.sort_by_key(|(k, _)| *k);
+        let extra = self.extra_suffixes.iter().filter(|(a, b, _)| !self.opts.no_builtin_rules && order.contains_key(a) && order.contains_key(b)).map(|(a, b, r)| (a.as_str(), b.as_str(), r));
+        let pattern = |(a, b, r): (&str, &str, &Recipe), extra: bool| {
+            let (t, d) = (format!("%{b}"), format!("%{a}"));
+            (!taken(&t, &d)).then(|| PatternRule { targets: vec![t], deps: vec![d], order_only: Vec::new(), recipe: Some(r.clone()), terminal: false, extra })
+        };
+        v.extend(sorted.into_iter().filter_map(|(_, r)| pattern(r, false)));
         if !self.opts.no_builtin_rules {
-            v.extend(self.builtin_rules.iter().filter(|r| !cancelled(r)).cloned());
+            v.extend(self.builtin_rules.iter().filter(|r| !self.pattern_rules.iter().any(|c| c.targets == r.targets && c.deps == r.deps)).cloned());
         }
+        v.extend(extra.filter_map(|r| pattern(r, true)));
         v
     }
 
-    fn ought_to_exist(&self, name: &str) -> bool {
-        let k = Make::key(name);
-        self.targets.contains_key(&k) || self.exists(name) || self.vpath_find(name).is_some()
+    /// Whether an implicit rule can use the prerequisite `name`. Files only
+    /// count with their own case, else `x.F` would match rules for `x.f`;
+    /// `other_case` is set when one was turned down for that.
+    fn ought_to_exist(&self, name: &str, any_case: bool, other_case: &mut bool) -> bool {
+        if self.targets.contains_key(&Make::key(name)) {
+            return true;
+        }
+        let found = if self.exists(name) { Some(name.to_string()) } else { self.vpath_find(name) };
+        match found {
+            Some(f) if !any_case && self.other_case(&f) => {
+                *other_case = true;
+                false
+            }
+            f => f.is_some(),
+        }
     }
 
+    /// The implicit rule for `name`. Without one whose files match exactly,
+    /// one whose files differ in case will do (makefiles written for Windows).
     fn find_implicit(&self, rules: &[PatternRule], name: &str, depth: u32) -> Option<Implicit> {
+        let mut other_case = false;
+        let r = self.search_implicit(rules, name, depth, false, &mut other_case);
+        if r.is_none() && other_case {
+            return self.search_implicit(rules, name, depth, true, &mut other_case);
+        }
+        r
+    }
+
+    fn search_implicit(&self, rules: &[PatternRule], name: &str, depth: u32, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
         if depth > 4 {
             return None;
         }
@@ -317,19 +404,29 @@ impl Make {
             };
             (r.deps.iter().map(f).collect(), r.order_only.iter().map(f).collect())
         };
-        for pass in 0..2 {
+        for (extra, pass) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
             for (_, ri, stem, pre) in &cands {
                 let r = &rules[*ri];
+                if r.extra != extra {
+                    continue;
+                }
+                // Not for the built-in rules: C1.C is no C file for c1.o.
+                let any_case = any_case && r.recipe.as_ref().is_some_and(|r| r.line > 0);
                 let (deps, oo) = deps_of(r, stem, *pre);
                 let ok = deps.iter().all(|d| {
-                    if self.ought_to_exist(d) {
+                    if self.ought_to_exist(d, any_case, other_case) {
                         return true;
                     }
-                    pass == 1 && !r.terminal && self.find_implicit(rules, d, depth + 1).is_some()
+                    pass == 1 && !r.terminal && self.search_implicit(rules, d, depth + 1, any_case, other_case).is_some()
                 });
                 if ok {
                     let full_stem = if *pre { format!("{dir}{stem}") } else { stem.clone() };
-                    return Some(Implicit { deps, oo, recipe: r.recipe.clone(), stem: full_stem, pattern: r.targets[0].clone() });
+                    let mut peers = Vec::new();
+                    if r.targets.len() > 1 {
+                        let key = Make::key(name);
+                        peers.extend(r.targets.iter().map(|t| if *pre { format!("{dir}{}", subst_percent(t, stem)) } else { subst_percent(t, stem) }).filter(|t| Make::key(t) != key));
+                    }
+                    return Some(Implicit { deps, oo, recipe: r.recipe.clone(), stem: full_stem, pattern: r.targets[0].clone(), peers });
                 }
             }
         }
@@ -367,6 +464,11 @@ impl Make {
             dc_rule: false,
             dc_mtime: None,
             dc_parent: false,
+            peers: Vec::new(),
+            group: None,
+            peer_deps: Vec::new(),
+            missing: None,
+            optional: false,
         });
         g.index.insert(key, id);
         id
@@ -388,6 +490,20 @@ impl Make {
             }
             return Some(id);
         }
+        // Found by directory search and also known by its full name: one
+        // file, which stays where it is when it's remade.
+        if !self.targets.contains_key(&key) && !self.exists(name) {
+            if let Some(found) = self.vpath_find(name) {
+                let k = Make::key(&found);
+                if g.index.contains_key(&k) || self.targets.contains_key(&k) || g.mentioned.as_ref().is_some_and(|m| m.contains(&k)) {
+                    let id = self.plan(g, rules, &found, parent, chain, soft);
+                    if let Some(id) = id {
+                        g.index.insert(key, id);
+                    }
+                    return id;
+                }
+            }
+        }
         let id = self.new_node(g, name, key.clone());
         if let Some(p) = parent {
             g.nodes[id].parents.push(p);
@@ -400,15 +516,13 @@ impl Make {
         let mut oo: Vec<String> = Vec::new();
         let mut recipe: Option<Recipe> = None;
         let mut stem = String::new();
-        let mut dcolon_rules: Vec<(Vec<String>, Option<Recipe>)> = Vec::new();
+        let mut dcolon_rules: Vec<&Rule> = Vec::new();
         // How many leading entries of `deps` an implicit rule supplied.
         let mut n_imp = 0usize;
         match target {
             Some(t) if t.double_colon && t.rules.len() > 1 => {
                 // Each rule becomes its own node, made in order.
-                for r in &t.rules {
-                    dcolon_rules.push((r.deps.clone(), r.recipe.clone()));
-                }
+                dcolon_rules.extend(&t.rules);
                 g.nodes[id].dc_parent = true;
             }
             Some(t) if t.double_colon => {
@@ -417,8 +531,9 @@ impl Make {
                         deps = r.deps.clone();
                         oo = r.order_only.clone();
                         recipe = r.recipe.clone();
+                        g.nodes[id].set_group(r);
                     } else {
-                        dcolon_rules.push((r.deps.clone(), r.recipe.clone()));
+                        dcolon_rules.push(r);
                     }
                 }
             }
@@ -428,6 +543,7 @@ impl Make {
                 oo = r.order_only.clone();
                 recipe = r.recipe.clone();
                 stem = r.stem.clone().unwrap_or_default();
+                g.nodes[id].set_group(r);
                 if recipe.is_none() && !phony {
                     let start = if g.implicit_prereqs.contains(&key) { 1 } else { 0 };
                     if let Some(imp) = self.find_implicit(rules, name, start) {
@@ -438,6 +554,7 @@ impl Make {
                         oo.extend(imp.oo);
                         recipe = imp.recipe;
                         stem = imp.stem;
+                        g.nodes[id].peers = imp.peers;
                         let _ = imp.pattern;
                     } else if !self.exists(name) {
                         // Directory search applies to named targets too.
@@ -461,6 +578,7 @@ impl Make {
                         oo = imp.oo;
                         recipe = imp.recipe;
                         stem = imp.stem;
+                        g.nodes[id].peers = imp.peers;
                     }
                     None => {
                         if self.exists(name) {
@@ -472,22 +590,10 @@ impl Make {
                             recipe = Some(def);
                         } else if !phony {
                             if !soft {
-                                let msg = match chain.last() {
-                                    Some(p) => {
-                                        let mut m = format!("*** No rule to make target '{name}', needed by '{p}'.");
-                                        if chain.len() > 1 && self.hints_on() {
-                                            m.push_str(&format!("\n{}:   dependency chain: {} -> {name}", self.prefix(), chain.join(" -> ")));
-                                        }
-                                        m.push_str(&self.missing_hint(name));
-                                        m
-                                    }
-                                    None => format!("*** No rule to make target '{name}'.{}", self.missing_hint(name)),
-                                };
-                                g.errors.push(msg);
+                                g.nodes[id].missing = Some(chain.clone());
                             }
-                            g.nodes[id].failed = !soft;
                             g.nodes[id].state = St::Planned;
-                            return if soft { Some(id) } else { None };
+                            return Some(id);
                         }
                     }
                 }
@@ -540,11 +646,23 @@ impl Make {
         };
         let (mut dids, mut dnames) = resolve_deps(g, &deps, n_imp, id);
         let (oids, onames) = resolve_deps(g, &oo, 0, id);
+        let mut peer_deps = Vec::new();
+        if !g.nodes[id].peers.is_empty() {
+            let peers = g.nodes[id].peers.clone();
+            let ours = |d: &str| Make::key(d) == key || peers.iter().any(|p| Make::key(p) == Make::key(d));
+            for p in &peers {
+                if let Some(t) = self.targets.get(&Make::key(p)).filter(|t| !t.double_colon) {
+                    let more: Vec<String> = t.rules[0].deps.iter().filter(|d| !ours(d) && !deps.contains(d)).cloned().collect();
+                    peer_deps.extend(resolve_deps(g, &more, 0, id).0);
+                }
+            }
+        }
+        g.nodes[id].peer_deps = peer_deps;
         let mut dc = Vec::new();
         if g.nodes[id].dc_parent {
             let mut prev: Option<usize> = None;
             let t0 = if phony { None } else { self.mtime(&g.nodes[id].file) };
-            for (i, (d, r)) in dcolon_rules.into_iter().enumerate() {
+            for (i, r) in dcolon_rules.into_iter().enumerate() {
                 let sid = self.new_node(g, name, format!("{key}\u{1}{i}"));
                 let (file, scope) = (g.nodes[id].file.clone(), g.nodes[id].scope.clone());
                 let sn = &mut g.nodes[sid];
@@ -553,9 +671,10 @@ impl Make {
                 sn.phony = phony;
                 sn.dc_rule = true;
                 sn.dc_mtime = Some(t0);
-                sn.recipe = r;
+                sn.recipe = r.recipe.clone();
+                sn.set_group(r);
                 sn.parents.push(id);
-                let (ids, names) = resolve_deps(g, &d, 0, sid);
+                let (ids, names) = resolve_deps(g, &r.deps, 0, sid);
                 let sn = &mut g.nodes[sid];
                 sn.deps = ids;
                 sn.dep_names = names;
@@ -568,9 +687,9 @@ impl Make {
                 dnames.push(name.to_string());
             }
         } else {
-            for (d, r) in dcolon_rules {
-                let (ids, names) = resolve_deps(g, &d, 0, id);
-                dc.push((ids, names, r));
+            for r in dcolon_rules {
+                let (ids, names) = resolve_deps(g, &r.deps, 0, id);
+                dc.push((ids, names, r.recipe.clone()));
             }
         }
         chain.pop();
@@ -582,6 +701,74 @@ impl Make {
         n.dcolon = dc;
         n.state = St::Planned;
         Some(id)
+    }
+
+    /// The error for a file that isn't there and that no rule makes.
+    fn missing_error(&self, name: &str, chain: &[String]) -> String {
+        let Some(p) = chain.last() else {
+            return format!("*** No rule to make target '{name}'.{}", self.missing_hint(name));
+        };
+        let mut m = format!("*** No rule to make target '{name}', needed by '{p}'.");
+        if chain.len() > 1 && self.hints_on() {
+            m.push_str(&format!("\n{}:   dependency chain: {} -> {name}", self.prefix(), chain.join(" -> ")));
+        }
+        m.push_str(&self.missing_hint(name));
+        m
+    }
+
+    /// The first file in the graph that is still missing, as an error.
+    pub fn first_missing(&self, g: &Graph) -> Option<String> {
+        g.nodes.iter().find_map(|n| n.missing.as_ref().filter(|_| !self.exists(&n.name)).map(|c| self.missing_error(&n.name, c)))
+    }
+
+    /// Look for a missing file again. True if it's there now, or if a rule
+    /// can make it, which is then added to the running graph.
+    fn retry_missing(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
+        self.forget_all_mtimes();
+        let name = g.nodes[id].name.clone();
+        let key = g.nodes[id].key.clone();
+        if let Some(f) = self.exists(&name).then(|| name.clone()).or_else(|| self.vpath_find(&name)) {
+            let n = &mut g.nodes[id];
+            n.file = f;
+            n.leaf = true;
+            n.missing = None;
+            ready.insert((n.order, id));
+            return true;
+        }
+        let rules = self.all_pattern_rules();
+        let start = if g.implicit_prereqs.contains(&key) { 1 } else { 0 };
+        if self.find_implicit(&rules, &name, start).is_none() {
+            return false;
+        }
+        // Plan it again as a new node, and move the result to this one.
+        let mut chain = g.nodes[id].missing.take().unwrap_or_default();
+        let parent = g.nodes[id].parents.first().copied();
+        let (old_parents, order) = (g.nodes[id].parents.clone(), g.nodes[id].order);
+        g.index.remove(&key);
+        let new = self.plan(g, &rules, &name, parent, &mut chain, false).unwrap_or(g.nodes.len() - 1);
+        g.nodes.swap(id, new);
+        g.index.insert(key, id);
+        g.nodes[id].parents = old_parents;
+        g.nodes[id].order = order;
+        g.nodes[id].needed = true;
+        for n in &mut g.nodes {
+            n.parents.retain(|&p| p != new);
+        }
+        for k in std::iter::once(id).chain(new + 1..g.nodes.len()) {
+            g.nodes[k].order = order;
+            g.nodes[k].needed = true;
+            let kids = g.nodes[k].kids();
+            g.nodes[k].pending = kids.iter().filter(|&&d| g.nodes[d].state != St::Done).count();
+            for d in kids {
+                if !g.nodes[d].parents.contains(&k) {
+                    g.nodes[d].parents.push(k);
+                }
+            }
+            if g.nodes[k].pending == 0 {
+                ready.insert((order, k));
+            }
+        }
+        true
     }
 
     /// Hint for a missing source file: similar names nearby.
@@ -615,12 +802,15 @@ impl Make {
 
     fn dep_newer(&self, g: &Graph, d: usize, t: Option<i128>) -> bool {
         let dn = &g.nodes[d];
-        if dn.phony {
+        // `make -n` only printed the recipe: act as if it had made the file.
+        // Sub-makes ran for real.
+        let printed = |r: &Recipe| r.lines.iter().any(|l| !is_recursive(l));
+        if dn.phony || self.opts.dry_run && dn.ran && (dn.recipe.iter().any(printed) || dn.dcolon.iter().any(|(_, _, r)| r.iter().any(printed))) {
             return true;
         }
         let dm = self.mtime(&dn.file);
         match (dm, t) {
-            (None, _) => dn.rebuilt || dn.ran,
+            (None, _) => dn.rebuilt || dn.ran || self.considered.contains(&dn.key),
             (Some(_), None) => true,
             (Some(a), Some(b)) => a > b,
         }
@@ -632,6 +822,9 @@ impl Make {
         let t = match n.dc_mtime {
             _ if n.phony => None,
             Some(t0) => t0,
+            // A group is as old as its oldest file. (Not so for a pattern
+            // rule's targets, as in GNU make.)
+            None if n.group.is_some() => n.peers.iter().chain([&n.file]).map(|f| self.mtime(f)).min().flatten(),
             None => self.mtime(&n.file),
         };
         let mut newer = Vec::new();
@@ -640,8 +833,8 @@ impl Make {
                 newer.push(g.nodes[d].file.clone());
             }
         }
-        let need = n.phony || t.is_none() || !newer.is_empty() || self.opts.always_make;
-        if self.opts.always_make && newer.is_empty() {
+        let need = n.phony || t.is_none() || !newer.is_empty() || self.opts.always_make || n.peer_deps.iter().any(|&d| self.dep_newer(g, d, t));
+        if self.opts.always_make {
             newer = deps.iter().map(|&d| g.nodes[d].file.clone()).collect();
         }
         (need, newer)
@@ -650,10 +843,12 @@ impl Make {
     /// Estimate how many recipes will run (for progress), bottom-up.
     fn estimate(&self, g: &Graph, order: &[usize]) -> usize {
         let mut will: Vec<bool> = vec![false; g.nodes.len()];
+        // Files that a recipe counted before makes as well.
+        let mut made: std::collections::HashSet<String> = Default::default();
         let mut count = 0;
         for &id in order {
             let n = &g.nodes[id];
-            if n.leaf || n.failed {
+            if n.leaf || n.failed || self.considered.contains(&n.key) {
                 continue;
             }
             let t = if n.phony { None } else { self.mtime(&n.file) };
@@ -673,8 +868,9 @@ impl Make {
                 }
             }
             will[id] = need;
-            if need && n.recipe.is_some() {
+            if need && n.recipe.is_some() && !made.contains(&n.key) {
                 count += 1;
+                made.extend(n.peers.iter().map(|p| Make::key(p)));
             }
             count += n.dcolon.iter().filter(|(_, _, r)| r.is_some()).count() * (need as usize);
         }
@@ -699,7 +895,7 @@ impl Make {
         let ignore_all = self.opts.ignore_errors || self.all_ignore || self.ignore_targets.contains(&n.key);
         let mut out = Vec::new();
         for (i, raw) in recipe.lines.iter().enumerate() {
-            let is_sub = raw.contains("$(MAKE)") || raw.contains("${MAKE}");
+            let is_sub = calls_make(raw);
             let text = self.expand(raw);
             // A line may expand to several (canned recipes with newlines).
             for piece in split_recipe_lines(&text) {
@@ -855,7 +1051,15 @@ impl Make {
                     }
                 }
             }
+            for d in self.pattern_rules.iter().flat_map(|r| r.deps.iter().chain(&r.order_only)) {
+                if find_percent(d).is_none() {
+                    s.insert(Make::key(d));
+                }
+            }
             g.mentioned = Some(s);
+        }
+        if let Some(m) = &mut g.mentioned {
+            m.extend(goals.iter().map(|goal| Make::key(goal)));
         }
         let rules = self.all_pattern_rules();
         let mut out = Vec::new();
@@ -878,12 +1082,7 @@ impl Make {
             }
             seen[id] = true;
             let n = &g.nodes[id];
-            let mut kids: Vec<usize> = n.deps.clone();
-            kids.extend(n.oo.iter().copied());
-            for (d, _, _) in &n.dcolon {
-                kids.extend(d.iter().copied());
-            }
-            for k in kids {
+            for &k in n.deps.iter().chain(&n.oo).chain(n.dcolon.iter().flat_map(|(d, _, _)| d)).chain(&n.peer_deps) {
                 dfs(g, k, seen, order);
             }
             order.push(id);
@@ -901,14 +1100,7 @@ impl Make {
             if n.state == St::Done {
                 continue;
             }
-            let mut kids: Vec<usize> = n.deps.clone();
-            kids.extend(n.oo.iter().copied());
-            for (d, _, _) in &n.dcolon {
-                kids.extend(d.iter().copied());
-            }
-            kids.sort_unstable();
-            kids.dedup();
-            let pending = kids.iter().filter(|&&k| g.nodes[k].state != St::Done).count();
+            let pending = n.kids().iter().filter(|&&k| g.nodes[k].state != St::Done).count();
             g.nodes[id].pending = pending;
             if pending == 0 {
                 ready.insert((g.nodes[id].order, id));
@@ -919,14 +1111,7 @@ impl Make {
             g.nodes[id].parents.clear();
         }
         for &id in &order {
-            let mut kids: Vec<usize> = g.nodes[id].deps.clone();
-            kids.extend(g.nodes[id].oo.iter().copied());
-            for (d, _, _) in g.nodes[id].dcolon.clone() {
-                kids.extend(d);
-            }
-            kids.sort_unstable();
-            kids.dedup();
-            for k in kids {
+            for k in g.nodes[id].kids() {
                 g.nodes[k].parents.push(id);
             }
         }
@@ -956,6 +1141,18 @@ impl Make {
         let prefix = self.prefix();
         let color = progress;
         let mut taskbar_last = u32::MAX;
+        // Started recipes that make several files: each file (and each `&:`
+        // rule) -> the node running it, and the nodes waiting for that one.
+        let mut making: HashMap<String, usize> = HashMap::new();
+        let mut waiting: HashMap<usize, Vec<usize>> = HashMap::new();
+        // The nodes whose recipes are running.
+        let mut busy: Vec<usize> = Vec::new();
+
+        // Goals: which ones are told about, and what ran for them.
+        let mut told = vec![quiet_goals || self.opts.silent || self.opts.question; goals.len()];
+        let mut counted = Default::default();
+        // Missing makefiles whose `include` line was shown.
+        let mut shown: Vec<usize> = Vec::new();
 
         loop {
             if qcore::interrupted() && !interrupted {
@@ -964,13 +1161,37 @@ impl Make {
             }
             // Dispatch.
             while !stop {
-                let Some(&(o, id)) = ready.iter().next() else { break };
+                self.tell_goals(g, goals, &mut told, &mut counted, running > 0);
+                // A missing file waits for what comes before it.
+                let blocked = |o: usize, id: usize| g.nodes[id].missing.is_some() && busy.iter().any(|&r| g.nodes[r].order < o);
+                let Some(&(o, id)) = ready.iter().find(|&&(o, id)| !blocked(o, id)) else { break };
+                if g.nodes[id].missing.is_some() {
+                    ready.remove(&(o, id));
+                    if self.retry_missing(g, id, &mut ready) {
+                        continue;
+                    }
+                    g.nodes[id].failed = true;
+                    if !g.nodes[id].optional {
+                        self.show_include(g, goals, id, quiet_goals, &mut shown);
+                        let msg = self.missing_error(&g.nodes[id].name, g.nodes[id].missing.as_deref().unwrap_or_default());
+                        crate::report(self, &msg, !self.opts.keep_going);
+                        status = 2;
+                        if !self.opts.keep_going && !quiet_goals {
+                            if running > 0 {
+                                self.err("*** Waiting for unfinished jobs....");
+                            }
+                            stop = true;
+                        }
+                    }
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
                 // Failed prerequisites: propagate.
-                let dep_failed = g.nodes[id].deps.iter().chain(g.nodes[id].oo.iter()).any(|&d| g.nodes[d].failed);
+                let dep_failed = g.nodes[id].deps.iter().chain(&g.nodes[id].oo).chain(&g.nodes[id].peer_deps).any(|&d| g.nodes[d].failed);
                 if dep_failed || g.nodes[id].failed {
                     ready.remove(&(o, id));
                     g.nodes[id].failed = true;
-                    if goals.contains(&id) && self.opts.keep_going {
+                    if goals.contains(&id) && self.opts.keep_going && !g.nodes[id].optional {
                         self.err(&format!("Target '{}' not remade because of errors.", g.nodes[id].name));
                     }
                     self.complete(g, id, &mut ready);
@@ -980,6 +1201,24 @@ impl Make {
                     ready.remove(&(o, id));
                     self.complete(g, id, &mut ready);
                     continue;
+                }
+                if !quiet_goals && self.considered.contains(&g.nodes[id].key) {
+                    ready.remove(&(o, id));
+                    self.complete(g, id, &mut ready);
+                    continue;
+                }
+                // Another target's recipe makes this file too.
+                if !making.is_empty() {
+                    let n = &g.nodes[id];
+                    if let Some(&by) = n.group.as_ref().and_then(|k| making.get(k)).or_else(|| making.get(&n.key)) {
+                        ready.remove(&(o, id));
+                        if g.nodes[by].state == St::Done {
+                            self.made_by(g, id, by, &mut ready);
+                        } else {
+                            waiting.entry(by).or_default().push(id);
+                        }
+                        continue;
+                    }
                 }
                 // A missing intermediate whose prerequisites are older than
                 // every target needing it is not made; it is made later if a
@@ -1152,10 +1391,18 @@ impl Make {
                     prefix: prefix.clone(),
                 };
                 g.nodes[id].ran = true;
+                if !g.nodes[id].peers.is_empty() {
+                    let n = &g.nodes[id];
+                    if !n.dc_rule {
+                        making.extend(n.peers.iter().map(|p| (Make::key(p), id)));
+                    }
+                    making.extend(n.group.clone().map(|k| (k, id)));
+                }
                 if goals.contains(&id) {
                     any_goal_ran = true;
                 }
                 running += 1;
+                busy.push(id);
                 max_par = max_par.max(running);
                 let host = self.host.clone();
                 let tx2 = tx.clone();
@@ -1190,12 +1437,17 @@ impl Make {
                 }
                 Ok(Ev::Done(id, r)) => {
                     running -= 1;
+                    busy.retain(|&b| b != id);
                     if !r.output.is_empty() {
                         self.host.write_out(&r.output);
                     }
                     let n = &g.nodes[id];
                     self.forget_mtime(&n.file);
+                    for p in &n.peers {
+                        self.forget_mtime(p);
+                    }
                     if r.status == 0 {
+                        self.check_peers(n);
                         g.nodes[id].rebuilt = true;
                         // Rebuilt targets live under their own name (GNU without GPATH).
                         if g.nodes[id].file != g.nodes[id].name {
@@ -1205,12 +1457,15 @@ impl Make {
                         }
                     } else {
                         let is_int = r.status == 130 || qcore::interrupted();
+                        if !is_int && !g.nodes[id].optional {
+                            self.show_include(g, goals, id, quiet_goals, &mut shown);
+                        }
                         let n = &g.nodes[id];
                         if is_int {
                             interrupted = true;
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
                             self.host.write_err(format!("{prefix}: *** [{}: {}] Interrupt\n", loc(&file, r.failed_line), n.name).as_bytes());
-                        } else {
+                        } else if !n.optional {
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
                             self.host.write_err(format!("{prefix}: *** [{}: {}] Error {}\n", loc(&file, r.failed_line), n.name, r.status).as_bytes());
                             // Only a single command tells us which word was missing.
@@ -1232,9 +1487,11 @@ impl Make {
                             }
                         }
                         failed_targets.push(n.name.clone());
+                        if is_int || !n.optional {
+                            status = if is_int { 130 } else { 2 };
+                        }
                         g.nodes[id].failed = true;
-                        status = if is_int { 130 } else { 2 };
-                        if !self.opts.keep_going || is_int {
+                        if !self.opts.keep_going && !quiet_goals || is_int {
                             if running > 0 && !stop {
                                 self.err("*** Waiting for unfinished jobs....");
                             }
@@ -1242,10 +1499,14 @@ impl Make {
                         }
                     }
                     self.complete(g, id, &mut ready);
+                    for w in waiting.remove(&id).unwrap_or_default() {
+                        self.made_by(g, w, id, &mut ready);
+                    }
                 }
                 Err(_) => break,
             }
         }
+        self.tell_goals(g, goals, &mut told, &mut counted, false);
         if let Some(c) = token_req {
             c.store(true, Ordering::SeqCst);
         }
@@ -1256,12 +1517,14 @@ impl Make {
             }
         }
         // Remove intermediate files this run created.
-        if !self.opts.dry_run && !self.opts.question && !self.opts.touch && !self.all_secondary {
+        if !self.opts.question && !self.opts.touch && !self.all_secondary {
             let mut del = Vec::new();
             for n in &g.nodes {
                 if n.intermediate && n.ran && n.rebuilt && !n.phony && !self.secondary.contains(&n.key) && !self.is_precious(&n.key) {
                     let p = self.resolve_path(&n.file);
-                    if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                    if self.opts.dry_run {
+                        del.push(n.file.clone());
+                    } else if p.is_file() && std::fs::remove_file(&p).is_ok() {
                         self.forget_mtime(&n.file);
                         del.push(n.file.clone());
                     }
@@ -1291,6 +1554,38 @@ impl Make {
             status = 130;
         }
         (status, any_goal_ran)
+    }
+
+    /// Say which goals needed nothing, in their order. Those before a goal
+    /// that is still being made (`busy`) don't wait for it.
+    fn tell_goals(&self, g: &Graph, goals: &[usize], told: &mut [bool], counted: &mut std::collections::HashSet<usize>, busy: bool) {
+        for (&id, told) in goals.iter().zip(told) {
+            let n = &g.nodes[id];
+            if *told || n.state != St::Done {
+                if !*told && !busy {
+                    break;
+                }
+                continue;
+            }
+            *told = true;
+            if n.failed || g.newly_ran(id, counted) {
+                continue;
+            }
+            self.msg(&if g.has_recipe(id) && !n.phony { format!("'{}' is up to date.", n.name) } else { format!("Nothing to be done for '{}'.", n.name) });
+        }
+    }
+
+    /// Before an error in making a missing makefile: which `include` asked.
+    fn show_include(&self, g: &Graph, goals: &[usize], id: usize, makefiles: bool, shown: &mut Vec<usize>) {
+        if !makefiles {
+            return;
+        }
+        let of = |&&i: &&usize| !g.nodes[i].optional && !shown.contains(&i) && g.subtree(&[i]).contains(&id);
+        let Some(&goal) = goals.iter().find(of) else { return };
+        shown.push(goal);
+        if let Some((file, line)) = self.include_at.get(&g.nodes[goal].key).filter(|_| !self.exists(&g.nodes[goal].file)) {
+            self.err(&format!("{file}:{line}: {}: No such file or directory", g.nodes[goal].name));
+        }
     }
 
     fn is_precious(&self, key: &str) -> bool {
@@ -1337,16 +1632,8 @@ impl Make {
     /// Re-queue skipped intermediates that `id` needs. Returns true if
     /// `id` now waits for them.
     fn materialize(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
-        let n = &g.nodes[id];
-        let mut kids: Vec<usize> = n.deps.clone();
-        kids.extend(n.oo.iter().copied());
-        for (d, _, _) in &n.dcolon {
-            kids.extend(d.iter().copied());
-        }
-        kids.sort_unstable();
-        kids.dedup();
         let mut any = false;
-        for k in kids {
+        for k in g.nodes[id].kids() {
             if !g.nodes[k].skipped {
                 continue;
             }
@@ -1404,6 +1691,31 @@ impl Make {
                 t.rules = rules;
             }
         }
+    }
+
+    /// GNU's warning about a pattern rule's recipe that left out a target.
+    fn check_peers(&self, n: &Node) {
+        let Some(r) = n.recipe.as_ref().filter(|_| n.group.is_none() && !self.opts.dry_run) else { return };
+        // `@:` is the idiom for "never mind", as in FFmpeg's `%.h %_template.c:`.
+        if r.lines.iter().all(|l| l.trim_start_matches(['@', '-', '+', ' ', '\t']).trim_end() == ":") {
+            return;
+        }
+        for p in n.peers.iter().filter(|p| self.mtime(p).is_none()) {
+            self.host.write_err(format!("{}:{}: warning: pattern recipe did not update peer target '{p}'.\n", r.file, r.line).as_bytes());
+        }
+    }
+
+    /// `id` was made by the recipe of `by`: share its result.
+    fn made_by(&self, g: &mut Graph, id: usize, by: usize, ready: &mut BTreeSet<(usize, usize)>) {
+        let failed = g.nodes[by].failed;
+        let n = &mut g.nodes[id];
+        n.ran = true;
+        n.failed = failed;
+        n.rebuilt = !failed;
+        if !failed {
+            n.file = n.name.clone();
+        }
+        self.complete(g, id, ready);
     }
 
     fn complete(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) {
@@ -1538,29 +1850,60 @@ impl Graph {
         self.has_recipe(id) || !n.deps.is_empty()
     }
 
-    pub fn is_leaf(&self, id: usize) -> bool {
-        self.nodes[id].leaf
+    /// Did any recipe run in this node's subtree?
+    pub fn file(&self, id: usize) -> &str {
+        &self.nodes[id].file
     }
 
-    /// Did any recipe run in this node's subtree?
-    pub fn subtree_ran(&self, id: usize) -> bool {
+    /// The files that were made or found up to date.
+    pub fn finished(&self) -> std::collections::HashSet<String> {
+        let done = self.nodes.iter().filter(|n| n.state == St::Done && !n.failed && !n.skipped);
+        done.flat_map(|n| std::iter::once(n.key.clone()).chain(n.peers.iter().filter(|_| n.rebuilt).map(|p| Make::key(p)))).collect()
+    }
+
+    /// Did anything run for `id` that isn't in `counted` yet? Adds to it.
+    fn newly_ran(&self, id: usize, counted: &mut std::collections::HashSet<usize>) -> bool {
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = vec![id];
+        let mut ran = false;
         while let Some(i) = stack.pop() {
-            if seen[i] {
+            if std::mem::replace(&mut seen[i], true) {
                 continue;
             }
-            seen[i] = true;
             let n = &self.nodes[i];
-            if n.ran {
-                return true;
-            }
-            stack.extend(n.deps.iter().copied());
-            stack.extend(n.oo.iter().copied());
-            for (d, _, _) in &n.dcolon {
-                stack.extend(d.iter().copied());
+            ran |= n.ran && counted.insert(i);
+            stack.extend(n.deps.iter().chain(&n.oo).chain(n.dcolon.iter().flat_map(|(d, _, _)| d)));
+        }
+        ran
+    }
+
+    pub fn key(&self, id: usize) -> &str {
+        &self.nodes[id].key
+    }
+
+    pub fn failed(&self, id: usize) -> bool {
+        self.nodes[id].failed
+    }
+
+    /// Failures in what only `-include`d makefiles need aren't errors.
+    pub fn set_optional(&mut self, optional: &[usize], required: &[usize]) {
+        for (list, value) in [(optional, true), (required, false)] {
+            for i in self.subtree(list) {
+                self.nodes[i].optional = value;
             }
         }
-        false
+    }
+
+    fn subtree(&self, ids: &[usize]) -> Vec<usize> {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = ids.to_vec();
+        let mut out = Vec::new();
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut seen[i], true) {
+                out.push(i);
+                stack.extend(self.nodes[i].kids());
+            }
+        }
+        out
     }
 }

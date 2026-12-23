@@ -1074,7 +1074,7 @@ impl Shell {
         }
         match name {
             "PATH" => lookup::path_changed(),
-            "CC" | "CXX" | organic::toolchain::VAR => self.organic_stale = true,
+            "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
             _ => {}
         }
         self.touch_env(exported);
@@ -1115,7 +1115,7 @@ impl Shell {
             Arc::make_mut(&mut self.vars).remove(name);
             match name {
                 "PATH" => lookup::path_changed(),
-                "CC" | "CXX" | organic::toolchain::VAR => self.organic_stale = true,
+                "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
                 _ => {}
             }
             self.touch_env(exp);
@@ -1256,22 +1256,32 @@ impl Shell {
             }
         }
         pairs.sort();
+        let block = Self::native_block(&pairs);
+        self.env_cache = Some((self.env_gen, Arc::new(pairs), Arc::new(block)));
+    }
+
+    /// The environment block a native program gets for these variables.
+    fn native_block(pairs: &[(String, String)]) -> Vec<u16> {
         // Native programs don't know /c/x.
         let converted: Vec<(usize, String)> = if std::env::var_os("QPSH_NOARGCONV").is_none() {
-            pairs.iter().enumerate().filter(|(_, (k, _))| k != "PATH").filter_map(|(i, (_, v))| Some((i, lookup::convert_env(v)?))).collect()
+            let native = |k: &str, v: &str| match k {
+                "PATH" => None,
+                // cmd takes the slashes of %TEMP%/x for options.
+                "TMP" | "TEMP" if v.contains('/') => Some(lookup::convert_env(v).unwrap_or_else(|| v.to_string()).replace('/', "\\")),
+                _ => lookup::convert_env(v),
+            };
+            pairs.iter().enumerate().filter_map(|(i, (k, v))| Some((i, native(k, v)?))).collect()
         } else {
             Vec::new()
         };
-        let block = if converted.is_empty() {
-            sys::env_block(&pairs)
-        } else {
-            let mut native = pairs.clone();
-            for (i, v) in converted {
-                native[i].1 = v;
-            }
-            sys::env_block(&native)
-        };
-        self.env_cache = Some((self.env_gen, Arc::new(pairs), Arc::new(block)));
+        if converted.is_empty() {
+            return sys::env_block(pairs);
+        }
+        let mut native = pairs.to_vec();
+        for (i, v) in converted {
+            native[i].1 = v;
+        }
+        sys::env_block(&native)
     }
 
     pub fn arith(&mut self, expr: &str) -> Result<i64, String> {
@@ -2781,7 +2791,7 @@ impl Shell {
         if self.ends_in_exit_trap(&r) {
             return r;
         }
-        if saved.iter().any(|(n, _)| matches!(n.as_str(), "CC" | "CXX" | organic::toolchain::VAR)) {
+        if saved.iter().any(|(n, _)| matches!(n.as_str(), "CC" | "CXX" | "FC" | organic::toolchain::VAR)) {
             self.organic_stale = true;
         }
         self.restore_vars(saved);
@@ -3208,12 +3218,23 @@ impl Shell {
                 return r;
             }
         }
+        if conv && self.get("VCToolsInstallDir").is_some() && lookup::cmake_needs_cl(path, argv, |v| self.get(v)) && !organic::family_from(&self.cwd, &crate::envimport::family_env(self)).0.mingw() {
+            let mut pairs = self.env_pairs().to_vec();
+            pairs.retain(|(k, _)| k != "CC" && k != "CXX");
+            pairs.extend(["CC", "CXX"].map(|v| (v.to_string(), "cl".to_string())));
+            pairs.sort();
+            return self.spawn_env(path, &line, Arc::new(Self::native_block(&pairs)));
+        }
         self.spawn_raw(path, &line)
     }
 
     /// Spawn with this shell's fds, cwd and environment.
     pub fn spawn_raw(&mut self, app: &Path, cmdline: &str) -> std::io::Result<sys::Child> {
         let env = self.env_block();
+        self.spawn_env(app, cmdline, env)
+    }
+
+    fn spawn_env(&mut self, app: &Path, cmdline: &str, env: Arc<Vec<u16>>) -> std::io::Result<sys::Child> {
         let ChildStd { handles, keep, threads } = self.child_std()?;
         let req = sys::SpawnReq {
             app,

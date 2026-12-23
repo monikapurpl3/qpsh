@@ -49,6 +49,7 @@ native way. That makes it much faster:
   tool is missing, it tells you what you have installed instead.
 * **No toolchain setup:** run `cl`, `link` or clang and qpsh loads the
   Visual Studio environment by itself; the same goes for Intel oneAPI.
+  gcc, llvm-mingw and zig work too, and `organic add gcc gxx` installs gcc.
 * **Windows text and paths handled:** UTF-8 throughout (accented and CJK
   file names, a UTF-8 console code page for native programs), and paths
   over 260 characters.
@@ -65,11 +66,17 @@ no setup.
 
 ## Install
 
-You need Rust (nightly, MSVC):
+There are no ready-made binaries, and that's on purpose: qpsh is optimized
+for the exact processor it's built on, so a copy from another PC could be
+slower or not start at all. Building your own is easy. With Git,
+[Rust](https://rustup.rs) and Visual Studio's C++ tools installed:
 
 ```powershell
+git clone https://github.com/monikapurpl3/qpsh
+cd qpsh
 cargo build --release -p qpsh
 .\target\release\qpsh.exe --install
+sudo make me a sandwich   # this may not actually work on your machine
 ```
 
 This puts `qpsh.exe`, `sh.exe`, `make.exe`, `pkg-config.exe` and the other

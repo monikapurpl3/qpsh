@@ -67,6 +67,8 @@ pub struct Rule {
     pub recipe: Option<Recipe>,
     /// Stem from a static pattern rule.
     pub stem: Option<String>,
+    /// All targets of an `a b &: c` rule, which one run of the recipe makes.
+    pub group: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +84,8 @@ pub struct PatternRule {
     pub order_only: Vec<String>,
     pub recipe: Option<Recipe>,
     pub terminal: bool,
+    /// One of qpsh's own, for when no other rule applies.
+    pub extra: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +131,9 @@ pub struct Make {
     pub target_order: Vec<String>,
     pub pattern_rules: Vec<PatternRule>,
     pub builtin_rules: Vec<PatternRule>,
+    /// `(from, to, recipe)`.
+    pub builtin_suffixes: Vec<(String, String, Recipe)>,
+    pub extra_suffixes: Vec<(String, String, Recipe)>,
     pub suffix_rules: Vec<(String, String, Option<Recipe>)>,
     pub vpaths: Vec<(String, Vec<String>)>,
     pub default_goal: Option<String>,
@@ -165,6 +172,11 @@ pub struct Make {
     pub mtimes: std::sync::Mutex<MtimeCache>,
     pub restarts: u32,
     pub clock_skew: std::sync::atomic::AtomicBool,
+    /// Files looked after while remaking the makefiles: they aren't made or
+    /// checked again for the goals.
+    pub considered: HashSet<String>,
+    /// Where each included makefile is asked for; line 0 for `-include`.
+    pub include_at: HashMap<String, (Arc<str>, usize)>,
 }
 
 /// Error that stops make: message already formatted (without "make: ").
@@ -194,6 +206,16 @@ impl Make {
     }
 
     /// Normalised key for the node / mtime tables.
+    /// A target or prerequisite as `$@` and `$^` give it: without leading
+    /// `./`, as in GNU make.
+    pub fn plain_name(name: &str) -> &str {
+        let mut s = name;
+        while let Some(r) = s.strip_prefix("./") {
+            s = r.trim_start_matches('/');
+        }
+        if s.is_empty() && !name.is_empty() { "./" } else { s }
+    }
+
     pub fn key(name: &str) -> String {
         let mut s = name.replace('\\', "/");
         while let Some(r) = s.strip_prefix("./") {
@@ -254,8 +276,21 @@ impl Make {
         c.stale.insert(pk);
     }
 
+    /// Look at every file anew: recipes may have made files that no rule
+    /// mentions.
+    pub fn forget_all_mtimes(&self) {
+        *self.mtimes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
     pub fn exists(&self, name: &str) -> bool {
         self.mtime(name).is_some()
+    }
+
+    /// Whether the existing file `name` is really called something else but
+    /// for case: `x.c` finding `x.C`.
+    pub fn other_case(&self, name: &str) -> bool {
+        let p = self.resolve_path(name);
+        self.mtimes.lock().unwrap_or_else(|e| e.into_inner()).other_case(&p)
     }
 
     /// Search VPATH / vpath for a prerequisite that does not exist as named.
@@ -320,6 +355,8 @@ pub struct MtimeCache {
     /// Lowercased directory -> lowercased entry name -> mtime (REPARSE:
     /// stat individually).
     dirs: HashMap<String, HashMap<String, i128>>,
+    /// The entries of `dirs` that aren't lowercase, by their lowercased path.
+    names: HashMap<String, String>,
     /// Lookups per directory not yet enumerated.
     misses: HashMap<String, u32>,
     /// Files changed since their directory was read.
@@ -351,7 +388,9 @@ impl MtimeCache {
                 return file_mtime(p);
             }
             let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-            let entries = read_dir_times(&dir);
+            let entries = read_dir_times(&dir, |name, lower| {
+                self.names.insert(format!("{dk}/{lower}"), name.to_string());
+            });
             self.dirs.insert(dk.to_string(), entries);
         }
         match self.dirs.get(dk).and_then(|m| m.get(base)) {
@@ -360,6 +399,35 @@ impl MtimeCache {
             None => None,
         }
     }
+
+    fn other_case(&self, p: &std::path::Path) -> bool {
+        let Some(asked) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+        let key = path_key(p);
+        let lower = asked.to_lowercase();
+        if asked == lower && asked.bytes().all(|b| !b.is_ascii_alphabetic()) {
+            return false;
+        }
+        if let Some(d) = key.rfind('/').and_then(|i| self.dirs.get(&key[..i])) {
+            if !self.stale.contains(&key) && d.contains_key(&lower) {
+                return *self.names.get(&key).unwrap_or(&lower) != asked;
+            }
+        }
+        real_name(p).is_some_and(|n| n != asked && n.to_lowercase() == lower)
+    }
+}
+
+/// The name of an existing file as its directory has it.
+fn real_name(p: &std::path::Path) -> Option<String> {
+    let w = wide(p);
+    let mut d: FindData = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated name, valid out structure; the handle is closed.
+    let h = unsafe { FindFirstFileExW(w.as_ptr(), 1, &mut d, 0, std::ptr::null_mut(), 0) };
+    if h == -1 {
+        return None;
+    }
+    unsafe { FindClose(h) };
+    let len = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
+    Some(String::from_utf16_lossy(&d.name[..len]))
 }
 
 #[repr(C)]
@@ -404,7 +472,9 @@ fn wide(p: &std::path::Path) -> Vec<u16> {
     qcore::wide_path(p)
 }
 
-fn read_dir_times(dir: &std::path::Path) -> HashMap<String, i128> {
+/// The entries of a directory by their lowercased names; `odd` gets those
+/// whose name isn't lowercase, with the lowercased one.
+fn read_dir_times(dir: &std::path::Path, mut odd: impl FnMut(&str, &str)) -> HashMap<String, i128> {
     let mut out = HashMap::new();
     let pat = wide(&dir.join("*"));
     let mut d: FindData = unsafe { std::mem::zeroed() };
@@ -418,7 +488,11 @@ fn read_dir_times(dir: &std::path::Path) -> HashMap<String, i128> {
         let name = String::from_utf16_lossy(&d.name[..len]);
         if name != "." && name != ".." {
             let t = if d.attrs & ATTR_REPARSE != 0 { REPARSE } else { filetime_ns(d.written) };
-            out.insert(name.to_lowercase(), t);
+            let lower = name.to_lowercase();
+            if lower != name {
+                odd(&name, &lower);
+            }
+            out.insert(lower, t);
         }
         if unsafe { FindNextFileW(h, &mut d) } == 0 {
             break;

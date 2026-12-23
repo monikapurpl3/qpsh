@@ -68,7 +68,7 @@ fn render(cases: &[Case]) -> String {
     let mut s = String::new();
     for (i, c) in cases.iter().enumerate() {
         if i > 0 {
-            s.push('\n');
+            s.push_str("\n\n\n");
         }
         s.push_str(&format!("=== {}\n", c.name));
         if c.cmd != "make" {
@@ -87,7 +87,7 @@ fn render(cases: &[Case]) -> String {
             }
         }
         s.push_str("--- expect\n");
-        s.push_str(c.expect.as_deref().unwrap_or(""));
+        s.push_str(c.expect.as_deref().unwrap_or("").trim_end());
         s.push('\n');
     }
     s

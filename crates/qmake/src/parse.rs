@@ -3,7 +3,7 @@
 use crate::state::*;
 use std::sync::Arc;
 
-pub const DEFAULT_SUFFIXES: &str = ".out .a .ln .o .c .cc .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el .obj .exe .lo .la .cxx .f90 .F90 .rc .res";
+pub const DEFAULT_SUFFIXES: &str = ".out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el .obj .exe .lo .la .cxx .f90 .F90 .rc .res";
 
 enum Ctx {
     None,
@@ -25,6 +25,20 @@ struct Cond {
 
 fn odd_backslashes(s: &str) -> bool {
     s.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1
+}
+
+/// The line at `i` with the ones it continues on, joined by a space.
+fn logical_line(lines: &[&str], i: &mut usize) -> String {
+    let mut line = lines[*i].to_string();
+    *i += 1;
+    while odd_backslashes(&line) && *i < lines.len() {
+        line.pop();
+        line.truncate(line.trim_end().len());
+        line.push(' ');
+        line.push_str(lines[*i].trim_start());
+        *i += 1;
+    }
+    line
 }
 
 /// Strip a `#` comment (not escaped with `\`). `\#` becomes `#`.
@@ -247,16 +261,8 @@ impl Make {
                 continue;
             }
             // Logical line.
-            let mut line = raw.to_string();
-            while odd_backslashes(&line) && i < lines.len() {
-                line.pop();
-                let t = line.trim_end().len();
-                line.truncate(t);
-                line.push(' ');
-                line.push_str(lines[i].trim_start());
-                i += 1;
-            }
-            let line = strip_comment(&line);
+            i -= 1;
+            let line = strip_comment(&logical_line(&lines, &mut i));
             let t = line.trim();
             if t.is_empty() {
                 continue;
@@ -309,8 +315,8 @@ impl Make {
                 if kw == "define" || (matches!(kw, "override" | "export") && rest.starts_with("define")) {
                     let mut depth = 1;
                     while i < lines.len() && depth > 0 {
-                        let l = lines[i].trim();
-                        i += 1;
+                        let l = logical_line(&lines, &mut i);
+                        let l = l.trim();
                         if l == "endef" || l.starts_with("endef ") {
                             depth -= 1;
                         } else if l.starts_with("define ") || l == "define" {
@@ -338,12 +344,11 @@ impl Make {
                     }
                 }
                 let name = self.expand(&spec);
-                let mut body: Vec<&str> = Vec::new();
+                let mut body: Vec<String> = Vec::new();
                 let mut depth = 1;
                 let mut closed = false;
                 while i < lines.len() {
-                    let l = lines[i];
-                    i += 1;
+                    let l = logical_line(&lines, &mut i);
                     let tl = l.trim();
                     if tl == "endef" || tl.starts_with("endef ") || tl.starts_with("endef\t") {
                         depth -= 1;
@@ -382,6 +387,10 @@ impl Make {
                     for w in words(&names).map(|s| s.to_string()).collect::<Vec<_>>() {
                         let list = if qcore::has_glob_meta(&w) { self.glob(&w) } else { vec![w.clone()] };
                         for n in list {
+                            let at = self.include_at.entry(Make::key(&n)).or_insert((file.clone(), 0));
+                            if !optional && at.1 == 0 {
+                                *at = (file.clone(), lineno);
+                            }
                             if !self.read_makefile(&n)? {
                                 self.missing_includes.push((n.clone(), file.clone(), if optional { 0 } else { lineno }));
                             }
@@ -565,6 +574,7 @@ impl Make {
     fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
         for w in name_words(s) {
+            let w = Make::plain_name(&w).to_string();
             if qcore::has_glob_meta(&w) && !w.contains('%') {
                 let g = self.glob(&w);
                 if !g.is_empty() {
@@ -581,6 +591,28 @@ impl Make {
         self.vars.get(".SUFFIXES").map(|v| words(&v.value).any(|x| x == s)).unwrap_or(false)
     }
 
+    /// A target's (or pattern's) variable `d`, given the one it has: `+=`
+    /// adds to that, `?=` leaves it alone, and only `override` changes what
+    /// the command line set. None keeps the old one.
+    fn merge_local(&mut self, name: &str, old: Option<VarDef>, mut d: VarDef) -> Option<VarDef> {
+        if d.origin < Origin::Override && self.vars.get(name).is_some_and(|v| matches!(v.origin, Origin::CommandLine | Origin::EnvOverride)) {
+            return None;
+        }
+        let Some(old) = old.filter(|o| !o.cond || !self.vars.contains_key(name)) else {
+            return Some(d);
+        };
+        if d.cond || old.origin > d.origin {
+            return None;
+        }
+        if d.append {
+            // What is added to a simple variable is expanded now.
+            let more = if old.recursive { d.value } else { self.expand(&d.value) };
+            let sep = if old.value.is_empty() || more.is_empty() { "" } else { " " };
+            d = VarDef { value: format!("{}{sep}{more}", old.value), export: d.export.or(old.export), origin: d.origin, ..old };
+        }
+        Some(d)
+    }
+
     fn parse_rule(&mut self, line: &str, file: &Arc<str>, lineno: usize) -> MResult<Ctx> {
         let colon = find_colon(line).unwrap();
         let targets_raw = &line[..colon];
@@ -590,12 +622,14 @@ impl Make {
             double = true;
             rest = r;
         }
-        if let Some(r) = rest.strip_prefix('&') {
-            // Grouped targets `a b &: deps` — built separately here.
-            rest = r;
-        }
+        // `a b &: deps`: one run of the recipe makes all targets.
+        let (targets_raw, grouped) = match targets_raw.strip_suffix('&') {
+            Some(t) => (t, true),
+            None => (targets_raw, false),
+        };
         let targets_s = self.expand(targets_raw);
         let targets = self.split_words_glob(&targets_s);
+        let group = if grouped && targets.len() > 1 { targets.clone() } else { Vec::new() };
         if targets.is_empty() {
             return Ok(Ctx::Ignore);
         }
@@ -621,22 +655,21 @@ impl Make {
                     d.export = Some(true);
                 }
                 for t in &targets {
-                    if find_percent(t).is_some() {
-                        match self.pattern_vars.iter_mut().find(|(p, _)| p == t) {
-                            Some((_, tbl)) => {
-                                Arc::make_mut(tbl).insert(name.clone(), d.clone());
-                            }
-                            None => {
-                                let mut tbl = VarTable::new();
-                                tbl.insert(name.clone(), d.clone());
-                                self.pattern_vars.push((t.clone(), Arc::new(tbl)));
-                            }
+                    let pattern = find_percent(t).is_some();
+                    let k = if pattern { t.clone() } else { Make::key(t) };
+                    let at = self.pattern_vars.iter().position(|(p, _)| pattern && *p == k);
+                    let tbl = if pattern { at.map(|i| &self.pattern_vars[i].1) } else { self.target_vars.get(&k) };
+                    let old = tbl.and_then(|t| t.get(&name)).cloned();
+                    let Some(d) = self.merge_local(&name, old, d.clone()) else { continue };
+                    let tbl = match at {
+                        Some(i) => &mut self.pattern_vars[i].1,
+                        None if pattern => {
+                            self.pattern_vars.push((k, Arc::default()));
+                            &mut self.pattern_vars.last_mut().unwrap().1
                         }
-                    } else {
-                        let k = Make::key(t);
-                        let tbl = self.target_vars.entry(k).or_default();
-                        Arc::make_mut(tbl).insert(name.clone(), d.clone());
-                    }
+                        None => self.target_vars.entry(k).or_default(),
+                    };
+                    Arc::make_mut(tbl).insert(name.clone(), d);
                 }
                 return Ok(Ctx::None);
             }
@@ -767,7 +800,7 @@ impl Make {
             if let Some(pos) = self.pattern_rules.iter().position(|r| r.targets == targets && r.deps == deps) {
                 self.pattern_rules.remove(pos);
             }
-            self.pattern_rules.push(PatternRule { targets, deps, order_only, recipe, terminal: double });
+            self.pattern_rules.push(PatternRule { targets, deps, order_only, recipe, terminal: double, extra: false });
             return Ok(Ctx::Pattern(self.pattern_rules.len() - 1));
         }
 
@@ -804,7 +837,7 @@ impl Make {
             let idx;
             let (mut dep_start, dep_len) = (0usize, tdeps.len());
             if double || entry.rules.is_empty() {
-                entry.rules.push(Rule { deps: tdeps, order_only: too, recipe: recipe.clone(), stem });
+                entry.rules.push(Rule { deps: tdeps, order_only: too, recipe: recipe.clone(), stem, group: group.clone() });
                 idx = entry.rules.len() - 1;
             } else {
                 let r = &mut entry.rules[0];
@@ -820,6 +853,9 @@ impl Make {
                 r.order_only.extend(too);
                 if stem.is_some() {
                     r.stem = stem;
+                }
+                if grouped {
+                    r.group = group.clone();
                 }
                 if let Some(new) = &recipe {
                     if let Some(old) = r.recipe.replace(new.clone()) {

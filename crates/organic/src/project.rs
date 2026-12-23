@@ -416,7 +416,8 @@ pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd:
 }
 
 /// For packages that installed nothing to build against, the development
-/// package that conda-forge splits off (`dav1d` -> `dav1d-devel`).
+/// package that conda-forge splits off (`dav1d` -> `dav1d-devel`); for gcc
+/// the one with `ar`, `windres` and `strip` under these names.
 pub fn dev_companions(p: &Project, m: &Manifest, added: &[String]) -> Vec<(String, String)> {
     let env = Env::new(p.env_dir());
     let installed = env.installed();
@@ -429,6 +430,15 @@ pub fn dev_companions(p: &Project, m: &Manifest, added: &[String]) -> Vec<(Strin
     let mut out = Vec::new();
     for a in added {
         let Some(inst) = installed.iter().find(|i| &i.name == a) else { continue };
+        if crate::toolchain::is_gcc_package(a) {
+            // gcc alone has only x86_64-w64-mingw32-windres and so on.
+            let tools = "binutils".to_string();
+            let known = m.deps.iter().any(|(n, _)| *n == tools) || out.iter().any(|(_, n)| *n == tools);
+            if !known && names.binary_search(&tools).is_ok() {
+                out.push((a.clone(), tools));
+            }
+            continue;
+        }
         if inst.files.iter().any(|f| dev_file(f)) {
             continue;
         }

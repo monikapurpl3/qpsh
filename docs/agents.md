@@ -142,8 +142,9 @@ time one of them is needed, and prints one line to stderr:
 qpsh: loaded the MSVC x64 environment for 'cl' (set QPSH_AUTO_ENV=0 to disable)
 ```
 
-This works in make recipes, for `command -v cl`, and for wrappers such as
-`ccache cl`. Never run `vcvarsall.bat` or set `INCLUDE`/`LIB` by hand. To
+The same goes for clang, flang and nvcc, which need MSVC's libraries, and
+for Intel's compilers (oneAPI). This works in make recipes, for `command
+-v cl`, and for wrappers such as `ccache cl`. Never run `vcvarsall.bat` or set `INCLUDE`/`LIB` by hand. To
 load explicitly, use `vsenv` (MSVC, x64 by default) or `oneapi`.
 
 ## Libraries: organic
@@ -183,6 +184,19 @@ pkg-config --cflags --libs libpng zlib
   qpsh -c "organic env --cmd" > "%TEMP%\oenv.bat" && call "%TEMP%\oenv.bat"
   ```
 
+* Libraries follow the compiler. organic looks at `ORGANIC_TOOLCHAIN`,
+  then `CC`, `CXX` and `FC`, then `organic.toml` (`organic toolchain gnu` sets
+  it for the project: `msvc`, `gnu`, `llvm-mingw` or `zig`), and otherwise
+  takes MSVC if Visual Studio is installed. C libraries are the same for
+  all. C++ libraries for gcc, llvm-mingw and zig are **built from source**
+  by vcpkg with that compiler: seconds for small ones, an hour or more for
+  Qt, OpenCV or Boost. `organic` lists what isn't built yet, `organic
+  sync` builds it.
+* No gcc? `organic add gcc gxx` installs one in the project (`gfortran`
+  for Fortran), with binutils (`ar`, `windres`, `strip`).
+* pkg-config also finds conda packages that ship no `.pc` file (lame,
+  zimg, bzip2, snappy), and writes paths that contain spaces as short
+  names (`C:/PROGRA~1`), so `$(pkg-config --libs x)` needs no quoting.
 * A library conda-forge doesn't have (fdk-aac, for example) goes in
   the `[vcpkg]` section of `organic.toml`, if vcpkg is installed (Visual
   Studio's copy counts). vcpkg builds it from source into
@@ -211,13 +225,14 @@ pkg-config --cflags --libs libpng zlib
   jobs finish. Builds take 1-3% longer (x264, curl's CMake makefiles,
   FFmpeg); it is off by default.
 * CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
-  `-G Ninja`; running `cmake`, `meson` or `ninja` loads the MSVC
-  environment like `cl` does. CMake picks the first compiler it finds
-  (`cc`, then gcc, then `cl`): set `CC=cl` (or `clang-cl`) when MinGW is on
-  `PATH`.
+  `-G Ninja`. Running `cmake`, `meson` or `ninja` loads the environment of
+  the compiler in `CC`: MSVC's, Intel's, or none for gcc. With neither `CC`
+  nor `CXX` set, CMake gets `cl` when the project's libraries are for MSVC,
+  even if a gcc is on `PATH`; for another compiler set `CC` and `CXX`.
 * Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
-  `MINGW64_NT-…` (as Git Bash does), so `config.guess` answers
-  `x86_64-pc-mingw64`: native Windows. FFmpeg's configure and build both
+  `MINGW64_NT-…` (as Git Bash does), and the build triple is
+  `x86_64-w64-mingw32`, as in MSYS2. qpsh sets it through `CONFIG_SITE`,
+  unless you have a `CONFIG_SITE` of your own. FFmpeg's configure and build both
   work; see `examples/build-ffmpeg.sh` in the qpsh repository.
 
 ## Differences from bash on Linux

@@ -333,6 +333,7 @@ pub const DETECT_VARS: &[&str] = &[
     "LOCALAPPDATA",
     "CC",
     "CXX",
+    "FC",
     toolchain::VAR,
     "PATH",
 ];

@@ -217,6 +217,11 @@ impl Pc {
         let p = qcore::display_path(&self.path).to_ascii_lowercase();
         p.split_once("/vcpkg_installed/").and_then(|(_, r)| r.split('/').next()).is_some_and(|t| t.contains("-static"))
     }
+    /// Whether it is in a conda environment (organic's, or conda's own):
+    /// `<env>/Library/lib/pkgconfig/x.pc`.
+    fn from_conda(&self) -> bool {
+        self.path.ancestors().skip(3).take(2).any(|d| d.join("conda-meta").is_dir())
+    }
     pub fn field(&self, k: &str) -> &str {
         self.fields.get(&k.to_ascii_lowercase()).map(|s| s.as_str()).unwrap_or("")
     }
@@ -302,7 +307,11 @@ fn expand(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
 /// Parse a .pc file. Errors are (line, message) for --validate.
 pub fn parse(path: &Path, module: &str, o: &ParseOpts) -> Result<(Pc, Vec<String>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
+    parse_text(path, module, &String::from_utf8_lossy(&bytes), o)
+}
+
+/// [`parse`] for text that is, or would be, in the file `path`.
+fn parse_text(path: &Path, module: &str, text: &str, o: &ParseOpts) -> Result<(Pc, Vec<String>), String> {
     let pcfiledir = qcore::display_path(path.parent().unwrap_or(Path::new(".")));
     let mut pc = Pc { module: module.to_string(), path: path.to_path_buf(), ..Default::default() };
     pc.vars.push(("pcfiledir".into(), pcfiledir.clone()));
@@ -322,7 +331,7 @@ pub fn parse(path: &Path, module: &str, o: &ParseOpts) -> Result<(Pc, Vec<String
         None
     };
     let mut orig_prefix: Option<String> = None;
-    for (n, line) in logical_lines(&text).iter().enumerate() {
+    for (n, line) in logical_lines(text).iter().enumerate() {
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -568,6 +577,21 @@ pub fn default_path(cwd: &Path, env: &[(String, String)]) -> Vec<PathBuf> {
     v
 }
 
+/// The library to link for a package with these files, if it has headers
+/// and a library but no .pc file: the one with its name, or its only one.
+fn lib_without_pc(name: &str, files: &[&str]) -> Option<String> {
+    let lower: Vec<String> = files.iter().map(|f| f.to_ascii_lowercase()).collect();
+    if lower.iter().any(|f| f.ends_with(".pc")) || !lower.iter().any(|f| f.starts_with("library/include/")) {
+        return None;
+    }
+    let mut libs: Vec<&str> = files.iter().zip(&lower).filter(|(_, l)| l.starts_with("library/lib/") && l.ends_with(".lib") && l.matches('/').count() == 2 && !l.contains("static")).map(|(f, _)| &f["library/lib/".len()..f.len() - ".lib".len()]).collect();
+    // libfoo.lib next to foo.lib is the same one, for -lfoo (install.rs).
+    let all = libs.clone();
+    libs.retain(|l| !l.strip_prefix("lib").is_some_and(|short| all.contains(&short)));
+    let named = libs.iter().find(|l| l.eq_ignore_ascii_case(name.strip_prefix("lib").unwrap_or(name)));
+    named.or(if libs.len() == 1 { libs.first() } else { None }).map(|l| l.to_string())
+}
+
 struct Db<'a> {
     dirs: Vec<PathBuf>,
     cwd: &'a Path,
@@ -602,6 +626,33 @@ impl<'a> Db<'a> {
         Some(pc)
     }
 
+    /// A library that conda-forge packages without its .pc file (zimg,
+    /// snappy): what the file would say, from the package's record.
+    fn conda_pc(&self, name: &str) -> Option<Pc> {
+        for dir in self.dirs.iter().filter(|d| d.ends_with("Library/lib/pkgconfig")) {
+            let Some(env) = dir.ancestors().nth(3) else { continue };
+            let Ok(records) = std::fs::read_dir(env.join("conda-meta")) else { continue };
+            for r in records.flatten() {
+                let file = r.file_name().to_string_lossy().into_owned();
+                // <name>-<version>-<build>.json
+                let Some(package) = file.strip_suffix(".json").and_then(|f| f.rsplitn(3, '-').nth(2)) else { continue };
+                if !package.eq_ignore_ascii_case(name) && !package.strip_prefix("lib").is_some_and(|p| p.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                let Some(rec) = std::fs::read_to_string(r.path()).ok().and_then(|t| crate::value::parse_json(&t).ok()) else { continue };
+                let files: Vec<&str> = rec.get("files").map(|f| f.arr()).unwrap_or(&[]).iter().filter_map(|f| f.str()).collect();
+                let Some(lib) = lib_without_pc(name, &files) else { continue };
+                let version = rec.get("version").and_then(|v| v.str()).unwrap_or("0");
+                let text = format!(
+                    "prefix={}\nlibdir=${{prefix}}/lib\nincludedir=${{prefix}}/include\n\nName: {name}\nDescription: {package} from conda, which has no .pc file\nVersion: {version}\nLibs: -L${{libdir}} -l{lib}\nCflags: -I${{includedir}}\n",
+                    qcore::display_path(&env.join("Library"))
+                );
+                return parse_text(&dir.join(format!("{name}.pc")), name, &text, &self.popts).ok().map(|(pc, _)| pc);
+            }
+        }
+        None
+    }
+
     fn load(&mut self, name: &str) -> Option<Pc> {
         if let Some(c) = self.cache.get(name) {
             return c.clone();
@@ -611,7 +662,7 @@ impl<'a> Db<'a> {
                 let module = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 parse(&path, &module, &self.popts).ok().map(|(pc, _)| pc)
             }
-            None => self.virtual_pc(name).or_else(|| self.by_provides(name)),
+            None => self.virtual_pc(name).or_else(|| self.by_provides(name)).or_else(|| self.conda_pc(name)),
         };
         self.cache.insert(name.to_string(), found.clone());
         found
@@ -926,8 +977,12 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                         }
                         push_kids.push((k, priv_));
                     }
+                    // conda-forge splits packages without following their
+                    // .pc files: harfbuzz.pc asks for glib-2.0, which is in
+                    // a package of its own (with Python). Only harfbuzz's
+                    // glib headers need it.
+                    None if priv_ && !o.static_ && pc.from_conda() => {}
                     None => {
-                        // Private requirements matter only for --static and cflags.
                         errs.not_found(&d.name, Some(&pc.module));
                         ok = false;
                     }
@@ -1079,8 +1134,15 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
 }
 
 /// Quote a rendered fragment; the pair-style "flag arg" fragments are
-/// already quoted.
+/// already quoted. A path with spaces is given by its short name if it has
+/// one: `cc $(pkg-config --libs x)` splits at them, quoted or not, and
+/// libraries in `C:/Program Files (x86)` are common.
 fn quote_frag(s: &str, f: &Frag) -> String {
+    if matches!(f.kind, 0 | b'I' | b'L') {
+        if let Some(short) = qcore::spaceless_path(&f.data) {
+            return quote(&s.replacen(&f.data, &short, 1));
+        }
+    }
     if f.kind == 0 && s.contains(' ') && s.starts_with('-') && s.split_once(' ').is_some_and(|(a, _)| matches!(a, "-isystem" | "-idirafter" | "-include" | "-framework" | "-Xlinker")) {
         return s.to_string();
     }
@@ -1090,6 +1152,18 @@ fn quote_frag(s: &str, f: &Frag) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packages_without_a_pc_file() {
+        let h = "Library/include/x.h";
+        let lib = |name: &str, files: &[&str]| lib_without_pc(name, files);
+        assert_eq!(lib("zimg", &[h, "Library/lib/zimg.lib", "Library/bin/zimg.dll"]).as_deref(), Some("zimg"));
+        assert_eq!(lib("iconv", &[h, "Library/lib/charset.lib", "Library/lib/iconv.lib"]).as_deref(), Some("iconv"));
+        assert_eq!(lib("lame", &[h, "Library/lib/libmp3lame.lib", "Library/lib/mp3lame.lib"]).as_deref(), Some("mp3lame"));
+        assert_eq!(lib("two", &[h, "Library/lib/a.lib", "Library/lib/b.lib"]), None);
+        assert_eq!(lib("tool", &["Library/lib/tool.lib"]), None);
+        assert_eq!(lib("has", &[h, "Library/lib/has.lib", "Library/lib/pkgconfig/has2.pc"]), None);
+    }
 
     #[test]
     fn versions() {

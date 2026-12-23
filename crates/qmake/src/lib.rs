@@ -57,7 +57,7 @@ const VERSION: &str = "4.4.1";
 
 const DEFAULT_VARS: &[(&str, &str)] = &[
     ("AR", "ar"),
-    ("ARFLAGS", "rv"),
+    ("ARFLAGS", "-rv"),
     ("AS", "as"),
     ("CC", "cc"),
     ("CXX", "c++"),
@@ -74,7 +74,7 @@ const DEFAULT_VARS: &[(&str, &str)] = &[
     ("COMPILE.cpp", "$(COMPILE.cc)"),
     ("COMPILE.C", "$(COMPILE.cc)"),
     ("COMPILE.s", "$(AS) $(ASFLAGS) $(TARGET_MACH)"),
-    ("COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c"),
     ("COMPILE.f", "$(FC) $(FFLAGS) $(TARGET_ARCH) -c"),
     ("COMPILE.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
     ("LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
@@ -86,32 +86,106 @@ const DEFAULT_VARS: &[(&str, &str)] = &[
     ("LINK.s", "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
     ("LINK.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)"),
     ("OUTPUT_OPTION", "-o $@"),
-    ("PREPROCESS.S", "$(CC) -E $(CPPFLAGS)"),
+    ("PREPROCESS.S", "$(CPP) $(CPPFLAGS)"),
+    ("PREPROCESS.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -F"),
+    ("PREPROCESS.r", "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -F"),
+    ("LINK.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.r", "$(FC) $(FFLAGS) $(RFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.m", "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("LINK.p", "$(PC) $(PFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"),
+    ("COMPILE.r", "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.m", "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.p", "$(PC) $(PFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"),
+    ("COMPILE.mod", "$(M2C) $(M2FLAGS) $(MODFLAGS) $(TARGET_ARCH)"),
+    ("COMPILE.def", "$(M2C) $(M2FLAGS) $(DEFFLAGS) $(TARGET_ARCH)"),
+    ("LINT.c", "$(LINT) $(LINTFLAGS) $(CPPFLAGS) $(TARGET_ARCH)"),
+    ("LEX.l", "$(LEX) $(LFLAGS) -t"),
+    ("LEX.m", "$(LEX) $(LFLAGS) -t"),
+    ("YACC.y", "$(YACC) $(YFLAGS)"),
+    ("YACC.m", "$(YACC) $(YFLAGS)"),
+    ("F77FLAGS", "$(FFLAGS)"),
+    ("OBJC", "cc"),
+    ("PC", "pc"),
+    ("M2C", "m2c"),
+    ("LINT", "lint"),
+    ("CTANGLE", "ctangle"),
+    ("CWEAVE", "cweave"),
+    ("TANGLE", "tangle"),
+    ("WEAVE", "weave"),
+    ("TEXI2DVI", "texi2dvi"),
 ];
 
-const BUILTIN_RULES: &[(&str, &str, &str)] = &[
-    ("%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.cxx", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.s", "$(COMPILE.s) -o $@ $<"),
-    ("%.o", "%.S", "$(COMPILE.S) -o $@ $<"),
-    ("%.o", "%.f", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.F", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.f90", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
-    ("%.o", "%.F90", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
-    ("%.exe", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%.exe", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%.exe", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%.exe", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.f", "$(LINK.f) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.s", "$(LINK.s) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.S", "$(LINK.S) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
-    ("%", "%.sh", "cat $< >$@ \n chmod a+x $@"),
+/// GNU make's built-in suffix rules, `(from, to, recipe)`; `to` is empty
+/// for programs. They apply while both suffixes are in .SUFFIXES. Left out
+/// are those for libraries' members, RCS and SCCS.
+const SUFFIX_RULES: &[(&str, &str, &str)] = &[
+    (".o", "", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".c", "", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".cc", "", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".C", "", "$(LINK.C) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".cpp", "", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".p", "", "$(LINK.p) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".f", "", "$(LINK.f) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".F", "", "$(LINK.F) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".m", "", "$(LINK.m) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".r", "", "$(LINK.r) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".s", "", "$(LINK.s) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".S", "", "$(LINK.S) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".mod", "", "$(COMPILE.mod) -o $@ -e $@ $^"),
+    (".sh", "", "cat $< >$@ \n chmod a+x $@"),
+    (".c", ".o", "$(COMPILE.c) $(OUTPUT_OPTION) $<"),
+    (".cc", ".o", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    (".C", ".o", "$(COMPILE.C) $(OUTPUT_OPTION) $<"),
+    (".cpp", ".o", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<"),
+    (".p", ".o", "$(COMPILE.p) $(OUTPUT_OPTION) $<"),
+    (".f", ".o", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    (".F", ".o", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    (".m", ".o", "$(COMPILE.m) $(OUTPUT_OPTION) $<"),
+    (".r", ".o", "$(COMPILE.r) $(OUTPUT_OPTION) $<"),
+    (".s", ".o", "$(COMPILE.s) -o $@ $<"),
+    (".S", ".o", "$(COMPILE.S) -o $@ $<"),
+    (".mod", ".o", "$(COMPILE.mod) -o $@ $<"),
+    (".c", ".ln", "$(LINT.c) -C$* $<"),
+    (".y", ".ln", "$(YACC.y) $< \n $(LINT.c) -C$* y.tab.c \n $(RM) y.tab.c"),
+    (".l", ".ln", "@$(RM) $*.c\n $(LEX.l) $< > $*.c\n$(LINT.c) -i $*.c -o $@\n $(RM) $*.c"),
+    (".y", ".c", "$(YACC.y) $< \n mv -f y.tab.c $@"),
+    (".l", ".c", "@$(RM) $@ \n $(LEX.l) $< > $@"),
+    (".w", ".c", "$(CTANGLE) $< - $@"),
+    (".l", ".r", "$(LEX.l) $< > $@ \n mv -f lex.yy.r $@"),
+    (".ym", ".m", "$(YACC.m) $< \n mv -f y.tab.c $@"),
+    (".F", ".f", "$(PREPROCESS.F) $(OUTPUT_OPTION) $<"),
+    (".r", ".f", "$(PREPROCESS.r) $(OUTPUT_OPTION) $<"),
+    (".S", ".s", "$(PREPROCESS.S) $< > $@"),
+    (".def", ".sym", "$(COMPILE.def) -o $@ $<"),
+    (".web", ".p", "$(TANGLE) $<"),
+    (".tex", ".dvi", "$(TEX) $<"),
+    (".texinfo", ".dvi", "$(TEXI2DVI) $(TEXI2DVI_FLAGS) $<"),
+    (".texi", ".dvi", "$(TEXI2DVI) $(TEXI2DVI_FLAGS) $<"),
+    (".txinfo", ".dvi", "$(TEXI2DVI) $(TEXI2DVI_FLAGS) $<"),
+    (".texinfo", ".info", "$(MAKEINFO) $(MAKEINFO_FLAGS) $< -o $@"),
+    (".texi", ".info", "$(MAKEINFO) $(MAKEINFO_FLAGS) $< -o $@"),
+    (".txinfo", ".info", "$(MAKEINFO) $(MAKEINFO_FLAGS) $< -o $@"),
+    (".w", ".tex", "$(CWEAVE) $< - $@"),
+    (".web", ".tex", "$(WEAVE) $<"),
+];
+
+/// Its built-in pattern rules, which .SUFFIXES doesn't touch.
+const PATTERN_RULES: &[(&str, &str, &str)] = &[
+    ("%.out", "%", "@rm -f $@ \n cp $< $@"),
+    ("%.c", "%.w %.ch", "$(CTANGLE) $^ $@"),
+    ("%.tex", "%.w %.ch", "$(CWEAVE) $^ $@"),
+];
+
+/// What GNU make doesn't have: tried when nothing else makes the target, so
+/// they can't take the place of a makefile's own rule.
+const EXTRA_RULES: &[(&str, &str, &str)] = &[
+    (".cxx", ".o", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
+    (".f90", ".o", "$(COMPILE.f) $(OUTPUT_OPTION) $<"),
+    (".F90", ".o", "$(COMPILE.F) $(OUTPUT_OPTION) $<"),
+    (".o", ".exe", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".c", ".exe", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".cpp", ".exe", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
+    (".cc", ".exe", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@"),
 ];
 
 struct Cli {
@@ -173,7 +247,7 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
             if a.contains('=') && !a.starts_with('=') {
                 cli.assigns.push(a);
             } else if !from_makeflags {
-                cli.goals.push(a);
+                cli.goals.push(Make::plain_name(&a).to_string());
             }
             i += 1;
             continue;
@@ -370,6 +444,8 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         target_order: Vec::new(),
         pattern_rules: Vec::new(),
         builtin_rules: Vec::new(),
+        builtin_suffixes: Vec::new(),
+        extra_suffixes: Vec::new(),
         suffix_rules: Vec::new(),
         vpaths: Vec::new(),
         default_goal: None,
@@ -406,19 +482,29 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         mtimes: Default::default(),
         restarts: 0,
         clock_skew: std::sync::atomic::AtomicBool::new(false),
+        considered: Default::default(),
+        include_at: Default::default(),
     }
 }
 
-fn builtin_rules() -> Vec<PatternRule> {
-    let file: Arc<str> = Arc::from("<builtin>");
-    BUILTIN_RULES
+fn builtin_recipe(r: &str) -> Recipe {
+    Recipe { lines: r.split('\n').map(|l| l.trim_start().to_string()).collect(), file: Arc::from("<builtin>"), line: 0 }
+}
+
+fn builtin_suffix_rules(rules: &[(&str, &str, &str)]) -> Vec<(String, String, Recipe)> {
+    rules.iter().map(|(from, to, r)| (from.to_string(), to.to_string(), builtin_recipe(r))).collect()
+}
+
+fn builtin_pattern_rules() -> Vec<PatternRule> {
+    PATTERN_RULES
         .iter()
         .map(|(t, d, r)| PatternRule {
             targets: vec![t.to_string()],
-            deps: vec![d.to_string()],
+            deps: d.split(' ').map(|d| d.to_string()).collect(),
             order_only: Vec::new(),
-            recipe: Some(Recipe { lines: r.split('\n').map(|l| l.trim().to_string()).collect(), file: file.clone(), line: 0 }),
+            recipe: Some(builtin_recipe(r)),
             terminal: false,
+            extra: false,
         })
         .collect()
 }
@@ -593,7 +679,9 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
         for (k, v) in &e.cfg.default_vars {
             m.vars.insert(k.clone(), VarDef::new(v.clone(), true, Origin::Default));
         }
-        m.builtin_rules = builtin_rules();
+        m.builtin_rules = builtin_pattern_rules();
+        m.builtin_suffixes = builtin_suffix_rules(SUFFIX_RULES);
+        m.extra_suffixes = builtin_suffix_rules(EXTRA_RULES);
     }
     let simple = |m: &mut Make, k: &str, v: String, o: Origin| {
         m.vars.insert(k.to_string(), VarDef::new(v, false, o));
@@ -689,10 +777,14 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
     Ok((m, found_any))
 }
 
-/// Try to remake the makefiles. Returns Ok(true) if any was remade (restart).
-fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>) -> Result<bool, i32> {
+/// Try to remake the makefiles. Returns Ok(true) if any changed (restart).
+fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>, goals: &[String], restarts: u32) -> Result<bool, i32> {
     let mut names: Vec<String> = m.makefiles.clone();
     names.extend(m.missing_includes.iter().map(|(n, _, _)| n.clone()));
+    if m.opts.dry_run {
+        // One that is a goal as well is only printed, with the goals.
+        names.retain(|n| !goals.iter().any(|g| Make::key(g) == Make::key(n)));
+    }
     names.dedup();
     if names.is_empty() {
         return Ok(false);
@@ -718,16 +810,41 @@ fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>) -> Res
     if goal_ids.is_empty() {
         return Ok(false);
     }
-    let (q, t) = (m.opts.question, m.opts.touch);
+    // As in GNU make, -n, -q and -t don't apply to makefiles (what they
+    // print would be out of date), and -B only the first time.
+    let (n, q, t, b) = (m.opts.dry_run, m.opts.question, m.opts.touch, m.opts.always_make);
+    m.opts.dry_run = false;
     m.opts.question = false;
     m.opts.touch = false;
+    m.opts.always_make = b && restarts == 0;
+    let (required, optional): (Vec<usize>, Vec<usize>) = goal_ids.iter().partition(|&&i| m.include_at.get(g.key(i)).is_none_or(|at| at.1 > 0));
+    g.set_optional(&optional, &required);
+    let times = |m: &Make, g: &build::Graph| -> Vec<Option<i128>> { goal_ids.iter().map(|&i| m.mtime(g.file(i))).collect() };
+    let before = times(m, &g);
     let (st, ran) = m.execute(&mut g, &goal_ids, true, js.clone());
+    m.opts.dry_run = n;
     m.opts.question = q;
     m.opts.touch = t;
+    m.opts.always_make = b;
     if st == 130 {
         return Err(130);
     }
-    Ok(ran && st == 0 && !m.opts.dry_run)
+    m.considered = g.finished();
+    if ran && times(m, &g) != before {
+        return Ok(true);
+    }
+    // The old one won't do.
+    if st != 0 {
+        if m.opts.keep_going {
+            for &i in required.iter().filter(|&&i| g.failed(i)) {
+                if let Some((file, line)) = m.include_at.get(g.key(i)) {
+                    m.err(&format!("{file}:{line}: Failed to remake makefile '{}'.", g.file(i)));
+                }
+            }
+        }
+        return Err(2);
+    }
+    Ok(false)
 }
 
 fn run(e: &Env) -> i32 {
@@ -738,7 +855,7 @@ fn run(e: &Env) -> i32 {
             Err(st) => return st,
         };
         if restarts < 10 {
-            match remake_makefiles(&mut m, &e.js) {
+            match remake_makefiles(&mut m, &e.js, &e.cli.goals, restarts) {
                 Ok(true) => {
                     restarts += 1;
                     continue;
@@ -750,11 +867,12 @@ fn run(e: &Env) -> i32 {
         // Required includes that still do not exist.
         for (n, file, line) in m.missing_includes.clone() {
             if line > 0 && !m.exists(&n) {
-                m.err(&format!("{file}:{line}: {n}: No such file or directory"));
+                let at = if &*file == "<command-line>" { String::new() } else { format!("{file}:{line}: ") };
+                m.err(&format!("{at}{n}: No such file or directory"));
                 let mut g = build::Graph::new();
                 m.plan_goals(&mut g, std::slice::from_ref(&n), false);
-                match g.errors.first() {
-                    Some(err) => report(&m, err, true),
+                match m.first_missing(&g) {
+                    Some(err) => report(&m, &err, true),
                     None => m.err(&format!("*** No rule to make target '{n}'.  Stop.")),
                 }
                 return 2;
@@ -781,34 +899,10 @@ fn run(e: &Env) -> i32 {
         };
         let mut g = build::Graph::new();
         let ids = m.plan_goals(&mut g, &goals, false);
-        if !g.errors.is_empty() {
-            for err in &g.errors {
-                report(&m, err, !e.opts.keep_going);
-            }
-            if !e.opts.keep_going {
-                return 2;
-            }
-        }
         let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();
         let (st, _) = m.execute(&mut g, &goal_ids, false, e.js.clone());
-        if st == 0 && !e.opts.question {
-            for (gname, id) in goals.iter().zip(ids.iter()) {
-                let Some(id) = id else { continue };
-                if g.subtree_ran(*id) {
-                    continue;
-                }
-                if g.has_recipe(*id) || g.is_leaf(*id) {
-                    m.msg(&format!("'{gname}' is up to date."));
-                } else {
-                    m.msg(&format!("Nothing to be done for '{gname}'."));
-                }
-            }
-        }
         if m.clock_skew.load(std::sync::atomic::Ordering::Relaxed) {
             m.err("warning:  Clock skew detected.  Your build may be incomplete.");
-        }
-        if !g.errors.is_empty() && st == 0 {
-            return 2;
         }
         return st;
     }
@@ -834,6 +928,14 @@ fn print_db(m: &Make) {
     for k in keys {
         let v = &m.vars[k];
         s.push_str(&format!("# {}\n{k} {} {}\n", v.origin.name(), if v.recursive { "=" } else { ":=" }, v.value));
+    }
+    s.push_str("\n# Implicit Rules\n\n");
+    for r in m.all_pattern_rules() {
+        s.push_str(&format!("{}:{} {}\n", r.targets.join(" "), if r.terminal { ":" } else { "" }, r.deps.join(" ")));
+        for l in r.recipe.iter().flat_map(|r| &r.lines) {
+            s.push_str(&format!("\t{l}\n"));
+        }
+        s.push('\n');
     }
     s.push_str("\n# Files\n\n");
     for k in &m.target_order {

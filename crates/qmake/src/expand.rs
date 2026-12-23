@@ -226,14 +226,36 @@ impl Make {
     /// Look up a variable: locals, automatics, target scope, globals.
     /// Returns (raw value pieces, recursive) — appends are resolved.
     pub fn lookup(&self, name: &str) -> Option<(String, bool)> {
+        let mut pieces = self.lookup_pieces(name)?;
+        if pieces.len() == 1 {
+            return pieces.pop();
+        }
+        let recursive = pieces.iter().any(|(_, r)| *r);
+        let mut v = String::new();
+        for (a, r) in pieces {
+            if !v.is_empty() {
+                v.push(' ');
+            }
+            if recursive && !r {
+                // Expanded already: any `$` left is a plain character.
+                v.push_str(&a.replace('$', "$$"));
+            } else {
+                v.push_str(&a);
+            }
+        }
+        Some((v, recursive))
+    }
+
+    /// The same, with what target-specific `+=` adds as separate pieces.
+    fn lookup_pieces(&self, name: &str) -> Option<Vec<(String, bool)>> {
         for (k, v) in self.locals.iter().rev() {
             if k == name {
-                return Some((v.clone(), false));
+                return Some(vec![(v.clone(), false)]);
             }
         }
         if let Some(a) = &self.auto {
             if let Some(v) = auto_var(a, name) {
-                return Some((v, false));
+                return Some(vec![(v, false)]);
             }
         }
         // Target-specific scopes, innermost first; `+=` appends to outer.
@@ -264,29 +286,20 @@ impl Make {
             }
         }
         if appends.is_empty() {
-            return base;
+            return base.map(|b| vec![b]);
         }
-        let (mut v, rec) = base.unwrap_or_default();
-        let mut recursive = rec;
-        for (a, r) in appends.iter().rev() {
-            if !v.is_empty() {
-                v.push(' ');
-            }
-            v.push_str(a);
-            recursive |= *r;
-        }
-        Some((v, recursive))
+        Some(base.into_iter().chain(appends.into_iter().rev().map(|(a, r)| (a.to_string(), r))).collect())
     }
 
     pub fn var_value_into(&mut self, name: &str, out: &mut String) {
-        let Some((v, recursive)) = self.lookup(name) else {
+        let Some(pieces) = self.lookup_pieces(name) else {
             if self.opts.warn_undefined {
                 self.err(&format!("{}: warning: undefined variable '{name}'", self.here()));
             }
             return;
         };
-        if !recursive || !v.contains('$') {
-            out.push_str(&v);
+        if !pieces.iter().any(|(v, recursive)| *recursive && v.contains('$')) {
+            push_pieces(out, pieces.iter().map(|(v, _)| v.as_str()));
             return;
         }
         if self.expanding.iter().any(|e| e == name) {
@@ -298,7 +311,13 @@ impl Make {
             return;
         }
         self.expanding.push(name.to_string());
-        self.expand_into(&v, out);
+        if let [(v, _)] = pieces.as_slice() {
+            self.expand_into(v, out);
+        } else {
+            // Each is expanded by itself: no space after an empty one.
+            let done: Vec<String> = pieces.into_iter().map(|(v, recursive)| if recursive { self.expand(&v) } else { v }).collect();
+            push_pieces(out, done.iter().map(|s| s.as_str()));
+        }
         self.expanding.pop();
     }
 
@@ -770,4 +789,15 @@ pub fn auto_var(a: &Auto, name: &str) -> Option<String> {
         }
     };
     Some(list.iter().map(f).collect::<Vec<_>>().join(" "))
+}
+
+/// Append the values that `+=` put together, with a space between them.
+fn push_pieces<'a>(out: &mut String, pieces: impl Iterator<Item = &'a str>) {
+    let start = out.len();
+    for p in pieces {
+        if out.len() > start {
+            out.push(' ');
+        }
+        out.push_str(p);
+    }
 }

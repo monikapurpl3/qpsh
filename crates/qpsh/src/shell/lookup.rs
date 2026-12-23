@@ -447,6 +447,10 @@ fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
         }
         for f in fallbacks(name) {
             if let Some(p) = find_in_path(sh, f) {
+                let compiler = matches!(name, "cc" | "c99" | "c11" | "c++" | "CC" | "gcc" | "g++" | "gfortran" | "f77" | "f95" | "fc");
+                if compiler && organic::toolchain::wrong_substitute(&sh.cwd, &crate::envimport::family_env(sh), &p) {
+                    continue;
+                }
                 return Resolved::External(p);
             }
         }
@@ -632,9 +636,14 @@ fn convert_path_only(a: &str) -> Option<String> {
         }
         return None;
     }
+    if a == "/dev/null" {
+        // Spelled as gcc knows it: any other name for it can't be both
+        // input and output.
+        return Some("nul".to_string());
+    }
     let b = a.as_bytes();
     let drive = b[1].is_ascii_alphabetic() && b[2] == b'/';
-    if drive || a.starts_with("/cygdrive/") || a.starts_with("/tmp/") || a == "/tmp" || a == "/dev/null" {
+    if drive || a.starts_with("/cygdrive/") || a.starts_with("/tmp/") || a == "/tmp" {
         return qcore::posix_to_windows(a);
     }
     None
@@ -667,16 +676,36 @@ pub fn convert_env(v: &str) -> Option<String> {
     if v.starts_with("//") { None } else { convert_arg(v) }
 }
 
+/// CMake's makefile generators take the first of cc, c++ and g++ on PATH,
+/// where Ninja's looks for cl: with a MinGW around, its compiler would get
+/// MSVC's environment and libraries. Whether CMake is to be told to use cl;
+/// `var` gives the shell's variables, MSVC's environment is loaded.
+pub fn cmake_needs_cl(path: &Path, argv: &[String], var: impl Fn(&str) -> Option<String>) -> bool {
+    if !path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cmake")) || ["CC", "CXX", "CMAKE_TOOLCHAIN_FILE"].iter().any(|v| var(v).is_some_and(|v| !v.is_empty())) {
+        return false;
+    }
+    let mingw = |g: &str| g.contains("MinGW Makefiles") || g.contains("MSYS Makefiles");
+    !var("CMAKE_GENERATOR").is_some_and(|g| mingw(&g))
+        && !argv[1..].iter().any(|a| mingw(a) || matches!(a.as_str(), "--build" | "--install" | "-E" | "-P" | "--toolchain") || a.starts_with("-DCMAKE_C_COMPILER") || a.starts_with("-DCMAKE_CXX_COMPILER") || a.starts_with("-DCMAKE_TOOLCHAIN_FILE"))
+}
+
 /// Libraries given the Unix way, `-L<dir> -l<name>` (what pkg-config
 /// prints), for compilers that would ignore them. cl, clang-cl and Intel's
 /// take a library by its file name; zig doesn't look in LIBRARY_PATH.
 /// `list` is that compiler's variable: LIB or LIBRARY_PATH.
 pub fn library_args(path: &Path, argv: &[String], cwd: &Path, list: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
     let is_lib = |a: &String| a.len() > 2 && a.starts_with("-l") && !a.eq_ignore_ascii_case("-link");
-    if !argv.iter().any(is_lib) {
+    if !argv.iter().any(|a| is_lib(a) || a == "-pthread") {
         return None;
     }
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    if stem == "nvcc" && argv.iter().any(|a| a == "-pthread") {
+        // cl ignores it (it has threads anyway), nvcc stops.
+        return Some(argv.iter().filter(|a| *a != "-pthread").cloned().collect());
+    }
+    if !argv.iter().any(is_lib) {
+        return None;
+    }
     if stem == "zig" && argv.get(1).is_some_and(|a| a == "cc" || a == "c++") {
         let mut v = argv.to_vec();
         v.extend(split_path_list(&list("LIBRARY_PATH")?).iter().map(|d| format!("-L{d}")));
@@ -777,6 +806,27 @@ mod tests {
         for v in ["", "/c", "C:/a", "C:/a:/c/b", "//srv/x", "//c", "/usr/bin", "/usr/bin:/bin", "http://x/c/y", "a /c/foo", "a/b;c/d", "- /x"] {
             assert_eq!(convert_env(v), None, "{v}");
         }
+    }
+
+    #[test]
+    fn cmake_with_msvc() {
+        let needs = |args: &str, vars: &[(&str, &str)]| {
+            let argv: Vec<String> = std::iter::once("cmake").chain(args.split('|')).map(|s| s.to_string()).collect();
+            cmake_needs_cl(Path::new("C:/x/cmake.exe"), &argv, |v| vars.iter().find(|(n, _)| *n == v).map(|(_, x)| x.to_string()))
+        };
+        assert!(needs("-S|.|-B|b|-G|Unix Makefiles", &[]) && needs("..", &[("CC", "")]));
+        assert!(!needs("..", &[("CXX", "g++")]) && !needs("..", &[("CMAKE_GENERATOR", "MinGW Makefiles")]));
+        for a in ["-G|MinGW Makefiles|..", "-GMSYS Makefiles|..", "--build|b", "-E|echo", "-DCMAKE_C_COMPILER=gcc|..", "-DCMAKE_TOOLCHAIN_FILE=x|.."] {
+            assert!(!needs(a, &[]), "{a}");
+        }
+        assert!(!cmake_needs_cl(Path::new("ninja.exe"), &["ninja".into()], |_| None));
+    }
+
+    #[test]
+    fn nvcc_has_no_pthread() {
+        let argv: Vec<String> = ["nvcc", "a.cu", "-lz", "-pthread"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(library_args(Path::new("C:/cuda/bin/nvcc.exe"), &argv, Path::new("C:/"), |_| None), Some(argv[..3].to_vec()));
+        assert_eq!(library_args(Path::new("C:/cuda/bin/nvcc.exe"), &argv[..3], Path::new("C:/"), |_| None), None);
     }
 
     #[test]

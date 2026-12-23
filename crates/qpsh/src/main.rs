@@ -218,6 +218,17 @@ fn import_env(sh: &mut Shell, prog: &str) {
         let _ = sh.set_exported("LOGNAME", g.user.clone());
     }
     let _ = sh.set("HOSTNAME", g.host.clone());
+    // The same for the temp folder: scripts pass paths in it through eval,
+    // which takes backslashes away (FFmpeg's configure). Programs get TMP
+    // and TEMP with backslashes again (Shell::env_block).
+    for k in ["TMPDIR", "TMP", "TEMP"] {
+        if let Some(v) = get(sh, k) {
+            let s = qcore::to_slash(&qcore::posix_to_windows(&v).unwrap_or(v.clone()));
+            if s != v {
+                let _ = sh.set_exported(k, s);
+            }
+        }
+    }
     if get(sh, "TMPDIR").is_none() {
         let _ = sh.set_exported("TMPDIR", qcore::display_path(&qcore::temp_dir()));
     }

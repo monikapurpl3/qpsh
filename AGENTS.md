@@ -46,7 +46,7 @@ read with `std::env::var` is not what the user set with `export`.
 ```powershell
 cargo build --release -p qpsh
 cargo test --workspace
-cargo test -p qpsh --test make            # 75 cases recorded from GNU make 4.4.1
+cargo test -p qpsh --test make            # 88 cases recorded from GNU make 4.4.1
 cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activation
 ```
 

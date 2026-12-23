@@ -26,6 +26,46 @@ unsafe extern "system" {
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
     fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: *mut *mut u16) -> u32;
     fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut FileAttributeData) -> i32;
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, n: u32) -> u32;
+}
+
+/// The 8.3 short name of an existing path (itself where the drive has
+/// none).
+pub fn short_path(p: &Path) -> Option<PathBuf> {
+    let long = wide_path(p);
+    let mut buf = vec![0u16; long.len() + 260];
+    // SAFETY: NUL-terminated input, buffer of the given size.
+    let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n]);
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).into())
+}
+
+/// `p` with 8.3 short names for the parts that have spaces or parentheses:
+/// `C:/PROGRA~2/Intel`. None if it has no such part, doesn't exist, or the
+/// drive has no short names.
+pub fn spaceless_path(p: &str) -> Option<String> {
+    let odd = |s: &str| s.contains([' ', '(', ')']);
+    if !odd(p) || !Path::new(p).is_absolute() {
+        return None;
+    }
+    let (mut long, mut out) = (PathBuf::new(), PathBuf::new());
+    for c in Path::new(p).components() {
+        long.push(c);
+        let name = c.as_os_str().to_string_lossy();
+        if odd(&name) {
+            let short = short_path(&long)?.file_name()?.to_string_lossy().into_owned();
+            if odd(&short) {
+                return None;
+            }
+            out.push(short);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(display_path(&out))
 }
 
 #[repr(C)]

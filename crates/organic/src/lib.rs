@@ -464,7 +464,11 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                     let companions = project::dev_companions(&p, &m, &added);
                     if !companions.is_empty() {
                         for (pkg, dev) in &companions {
-                            ui.say(&format!("{pkg} has no headers or libraries to build against; adding {dev}, which has them"));
+                            if dev == "binutils" {
+                                ui.say(&format!("{pkg} comes without ar, windres and strip; adding binutils, which has them"));
+                            } else {
+                                ui.say(&format!("{pkg} has no headers or libraries to build against; adding {dev}, which has them"));
+                            }
                             m.set(dev, "*");
                         }
                         r = m.write(&mpath).and_then(|_| project::conda_sync(&p, &m, &env, &cwd, &o, &ui));

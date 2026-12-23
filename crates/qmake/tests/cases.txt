@@ -1205,3 +1205,941 @@ Makefile:1: *** Recursive variable 'x' references itself (eventually).  Stop.
 status 2
 ok
 [exit 0]
+
+
+
+=== implicit-rules-tell-case-apart
+cmd: make -f Makefile 2>&1; make -f M2 one.x two.x five.x 2>&1
+--- Makefile
+.SUFFIXES:
+.SUFFIXES: .f .F .c .C .o
+all: one.o two.o three.o four.o Sub/five.o
+.f.o: ; @echo "f $<"
+.F.o: ; @echo "F $<"
+.c.o: ; @echo "c $<"
+.C.o: ; @echo "C $<"
+--- M2
+VPATH = Sub
+%.x: %.f
+> @echo "pattern f $<"
+%.x: %.F
+> @echo "pattern F $<"
+--- one.F
+--- two.f
+--- three.C
+--- four.c
+--- Sub/five.F
+--- expect
+F one.F
+f two.f
+C three.C
+c four.c
+F Sub/five.F
+pattern F one.F
+pattern f two.f
+pattern F Sub/five.F
+[exit 0]
+
+
+
+=== builtin-rules-like-gnu
+cmd: make -n -f Makefile CC=cc CXX=c++ FC=fc p1.o l1.c r1.o F1 t1 p1 C1.o one.o two.info x.out 2>&1; echo "status $?"; make -n -f cleared CC=cc c1.o 2>&1; make -n -f order CC=cc CXX=c++ both.o 2>&1; make -n -f late s.y 2>&1; make -n -f cancel CC=cc c1.o 2>&1
+--- Makefile
+x:
+%.o: %.f90 mods.mod
+> $(FC) -c $< with mods
+.o.mod:
+> @true
+mods.o: ; echo makes mods
+.SUFFIXES: .mod .o .f90
+--- cleared
+.SUFFIXES:
+--- order
+.SUFFIXES:
+.SUFFIXES: .cc .c .o
+--- late
+.x.y: ; echo late $<
+.SUFFIXES: .x .y
+--- cancel
+%.o: %.c
+--- p1.y
+--- l1.l
+--- r1.r
+--- F1.F
+--- t1.sh
+--- C1.C
+--- one.f90
+--- two.texi
+--- x
+--- c1.c
+--- both.c
+--- both.cc
+--- s.x
+--- expect
+yacc  p1.y 
+mv -f y.tab.c p1.c
+cc    -c -o p1.o p1.c
+rm -f l1.c 
+lex  -t l1.l > l1.c
+fc    -c -o r1.o r1.r
+fc     F1.F   -o F1
+cat t1.sh >t1 
+chmod a+x t1
+cc   p1.o   -o p1
+c++    -c -o C1.o C1.C
+echo makes mods
+true
+fc -c one.f90 with mods
+makeinfo  two.texi -o two.info
+rm -f x.out 
+cp x x.out
+rm p1.c
+status 0
+make: *** No rule to make target 'c1.o'.  Stop.
+c++    -c -o both.o both.cc
+echo late s.x
+make: *** No rule to make target 'c1.o'.  Stop.
+[exit 2]
+
+
+
+=== dry-run-follows-changes
+cmd: touch -d '2001-01-01' a.c b.c sub.c; touch -d '2002-01-01' a.o b.o sub.o; touch -d '2003-01-01' lib.a; touch -d '2004-01-01' prog other; make -n; echo "--"; make -n -W a.c; echo "--"; touch a.c; make -n; echo "--"; make -n -W sub.c other; echo "--"; make; make -n
+--- Makefile
+all: prog other
+prog: lib.a
+> @echo link $?; touch $@
+lib.a: a.o b.o
+> @echo ar $?; touch $@
+a.o: a.c
+> @echo cc $<; touch $@
+b.o: b.c
+> @echo cc $<; touch $@
+other: sub.o
+> @echo other $?; touch $@
+sub.o: sub.c
+> +@echo sub
+--- a.c
+--- b.c
+--- sub.c
+--- expect
+make: Nothing to be done for 'all'.
+--
+echo cc a.c; touch a.o
+echo ar a.o; touch lib.a
+echo link lib.a; touch prog
+--
+echo cc a.c; touch a.o
+echo ar a.o; touch lib.a
+echo link lib.a; touch prog
+--
+echo sub
+sub
+--
+cc a.c
+ar a.o
+link lib.a
+make: Nothing to be done for 'all'.
+[exit 0]
+
+
+
+=== target-variables-add-up
+cmd: make; echo "--"; make V=cmd S=cmd x y z w s o q c.o
+--- Makefile
+V = base
+E =
+F = late $@
+S := simple
+D := a$$b
+O := one
+TARGETS = x y z w s d o q p.o pp.o c.o k
+.PHONY: all $(TARGETS)
+all: $(TARGETS)
+x: V += a
+x: V += b
+x: ; @echo "x: [$(V)]"
+y: V += $(E)
+y: V += sdl
+y: V += $(E)
+y: ; @echo "y: [$(V)]"
+z z: V += twice
+z: ; @echo "z: [$(V)]"
+w: V += p
+w: S += q
+w: S += $(F)
+w: V += q
+w: ; @echo "w: [$(V)] [$(S)]"
+s: S := own
+s: S += $(F)
+s: V = mine
+s: V += $(F)
+s: ; @echo "s: [$(V)] [$(S)]"
+d: D += c
+d: D += d
+d: ; @echo 'd: [$(D)]'
+o: override O = first
+o: O += second
+o: override O += third
+o: ; @echo "o: [$(O)]"
+q: N ?= one
+q: N ?= two
+q: N += three
+q: V ?= no
+q: V += yes
+q: ; @echo "q: [$(N)] [$(V)]"
+%.o: V += p1
+%.o: V += p2
+p%.o: V += p3
+p%.o: V += p4
+pp.o: V += p5
+pp.o: V += p6
+p.o pp.o c.o: ; @echo "$@: [$(V)]"
+define PROG
+OBJS-$(1) += c.o $(1).x
+$$(OBJS-$(1)): V += $(FL-$(1))
+endef
+FL-two = -Isdl
+$(foreach p,one two three,$(eval $(call PROG,$(p))))
+k: export K += 1
+k: K += 2
+k: ; @echo "k: [$$K]"
+F = later $@
+--- expect
+x: [base a b]
+y: [base  sdl ]
+z: [base twice twice]
+w: [base p q] [simple q later w]
+s: [mine later s] [own late ]
+d: [a$b c d]
+o: [first third]
+q: [one three] [base yes]
+p.o: [base p1 p2]
+pp.o: [base p1 p2 p3 p4 p5 p6]
+c.o: [base p1 p2 -Isdl]
+k: [1 2]
+--
+x: [cmd]
+y: [cmd]
+z: [cmd]
+w: [cmd] [cmd]
+s: [cmd] [cmd]
+o: [first third]
+q: [one three] [cmd]
+c.o: [cmd]
+[exit 0]
+
+
+
+=== one-recipe-several-targets
+cmd: sh ./run.sh
+--- run.sh
+old() { touch -d '2001-01-01' "$@"; }
+mid() { touch -d '2002-01-01' "$@"; }
+m() { echo "-- make $*"; make -f grp.mk "$@" 2>&1; }
+old p.y half.y a.c a.h bad.y o.y e.y
+mid p.tab.c a.o
+echo "== header missing"; m need-c; m need-c
+echo "== header older"; touch -d '2000-01-01' p.tab.h; mid p.tab.c; m need-c; m need-h
+echo "== source newer, both"; touch p.y; m need-c need-h
+echo "== recipe makes one"; m partial; m partial; m partial
+echo "== dummy rule"; m obj; m -n obj; m -nB obj; m -n -W a.h obj; m -n -W a.c obj
+echo "== group"; m both; m both; mid g2; old g1; m g3; m -n -B both; m -j4 -B both
+echo "== failing"; m fails; m -k fails; m -k -j4 fails
+echo "== own recipe"; m own; m extra; m -n -W a.h extra
+--- grp.mk
+need-c: p.tab.c ; @echo "has $^"
+need-h: p.tab.h ; @echo "has $^"
+%.tab.c %.tab.h: %.y
+> @echo "bison $@ stem $* new $?"; touch $*.tab.c $*.tab.h
+partial: half.one ; @echo "has $^"
+%.one %.two: %.y
+> @echo "only one $@"; touch $*.one
+obj: a.o
+a.o: a.c a.h
+> @echo "cc $@ new $?"; touch $@
+%.h %_template.c:
+> @:
+g1 g2 g3 &: p.y
+> @echo "group $@ new $?"; touch g1 g2 g3
+both: g1 g3 g2 ; @echo "has $^"
+fails: bad.x bad.z ; @echo "not reached"
+%.x %.z: %.y
+> @echo "failing $@"; exit 3
+own: o.tab.c o.tab.h ; @echo "has $^"
+o.tab.h: ; @echo "own recipe"; touch $@
+extra: e.tab.c e.tab.h ; @echo "has $^"
+e.tab.h: a.h
+--- expect
+== header missing
+-- make need-c
+has p.tab.c
+-- make need-c
+has p.tab.c
+== header older
+-- make need-c
+has p.tab.c
+-- make need-h
+bison p.tab.h stem p new p.y
+has p.tab.h
+== source newer, both
+-- make need-c need-h
+bison p.tab.c stem p new p.y
+has p.tab.c
+has p.tab.h
+== recipe makes one
+-- make partial
+only one half.one
+grp.mk:7: warning: pattern recipe did not update peer target 'half.two'.
+has half.one
+-- make partial
+has half.one
+-- make partial
+has half.one
+== dummy rule
+-- make obj
+make: Nothing to be done for 'obj'.
+-- make -n obj
+make: Nothing to be done for 'obj'.
+-- make -nB obj
+:
+echo "cc a.o new a.c a.h"; touch a.o
+-- make -n -W a.h obj
+echo "cc a.o new a.h"; touch a.o
+-- make -n -W a.c obj
+echo "cc a.o new a.c"; touch a.o
+== group
+-- make both
+group g1 new p.y
+has g1 g3 g2
+-- make both
+has g1 g3 g2
+-- make g3
+group g3 new p.y
+-- make -n -B both
+echo "group g1 new p.y"; touch g1 g2 g3
+echo "has g1 g3 g2"
+-- make -j4 -B both
+group g1 new p.y
+has g1 g3 g2
+== failing
+-- make fails
+failing bad.x
+make: *** [grp.mk:18: bad.x] Error 3
+-- make -k fails
+failing bad.x
+make: *** [grp.mk:18: bad.x] Error 3
+make: Target 'fails' not remade because of errors.
+-- make -k -j4 fails
+failing bad.x
+make: *** [grp.mk:18: bad.x] Error 3
+make: Target 'fails' not remade because of errors.
+== own recipe
+-- make own
+bison o.tab.c stem o new o.y
+has o.tab.c o.tab.h
+-- make extra
+bison e.tab.c stem e new e.y
+has e.tab.c e.tab.h
+-- make -n -W a.h extra
+echo "bison e.tab.c stem e new "; touch e.tab.c e.tab.h
+echo "has e.tab.c e.tab.h"
+[exit 0]
+
+
+
+=== one-recipe-several-targets-2
+cmd: sh ./run.sh
+--- run.sh
+old() { touch -d '2001-01-01' "$@"; }
+mid() { touch -d '2002-01-01' "$@"; }
+m() { echo "-- make $*"; make -f grp2.mk "$@" 2>&1; }
+old p.y q.y l.y n.y a.c a.h; mkdir -p sub; mid a.o
+m gen; m -n -W n.cfg gen; m -j3 -B gen
+m -B obj; m -B -n obj
+m use; m use
+m dd; m dd; m -n -W q.y dd; m -n -W p.y -W q.y dd; m -j3 -B dd
+m ss; m ss; m -n -W q.y ss; m -n -W q.y s1
+m dirs; m dirs
+m -t t; m -t t; m -q t; echo "q $?"; touch p.y; m -q t; echo "q $?"
+echo "-- group that leaves one out"; make -f left.mk
+echo "-- plain file"; make -f left.mk p.y; make -f left.mk p.y n.y
+--- grp2.mk
+loop: l.tab.c l.tab.h ; @echo "has $^"
+%.tab.c %.tab.h: %.y
+> @echo "bison $@ new $?"; touch $*.tab.c $*.tab.h
+l.tab.h: l.tab.c
+gen: n.tab.c n.tab.h ; @echo "has $^"
+n.tab.h: n.cfg
+n.cfg: ; @echo "makes $@"; touch $@
+obj: a.o
+a.o: a.c a.h
+> @echo "cc $@ new $?"; touch $@
+%.h %_template.c:
+> @:
+g1 g2 &: p.y
+> @echo "group $@ new $?"; touch g1
+use: g1 g2 ; @echo "has $^"
+d1 d2 &:: p.y
+> @echo "first $@"; touch d1 d2
+d1 d2 &:: q.y
+> @echo "second $@"; touch d1 d2
+dd: d1 d2 ; @echo "has $^"
+s1 s2 &: p.y
+> @echo "with s1: $@"; touch s1 s2
+s1: q.y
+ss: s2 ; @echo "has $^"
+sub/%.a sub/%.b: %.y
+> @echo "sub $@ $*"; touch sub/$*.a sub/$*.b
+dirs: sub/p.b sub/p.a ; @echo "has $^"
+%.c1 %.c2: %.y
+> @echo "one $@"; touch $*.c1 $*.c2
+%.c3: %.c2 %.c1
+> @echo "two $@"; touch $@
+chain: p.c3
+t: v1 v2
+v1 v2 &: p.y ; touch v1 v2
+--- left.mk
+all: u1 u2 ; @echo "has $^"
+u1 u2 &:
+> @echo "only u1"; touch u1
+--- expect
+-- make gen
+makes n.cfg
+bison n.tab.c new n.y
+has n.tab.c n.tab.h
+-- make -n -W n.cfg gen
+echo "bison n.tab.c new "; touch n.tab.c n.tab.h
+echo "has n.tab.c n.tab.h"
+-- make -j3 -B gen
+makes n.cfg
+bison n.tab.c new n.y
+has n.tab.c n.tab.h
+-- make -B obj
+cc a.o new a.c a.h
+-- make -B -n obj
+:
+echo "cc a.o new a.c a.h"; touch a.o
+-- make use
+group g1 new p.y
+has g1 g2
+-- make use
+group g1 new p.y
+has g1 g2
+-- make dd
+first d1
+second d1
+has d1 d2
+-- make dd
+has d1 d2
+-- make -n -W q.y dd
+echo "second d1"; touch d1 d2
+echo "has d1 d2"
+-- make -n -W p.y -W q.y dd
+echo "first d1"; touch d1 d2
+echo "second d1"; touch d1 d2
+echo "has d1 d2"
+-- make -j3 -B dd
+first d1
+second d1
+has d1 d2
+-- make ss
+with s1: s2
+has s2
+-- make ss
+has s2
+-- make -n -W q.y ss
+echo "with s1: s2"; touch s1 s2
+echo "has s2"
+-- make -n -W q.y s1
+echo "with s1: s1"; touch s1 s2
+-- make dirs
+sub sub/p.b p
+has sub/p.b sub/p.a
+-- make dirs
+has sub/p.b sub/p.a
+-- make -t t
+touch v1
+touch v2
+-- make -t t
+make: Nothing to be done for 't'.
+-- make -q t
+q 0
+-- make -q t
+q 1
+-- group that leaves one out
+only u1
+has u1 u2
+-- plain file
+make: Nothing to be done for 'p.y'.
+make: Nothing to be done for 'p.y'.
+make: Nothing to be done for 'n.y'.
+[exit 0]
+
+
+
+=== files-that-appear-and-includes
+cmd: sh ./run.sh
+--- run.sh
+m() { echo "-- make $*"; make -f side.mk "$@" 2>&1; echo "status $?"; }
+echo one > inc.in
+m -n inc; m inc; echo two > inc.in; touch -d '2001-01-01' inc.mk; m -n inc; m -n inc
+m -n -B inc; m -B inc; m -q inc; m -t inc
+m all; m all
+m late; m chain
+m miss; m -k miss
+--- side.mk
+all: prog
+prog: gen.stamp side.c
+> @echo "link $^ new $?"; touch $@
+gen.stamp:
+> @echo "gen"; touch side.c $@
+late: a b
+a: ; @echo "makes a and b.in"; touch b.in
+b: b.in ; @echo "uses $<"
+%.q: %.r ; @echo "q from $<"; touch $@
+chain: mk k.q ; @echo "done $^"
+mk: ; @echo "makes k.r"; touch k.r
+miss: a1 a2 nothere a3 ; @echo never
+a1 a2 a3: ; @echo "$@"
+inc: ; @echo "inc $(INC)"
+-include inc.mk
+inc.mk: inc.in ; @echo "making $@"; echo "INC = $$(cat inc.in)" > $@
+--- expect
+-- make -n inc
+making inc.mk
+echo "inc one"
+status 0
+-- make inc
+inc one
+status 0
+-- make -n inc
+making inc.mk
+echo "inc two"
+status 0
+-- make -n inc
+echo "inc two"
+status 0
+-- make -n -B inc
+making inc.mk
+echo "inc two"
+status 0
+-- make -B inc
+making inc.mk
+inc two
+status 0
+-- make -q inc
+status 1
+-- make -t inc
+touch inc
+status 0
+-- make all
+gen
+link gen.stamp side.c new gen.stamp side.c
+status 0
+-- make all
+make: Nothing to be done for 'all'.
+status 0
+-- make late
+makes a and b.in
+uses b.in
+status 0
+-- make chain
+makes k.r
+q from k.r
+done mk k.q
+status 0
+-- make miss
+a1
+a2
+make: *** No rule to make target 'nothere', needed by 'miss'.  Stop.
+status 2
+-- make -k miss
+a1
+a2
+make: *** No rule to make target 'nothere', needed by 'miss'.
+a3
+make: Target 'miss' not remade because of errors.
+status 2
+[exit 0]
+
+
+
+=== files-with-two-names-and-define
+cmd: sh ./run.sh
+--- run.sh
+mkdir -p src
+touch -d '2020-01-01' src/x.g src/y.g src/z.d src/w.d; touch in
+m() { echo "-- make $*"; make -f mg.mk "$@" 2>&1; ls src | tr '\n' ' '; echo; }
+m; m; rm -f x.g y.g; m -n -B; m -B; rm -f x.g y.g; m -B three four; m -B three; m -n -B three; m show
+--- mg.mk
+vpath %.g src
+vpath %.d src
+all: one two
+one: x.g y.g ; @echo "one $^"
+two: src/x.g ; @echo "two $^"
+%.g: in ; @echo "make $@ ($*)"; touch $@
+three: z.d w.d ; @echo "three $^"
+four: src/z.d ; @echo "four $^"
+%.d: ; @:
+define lines
+a \
+  b
+> c \
+> d \\
+e  \
+endef
+f
+endef
+show: ; @printf '%s\n' '$(subst $(nl),|,$(lines))'
+define nl
+
+
+endef
+--- expect
+-- make 
+make src/x.g (src/x)
+make y.g (y)
+one src/x.g y.g
+two src/x.g
+w.d x.g y.g z.d 
+-- make 
+one src/x.g y.g
+two src/x.g
+w.d x.g y.g z.d 
+-- make -n -B
+echo "make src/x.g (src/x)"; touch src/x.g
+echo "make y.g (y)"; touch y.g
+echo "one src/x.g y.g"
+echo "two src/x.g"
+w.d x.g y.g z.d 
+-- make -B
+make src/x.g (src/x)
+make y.g (y)
+one src/x.g y.g
+two src/x.g
+w.d x.g y.g z.d 
+-- make -B three four
+three src/z.d w.d
+four src/z.d
+w.d x.g y.g z.d 
+-- make -B three
+three src/z.d w.d
+w.d x.g y.g z.d 
+-- make -n -B three
+:
+:
+echo "three src/z.d w.d"
+w.d x.g y.g z.d 
+-- make show
+a b|	c d \\|e endef|f
+w.d x.g y.g z.d 
+[exit 0]
+
+
+
+=== makefiles-made-once
+cmd: sh ./run.sh
+--- run.sh
+mkdir dir; touch in1 in2 k.y; export ENVE=
+m() { echo "-- make $*"; make -f dn2.mk "$@" 2>&1; }
+m; m; m -B; m -n; m -n -B; m use2; m use2; m ./k.z k.z ./k.w; m ph; m ./ver.mk; m -s ./ph FORCE; m -q use2; m -t use2; m -k cfg ph
+m BAD=1 cfg; m BAD=1 -k cfg
+--- dn2.mk
+E =
+E += a
+S :=
+S += a
+X = $(Z)
+X += b
+$(info [$(E)] [$(S)] [$(X)] [$(ENVE)])
+ENVE += z
+$(info [$(ENVE)])
+all: ver.mk cfg ./out1 out2 dir/./o3 use
+include ver.mk
+ver.mk: FORCE ph cfg ; @echo "making $@: $^ | $?"; test -f $@ || echo "V=1" > $@
+cfg: ; @echo "making $@"; touch $@
+ph: ; @echo "phony $@"
+.PHONY: ph
+FORCE:
+use: ph FORCE ver.mk ; @echo "use $^ | $?"; touch $@
+use2: ver.mk ; @echo "use2 $^ | $?"; touch $@
+./out1: ./in1 .//in2 ; @echo "$@ from $^ $<"
+.///out2: ./in1 ./dir/../in2 ; @echo "$@ from $^ $<"
+dir/./o3: ./. ; @echo "$@ from $^"
+./%.z: ./%.y ; @echo "$@ from $^ $*"
+./k.w: k.y ; @echo "$@ from $^ $*"
+%.w: %.y
+ifdef BAD
+-include good.mk bad.mk
+good.mk: ; @echo "good"; echo 'G=1' > $@
+bad.mk: ; @echo "trying bad"; false
+$(info G=[$(G)])
+endif
+--- expect
+-- make 
+[a] [a] [ b] []
+[z]
+phony ph
+making cfg
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph
+out1 from in1 in2 in1
+out2 from in1 dir/../in2 in1
+dir/./o3 from .
+use ph FORCE ver.mk | ph FORCE ver.mk
+-- make 
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph
+out1 from in1 in2 in1
+out2 from in1 dir/../in2 in1
+dir/./o3 from .
+use ph FORCE ver.mk | ph FORCE
+-- make -B
+[a] [a] [ b] []
+[z]
+phony ph
+making cfg
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+out1 from in1 in2 in1
+out2 from in1 dir/../in2 in1
+dir/./o3 from .
+use ph FORCE ver.mk | ph FORCE ver.mk
+-- make -n
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+echo "out1 from in1 in2 in1"
+echo "out2 from in1 dir/../in2 in1"
+echo "dir/./o3 from ."
+echo "use ph FORCE ver.mk | ph FORCE"; touch use
+-- make -n -B
+[a] [a] [ b] []
+[z]
+phony ph
+making cfg
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+echo "out1 from in1 in2 in1"
+echo "out2 from in1 dir/../in2 in1"
+echo "dir/./o3 from ."
+echo "use ph FORCE ver.mk | ph FORCE ver.mk"; touch use
+-- make use2
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+use2 ver.mk | ver.mk
+-- make use2
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+make: 'use2' is up to date.
+-- make ./k.z k.z ./k.w
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+k.z from k.y k
+make: 'k.z' is up to date.
+k.w from k.y k
+-- make ph
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+make: Nothing to be done for 'ph'.
+-- make ./ver.mk
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+make: 'ver.mk' is up to date.
+-- make -s ./ph FORCE
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+-- make -q use2
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+-- make -t use2
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+make: 'use2' is up to date.
+-- make -k cfg ph
+[a] [a] [ b] []
+[z]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+make: 'cfg' is up to date.
+make: Nothing to be done for 'ph'.
+-- make BAD=1 cfg
+[a] [a] [ b] []
+[z]
+G=[]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+good
+trying bad
+[a] [a] [ b] []
+[z]
+G=[1]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+trying bad
+make: 'cfg' is up to date.
+-- make BAD=1 -k cfg
+[a] [a] [ b] []
+[z]
+G=[1]
+phony ph
+making ver.mk: FORCE ph cfg | FORCE ph cfg
+trying bad
+make: 'cfg' is up to date.
+[exit 0]
+
+
+
+=== goal-messages-and-failing-makefiles
+cmd: sh ./run.sh
+--- run.sh
+m() { echo "-- make $*"; make -f ms.mk "$@" 2>&1; echo "status $?"; }
+unset L M N
+m; L= m a b; m t.p; m all1 all2; m x all1 x; m f1 f2; m f1 f2 up f1; m -s f1 u1; m -n f1 all1; m ph1 u1; m -q f1; m -k nofile f1
+touch o.mk; m O=1 f1; m O=1 -k f1; rm o.mk; m O=1 f1; m S=1 f1; m Q=1 f1; m Q=1 -k f1; echo > r.mk; m R=1 f1; m R=1 -k f1; m R=1 -n f1
+--- ms.mk
+all: a b
+a: L += x
+a b c: ; @echo "$@ [$(L)] [$(M)]"
+b: M := $(L)
+b: M += y
+%.p: N += q
+t.p: ; @echo "[$(N)]"
+t.p: N += r
+all1: x
+all2: x
+x: ; @echo x
+up: ; @:
+f1 f2: ; touch $@
+par1: s1 u1
+par2: s1 u1
+s1: ; @sleep 0.3; echo s1
+u1:
+.PHONY: ph1
+ph1:
+ifdef R
+include r.mk
+r.mk: FORCE ; @echo "try r"; exit 3
+FORCE:
+endif
+ifdef O
+-include o.mk
+o.mk: dep ; @echo "try o"
+dep: FORCE ; @echo "dep fails"; exit 4
+FORCE:
+endif
+ifdef S
+-include s.mk
+s.mk: nofile ; @echo "try s"
+endif
+ifdef Q
+include q.mk
+q.mk: ; @echo "try q"; exit 5
+endif
+--- expect
+-- make 
+a [x] []
+b [] [y]
+status 0
+-- make a b
+a [x] []
+b [] [y]
+status 0
+-- make t.p
+[q r]
+status 0
+-- make all1 all2
+x
+make: Nothing to be done for 'all2'.
+status 0
+-- make x all1 x
+x
+make: Nothing to be done for 'all1'.
+make: 'x' is up to date.
+status 0
+-- make f1 f2
+touch f1
+touch f2
+status 0
+-- make f1 f2 up f1
+make: 'f1' is up to date.
+make: 'f2' is up to date.
+make: 'f1' is up to date.
+status 0
+-- make -s f1 u1
+status 0
+-- make -n f1 all1
+make: 'f1' is up to date.
+echo x
+status 0
+-- make ph1 u1
+make: Nothing to be done for 'ph1'.
+make: Nothing to be done for 'u1'.
+status 0
+-- make -q f1
+status 0
+-- make -k nofile f1
+make: *** No rule to make target 'nofile'.
+make: 'f1' is up to date.
+status 2
+-- make O=1 f1
+dep fails
+make: 'f1' is up to date.
+status 0
+-- make O=1 -k f1
+dep fails
+make: 'f1' is up to date.
+status 0
+-- make O=1 f1
+dep fails
+make: 'f1' is up to date.
+status 0
+-- make S=1 f1
+make: 'f1' is up to date.
+status 0
+-- make Q=1 f1
+try q
+ms.mk:36: q.mk: No such file or directory
+make: *** [ms.mk:37: q.mk] Error 5
+status 2
+-- make Q=1 -k f1
+try q
+ms.mk:36: q.mk: No such file or directory
+make: *** [ms.mk:37: q.mk] Error 5
+ms.mk:36: Failed to remake makefile 'q.mk'.
+status 2
+-- make R=1 f1
+try r
+make: *** [ms.mk:22: r.mk] Error 3
+status 2
+-- make R=1 -k f1
+try r
+make: *** [ms.mk:22: r.mk] Error 3
+ms.mk:21: Failed to remake makefile 'r.mk'.
+status 2
+-- make R=1 -n f1
+try r
+make: *** [ms.mk:22: r.mk] Error 3
+status 2
+[exit 0]

@@ -204,6 +204,7 @@ fn libraries_follow_the_compiler() {
         CC='zig cc'; echo \"zig $C_INCLUDE_PATH\"\n\
         cd ..; echo \"left ${C_INCLUDE_PATH:-none}\"; cd proj/src; unset CC; echo \"unset $C_INCLUDE_PATH\"\n\
         CXX=x86_64-w64-mingw32-g++ sh ../show.sh CXX; ORGANIC_TOOLCHAIN=gnu CC=cl sh ../show.sh variable\n\
+        FC=x86_64-w64-mingw32-gfortran sh ../show.sh FC; CC=cl FC=x86_64-w64-mingw32-gfortran sh ../show.sh CC-before-FC\n\
         organic toolchain; printf '\\n[organic]\\ntoolchain = \"gnu\"\\n' >> ../organic.toml; organic toolchain; echo \"project $C_INCLUDE_PATH\"\n\
         organic toolchain nonsense; echo \"status $?\"\n";
     let out = qpsh(script, &root)
@@ -219,6 +220,7 @@ fn libraries_follow_the_compiler() {
         zig zig;conda\n\
         left none\nunset conda;msvc\n\
         CXX gnu;conda\nvariable gnu;conda\n\
+        FC gnu;conda\nCC-before-FC conda;msvc\n\
         msvc  (the default)\ngnu  (organic.toml)\nproject gnu;conda\n\
         organic: toolchain: 'nonsense' is not one of msvc, gnu, llvm-mingw, zig\nstatus 2\n";
     // stderr comes after stdout.
@@ -243,4 +245,90 @@ fn configure_gets_the_mingw_triple() {
     let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
     let t = format!("build={arch}-w64-mingw32\n");
     assert_eq!(out, format!("{t}{t}{t}build=mine\nbuild=none\nleft none\n"));
+}
+
+/// The temp folder has forward slashes in the shell, whatever started it:
+/// a path in it survives eval (FFmpeg's configure). Programs get what
+/// Windows gives them.
+#[test]
+fn temp_folder_survives_eval() {
+    let root = tmp("organic-temp");
+    let native = root.to_string_lossy().replace('/', "\\");
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh"))
+        .args(["-c", "eval d=$TMPDIR e=$TEMP; echo \"$d $e\"; cmd.exe /c 'echo %TEMP% %TMP%'; JAVA_HOME=/c/jdk cmd.exe /c 'echo %JAVA_HOME%'"])
+        .env("TMPDIR", &native)
+        .env("TEMP", &native)
+        .env("TMP", &native)
+        .output()
+        .unwrap();
+    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(got, format!("{0} {0}\n{native} {native}\nC:/jdk\n", slash(&root)));
+}
+
+/// conda-forge's harfbuzz.pc asks for glib-2.0 privately, a module of a
+/// package it doesn't depend on: that doesn't make harfbuzz missing. A
+/// public requirement, --static and files outside conda stay strict.
+#[test]
+fn split_conda_packages_are_found() {
+    let root = tmp("organic-split");
+    let (env, other) = (root.join("env"), root.join("other/lib/pkgconfig"));
+    let pc = env.join("Library/lib/pkgconfig");
+    for d in [&env.join("conda-meta"), &pc, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for (dir, name, needs) in [(&pc, "hb", "Requires.private: zz-glib >= 2"), (&pc, "cairo-g", "Requires: zz-glib"), (&other, "plain", "Requires.private: zz-glib")] {
+        std::fs::write(dir.join(format!("{name}.pc")), format!("Name: {name}\nDescription: x\nVersion: 1\nLibs: -l{name}\n{needs}\n")).unwrap();
+    }
+    let out = qpsh(
+        "export PKG_CONFIG_LIBDIR=\"$PWD/env/Library/lib/pkgconfig;$PWD/other/lib/pkgconfig\"\n\
+         pkg-config --libs hb; pkg-config --exists hb; echo $?\n\
+         for a in '--static hb' cairo-g plain; do pkg-config --exists $a; echo \"$a $?\"; done",
+        &root,
+    );
+    assert_eq!(out, "-lhb\n0\n--static hb 1\ncairo-g 1\nplain 1\n");
+
+    // A package without a .pc file is found by its record.
+    std::fs::write(env.join("conda-meta/zz-img-3.0.6-h1_0.json"), r#"{"name":"zz-img","version":"3.0.6","files":["Library/include/zzimg.h","Library/lib/zz-img.lib"]}"#).unwrap();
+    let out = qpsh("export PKG_CONFIG_LIBDIR=\"$PWD/env/Library/lib/pkgconfig\"; pkg-config --modversion --libs --cflags 'zz-img >= 2.7'; pkg-config --exists 'zz-img >= 4'; echo $?", &root);
+    let lib = slash(&env.join("Library"));
+    assert_eq!(out.lines().map(|l| l.trim_end()).collect::<Vec<_>>(), ["3.0.6", &format!("-I{lib}/include -L{lib}/lib -lzz-img"), "1"]);
+}
+
+/// A compiler that isn't here is replaced by a similar one only within its
+/// family: g++ next to a real gcc never becomes LLVM's clang++.
+#[test]
+fn substitutes_stay_in_the_family() {
+    let root = tmp("organic-substitutes");
+    for (dir, names) in [("llvm", &["clang", "clang++", "flang"][..]), ("mingw", &["gcc"][..])] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        for n in names {
+            std::fs::write(root.join(dir).join(format!("{n}.exe")), "").unwrap();
+        }
+    }
+    let out = qpsh(
+        "unset CC CXX FC; R=$PWD; PATH=$R/llvm\n\
+         for c in gcc g++ gfortran; do command -v $c; done; CC=gcc; command -v g++\n\
+         PATH=$R/mingw:$R/llvm; for c in cc g++ gfortran; do command -v $c || echo \"no $c\"; done\n\
+         CC=clang; command -v g++",
+        &root,
+    );
+    let r = slash(&root);
+    assert_eq!(out.replace(&r, "R"), "R/llvm/clang.exe\nR/llvm/clang++.exe\nR/llvm/flang.exe\nR/llvm/clang++.exe\nR/mingw/gcc.exe\nno g++\nno gfortran\nR/llvm/clang++.exe\n");
+}
+
+/// Paths with spaces work in `cc $(pkg-config ...)`: they are given by
+/// their short names, where the drive has them.
+#[test]
+fn pkg_config_paths_with_spaces() {
+    let root = tmp("organic-spaces");
+    let dir = root.join("Program Files (x86)/lib/pkgconfig");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sp.pc"), "prefix=${pcfiledir}/../..\nName: sp\nDescription: x\nVersion: 1\nLibs: -L\"${prefix}/lib\" \"${prefix}/lib/sp.lib\" \"-L/not here/x\"\n").unwrap();
+    std::fs::write(root.join("Program Files (x86)/lib/sp.lib"), "").unwrap();
+    let out = qpsh("export PKG_CONFIG_LIBDIR=\"$PWD/Program Files (x86)/lib/pkgconfig\"; set -- $(pkg-config --libs sp); test -f \"$2\" && test -d \"${1#-L}\" && echo \"split $#\"; pkg-config --libs sp", &root);
+    if qcore::spaceless_path(&slash(&dir)).is_none() {
+        return; // no short names on this drive
+    }
+    assert!(out.starts_with("split 4\n"), "{out}");
+    assert!(out.contains("-L/not\\ here/x"), "{out}");
 }
