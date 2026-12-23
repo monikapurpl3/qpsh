@@ -86,7 +86,7 @@ commands into `%USERPROFILE%\.qpsh\bin`. It also prints how to add that
 folder to your `PATH` and how to add qpsh to Windows Terminal.
 
 For a bit more speed, have qpsh measure itself at work and build it again
-with the result (a few minutes, about 6% faster on average):
+with the result (a few minutes, 5 to 6% faster on average):
 
 ```powershell
 .\target\release\qpsh.exe bench/pgo.sh

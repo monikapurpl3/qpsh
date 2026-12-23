@@ -1732,8 +1732,9 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
     let any_squeeze = sq;
     let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
     let mut buf = vec![0u8; BUF];
-    let mut obuf: Vec<u8> = Vec::with_capacity(BUF);
-    let mut last: Option<u8> = None;
+    let mut obuf = vec![0u8; BUF];
+    // The last character written, for -s (256: none yet).
+    let mut last = 256u16;
     let r: Result<(), Fail> = (|| {
         loop {
             if qcore::interrupted() {
@@ -1756,19 +1757,25 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
                 out.write_all(chunk)?;
                 continue;
             }
-            obuf.clear();
-            for &c in chunk.iter() {
-                if any_delete && delete[c as usize] {
-                    continue;
+            // Every character is stored, and the next one overwrites it if it
+            // is to go: no branch, which text would make hard to predict.
+            let mut k = 0;
+            if any_squeeze {
+                for &c in chunk.iter() {
+                    let m = map[c as usize];
+                    let gone = delete[c as usize];
+                    let again = squeeze[m as usize] & (last == u16::from(m));
+                    obuf[k] = m;
+                    k += usize::from(!(gone | again));
+                    last = if gone { last } else { u16::from(m) };
                 }
-                let m = map[c as usize];
-                if any_squeeze && squeeze[m as usize] && last == Some(m) {
-                    continue;
+            } else {
+                for &c in chunk.iter() {
+                    obuf[k] = c;
+                    k += usize::from(!delete[c as usize]);
                 }
-                last = Some(m);
-                obuf.push(m);
             }
-            out.write_all(&obuf)?;
+            out.write_all(&obuf[..k])?;
         }
     })();
     let r = r.and_then(|_| out.flush().map_err(Fail::W));
