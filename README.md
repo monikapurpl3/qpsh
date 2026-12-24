@@ -1,4 +1,4 @@
-# qpsh
+# qpsh (qpsh POSIX Shell / formerly Quick POSIX Shell)
 
 **A native POSIX environment for Windows**: a `bash`-compatible shell, GNU
 `make`, the usual Unix tools and a library manager in one program, with no
@@ -42,7 +42,9 @@ and Visual Studio's C++ tools installed:
 git clone https://github.com/monikapurpl3/qpsh
 cd qpsh
 cargo build --release -p qpsh
-.\target\release\qpsh.exe --install
+.\target\release\qpsh.exe --install # And then follow the instructions
+qpsh
+
 doas make me a sandwich   # this may not actually work on your machine
 ```
 
@@ -65,6 +67,8 @@ rest, such as Windows Terminal and a build that is 5 to 6% faster still.
   about 20 libraries, from nothing, in a few minutes.
 * AI coding agents: [docs/agents.md](docs/agents.md), also printed by
   `qpsh --agent-guide`.
+
+  This project was made in love and hatred towards MSYS2 and POSIX ❤️‍🩹
 
 ## License
 
