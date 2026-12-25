@@ -566,14 +566,34 @@ fn with_env_bin(p: &Project, env: Vec<(String, String)>) -> Vec<(String, String)
     with_path(env, path)
 }
 
-/// `env` for building with a MinGW compiler: that one and Windows on PATH,
-/// nothing else. vcpkg's MinGW triplets make PATH part of what a build is
-/// known by, and would build everything again after any change to it.
+/// `env` for building with a MinGW compiler: that one, Windows, Git and
+/// PowerShell on PATH, nothing else. vcpkg's MinGW triplets make PATH part of
+/// what a build is known by, and would build everything again after any
+/// change to it.
 fn for_builder(env: Vec<(String, String)>, compiler: &Path) -> Vec<(String, String)> {
     let dir = compiler.parent().map(qcore::display_path).unwrap_or_default();
     let windows = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SystemRoot")).map(|(_, v)| v.replace('\\', "/")).unwrap_or_else(|| "C:/Windows".into());
-    let path = format!("{dir};{windows}/System32;{windows};{windows}/System32/Wbem;{windows}/System32/WindowsPowerShell/v1.0").replace('/', "\\");
-    with_path(env, path)
+    let mut path = format!("{dir};{windows}/System32;{windows};{windows}/System32/Wbem;{windows}/System32/WindowsPowerShell/v1.0");
+    for d in vcpkg_tools(&crate::prefix::split_list(&path_of(&env))) {
+        path.push(';');
+        path.push_str(&d);
+    }
+    with_path(env, path.replace('/', "\\"))
+}
+
+/// The folders of `path` with the Git and the PowerShell vcpkg wants. Without
+/// them it downloads its own, and builds the libraries for MSVC again too:
+/// its PowerShell is part of what those are known by. (Git only from its own
+/// folder, which has nothing else in it; the Store's PowerShell is among
+/// other programs, so that one only when there is no other.)
+fn vcpkg_tools(path: &[String]) -> Vec<String> {
+    let dirs: Vec<String> = path.iter().map(|d| d.replace('\\', "/").trim_end_matches('/').to_string()).collect();
+    let has = |d: &&String, exe: &str| std::fs::symlink_metadata(Path::new(d.as_str()).join(exe)).is_ok();
+    let ends = |d: &str, with: &str| d.to_ascii_lowercase().ends_with(with);
+    let git = dirs.iter().filter(|d| ends(d, "/git/cmd")).find(|d| has(d, "git.exe"));
+    let shells: Vec<&String> = dirs.iter().filter(|d| has(d, "pwsh.exe")).collect();
+    let shell = shells.iter().find(|d| !ends(d, "/windowsapps")).or(shells.first()).copied();
+    git.into_iter().chain(shell).cloned().collect()
 }
 
 pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
@@ -787,6 +807,14 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         // vcpkg's helper programs too: there may be no MSVC.
         opts.extend(["--host-triplet".into(), triplet.clone()]);
     }
+    // Organic's own recipes, for what vcpkg doesn't have.
+    let own: Vec<&str> = m.vcpkg.iter().filter_map(|(n, _)| crate::ports::find(n)).collect();
+    if !own.is_empty() {
+        let theirs = crate::scan::vcpkg_ports(ctx.env);
+        for name in own.into_iter().filter(|n| !theirs.iter().any(|t| t == n)) {
+            opts.push(format!("--overlay-ports={}", qcore::display_path(&crate::ports::write(name)?)));
+        }
+    }
     // A dry run first: a name vcpkg doesn't know fails before anything is
     // built, with a message about the name rather than vcpkg's plan.
     let root = exe.parent().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -830,7 +858,7 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     argv.extend(opts);
     // Builds happen under a short path: compilers and CMake still stop at
     // 260 characters, and vcpkg's own directories in a project use up 150.
-    let work = cache_root().join("b").join(&qcore::hash::hex(&qcore::hash::sha256(qcore::display_path(&dir).to_lowercase().as_bytes()))[..8]);
+    let work = crate::conda::build_root().join(&qcore::hash::hex(&qcore::hash::sha256(qcore::display_path(&dir).to_lowercase().as_bytes()))[..8]);
     argv.push(format!("--x-buildtrees-root={}", qcore::display_path(&work)));
     argv.push("--clean-buildtrees-after-build".into());
     argv.push("--clean-packages-after-build".into());
@@ -838,6 +866,8 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         return Err(format!("vcpkg install failed; its logs are in {}", qcore::display_path(&work)));
     }
     let _ = std::fs::remove_dir_all(&work);
+    // Only if no other project is building.
+    let _ = std::fs::remove_dir(crate::conda::build_root());
     if !p.global {
         let _ = std::fs::write(p.root.join(".organic").join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
     }
@@ -863,6 +893,25 @@ pub fn pixi_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_for_vcpkg() {
+        let t = std::env::temp_dir().join(format!("organic-tools-{}", std::process::id()));
+        let dir = |d: &str, exe: &str| {
+            let d = t.join(d);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(exe), "").unwrap();
+            d.to_string_lossy().into_owned()
+        };
+        let (msys, git) = (dir("msys/bin", "git.exe"), dir("Git/cmd", "git.exe"));
+        let (store, own) = (dir("WindowsApps", "pwsh.exe"), dir("PowerShell/7", "pwsh.exe"));
+        let found = |p: &[&String]| vcpkg_tools(&p.iter().map(|d| format!("{d}\\")).collect::<Vec<_>>());
+        let slash = |d: &String| d.replace('\\', "/");
+        assert_eq!(found(&[&msys, &store, &git, &own]), [slash(&git), slash(&own)]);
+        assert_eq!(found(&[&msys, &store]), [slash(&store)]);
+        assert!(found(&[&msys]).is_empty());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 
     #[test]
     fn vcpkg_section() {

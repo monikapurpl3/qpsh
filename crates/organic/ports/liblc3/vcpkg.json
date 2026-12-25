@@ -1,0 +1,13 @@
+{
+  "name": "liblc3",
+  "version-string": "1.1.3",
+  "description": "Low Complexity Communication Codec (Bluetooth LE Audio)",
+  "homepage": "https://github.com/google/liblc3",
+  "license": "Apache-2.0",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

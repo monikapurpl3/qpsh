@@ -1,0 +1,14 @@
+{
+  "name": "libcaca",
+  "version-string": "0.99.beta20",
+  "description": "Colour ASCII art",
+  "homepage": "https://github.com/cacalabs/libcaca",
+  "license": "WTFPL",
+  "dependencies": [
+    "zlib",
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

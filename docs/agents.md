@@ -14,7 +14,7 @@ packages, and don't set up Visual Studio environments by hand.
 ## Is it there?
 
 ```powershell
-qpsh --version                      # qpsh 0.1.0 (x86_64-pc-windows-msvc)
+qpsh --version                      # qpsh 0.2.0 (x86_64-pc-windows-msvc, COMMIT)
 ```
 
 The usual install folder is `%USERPROFILE%\.qpsh\bin`. It also contains
@@ -215,7 +215,10 @@ pkg-config --cflags --libs libpng zlib
   builds the same versions; `organic update` moves to vcpkg's newest.
 * In a project with `vcpkg.json`, `organic add` uses vcpkg alone. In a
   project with `pixi.toml`, it uses pixi.
-* Tools go global: `organic add -g ninja nasm`.
+* A few libraries are in neither (`davs2`, `xavs2`, `xvidcore`, `libplacebo`,
+  `librist`, `zvbi`...). organic has recipes for them: `organic add NAME`
+  works the same way and builds them from their own source through vcpkg.
+* Tools go global: `organic add -g ninja nasm bison flex`.
 * Downloads are checked against the SHA-256 in the channel's index and in
   `organic.lock`; packages aren't signed.
 * A project's folders go in front of `PATH` on `cd`, but only those organic
@@ -234,8 +237,9 @@ pkg-config --cflags --libs libpng zlib
   share the job limit. Archive members (`lib.a(x.o)`) work, also with `-j`;
   with your own `ARFLAGS` include `U` (`rvU`), or MinGW's and LLVM's `ar`
   leave out the dates and every member is made again.
-* Output in pipes and logs is plain. `[n/total]` progress appears only on
-  a terminal; `QMAKE_PROGRESS=0` or `1` overrides that.
+* Output in pipes and logs is plain. make's `[n/total]` and the line that
+  shows where a quiet `./configure` is appear only on a terminal;
+  `QMAKE_PROGRESS=0` or `1` overrides the first.
 * A failed recipe with a missing tool prints a hint naming installed
   alternatives. `QMAKE_HINTS=0` keeps the output to exactly what GNU make
   prints.
@@ -292,6 +296,8 @@ pkg-config --cflags --libs libpng zlib
 |---|---|
 | `command not found` | `type NAME`; is it installed and on `PATH`? |
 | headers or libraries not found | `organic` (is the prefix active?), `pkg-config --debug NAME`, `organic which NAME` |
+| `DLL not found: x.dll` | the program was built with a library whose folder isn't on `PATH`: run it inside the project (`organic` shows its folders), or copy the DLL next to it |
+| `DLL of another version: DIR/x.dll has no ...` | another program's `x.dll` comes first on `PATH`, often another gcc's `libstdc++-6.dll`: put the right folder before `DIR` |
 | the wrong compiler environment | `echo "$VCToolsInstallDir"`; `vsenv -r` reloads it |
 | a make rule does the wrong thing | `make -n` (dry run), `make -p` (database) |
 | need the program on `PATH` instead of a built-in | set `QPSH_NATIVE="find sort"` (in the script, or in the environment before starting qpsh) |

@@ -11,6 +11,7 @@ pub mod conda;
 pub mod install;
 pub mod net;
 pub mod pc;
+pub mod ports;
 pub mod prefix;
 pub mod project;
 pub mod scan;
@@ -439,8 +440,18 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                             spec = format!("{} {b}", if spec.is_empty() { "*" } else { &spec });
                         }
                         // conda-forge first (prebuilt); vcpkg builds what it
-                        // doesn't have.
+                        // doesn't have, with organic's own recipe if there
+                        // is none in vcpkg.
+                        let mut own = None;
+                        if let Some(port) = ports::find(&ms.name) {
+                            let all = on_conda_forge.get_or_insert_with(|| conda::Channel::new(&m.channel, refresh).all_names().unwrap_or_default());
+                            if all.binary_search(&ms.name).is_err() {
+                                ms.name = port.to_string();
+                                own = ports::about(port);
+                            }
+                        }
                         let from_vcpkg = vcpkg_flag
+                            || own.is_some()
                             || m.vcpkg.iter().any(|(k, _)| *k == ms.name)
                             || (have_vcpkg && !m.deps.iter().any(|(k, _)| *k == ms.name) && {
                                 let all = on_conda_forge.get_or_insert_with(|| conda::Channel::new(&m.channel, refresh).all_names().unwrap_or_default());
@@ -448,7 +459,10 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                             });
                         if from_vcpkg {
                             if !vcpkg_flag && !m.vcpkg.iter().any(|(k, _)| *k == ms.name) {
-                                let _ = writeln!(ctx.stderr, "organic: {} isn't on {}; trying vcpkg, which builds from source", ms.name, m.channel);
+                                let _ = match &own {
+                                    Some(a) => writeln!(ctx.stderr, "organic: {} {} isn't on {}; building it from its source, {}", a.name, a.version, m.channel, a.homepage),
+                                    None => writeln!(ctx.stderr, "organic: {} isn't on {}; trying vcpkg, which builds from source", ms.name, m.channel),
+                                };
                             }
                             if !spec.is_empty() && spec != "*" {
                                 let _ = writeln!(ctx.stderr, "organic: note: vcpkg versions come from its baseline (organic.lock); ignoring '{spec}' for {}", ms.name);
@@ -684,6 +698,7 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             (Some(_), _) => "",
             (None, Some(scan::Source::CondaForge)) => "conda-forge",
             (None, Some(scan::Source::Vcpkg)) => "vcpkg",
+            (None, Some(scan::Source::Organic)) => "from source",
             (None, None) => "?",
         };
         let mut asked = r.asked.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
@@ -722,13 +737,14 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         let _ = writeln!(out, "Optional, not here ({}): organic add NAME... for the ones you want.", opt.len());
     }
     if !unknown.is_empty() {
-        let _ = writeln!(out, "No conda-forge package{} found for: {}", if need_vcpkg { " or vcpkg port" } else { "" }, unknown.join(", "));
+        let _ = writeln!(out, "Not on conda-forge{}: {}", if need_vcpkg { ", not in vcpkg, and organic has no recipe" } else { "" }, unknown.join(", "));
+        let _ = writeln!(out, "  (If you build one yourself: ORGANIC_PREFIX=folder makes organic use it.)");
     }
     let _ = out.flush();
     drop(out);
     if add {
         if req.is_empty() {
-            let _ = writeln!(ctx.stderr, "organic: nothing required is missing");
+            let _ = writeln!(ctx.stderr, "organic: nothing required is missing{}", if opt.is_empty() { "" } else { "; add the optional ones you want by name: organic add NAME..." });
             return 0;
         }
         if !qcore::display_path(&root).eq_ignore_ascii_case(&qcore::display_path(ctx.cwd)) {
@@ -813,6 +829,13 @@ fn search(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     }
     let _ = out.flush();
     drop(out);
+    let own: Vec<ports::About> = ports::all().filter(|a| a.name.contains(&term) || a.description.to_lowercase().contains(&term) || ports::find(&term) == Some(a.name)).collect();
+    if !own.is_empty() {
+        let _ = writeln!(ctx.stdout, "\norganic's own recipes (built from the project's source; `organic add NAME`):");
+        for a in own {
+            let _ = writeln!(ctx.stdout, "  {:<30} {:<14} {}  {}", a.name, a.version, a.license, a.description);
+        }
+    }
     if let Some(vcpkg) = project::find_vcpkg(ctx.env) {
         let cmd = format!("\"{}\" search {} 2>&1", vcpkg.display(), term.replace(['"', '&', '|', '<', '>', ';'], ""));
         if let Ok(mut r) = ctx.host.popen_read(&cmd) {
@@ -845,6 +868,10 @@ fn info(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         }
     };
     let Some(r) = rs.first() else {
+        if let Some(a) = ports::find(name).and_then(ports::about) {
+            let _ = writeln!(ctx.stdout, "{} {} (organic's own recipe: built from source)\n  about     {}\n  source    {}\n  license   {}", a.name, a.version, a.description, a.homepage, a.license);
+            return 0;
+        }
         let _ = writeln!(ctx.stderr, "organic: no package '{name}' on {} (try `organic search {name}`)", chan.base);
         return 1;
     };

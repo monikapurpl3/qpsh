@@ -1,0 +1,13 @@
+{
+  "name": "lcevcdec",
+  "version-string": "4.3.2",
+  "description": "MPEG-5 Part 2 LCEVC decoder",
+  "homepage": "https://github.com/v-novaltd/LCEVCdec",
+  "license": "BSD-3-Clause-Clear",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

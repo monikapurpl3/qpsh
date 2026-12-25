@@ -1,0 +1,13 @@
+{
+  "name": "libklvanc",
+  "version-string": "1.7.0",
+  "description": "SMPTE VANC data (captions, AFD, SCTE-104) for broadcast video",
+  "homepage": "https://github.com/stoth68000/libklvanc",
+  "license": "LGPL-2.1-or-later",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

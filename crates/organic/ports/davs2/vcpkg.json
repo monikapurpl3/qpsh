@@ -1,0 +1,14 @@
+{
+  "name": "davs2",
+  "version-string": "1.7",
+  "description": "AVS2 (IEEE 1857.4) video decoder",
+  "homepage": "https://github.com/pkuvcl/davs2",
+  "license": "GPL-2.0-or-later",
+  "supports": "windows & x64",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

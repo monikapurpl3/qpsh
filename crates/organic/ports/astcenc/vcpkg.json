@@ -1,0 +1,13 @@
+{
+  "name": "astcenc",
+  "version-string": "5.7.1",
+  "description": "ASTC texture compressor",
+  "homepage": "https://github.com/ARM-software/astc-encoder",
+  "license": "Apache-2.0",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

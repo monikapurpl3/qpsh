@@ -489,6 +489,18 @@ pub fn cache_root() -> PathBuf {
     base.join("organic")
 }
 
+/// Where libraries are built: next to organic's own directory if that was
+/// chosen, else %USERPROFILE%\.qpsh\b. Not in %LOCALAPPDATA%: each app from
+/// a package (the Store's Python, the program an agent runs in) has its own
+/// view of a new folder there, and a build uses several of them.
+pub fn build_root() -> PathBuf {
+    let chosen = HOME.lock().unwrap_or_else(|e| e.into_inner()).is_some() || std::env::var_os("ORGANIC_HOME").is_some_and(|v| !v.is_empty());
+    match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty() && !chosen) {
+        Some(home) => PathBuf::from(home).join(".qpsh").join("b"),
+        None => cache_root().join("b"),
+    }
+}
+
 impl Channel {
     pub fn new(base: &str, refresh: bool) -> Channel {
         let base = if base.contains("://") { base.trim_end_matches('/').to_string() } else { format!("https://conda.anaconda.org/{base}") };

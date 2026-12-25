@@ -31,6 +31,10 @@ $ ./configure && make -j32
   environment is loaded when it's needed.
 * **Libraries included.** `organic add zlib`, and your compiler, CMake,
   `./configure` and `pkg-config` find it.
+* **At home on Windows.** qpsh isn't a system of its own like MSYS2: it makes Unix
+  builds work with the compilers, conda-forge, vcpkg and tools that Windows
+  already has. [What it is, and what it
+  isn't](https://github.com/monikapurpl3/qpsh/wiki#what-it-is-and-what-it-isnt)
 
 ## Install
 

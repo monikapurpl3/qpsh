@@ -1049,7 +1049,7 @@ pub fn unix_only(n: &str) -> bool {
     l.starts_with("xcb") || l.starts_with("x11") || l.starts_with("wayland") || l.starts_with("mmal") || l.starts_with("native_media") || l.starts_with("native_window") || l.starts_with("systemd")
         || matches!(
             l,
-            "xft" | "xpm" | "xt" | "xmu" | "xaw" | "xaw7" | "xss" | "xtst" | "xcomposite" | "xdamage" | "xxf86vm" | "xau" | "xdmcp" | "ice" | "sm" | "alsa" | "asound" | "pulse" | "pulse-simple" | "drm" | "v4l2" | "v4l1" | "v4lconvert" | "xext" | "xv" | "xfixes" | "xrandr" | "xrender" | "xinerama" | "xcursor" | "xi" | "xkbcommon" | "xshmfence" | "vdpau" | "udev" | "cap" | "acl" | "attr" | "richacl" | "selinux" | "bsd" | "gnu" | "regex" | "md" | "bcm_host" | "vcos" | "sndio" | "rockchip_mpp" | "iec61883" | "raw1394" | "avc1394" | "rom1394" | "dc1394-2" | "dc1394" | "cdio_paranoia" | "cdio_cdda" | "icucore" | "execinfo" | "kvm" | "procstat" | "util" | "watt" | "gbm" | "va-drm" | "va-x11" | "pipewire-0.3" | "libpipewire-0.3" | "dbus-1" | "gio-unix-2.0" | "inotify" | "uring"
+            "xft" | "xpm" | "xt" | "xmu" | "xaw" | "xaw7" | "xss" | "xtst" | "xcomposite" | "xdamage" | "xxf86vm" | "xau" | "xdmcp" | "ice" | "sm" | "alsa" | "asound" | "pulse" | "pulse-simple" | "drm" | "v4l2" | "v4l1" | "v4lconvert" | "xext" | "xv" | "xfixes" | "xrandr" | "xrender" | "xinerama" | "xcursor" | "xi" | "xkbcommon" | "xshmfence" | "vdpau" | "udev" | "cap" | "acl" | "attr" | "richacl" | "selinux" | "bsd" | "gnu" | "regex" | "md" | "bcm_host" | "vcos" | "sndio" | "rockchip_mpp" | "iec61883" | "raw1394" | "avc1394" | "rom1394" | "dc1394-2" | "dc1394" | "cdio_paranoia" | "cdio_cdda" | "icucore" | "execinfo" | "kvm" | "procstat" | "util" | "watt" | "gbm" | "va-drm" | "va-x11" | "pipewire-0.3" | "libpipewire-0.3" | "dbus-1" | "gio-unix-2.0" | "inotify" | "uring" | "smbclient"
         )
 }
 
@@ -1170,14 +1170,19 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
         "pcre2posix" | "pcre2-posix" | "libpcre2-posix" => ("pcre2", "pcre2"),
         "pcreposix" | "libpcreposix" => ("pcre", "pcre"),
         "bsdxml" => ("expat", "expat"),
+        "whisper" | "whisper-cpp" | "whisper.cpp" => ("whisper.cpp", "whisper-cpp"),
         _ => return None,
     })
 }
 
-/// conda-forge's name for a library known by another (`flac`, `sqlite3`),
-/// if it is among `names`.
+/// conda-forge's name for a library or tool known by another (`flac`,
+/// `sqlite3`, `bison`), if it is among `names`.
 pub fn conda_name(n: &str, names: &[String]) -> Option<String> {
-    let found = alias(&n.to_ascii_lowercase())?.0;
+    let found = match n.to_ascii_lowercase().as_str() {
+        // Only the port for Windows: `install::usual_name` has the rest.
+        "bison" | "flex" => "winflexbison",
+        n => alias(n)?.0,
+    };
     (found != n && names.binary_search_by(|x| x.as_str().cmp(found)).is_ok()).then(|| found.to_string())
 }
 
@@ -1225,6 +1230,8 @@ fn candidates(n: &str) -> Vec<String> {
 pub enum Source {
     CondaForge,
     Vcpkg,
+    /// A recipe of organic's own ([`crate::ports`]).
+    Organic,
 }
 
 /// conda-forge names a want could resolve to (to look up before resolving).
@@ -1288,7 +1295,7 @@ fn want_keys(w: &Want) -> Vec<String> {
 
 /// The package `organic add` should install for a want: for each name the
 /// build accepts, in order, a conda-forge package (not a Python one), else
-/// a vcpkg port.
+/// a vcpkg port; else a recipe of organic's own.
 pub fn resolve(w: &Want, conda: &[String], vcpkg: &[String], python: &HashSet<String>) -> Option<(String, Source)> {
     let in_conda = |c: &str| conda.binary_search(&c.to_string()).is_ok() && !python.contains(c);
     let in_vcpkg = |c: &str| vcpkg.binary_search(&c.to_string()).is_ok();
@@ -1310,7 +1317,7 @@ pub fn resolve(w: &Want, conda: &[String], vcpkg: &[String], python: &HashSet<St
             return Some((c.clone(), Source::Vcpkg));
         }
     }
-    None
+    want_keys(w).iter().find_map(|k| crate::ports::find(k)).map(|p| (p.to_string(), Source::Organic))
 }
 
 // ------------------------------------------------------------ what's here
@@ -1678,6 +1685,9 @@ enabled frei0r            && require_headers "frei0r.h"
         assert_eq!(r(&w(Kind::Cmake, &["LDAP"])), None);
         // The first name the build accepts is tried everywhere first.
         assert_eq!(r(&w(Kind::Cmake, &["WolfSSL", "zlib"])), Some(("wolfssl".into(), Source::Vcpkg)));
+        // Only organic has a recipe for it.
+        assert_eq!(r(&w(Kind::Pkg, &["opencore-amrnb"])), Some(("opencore-amr".into(), Source::Organic)));
+        assert_eq!(r(&w(Kind::Lib, &["nobodyhasthis"])), None);
         assert!(unix_only("alsa") && unix_only("libdrm") && unix_only("xcb-shm") && !unix_only("zlib"));
     }
 
@@ -1686,7 +1696,8 @@ enabled frei0r            && require_headers "frei0r.h"
         for (conda, vcpkg) in [("libabseil", "abseil"), ("lz4-c", "lz4"), ("libboost-devel", "boost"), ("liblzma-devel", "liblzma"), ("libtiff", "tiff"), ("fmt", "fmt"), ("tbb-devel", "tbb"), ("libprotobuf", "protobuf"), ("opencv", "opencv")] {
             assert_eq!(vcpkg_name(conda), vcpkg, "{conda}");
         }
-        let names: Vec<String> = ["libflac", "libsqlite", "zlib"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<String> = ["libflac", "libsqlite", "winflexbison", "zlib"].iter().map(|s| s.to_string()).collect();
         assert_eq!((conda_name("FLAC", &names).as_deref(), conda_name("zlib", &names), conda_name("curl", &names)), (Some("libflac"), None, None));
+        assert_eq!((conda_name("bison", &names).as_deref(), conda_name("bison", &[])), (Some("winflexbison"), None));
     }
 }

@@ -403,14 +403,9 @@ impl Env {
             files.push(e.path.clone());
             paths_data.push(Value::Obj(vec![("_path".into(), Value::Str(e.path.clone())), ("path_type".into(), Value::Str(kind.into()))]));
         }
-        // Unix-style `-lfoo` means foo.lib to MSVC, but many packages ship
-        // libfoo.lib: add foo.lib as an alias when nothing has that name.
+        // Add the name builds use when nothing has it.
         for f in files.clone() {
-            let Some(rest) = f.strip_prefix("Library/lib/") else { continue };
-            if rest.contains('/') || rest.len() < 8 || !rest[..3].eq_ignore_ascii_case("lib") || !rest.to_ascii_lowercase().ends_with(".lib") {
-                continue;
-            }
-            let alias = format!("Library/lib/{}", &rest[3..]);
+            let Some(alias) = usual_name(&f) else { continue };
             let (src, dst) = (self.prefix.join(&f), self.prefix.join(&alias));
             if dst.exists() || files.iter().any(|x| x.eq_ignore_ascii_case(&alias)) {
                 continue;
@@ -540,9 +535,31 @@ pub fn fmt_time(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// The name builds use for a file that packages call something else.
+/// Unix-style `-lfoo` means foo.lib to MSVC, but many packages ship
+/// libfoo.lib; winflexbison calls its programs win_bison and win_flex.
+fn usual_name(f: &str) -> Option<String> {
+    if let Some(p) = f.strip_prefix("Library/bin/win_") {
+        return matches!(p, "bison.exe" | "flex.exe").then(|| format!("Library/bin/{p}"));
+    }
+    let rest = f.strip_prefix("Library/lib/")?;
+    let lib = !rest.contains('/') && rest.len() >= 8 && rest.get(..3)?.eq_ignore_ascii_case("lib") && rest.to_ascii_lowercase().ends_with(".lib");
+    lib.then(|| format!("Library/lib/{}", &rest[3..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usual_names() {
+        let n = |f| usual_name(f).unwrap_or_default();
+        assert_eq!(n("Library/lib/libmp3lame.lib"), "Library/lib/mp3lame.lib");
+        assert_eq!(n("Library/bin/win_bison.exe"), "Library/bin/bison.exe");
+        for f in ["Library/lib/z.lib", "Library/lib/lib.lib", "Library/lib/cmake/libx.lib", "Library/bin/win_x.exe", "Library/lib/üüü.lib"] {
+            assert_eq!(n(f), "", "{f}");
+        }
+    }
 
     #[test]
     fn no_hash_no_install() {

@@ -1,0 +1,13 @@
+{
+  "name": "libbs2b",
+  "version-string": "3.1.0",
+  "description": "Bauer stereophonic-to-binaural filter for headphones",
+  "homepage": "https://sourceforge.net/projects/bs2b/",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

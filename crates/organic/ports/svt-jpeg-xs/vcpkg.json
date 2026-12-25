@@ -1,0 +1,14 @@
+{
+  "name": "svt-jpeg-xs",
+  "version-string": "0.10.0",
+  "description": "JPEG XS encoder and decoder (Intel)",
+  "homepage": "https://github.com/OpenVisualCloud/SVT-JPEG-XS",
+  "license": "BSD-2-Clause-Patent",
+  "supports": "x64",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

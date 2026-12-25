@@ -1,0 +1,13 @@
+{
+  "name": "vidstab",
+  "version-string": "1.1.2",
+  "description": "Video stabilization",
+  "homepage": "https://github.com/georgmartius/vid.stab",
+  "license": "GPL-2.0-or-later",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

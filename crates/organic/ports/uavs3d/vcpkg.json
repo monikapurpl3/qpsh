@@ -1,0 +1,14 @@
+{
+  "name": "uavs3d",
+  "version-string": "1.2",
+  "description": "AVS3 video decoder",
+  "homepage": "https://github.com/uavs3/uavs3d",
+  "license": "BSD-4-Clause",
+  "supports": "x64",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

@@ -124,8 +124,24 @@ pub fn deny(dirs: &[&Path]) -> Result<bool, String> {
 }
 
 /// The folders whose trust decides about a prefix found in `project`: the
-/// one the tool made, and the project's.
+/// ones a tool made around it, and the project's. (vcpkg works in a folder
+/// inside `.organic`, which is a project of its own to it.)
 pub fn deciding<'a>(root: &'a Path, project: &'a Path) -> Vec<&'a Path> {
     let made = |p: &&Path| p.file_name().is_some_and(|n| [".organic", ".pixi", "vcpkg_installed"].iter().any(|m| n.eq_ignore_ascii_case(m)));
-    root.ancestors().take_while(|p| *p != project).filter(made).chain([project]).collect()
+    root.ancestors().filter(made).chain([project]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_decides() {
+        let p = |s: &str| s.replace('\\', "/");
+        let d = |root: &str, project: &str| deciding(Path::new(root), Path::new(project)).iter().map(|x| p(&x.to_string_lossy())).collect::<Vec<_>>();
+        assert_eq!(d("C:/x/.organic/env/Library", "C:/x"), ["C:/x/.organic", "C:/x"]);
+        assert_eq!(d("C:/x/vcpkg_installed/x64-windows", "C:/x"), ["C:/x/vcpkg_installed", "C:/x"]);
+        let v = "C:/x/.organic/vcpkg-gnu";
+        assert_eq!(d(&format!("{v}/vcpkg_installed/t"), v), [&format!("{v}/vcpkg_installed"), "C:/x/.organic", v]);
+    }
 }
