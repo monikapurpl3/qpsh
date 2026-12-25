@@ -121,6 +121,20 @@ unsafe extern "system" {
     fn WideCharToMultiByte(cp: u32, flags: u32, w: *const u16, wn: i32, s: *mut u8, n: i32, def: *const u8, used: *mut i32) -> i32;
 }
 
+fn memory() -> Option<MemStatus> {
+    // SAFETY: plain numbers; the structure has its size in it.
+    unsafe {
+        let mut m: MemStatus = std::mem::zeroed();
+        m.len = std::mem::size_of::<MemStatus>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m)
+    }
+}
+
+/// Free and total physical memory, and what can still be committed.
+pub(crate) fn free_memory() -> Option<(u64, u64, u64)> {
+    memory().map(|m| (m.avail_phys, m.total_phys, m.avail_page))
+}
+
 const INVALID: H = -1isize as H;
 
 struct Console {
@@ -1093,12 +1107,10 @@ pub fn free(args: &[String], ctx: &mut Ctx) -> i32 {
             _ => {}
         }
     }
-    let mut m: MemStatus = unsafe { std::mem::zeroed() };
-    m.len = std::mem::size_of::<MemStatus>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+    let Some(m) = memory() else {
         err(ctx.stderr, "free", "cannot read memory status");
         return 1;
-    }
+    };
     let mut p = PerfInfo { cb: std::mem::size_of::<PerfInfo>() as u32, ..Default::default() };
     let cache = if unsafe { K32GetPerformanceInfo(&mut p, p.cb) } != 0 { (p.system_cache * p.page_size) as u64 } else { 0 };
     let total = m.total_phys;

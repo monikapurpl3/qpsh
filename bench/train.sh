@@ -142,6 +142,7 @@ text_work() {
   awk -F, '$4 == "failed" { t += $3; m[substr($5, 1, 7)]++ } END { printf "%.2f %d\n", t, length(m) }' rows.csv
   awk '{ gsub(/[aeiou]/, "#"); $3 = toupper($3); if (/_[0-9]+$/) print }' small.txt | wc -l
   sort words2.txt | tail -1
+  sort -S 1M words2.txt | tail -1
   sort -t, -k3,3n rows.csv | head -1
   sort -k2,2 -k1,1nr words.txt | uniq -f1 | wc -l
   cut -d, -f2,4 rows.csv | sort -u | wc -l
