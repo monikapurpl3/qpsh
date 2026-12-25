@@ -412,6 +412,12 @@ impl Interp<'_, '_, '_> {
             Some(e) => self.place_of(e)?,
             None => crate::interp::Place::Field(0),
         };
+        if let crate::interp::Place::Field(i) = place {
+            // The field exists from here on, also when nothing gets replaced.
+            if i > self.nf() {
+                self.grow_nf(i);
+            }
+        }
         let target = self.place_get(&place).to_str(&self.convfmt);
         let (out, count) = substitute(&re, &target, if global { 0 } else { 1 }, |out, (a, b), _| expand_sub(out, &repl, &target[a..b]));
         if count > 0 {

@@ -38,6 +38,8 @@ pub enum Kind {
     Organic,
     /// organic's global environment (`organic add -g`).
     Global,
+    /// What organic built itself (`[source]` in organic.toml).
+    Source,
 }
 
 impl Kind {
@@ -50,6 +52,7 @@ impl Kind {
             Kind::Explicit => "ORGANIC_PREFIX",
             Kind::Organic => "organic",
             Kind::Global => "organic (global)",
+            Kind::Source => "organic (source)",
         }
     }
 }
@@ -299,7 +302,10 @@ fn own_prefixes(dir: &Path, kind: Kind, source: &str, env: &[(String, String)], 
     let msvc = if own.is_none() { built(Family::Msvc) } else { None };
     let lib = dir.join("env").join("Library");
     let conda = lib.fast_dir().then(|| Prefix { kind, root: lib, detail: String::new(), source: source.to_string() });
-    own.into_iter().chain(conda).chain(msvc).collect()
+    // Last: Conan brings libraries that the others may have too.
+    let root = dir.join(family.source_dir());
+    let sources = root.fast_dir().then(|| Prefix { kind: Kind::Source, root, detail: String::new(), source: source.to_string() });
+    own.into_iter().chain(conda).chain(msvc).chain(sources).collect()
 }
 
 /// The prefixes that don't depend on the directory: the active conda
@@ -543,6 +549,8 @@ pub const VARS: &[VarSpec] = &[
     VarSpec { name: "C_INCLUDE_PATH", backslashes: false },
     VarSpec { name: "CPLUS_INCLUDE_PATH", backslashes: false },
     VarSpec { name: "LIBRARY_PATH", backslashes: false },
+    // autoconf's macros, for autoreconf.
+    VarSpec { name: "ACLOCAL_PATH", backslashes: false },
 ];
 
 /// Entries each variable gets from these prefixes (to prepend, in order).
@@ -560,6 +568,7 @@ pub fn entries(prefixes: &[Prefix]) -> Vec<(&'static str, Vec<String>)> {
                     "INCLUDE" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" => p.include_dirs(),
                     "LIB" | "LIBRARY_PATH" => p.lib_dirs(),
                     "PKG_CONFIG_PATH" => p.pkgconfig_dirs(),
+                    "ACLOCAL_PATH" => p.existing(&["share/aclocal"]),
                     _ => vec![p.root.clone()],
                 };
                 list.extend(dirs.iter().map(|d| fmt(d, v.backslashes)));

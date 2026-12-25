@@ -65,8 +65,9 @@ fn fix_exp(out: &mut Vec<u8>, from: usize, upper: bool) {
 }
 
 fn nonfinite(out: &mut Vec<u8>, x: f64, f: &Spec, upper: bool) {
+    // Always with a sign, as in gawk: that is how they are read back, too.
     let start = out.len();
-    sign_of(out, x.is_sign_negative(), f);
+    out.push(if x.is_sign_negative() { b'-' } else { b'+' });
     let body = out.len();
     let s: &[u8] = match (x.is_nan(), upper) {
         (true, false) => b"nan",
@@ -160,7 +161,7 @@ fn fmt_float(out: &mut Vec<u8>, x: f64, conv: u8, f: &Spec) {
         return;
     }
     let start = out.len();
-    sign_of(out, x.is_sign_negative() && x != 0.0, f);
+    sign_of(out, x.is_sign_negative(), f);
     let body = out.len();
     let m = x.abs();
     let prec = f.prec.unwrap_or(6).min(MAXW);
@@ -180,7 +181,7 @@ fn fmt_float(out: &mut Vec<u8>, x: f64, conv: u8, f: &Spec) {
 
 fn fmt_int(out: &mut Vec<u8>, x: f64, conv: u8, f: &Spec) {
     if !x.is_finite() {
-        nonfinite(out, x, f, false);
+        nonfinite(out, x, f, conv == b'X');
         return;
     }
     let x = x.trunc();
@@ -200,7 +201,12 @@ fn fmt_int(out: &mut Vec<u8>, x: f64, conv: u8, f: &Spec) {
     } else {
         (false, None)
     };
-    if signed || mag.is_none() {
+    if !signed && mag.is_none() {
+        // Doesn't fit: gawk shows it as %g would.
+        fmt_float(out, x, b'g', f);
+        return;
+    }
+    if signed {
         sign_of(out, neg, f);
     }
     let mut body = out.len();
@@ -359,7 +365,8 @@ pub fn sprintf(out: &mut Vec<u8>, fmt: &[u8], args: &[Value], convfmt: &[u8]) {
                 };
                 match num {
                     Some(x) => {
-                        let c = if x.is_finite() && x >= 0.0 { x as u64 } else { 0 };
+                        // Out of range is no character: the lowest byte.
+                        let c = if x.abs() < 9.2e18 { x as i64 as u64 } else { 0 };
                         if c < 128 {
                             tmp.push(c as u8);
                         } else if c <= 0x10ffff && char::from_u32(c as u32).is_some() {
@@ -370,7 +377,9 @@ pub fn sprintf(out: &mut Vec<u8>, fmt: &[u8], args: &[Value], convfmt: &[u8]) {
                     }
                     None => {
                         let s = v.to_str(convfmt);
-                        if !s.is_empty() {
+                        if s.is_empty() {
+                            tmp.push(0);
+                        } else {
                             let l = crate::util::char_len_at(&s, 0).min(s.len());
                             tmp.extend_from_slice(&s[..l]);
                         }

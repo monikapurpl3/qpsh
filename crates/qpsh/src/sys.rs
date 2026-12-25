@@ -233,6 +233,10 @@ unsafe extern "system" {
     fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut CONSOLE_SCREEN_BUFFER_INFO) -> BOOL;
     fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     fn GetCurrentProcessId() -> u32;
+    fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(job: HANDLE, class: i32, info: *const c_void, len: u32) -> BOOL;
+    fn QueryInformationJobObject(job: HANDLE, class: i32, info: *mut c_void, len: u32, got: *mut u32) -> BOOL;
     fn SetConsoleTitleW(t: *const u16) -> BOOL;
     fn GetConsoleTitleW(t: *mut u16, n: u32) -> u32;
     fn GetFileAttributesW(p: *const u16) -> u32;
@@ -368,7 +372,13 @@ pub fn pipe(size: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     unsafe { Ok((OwnedHandle::from_raw_handle(r as RawHandle), OwnedHandle::from_raw_handle(w as RawHandle))) }
 }
 
+/// Read; a thread that gets killed while it waits is told the input ended.
 pub fn read(h: HANDLE, buf: &mut [u8]) -> io::Result<usize> {
+    let r = qcore::signals::waiting(|| pipe_available(h) != Some(0), || read_now(h, buf));
+    Ok(r?.unwrap_or(0))
+}
+
+fn read_now(h: HANDLE, buf: &mut [u8]) -> io::Result<usize> {
     let mut n: u32 = 0;
     let len = buf.len().min(u32::MAX as usize) as u32;
     if unsafe { ReadFile(h, buf.as_mut_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
@@ -382,7 +392,27 @@ pub fn read(h: HANDLE, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n as usize)
 }
 
+/// Write; for a thread that gets killed while it waits, the pipe is broken.
 pub fn write(h: HANDLE, buf: &[u8]) -> io::Result<usize> {
+    let r = qcore::signals::waiting(|| pipe_space(h).is_none_or(|n| n as usize >= buf.len()), || write_now(h, buf));
+    r?.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+}
+
+/// How much fits into a pipe now; None: not a pipe.
+fn pipe_space(h: HANDLE) -> Option<u32> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(h: HANDLE, status: *mut [usize; 2], info: *mut [u32; 10], len: u32, class: i32) -> i32;
+    }
+    const FILE_PIPE_LOCAL_INFORMATION: i32 = 24;
+    const WRITE_QUOTA_AVAILABLE: usize = 7;
+    let (mut status, mut info) = ([0usize; 2], [0u32; 10]);
+    // SAFETY: the buffers have the sizes this class of information needs.
+    let r = unsafe { NtQueryInformationFile(h, &mut status, &mut info, 40, FILE_PIPE_LOCAL_INFORMATION) };
+    (r >= 0).then_some(info[WRITE_QUOTA_AVAILABLE])
+}
+
+fn write_now(h: HANDLE, buf: &[u8]) -> io::Result<usize> {
     let mut n: u32 = 0;
     let len = buf.len().min(u32::MAX as usize) as u32;
     if unsafe { WriteFile(h, buf.as_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
@@ -916,6 +946,62 @@ pub struct Child {
     /// An elevated process, which this one may not end: writing a signal's
     /// number here makes it end itself (doas.rs).
     pub end: Option<OwnedHandle>,
+    /// The job it runs in, for a program that may `exec` (SpawnReq::execs).
+    pub job: Option<OwnedHandle>,
+    /// What it became by that, known once it has ended.
+    pub next: std::sync::OnceLock<Option<Box<Child>>>,
+}
+
+impl Child {
+    pub fn new(handle: OwnedHandle, pid: u32) -> Child {
+        Child { handle, pid, end: None, job: None, next: std::sync::OnceLock::new() }
+    }
+
+    /// `exec` in a Windows program (Perl's, from the C library) starts the
+    /// new program and ends this one with status 0 at once: the program
+    /// started within its last moments, by it and still running. Call it
+    /// when this one has ended.
+    fn next(&self) -> Option<&Child> {
+        self.next.get_or_init(|| self.find_next().map(Box::new)).as_deref()
+    }
+
+    fn find_next(&self) -> Option<Child> {
+        const BASIC_PROCESS_ID_LIST: i32 = 3;
+        const LAST_MOMENTS: u64 = 1_000_000; // 0.1 s
+        let job = self.job.as_ref()?;
+        let times = |h: HANDLE| {
+            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            // SAFETY: `h` is open and the four are ours.
+            (unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0).then(|| (c.as_u64(), e.as_u64()))
+        };
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the ids.
+        let mut list = [0usize; 65];
+        // SAFETY: the buffer is as long as said.
+        if unsafe { QueryInformationJobObject(raw(job), BASIC_PROCESS_ID_LIST, list.as_mut_ptr().cast(), std::mem::size_of_val(&list) as u32, std::ptr::null_mut()) } == 0 {
+            return None;
+        }
+        let n = list[0] >> 32;
+        if n == 0 {
+            return None;
+        }
+        let ended = times(raw(&self.handle))?.1;
+        list[1..].iter().take(n).filter_map(|&pid| {
+            const ACCESS: u32 = 0x0010_0000 | 0x1000 | 0x0001; // synchronize, query limited, terminate
+            // SAFETY: a plain call; the handle is owned from here on.
+            let h = unsafe { OpenProcess(ACCESS, 0, pid as u32) };
+            if h.is_null() {
+                return None;
+            }
+            let c = Child::new(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) }, pid as u32);
+            // PROCESS_BASIC_INFORMATION; the parent's id is the last member.
+            let mut info = [0usize; 6];
+            unsafe { NtQueryInformationProcess(h, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+            let started = times(h)?.0;
+            (info[5] as u32 == self.pid && started <= ended && ended - started < LAST_MOMENTS).then_some((started, c))
+        })
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, c)| c)
+    }
 }
 
 unsafe impl Send for Child {}
@@ -944,6 +1030,9 @@ impl Child {
     pub fn wait(&self) -> u32 {
         let h = raw(&self.handle);
         unsafe { WaitForSingleObject(h, INFINITE) };
+        if let Some(n) = self.next() {
+            return n.wait();
+        }
         self.exit_code().unwrap_or(1)
     }
 
@@ -951,7 +1040,13 @@ impl Child {
     pub fn wait_timeout(&self, ms: u32) -> Option<u32> {
         let h = raw(&self.handle);
         let r = unsafe { WaitForSingleObject(h, ms) };
-        if r == WAIT_TIMEOUT { None } else { Some(self.exit_code().unwrap_or(1)) }
+        if r == WAIT_TIMEOUT {
+            return None;
+        }
+        match self.next() {
+            Some(n) => n.wait_timeout(ms),
+            None => Some(self.exit_code().unwrap_or(1)),
+        }
     }
 
     pub fn exit_code(&self) -> Option<u32> {
@@ -981,6 +1076,9 @@ impl Child {
         if let Some(end) = &self.end {
             let _ = write(raw(end), &[n as u8]);
             return;
+        }
+        if let Some(Some(next)) = self.next.get() {
+            return next.terminate(n);
         }
         unsafe { TerminateProcess(raw(&self.handle), 128 + n) };
     }
@@ -1099,6 +1197,26 @@ pub struct SpawnReq<'a> {
     pub stdout: Option<HANDLE>,
     pub stderr: Option<HANDLE>,
     pub new_group: bool,
+    /// A program that may replace itself by another (see Child::next).
+    pub execs: bool,
+}
+
+/// A job for a program that may `exec`. Programs in it can leave it.
+fn exec_job() -> Option<OwnedHandle> {
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const LIMIT_BREAKAWAY_OK: u64 = 0x800;
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION; LimitFlags is at offset 16.
+    let mut limits = [0u64; 18];
+    limits[2] = LIMIT_BREAKAWAY_OK;
+    // SAFETY: plain calls; the handle is owned from here on.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        SetInformationJobObject(job, EXTENDED_LIMIT_INFORMATION, limits.as_ptr().cast(), std::mem::size_of_val(&limits) as u32);
+        Some(OwnedHandle::from_raw_handle(job as RawHandle))
+    }
 }
 
 /// Create a process that inherits exactly its three std handles.
@@ -1124,10 +1242,10 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
     let list: Vec<HANDLE> = dups.iter().map(raw).collect();
 
     let mut size: usize = 0;
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
     let mut attr_buf: Vec<u8> = vec![0; size.max(64)];
     let attrs = attr_buf.as_mut_ptr() as *mut c_void;
-    if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(attrs, 2, 0, &mut size) } == 0 {
         return Err(last_err());
     }
     struct AttrGuard(*mut c_void);
@@ -1151,6 +1269,13 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
         } == 0
     {
         return Err(last_err());
+    }
+    let job = if req.execs { exec_job() } else { None };
+    let jobs = job.as_ref().map(raw);
+    if let Some(j) = &jobs {
+        const JOB_LIST: usize = 0x0002_000D;
+        // SAFETY: `jobs` outlives the list.
+        unsafe { UpdateProcThreadAttribute(attrs, 0, JOB_LIST, (j as *const HANDLE).cast(), std::mem::size_of::<HANDLE>(), std::ptr::null_mut(), std::ptr::null_mut()) };
     }
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -1191,7 +1316,7 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
         return Err(e);
     }
     unsafe { CloseHandle(pi.hThread) };
-    Ok(Child { handle: unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pid: pi.dwProcessId, end: None })
+    Ok(Child { job, ..Child::new(unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pi.dwProcessId) })
 }
 
 /// Build a UTF-16 environment block from (key, value) pairs.
@@ -1276,6 +1401,13 @@ pub fn console_char_wait(h: HANDLE, timeout: std::time::Duration) -> bool {
             return false;
         }
     }
+}
+
+/// Look at what waits in a pipe without taking it; 0 when nothing does.
+pub fn pipe_peek(h: HANDLE, buf: &mut [u8]) -> usize {
+    let mut n = 0u32;
+    // SAFETY: a valid handle, and a buffer of the length given.
+    if unsafe { PeekNamedPipe(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut(), std::ptr::null_mut()) } != 0 { n as usize } else { 0 }
 }
 
 /// Bytes available to read on a pipe without blocking (None if not a pipe).

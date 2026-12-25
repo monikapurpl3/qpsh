@@ -1,7 +1,10 @@
 //! `organic scan`: read a project's build files (CMake, Meson, autoconf,
 //! hand-written configure scripts, makefiles), list the libraries it can
 //! use, say which are already available and what `organic add` would
-//! install for the others (a conda-forge package, else a vcpkg port).
+//! install for the others (a conda-forge package, else a vcpkg port, else
+//! what [`crate::sources`] finds). Where the project itself says where a
+//! library's source is (FetchContent, ExternalProject, CPM, Meson's wraps),
+//! that counts too.
 //!
 //! This reads the files, it doesn't run them: it finds `find_package`,
 //! `pkg_check_modules`, `dependency()`, `PKG_CHECK_MODULES`, `AC_CHECK_LIB`,
@@ -45,6 +48,33 @@ pub struct Scan {
     pub wants: Vec<Want>,
     /// Programs the build looks for (find_package(Perl) ...), not libraries.
     pub tools: Vec<String>,
+    /// Libraries whose source the build files name: (name, `[source]` spec).
+    pub declared: Vec<(String, String)>,
+    /// The oldest version it takes of what it asks for: (name, version).
+    pub least: Vec<(String, String)>,
+}
+
+impl Scan {
+    /// The version that a library of one of these names has to have.
+    pub fn least_of(&self, names: &[String]) -> Option<&str> {
+        use crate::sources::norm;
+        self.least.iter().filter(|(n, _)| names.iter().any(|m| norm(m) == norm(n))).map(|(_, v)| v.as_str()).max_by(|a, b| crate::conda::Version::parse(a).cmp(&crate::conda::Version::parse(b)))
+    }
+}
+
+/// `foo >= 1.2`, `foo>=1.2` and Meson's `'foo', version: '>= 1.2'`.
+fn least_versions(t: &str, out: &mut Vec<(String, String)>) {
+    for (i, _) in t.match_indices(">=") {
+        let line = t[..i].rfind('\n').map_or(0, |n| n + 1);
+        let before = t[line..i].trim_end_matches([' ', '\t', '\'', '"', '[']);
+        let before = before.strip_suffix("version:").unwrap_or(before).trim_end_matches([' ', '\t', '\'', '"', ',']);
+        let name = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || "-_.+".contains(c))).next().unwrap_or("");
+        let after = t[i + 2..].trim_start_matches([' ', '\t']);
+        let version = &after[..after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(after.len())];
+        if name.starts_with(|c: char| c.is_ascii_alphabetic()) && version.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push((name.to_string(), version.to_string()));
+        }
+    }
 }
 
 // ------------------------------------------------------------ files
@@ -108,7 +138,7 @@ pub fn scan(root: &Path) -> Scan {
             !(l == "makefile" || l == "gnumakefile" || l.ends_with(".mk"))
         });
     }
-    let mut s = Scan { files: Vec::new(), wants: Vec::new(), tools: Vec::new() };
+    let mut s = Scan { files: Vec::new(), wants: Vec::new(), tools: Vec::new(), declared: wraps(&root.join("subprojects")), least: Vec::new() };
     // CMake Find modules shipped with the project say which pkg-config
     // modules and libraries stand behind find_package(Name).
     let mut find_modules: HashMap<String, Vec<String>> = HashMap::new();
@@ -155,6 +185,7 @@ pub fn scan(root: &Path) -> Scan {
     for (f, t) in &texts {
         let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
         let l = f.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        least_versions(t, &mut s.least);
         let before = s.wants.len() + s.tools.len();
         if l == "cmakelists.txt" || l.ends_with(".cmake") {
             scan_cmake(&rel, t, &find_modules, &cmake_options, &mut s);
@@ -173,6 +204,8 @@ pub fn scan(root: &Path) -> Scan {
     }
     s.tools.sort();
     s.tools.dedup();
+    s.declared.sort();
+    s.declared.dedup_by(|a, b| a.0 == b.0);
     s
 }
 
@@ -425,6 +458,7 @@ fn scan_cmake(file: &str, t: &str, find_modules: &HashMap<String, Vec<String>>, 
             cd.iter().enumerate().find(|(i, w)| (options.contains(*w) || looks_like_option(w)) && !(*i > 0 && cd[i - 1] == "NOT")).map(|(_, w)| w.clone())
         });
         let conditional = !conds.is_empty() || functions > 0;
+        s.declared.extend(declared(&c));
         match c.name.as_str() {
             "find_package" => {
                 let Some(name) = c.args.first().cloned() else { continue };
@@ -476,6 +510,98 @@ fn scan_cmake(file: &str, t: &str, find_modules: &HashMap<String, Vec<String>>, 
             _ => {}
         }
     }
+}
+
+/// The options a CMakeLists.txt has (`option`, `cmake_dependent_option`).
+pub fn cmake_options(t: &str) -> Vec<String> {
+    let mut v: Vec<String> = cmake_commands(t).into_iter().filter(|c| c.name == "option" || c.name == "cmake_dependent_option").filter_map(|c| c.args.into_iter().next()).filter(|o| !o.contains('$')).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The options in a meson.options file, with their types.
+pub fn meson_options(t: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (i, _) in t.match_indices("option(") {
+        let Some((args, _)) = balanced(t, i + 6, b"'") else { continue };
+        let Some(name) = args.split('\'').nth(1) else { continue };
+        let kind = args.split("type").nth(1).and_then(|k| k.split('\'').nth(1)).unwrap_or("");
+        out.push((name.to_string(), kind.to_string()));
+    }
+    out
+}
+
+/// Where a CMake command that gets a library's source has it from, as a
+/// `[source]` spec: FetchContent_Declare, ExternalProject_Add, CPM.
+fn declared(c: &Cmd) -> Option<(String, String)> {
+    let mut a: Vec<&str> = c.args.iter().map(|s| s.as_str()).collect();
+    let short = c.name == "cpmaddpackage" && a.len() == 1;
+    // CPMAddPackage("gh:fmtlib/fmt#10.2.1"), ("gh:nlohmann/json@3.11.3")
+    if short || c.name == "cpmaddpackage" && a.first() == Some(&"URI") {
+        let uri = if short { a[0] } else { a.get(1)? };
+        let (host, rest) = uri.split_once(':')?;
+        let host = match host {
+            "gh" => "github.com",
+            "gl" => "gitlab.com",
+            "bb" => "bitbucket.org",
+            _ => return None,
+        };
+        let (repo, tag) = match (rest.split_once('#'), rest.split_once('@')) {
+            (Some((r, t)), _) => (r.split('@').next()?, t.to_string()),
+            (None, Some((r, v))) => (r, format!("v{v}")),
+            _ => return None,
+        };
+        return spec_of(repo.rsplit('/').next()?, &format!("https://{host}/{repo}.git"), &tag, "");
+    }
+    if !matches!(c.name.as_str(), "cpmaddpackage" | "fetchcontent_declare" | "externalproject_add") {
+        return None;
+    }
+    let name = if c.name == "cpmaddpackage" { a.iter().position(|w| *w == "NAME").and_then(|i| a.get(i + 1).copied())? } else { a.remove(0) };
+    let get = |k: &str| a.iter().position(|w| *w == k).and_then(|i| a.get(i + 1)).map(|v| v.to_string());
+    let hash = get("URL_HASH").and_then(|h| h.strip_prefix("SHA256=").map(|h| h.to_string())).unwrap_or_default();
+    let tag = get("GIT_TAG").or_else(|| get("VERSION").map(|v| format!("v{v}"))).unwrap_or_default();
+    if let Some(url) = get("URL") {
+        return spec_of(name, &url, "", &hash);
+    }
+    let repo = get("GIT_REPOSITORY").or_else(|| Some(format!("https://github.com/{}.git", get("GITHUB_REPOSITORY")?))).or_else(|| Some(format!("https://gitlab.com/{}.git", get("GITLAB_REPOSITORY")?)))?;
+    spec_of(name, &repo, &tag, "")
+}
+
+fn spec_of(name: &str, url: &str, tag: &str, sha256: &str) -> Option<(String, String)> {
+    use crate::source::Spec;
+    if [name, url, tag].iter().any(|s| s.contains('$')) || name.is_empty() {
+        return None;
+    }
+    let is_commit = tag.len() == 40 && tag.bytes().all(|c| c.is_ascii_hexdigit());
+    let text = match (tag, sha256) {
+        ("", "") => url.to_string(),
+        ("", h) => format!("{url}#sha256={h}"),
+        (t, _) if is_commit => format!("{url}{}#commit={t}", if url.ends_with(".git") { "" } else { ".git" }),
+        (t, _) => format!("{}@{t}", url.trim_end_matches('/')),
+    };
+    Some((name.to_ascii_lowercase(), Spec::parse(&text).ok()?.text()))
+}
+
+/// Meson's subprojects/*.wrap files.
+fn wraps(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_suffix(".wrap") else { continue };
+        let t = std::fs::read_to_string(e.path()).unwrap_or_default();
+        out.extend(wrap(name, &t));
+    }
+    out
+}
+
+fn wrap(name: &str, t: &str) -> Option<(String, String)> {
+    let get = |k: &str| t.lines().filter_map(|l| l.split_once('=')).find(|(n, _)| n.trim() == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    if !get("source_url").is_empty() {
+        return spec_of(name, &get("source_url"), "", &get("source_hash"));
+    }
+    let revision = get("revision");
+    spec_of(name, &get("url"), if revision.eq_ignore_ascii_case("head") { "" } else { &revision }, "")
 }
 
 fn looks_like_option(w: &str) -> bool {
@@ -1138,7 +1264,7 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
         "theora" | "theoradec" | "theoraenc" | "libtheora" => ("libtheora", "libtheora"),
         "speex" | "libspeex" => ("speex", "speex"),
         "openjp2" | "libopenjp2" | "openjpeg" => ("openjpeg", "openjpeg"),
-        "lcms2" | "lcms" => ("lcms2", "lcms2"),
+        "lcms2" | "lcms" | "little-cms2" | "little-cms" => ("lcms2", "lcms2"),
         "ass" | "libass" => ("libass", "libass"),
         "fribidi" => ("fribidi", "fribidi"),
         "fontconfig" => ("fontconfig", "fontconfig"),
@@ -1230,8 +1356,8 @@ fn candidates(n: &str) -> Vec<String> {
 pub enum Source {
     CondaForge,
     Vcpkg,
-    /// A recipe of organic's own ([`crate::ports`]).
-    Organic,
+    /// Neither has it: where it is, and its `[source]` spec.
+    Elsewhere(crate::sources::Place, String),
 }
 
 /// conda-forge names a want could resolve to (to look up before resolving).
@@ -1295,7 +1421,7 @@ fn want_keys(w: &Want) -> Vec<String> {
 
 /// The package `organic add` should install for a want: for each name the
 /// build accepts, in order, a conda-forge package (not a Python one), else
-/// a vcpkg port; else a recipe of organic's own.
+/// a vcpkg port.
 pub fn resolve(w: &Want, conda: &[String], vcpkg: &[String], python: &HashSet<String>) -> Option<(String, Source)> {
     let in_conda = |c: &str| conda.binary_search(&c.to_string()).is_ok() && !python.contains(c);
     let in_vcpkg = |c: &str| vcpkg.binary_search(&c.to_string()).is_ok();
@@ -1317,7 +1443,81 @@ pub fn resolve(w: &Want, conda: &[String], vcpkg: &[String], python: &HashSet<St
             return Some((c.clone(), Source::Vcpkg));
         }
     }
-    want_keys(w).iter().find_map(|k| crate::ports::find(k)).map(|p| (p.to_string(), Source::Organic))
+    None
+}
+
+/// The package for a library known by this name to somebody else (Homebrew's
+/// `jpeg-turbo`, `openssl@3`).
+pub fn resolve_name(n: &str, conda: &[String], vcpkg: &[String], python: &dyn Fn(&[String]) -> HashSet<String>) -> Option<(String, Source)> {
+    let w = want(Kind::Lib, vec![n.split('@').next().unwrap_or(n).to_string()], None, None, String::new(), "", 0);
+    let python = python(&conda_candidates(std::slice::from_ref(&w), conda));
+    resolve(&w, conda, vcpkg, &python)
+}
+
+/// Names to look for elsewhere.
+pub fn other_names(names: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in names.iter().flat_map(|n| candidates(n)) {
+        if !v.contains(&c) {
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// The places that have the version asked for before the others.
+pub fn new_enough(found: Vec<crate::sources::Found>, least: Option<&str>) -> Vec<crate::sources::Found> {
+    let Some(least) = least.map(crate::conda::Version::parse) else { return found };
+    let (mut new, old): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| crate::conda::Version::parse(f.version.trim_start_matches('v')).cmp(&least).is_ge());
+    new.extend(old);
+    new
+}
+
+/// Look for the libraries that neither conda-forge nor vcpkg has: in what
+/// the project says itself, then in the other indexes. Returns the indexes
+/// that couldn't be read.
+pub fn look_elsewhere(rows: &mut Vec<Row>, scan: &Scan) -> Vec<String> {
+    use crate::sources::{norm, Indexes, Place};
+    let mut open: Vec<&mut Row> = rows.iter_mut().filter(|r| r.have.is_none() && r.source.is_none()).collect();
+    for r in open.iter_mut() {
+        let names = other_names(&r.names);
+        if let Some((_, spec)) = scan.declared.iter().find(|(n, _)| names.iter().any(|m| norm(m) == norm(n))) {
+            r.source = Some(Source::Elsewhere(Place::Project, spec.clone()));
+        }
+    }
+    open.retain(|r| r.source.is_none());
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let ix = Indexes::load();
+    let work = std::sync::Mutex::new(open);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| loop {
+                let Some(r) = work.lock().unwrap().pop() else { break };
+                let names = other_names(&r.names);
+                if let Some(f) = new_enough(ix.find(&names, false), scan.least_of(&names)).into_iter().next() {
+                    r.name = f.name;
+                    r.source = Some(Source::Elsewhere(f.place, f.spec));
+                }
+            });
+        }
+    });
+    // Two modules of one library (opencore-amrnb and -amrwb).
+    let mut i = 1;
+    while i < rows.len() {
+        match rows[..i].iter().position(|r| r.name == rows[i].name && r.source == rows[i].source) {
+            Some(first) => {
+                let r = rows.remove(i);
+                rows[first].required |= r.required;
+                rows[first].asked.extend(r.asked);
+                rows[first].options.extend(r.options);
+            }
+            None => i += 1,
+        }
+    }
+    rows.sort_by(|a, b| (!a.required, &a.name).cmp(&(!b.required, &b.name)));
+    ix.failed.iter().map(|(p, e)| format!("{}: {e}", p.name())).collect()
 }
 
 // ------------------------------------------------------------ what's here
@@ -1367,6 +1567,9 @@ pub fn have(cwd: &Path, env: &[(String, String)]) -> Have {
                     h.cmake.insert(e.file_name().to_string_lossy().to_ascii_lowercase());
                 }
             }
+        }
+        if p.kind == crate::Kind::Source {
+            h.packages.extend(crate::source::installed(&p.root).into_iter().map(|(n, _)| n));
         }
         // conda-meta/<name>-<version>-<build>.json; vcpkg/info/<port>_<ver>_<triplet>.list
         if let Some(env_dir) = p.root.parent() {
@@ -1487,6 +1690,8 @@ pub fn unix_only_names(s: &Scan) -> Vec<String> {
 
 pub struct Row {
     pub name: String,
+    /// What the build calls it.
+    pub names: Vec<String>,
     pub source: Option<Source>,
     pub required: bool,
     pub options: Vec<String>,
@@ -1509,7 +1714,7 @@ pub fn rows(s: &Scan, conda: &[String], vcpkg: &[String], python: &HashSet<Strin
             continue;
         }
         let key = r.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| w.names[0].to_ascii_lowercase());
-        let row = by.entry(key.clone()).or_insert_with(|| Row { name: key, source: r.as_ref().map(|(_, s)| s.clone()), required: false, options: Vec::new(), asked: Vec::new(), have: None });
+        let row = by.entry(key.clone()).or_insert_with(|| Row { name: key, names: want_keys(w), source: r.as_ref().map(|(_, s)| s.clone()), required: false, options: Vec::new(), asked: Vec::new(), have: None });
         row.required |= w.required == Some(true);
         if let Some(o) = &w.option {
             if !row.options.contains(o) {
@@ -1533,11 +1738,21 @@ mod tests {
     use super::*;
 
     fn empty() -> Scan {
-        Scan { files: Vec::new(), wants: Vec::new(), tools: Vec::new() }
+        Scan { files: Vec::new(), wants: Vec::new(), tools: Vec::new(), declared: Vec::new(), least: Vec::new() }
     }
 
     fn find<'a>(s: &'a Scan, name: &str) -> Option<&'a Want> {
         s.wants.iter().find(|w| w.names[0] == name)
+    }
+
+    #[test]
+    fn oldest_versions() {
+        let mut v = Vec::new();
+        least_versions("require_pkg_config libsvtjpegxs \"SvtJpegxs >= 0.10.0\" x.h\npkg_check_modules(F REQUIRED fdk-aac>=2.0)\ndependency('glib-2.0', version: '>= 2.40')\nif(A VERSION_GREATER 3)\ntest $# >= 1\n", &mut v);
+        let v: Vec<String> = v.iter().map(|(n, v)| format!("{n} {v}")).collect();
+        assert_eq!(v, ["SvtJpegxs 0.10.0", "fdk-aac 2.0", "glib-2.0 2.40"]);
+        let s = Scan { least: vec![("SvtJpegxs".into(), "0.10.0".into()), ("svt-jpegxs".into(), "0.9".into())], ..empty() };
+        assert_eq!(s.least_of(&["libsvtjpegxs".into()]), Some("0.10.0"));
     }
 
     #[test]
@@ -1572,6 +1787,44 @@ find_package(Bar CONFIG)
         assert_eq!((f.kind, f.required), (Kind::Pkg, Some(true)));
         assert_eq!(find(&s, "lzo2").unwrap().names, vec!["lzo2", "liblzo2"]);
         assert_eq!(find(&s, "Bar").unwrap().required, Some(false));
+    }
+
+    #[test]
+    fn sources_in_build_files() {
+        let sum = "ab".repeat(32);
+        let commit = "cd".repeat(20);
+        let t = format!(r#"
+include(FetchContent)
+FetchContent_Declare(googletest URL https://github.com/google/googletest/archive/v1.15.2.zip URL_HASH SHA256={sum})
+FetchContent_Declare(
+  Catch2
+  GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+  GIT_TAG        v3.4.0 # or later
+)
+FetchContent_Declare(pinned GIT_REPOSITORY https://example.org/pinned GIT_TAG {commit})
+FetchContent_Declare(variable URL ${{URL}})
+FetchContent_Declare(local SOURCE_DIR ../x)
+ExternalProject_Add(ep URL http://example.org/ep.tgz)
+CPMAddPackage("gh:fmtlib/fmt#10.2.1")
+CPMAddPackage("gh:nlohmann/json@3.11.3")
+CPMAddPackage(NAME cxxopts GITHUB_REPOSITORY jarro2783/cxxopts VERSION 2.2.1 OPTIONS "A YES")
+"#);
+        let mut s = empty();
+        scan_cmake("CMakeLists.txt", &t, &HashMap::new(), &HashSet::new(), &mut s);
+        let got: Vec<(&str, &str)> = s.declared.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(got, [
+            ("googletest", &format!("https://github.com/google/googletest/archive/v1.15.2.zip#sha256={sum}")[..]),
+            ("catch2", "https://github.com/catchorg/Catch2.git@v3.4.0"),
+            ("pinned", &format!("https://example.org/pinned.git#commit={commit}")),
+            ("fmt", "https://github.com/fmtlib/fmt.git@10.2.1"),
+            ("json", "https://github.com/nlohmann/json.git@v3.11.3"),
+            ("cxxopts", "https://github.com/jarro2783/cxxopts.git@v2.2.1"),
+        ]);
+        let w = format!("[wrap-file]\ndirectory = x-1.0\nsource_url = https://example.org/x-1.0.tar.xz\nsource_filename = x-1.0.tar.xz\nsource_hash = {sum}\n\n[provide]\nx = x_dep\n");
+        assert_eq!(wrap("x", &w), Some(("x".into(), format!("https://example.org/x-1.0.tar.xz#sha256={sum}"))));
+        assert_eq!(wrap("y", "[wrap-git]\nurl = https://example.org/y.git\nrevision = head\ndepth = 1\n"), Some(("y".into(), "https://example.org/y.git".into())));
+        assert_eq!(cmake_options("option(A \"a\" ON)\nif(A)\ncmake_dependent_option(B b ON A OFF)\nendif()"), ["A", "B"]);
+        assert_eq!(meson_options("option('tests', type : 'boolean', value : true)\noption('demos', type: 'feature',\n  description: 'x (y)')"), [("tests".to_string(), "boolean".to_string()), ("demos".to_string(), "feature".to_string())]);
     }
 
     #[test]
@@ -1685,8 +1938,8 @@ enabled frei0r            && require_headers "frei0r.h"
         assert_eq!(r(&w(Kind::Cmake, &["LDAP"])), None);
         // The first name the build accepts is tried everywhere first.
         assert_eq!(r(&w(Kind::Cmake, &["WolfSSL", "zlib"])), Some(("wolfssl".into(), Source::Vcpkg)));
-        // Only organic has a recipe for it.
-        assert_eq!(r(&w(Kind::Pkg, &["opencore-amrnb"])), Some(("opencore-amr".into(), Source::Organic)));
+        let named = |n: &str| resolve_name(n, &conda, &vcpkg, &|_| py.clone());
+        assert_eq!((named("fdk-aac"), named("libpng@1"), named("nobody")), (Some(("fdk-aac".into(), Source::Vcpkg)), Some(("libpng".into(), Source::CondaForge)), None));
         assert_eq!(r(&w(Kind::Lib, &["nobodyhasthis"])), None);
         assert!(unix_only("alsa") && unix_only("libdrm") && unix_only("xcb-shm") && !unix_only("zlib"));
     }

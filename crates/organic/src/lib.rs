@@ -11,10 +11,11 @@ pub mod conda;
 pub mod install;
 pub mod net;
 pub mod pc;
-pub mod ports;
 pub mod prefix;
 pub mod project;
 pub mod scan;
+pub mod source;
+pub mod sources;
 pub mod toolchain;
 pub mod trust;
 pub mod value;
@@ -22,6 +23,7 @@ pub mod value;
 pub use toolchain::{family_from, Family};
 pub use prefix::{activation, generation, detect, untrusted, entries, invalidate, prepend, remove, split_list, Activation, Kind, Prefix, DETECT_VARS};
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -42,7 +44,10 @@ Usage: organic [COMMAND]
   organic remove NAME...      remove them
   organic sync                install exactly what organic.lock lists
   organic update [NAME...]    re-resolve to the newest allowed versions
-  organic search TERM         find packages (conda-forge, and vcpkg if present)
+                              NAME can be an address too: a repository, or
+                              a .tar.gz of a library's source
+  organic search TERM         find packages (conda-forge, vcpkg, ConanCenter,
+                              xmake, Homebrew, Debian, GitHub)
   organic info NAME           versions and dependencies of a package
   organic scan [DIR] [--add]  read the project's build files (CMake, Meson,
                               configure, makefiles): the libraries it uses,
@@ -79,6 +84,11 @@ with --vcpkg) go in its [vcpkg] section and are built by vcpkg into
 .organic/vcpkg. With vcpkg.json, `organic add` runs vcpkg; with pixi.toml,
 pixi. A new project gets an organic.toml.
 
+A library that neither of them has comes from ConanCenter, else from its own
+source, whose address and checksum xmake's repository, Homebrew and Debian
+list. It is built into .organic/source; [source] in organic.toml says from
+where. conan:NAME, xmake:NAME, homebrew:NAME and debian:NAME choose one.
+
 Compilers: conda-forge's libraries are made with MSVC. C libraries work with
 every compiler, C++ libraries only with MSVC, clang and Intel's; for gcc,
 llvm-mingw and zig vcpkg builds those with that compiler, from source. The
@@ -108,6 +118,7 @@ fn count_packages(p: &Prefix) -> usize {
                 return count(inst.join("vcpkg").join("info"), &|n| n.ends_with(&t));
             }
         }
+        Kind::Source => return source::installed(&p.root).len(),
         Kind::Explicit => {}
     }
     count_pc(p)
@@ -408,79 +419,60 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let mut m = Manifest::read(&mpath);
             let original = std::fs::read(&mpath).ok();
             let had: Vec<String> = m.deps.iter().map(|(n, _)| n.clone()).collect();
+            let in_source: Vec<String> = m.source.iter().map(|(n, _)| n.clone()).collect();
             let mut changed = false;
-            let have_vcpkg = project::find_vcpkg(&env).is_some();
-            let mut on_conda_forge: Option<Vec<String>> = None;
-            for n in &names {
-                match action {
-                    "add" => {
-                        let mut ms = conda::MatchSpec::parse(n);
-                        if !vcpkg_flag && !ms.name.is_empty() && !m.vcpkg.iter().chain(&m.deps).any(|(k, _)| *k == ms.name) {
-                            let chan = conda::Channel::new(&m.channel, refresh);
-                            let all = on_conda_forge.get_or_insert_with(|| chan.all_names().unwrap_or_default());
-                            if let Some(real) = scan::conda_name(&ms.name, all) {
-                                // Not there, or taken by a Python package
-                                // (boost, protobuf, lz4).
-                                let python = || !names.iter().chain(&had).any(|n| n == "python") && scan::python_packages(&chan, &[ms.name.clone()]).contains(&ms.name);
-                                if all.binary_search(&ms.name).is_err() || python() {
-                                    let _ = writeln!(ctx.stderr, "organic: {} is called {real} on {}", ms.name, m.channel);
-                                    ms.name = real;
-                                }
-                            }
-                        }
-                        if ms.name.is_empty() {
-                            let _ = writeln!(ctx.stderr, "organic: bad package spec '{n}'");
-                            return 2;
-                        }
-                        let mut spec = ms.version_text.trim_start_matches('=').to_string();
-                        if ms.version_text.starts_with("==") || (ms.version_text.starts_with('=') && !ms.version_text.starts_with("==")) {
-                            spec = ms.version_text.clone();
-                        }
-                        if let Some(b) = &ms.build {
-                            spec = format!("{} {b}", if spec.is_empty() { "*" } else { &spec });
-                        }
-                        // conda-forge first (prebuilt); vcpkg builds what it
-                        // doesn't have, with organic's own recipe if there
-                        // is none in vcpkg.
-                        let mut own = None;
-                        if let Some(port) = ports::find(&ms.name) {
-                            let all = on_conda_forge.get_or_insert_with(|| conda::Channel::new(&m.channel, refresh).all_names().unwrap_or_default());
-                            if all.binary_search(&ms.name).is_err() {
-                                ms.name = port.to_string();
-                                own = ports::about(port);
-                            }
-                        }
-                        let from_vcpkg = vcpkg_flag
-                            || own.is_some()
-                            || m.vcpkg.iter().any(|(k, _)| *k == ms.name)
-                            || (have_vcpkg && !m.deps.iter().any(|(k, _)| *k == ms.name) && {
-                                let all = on_conda_forge.get_or_insert_with(|| conda::Channel::new(&m.channel, refresh).all_names().unwrap_or_default());
-                                !all.is_empty() && all.binary_search(&ms.name).is_err()
-                            });
-                        if from_vcpkg {
-                            if !vcpkg_flag && !m.vcpkg.iter().any(|(k, _)| *k == ms.name) {
-                                let _ = match &own {
-                                    Some(a) => writeln!(ctx.stderr, "organic: {} {} isn't on {}; building it from its source, {}", a.name, a.version, m.channel, a.homepage),
-                                    None => writeln!(ctx.stderr, "organic: {} isn't on {}; trying vcpkg, which builds from source", ms.name, m.channel),
-                                };
-                            }
-                            if !spec.is_empty() && spec != "*" {
-                                let _ = writeln!(ctx.stderr, "organic: note: vcpkg versions come from its baseline (organic.lock); ignoring '{spec}' for {}", ms.name);
-                            }
-                            m.set_in(project::VCPKG, &ms.name, "*");
-                        } else {
-                            m.set(&ms.name, if spec.is_empty() { "*" } else { &spec });
-                        }
+            let mut find = Finder { chan: conda::Channel::new(&m.channel, refresh), conda: None, vcpkg: None, others: None, needs: Vec::new() };
+            // More places for those that may not build.
+            let mut places: HashMap<String, Vec<sources::Found>> = HashMap::new();
+            // Names to add, with the library that needs them.
+            let mut todo: std::collections::VecDeque<(String, Option<String>)> = names.iter().map(|n| (n.clone(), None)).collect();
+            while let Some((n, needed_by)) = todo.pop_front().filter(|_| action != "sync" && action != "update") {
+                if action == "remove" {
+                    if m.remove(&n) {
                         changed = true;
+                    } else {
+                        let _ = writeln!(ctx.stderr, "organic: {n} is not in {}", qcore::display_path(&mpath));
                     }
-                    "remove" => {
-                        if m.remove(n) {
+                    continue;
+                }
+                let r = match &needed_by {
+                    Some(by) => find.needed(ctx, &mut m, &n, by, &mut places),
+                    None => find.add(ctx, &p, &mut m, &n, vcpkg_flag, &mut places),
+                };
+                match r {
+                    Ok(needs) => {
+                        changed = true;
+                        todo.extend(needs);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(ctx.stderr, "organic: {e}");
+                        return if e.starts_with("bad package spec") { 2 } else { 1 };
+                    }
+                }
+            }
+            let needed: Vec<&String> = find.needs.iter().map(|(n, _)| n).filter(|n| !names.contains(n)).collect();
+            if !needed.is_empty() {
+                // They are built in the order they have there.
+                for n in needs_first(&m.source, &find.needs) {
+                    if let Some((n, spec)) = m.source.iter().find(|(k, _)| *k == n).cloned() {
+                        m.remove(&n);
+                        m.set_in(project::SOURCE, &n, &spec);
+                    }
+                }
+            }
+            if action == "update" {
+                for (n, spec) in m.source.clone().into_iter().filter(|(n, _)| names.is_empty() || names.contains(n)) {
+                    match source::update(ctx, &n, &spec) {
+                        Ok(new) if new != spec => {
+                            let _ = writeln!(ctx.stderr, "organic: {n}: {}", new.split('#').next().unwrap_or(&new));
+                            m.set_in(project::SOURCE, &n, &new);
                             changed = true;
-                        } else {
-                            let _ = writeln!(ctx.stderr, "organic: {n} is not in {}", qcore::display_path(&mpath));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = writeln!(ctx.stderr, "organic: {n}: {e}");
                         }
                     }
-                    _ => {}
                 }
             }
             if action == "remove" && !changed {
@@ -531,6 +523,32 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                 let update_vcpkg = update.as_ref().is_some_and(|u| u.is_empty() || u.iter().any(|n| m.vcpkg.iter().any(|(k, _)| k == n)));
                 r = project::vcpkg_sync(ctx, &p, &m, update_vcpkg);
             }
+            if r.is_ok() {
+                let before = m.source.clone();
+                match source::sync(ctx, &p, &mut m, &places) {
+                    Ok(failed) => {
+                        // The others stay.
+                        let gone: Vec<&String> = failed.iter().map(|(n, _)| n).filter(|n| action == "add" && !in_source.contains(n)).collect();
+                        for n in gone {
+                            m.remove(n);
+                        }
+                        if m.source != before {
+                            r = m.write(&mpath);
+                        }
+                        // One that another may need, but nobody asked for.
+                        let (extra, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition(|(n, _)| needed.contains(&n));
+                        for (n, e) in extra {
+                            let _ = writeln!(ctx.stderr, "organic: going on without {n}: {e}");
+                        }
+                        if !failed.is_empty() {
+                            let why: Vec<String> = failed.iter().map(|(n, e)| format!("{n}: {e}")).collect();
+                            let _ = writeln!(ctx.stderr, "organic: could not build {}", why.join("\norganic: could not build "));
+                            return 1;
+                        }
+                    }
+                    Err(e) => r = Err(e),
+                }
+            }
             if r.is_err() && action == "add" {
                 // Don't leave a manifest that cannot be solved.
                 match &original {
@@ -551,6 +569,242 @@ fn manage(cmd: &str, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let _ = writeln!(ctx.stderr, "organic: {e}");
             1
         }
+    }
+}
+
+/// Finds out where a library comes from: conda-forge (ready-made), else
+/// vcpkg, else what [`sources`] knows. The lists are read when needed.
+struct Finder {
+    chan: conda::Channel,
+    conda: Option<Vec<String>>,
+    vcpkg: Option<Vec<String>>,
+    others: Option<sources::Indexes>,
+    /// Libraries to build that others need: (need, by).
+    needs: Vec<(String, String)>,
+}
+
+/// Names of the libraries in an order where each comes after those it needs.
+fn needs_first(all: &[(String, String)], needs: &[(String, String)]) -> Vec<String> {
+    fn put(n: &str, needs: &[(String, String)], depth: usize, out: &mut Vec<String>) {
+        if out.iter().any(|x| x == n) || depth > needs.len() {
+            return;
+        }
+        for (need, _) in needs.iter().filter(|(_, by)| by == n) {
+            put(need, needs, depth + 1, out);
+        }
+        if !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for (n, _) in all {
+        put(n, needs, 0, &mut out);
+    }
+    out
+}
+
+type Places = HashMap<String, Vec<sources::Found>>;
+/// Libraries to add next, and the one that needs them.
+type Needs = Vec<(String, Option<String>)>;
+
+impl Finder {
+    fn conda(&mut self) -> &[String] {
+        let chan = &self.chan;
+        self.conda.get_or_insert_with(|| chan.all_names().unwrap_or_default())
+    }
+
+    fn vcpkg(&mut self, env: &[(String, String)]) -> &[String] {
+        self.vcpkg.get_or_insert_with(|| scan::vcpkg_ports(env))
+    }
+
+    /// What conda-forge or vcpkg call this library, if they have it.
+    fn known(&mut self, n: &str, env: &[(String, String)]) -> Option<(String, scan::Source)> {
+        self.vcpkg(env);
+        self.conda();
+        let (conda, vcpkg) = (self.conda.as_deref().unwrap_or(&[]), self.vcpkg.as_deref().unwrap_or(&[]));
+        scan::resolve_name(n, conda, vcpkg, &|names| scan::python_packages(&self.chan, names))
+    }
+
+    /// `organic add n`: put it in the manifest.
+    fn add(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &mut project::Manifest, n: &str, vcpkg_flag: bool, places: &mut Places) -> Result<Needs, String> {
+        // An address, or a package of a certain index.
+        let (name, place) = match n.split_once('=') {
+            Some((name, r)) if r.contains("://") || r.starts_with("conan:") => (Some(name.to_string()), r),
+            _ => (None, n),
+        };
+        if place.contains("://") {
+            let spec = source::Spec::parse(place)?;
+            let name = name.unwrap_or_else(|| spec.name());
+            return self.from_source(ctx, p, m, &name, spec.text());
+        }
+        for (prefix, index) in [("conan:", sources::Place::Conan), ("xmake:", sources::Place::Xmake), ("homebrew:", sources::Place::Homebrew), ("debian:", sources::Place::Debian)] {
+            let Some(r) = place.strip_prefix(prefix) else { continue };
+            if index == sources::Place::Conan && r.contains('/') {
+                m.set_in(project::SOURCE, &name.unwrap_or_else(|| r.split('/').next().unwrap_or(r).to_string()), place);
+                return Ok(Vec::new());
+            }
+            let f = self.others.get_or_insert_with(sources::Indexes::load).find(&[r.to_string()], true).into_iter().find(|f| f.place == index).ok_or_else(|| format!("{} has no {r}", index.name()))?;
+            return self.found(ctx, p, m, name.unwrap_or(f.name.clone()), vec![f], places);
+        }
+        let mut ms = conda::MatchSpec::parse(n);
+        if ms.name.is_empty() {
+            return Err(format!("bad package spec '{n}'"));
+        }
+        if !vcpkg_flag && !m.has(&ms.name) {
+            self.conda();
+            let all = self.conda.as_deref().unwrap_or(&[]);
+            if let Some(real) = scan::conda_name(&ms.name, all) {
+                // Not there, or taken by a Python package (boost, protobuf,
+                // lz4).
+                let python = || !m.deps.iter().any(|(n, _)| n == "python") && scan::python_packages(&self.chan, &[ms.name.clone()]).contains(&ms.name);
+                if all.binary_search(&ms.name).is_err() || python() {
+                    let _ = writeln!(ctx.stderr, "organic: {} is called {real} on {}", ms.name, m.channel);
+                    ms.name = real;
+                }
+            }
+        }
+        let mut spec = ms.version_text.trim_start_matches('=').to_string();
+        if ms.version_text.starts_with('=') {
+            spec = ms.version_text.clone();
+        }
+        if let Some(b) = &ms.build {
+            spec = format!("{} {b}", if spec.is_empty() { "*" } else { &spec });
+        }
+        let is = |l: &[(String, String)]| l.iter().any(|(k, _)| *k == ms.name);
+        // conda-forge first; without its list, let the solver say it.
+        let on_conda = is(&m.deps) || { let all = self.conda(); all.is_empty() || all.binary_search(&ms.name).is_ok() };
+        let mut from_vcpkg = vcpkg_flag || is(&m.vcpkg);
+        if !from_vcpkg && is(&m.source) {
+            return Ok(Vec::new());
+        }
+        if !from_vcpkg && !on_conda {
+            from_vcpkg = self.vcpkg(ctx.env).binary_search(&ms.name).is_ok();
+            if from_vcpkg {
+                let _ = writeln!(ctx.stderr, "organic: {} isn't on {}; trying vcpkg, which builds from source", ms.name, m.channel);
+            } else if let Some((real, from)) = self.known(&ms.name, ctx.env) {
+                let vcpkg = from == scan::Source::Vcpkg;
+                let _ = writeln!(ctx.stderr, "organic: {} is called {real} {}", ms.name, if vcpkg { "in vcpkg, which builds from source".into() } else { format!("on {}", m.channel) });
+                (ms.name, from_vcpkg) = (real, vcpkg);
+            } else {
+                if matches!(ms.name.as_str(), "autoconf" | "automake" | "libtool" | "autotools") {
+                    if m.source.iter().any(|(n, _)| n == "autotools") {
+                        return Ok(Vec::new());
+                    }
+                    m.set_in(project::SOURCE, "autotools", &source::Spec::Autotools.text());
+                    return Ok(vec![("perl".into(), Some("autotools".into()))]);
+                }
+                let names = scan::other_names(&[ms.name.clone()]);
+                // The project's build files may say where it is.
+                let build = scan::scan(&p.root);
+                if let Some((_, spec)) = build.declared.iter().find(|(n, _)| names.iter().any(|m| sources::norm(m) == sources::norm(n))) {
+                    let _ = writeln!(ctx.stderr, "organic: {} isn't on {} or in vcpkg; this project's build files name {}", ms.name, m.channel, spec.split('#').next().unwrap_or(spec));
+                    let r = self.from_source(ctx, p, m, &ms.name, spec.clone())?;
+                    places.insert(ms.name.clone(), self.others.get_or_insert_with(sources::Indexes::load).find(&names, false));
+                    return Ok(r);
+                }
+                let found = self.others.get_or_insert_with(sources::Indexes::load).find(&names, true);
+                if found.is_empty() {
+                    return Err(self.nobody(&ms.name, &m.channel));
+                }
+                // The version asked for here, else by the project's build.
+                let least = spec.strip_prefix(">=").map(|v| v.split([',', ' ']).next().unwrap_or(v).to_string());
+                let least = least.or_else(|| build.least_of(&names).map(|v| v.to_string()));
+                let found = scan::new_enough(found, least.as_deref());
+                let old = |v: &String| conda::Version::parse(&found[0].version).cmp(&conda::Version::parse(v)).is_lt();
+                if let Some(v) = least.filter(old) {
+                    let _ = writeln!(ctx.stderr, "organic: WARNING: {} {v} or newer is asked for, and nobody has one", ms.name);
+                }
+                if !spec.is_empty() && spec != "*" && !spec.starts_with(">=") {
+                    let _ = writeln!(ctx.stderr, "organic: note: ignoring '{spec}' for {}: only its newest version is listed", ms.name);
+                }
+                return self.found(ctx, p, m, found[0].name.clone(), found, places);
+            }
+        }
+        if from_vcpkg {
+            if !spec.is_empty() && spec != "*" {
+                let _ = writeln!(ctx.stderr, "organic: note: vcpkg versions come from its baseline (organic.lock); ignoring '{spec}' for {}", ms.name);
+            }
+            m.set_in(project::VCPKG, &ms.name, "*");
+        } else {
+            m.set(&ms.name, if spec.is_empty() { "*" } else { &spec });
+        }
+        Ok(Vec::new())
+    }
+
+    /// Neither conda-forge nor vcpkg have it: take the first of `found`.
+    fn found(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &mut project::Manifest, name: String, found: Vec<sources::Found>, places: &mut Places) -> Result<Needs, String> {
+        let f = found[0].clone();
+        let _ = writeln!(ctx.stderr, "organic: {name} isn't on {} or in vcpkg; {} has {} {}{}", m.channel, f.place.name(), f.name, f.version, if f.place == sources::Place::Conan { String::new() } else { format!(": {}", f.spec.split(['#', '?']).next().unwrap_or("")) });
+        places.insert(name.clone(), found);
+        if f.place == sources::Place::Conan {
+            m.set_in(project::SOURCE, &name, &f.spec);
+            return Ok(Vec::new()); // Conan gets what it needs
+        }
+        if f.needs.is_empty() {
+            return self.from_source(ctx, p, m, &name, f.spec);
+        }
+        m.set_in(project::SOURCE, &name, &f.spec);
+        Ok(f.needs.iter().filter(|n| !scan::unix_only(n)).map(|n| (n.clone(), Some(name.clone()))).collect())
+    }
+
+    /// Get a library's source, and see what it can't be built without.
+    fn from_source(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &mut project::Manifest, name: &str, mut spec: String) -> Result<Needs, String> {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-_.".contains(&c)) || name.starts_with('.') {
+            return Err(format!("what should '{name}' be called? Use `organic add NAME={spec}`"));
+        }
+        let s = source::wants(ctx, p, name, &mut spec)?;
+        m.set_in(project::SOURCE, name, &spec);
+        let none = std::collections::HashSet::new();
+        let rows = scan::rows(&s, &[], &[], &none, &scan::have(&p.root, ctx.env));
+        let own = sources::norm(name);
+        Ok(rows.into_iter().filter(|r| r.required && r.have.is_none() && sources::norm(&r.name) != own).map(|r| (r.name, Some(name.to_string()))).collect())
+    }
+
+    /// A library that another one needs. Without it that one may build all
+    /// the same, so not finding it is no error.
+    fn needed(&mut self, ctx: &mut qcore::Ctx, m: &mut project::Manifest, n: &str, by: &str, places: &mut Places) -> Result<Needs, String> {
+        let known = self.known(n, ctx.env);
+        let real = known.as_ref().map(|(r, _)| r.as_str()).unwrap_or(n);
+        let alike = |l: &[(String, String)]| l.iter().any(|(k, _)| sources::norm(k) == sources::norm(real));
+        if m.has(real) || alike(&m.source) {
+            return Ok(Vec::new());
+        }
+        match known {
+            Some((r, from)) => {
+                let _ = writeln!(ctx.stderr, "organic: {by} needs {r}");
+                m.set_in(if from == scan::Source::Vcpkg { project::VCPKG } else { project::DEPS }, &r, "*");
+            }
+            None => {
+                let found = self.others.get_or_insert_with(sources::Indexes::load).find(&scan::other_names(&[n.to_string()]), false);
+                let Some(f) = found.first().cloned() else {
+                    let _ = writeln!(ctx.stderr, "organic: {by} may need {n}, which organic can't find");
+                    return Ok(Vec::new());
+                };
+                let _ = writeln!(ctx.stderr, "organic: {by} needs {}, from {}", f.name, f.place.name());
+                places.insert(f.name.clone(), found);
+                m.set_in(project::SOURCE, &f.name, &f.spec);
+                self.needs.push((f.name.clone(), by.to_string()));
+                if f.place != sources::Place::Conan {
+                    return Ok(f.needs.iter().filter(|n| !scan::unix_only(n)).map(|n| (n.clone(), Some(f.name.clone()))).collect());
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn nobody(&self, n: &str, channel: &str) -> String {
+        let mut s = format!("nobody has '{n}': {channel}, vcpkg, ConanCenter, xmake's repository, Homebrew, Debian");
+        for (place, e) in self.others.iter().flat_map(|o| &o.failed) {
+            s.push_str(&format!("\norganic: ({} couldn't be asked: {e})", place.name()));
+        }
+        let hits = sources::github(n);
+        if !hits.is_empty() {
+            s.push_str("\norganic: repositories of that name on GitHub, where anyone can put anything; if one is right:");
+            for (repo, stars, _, about) in hits.iter().take(3) {
+                s.push_str(&format!("\n  organic add https://github.com/{repo}   ({stars} stars; {})", about.chars().take(60).collect::<String>()));
+            }
+        }
+        s
     }
 }
 
@@ -676,11 +930,12 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     let chan = conda::Channel::new(&m.channel, false);
     let conda_names = chan.all_names().unwrap_or_default();
     let python = scan::python_packages(&chan, &scan::conda_candidates(&s.wants, &conda_names));
-    // vcpkg's port list only when vcpkg is there and conda-forge lacks some.
-    let need_vcpkg = project::find_vcpkg(ctx.env).is_some() && s.wants.iter().any(|w| scan::resolve(w, &conda_names, &[], &python).is_none());
+    // vcpkg's port list only when conda-forge lacks some.
+    let need_vcpkg = s.wants.iter().any(|w| scan::resolve(w, &conda_names, &[], &python).is_none());
     let ports = if need_vcpkg { scan::vcpkg_ports(ctx.env) } else { Vec::new() };
     let have = scan::have(&root, ctx.env);
-    let rows = scan::rows(&s, &conda_names, &ports, &python, &have);
+    let mut rows = scan::rows(&s, &conda_names, &ports, &python, &have);
+    let unread = scan::look_elsewhere(&mut rows, &s);
     let rel: Vec<String> = s.files.iter().map(|f| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/")).collect();
     let shown = if rel.len() > 4 { format!("{} and {} more", rel[..4].join(", "), rel.len() - 4) } else { rel.join(", ") };
     let _ = writeln!(out, "Read {shown}.");
@@ -698,7 +953,11 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             (Some(_), _) => "",
             (None, Some(scan::Source::CondaForge)) => "conda-forge",
             (None, Some(scan::Source::Vcpkg)) => "vcpkg",
-            (None, Some(scan::Source::Organic)) => "from source",
+            (None, Some(scan::Source::Elsewhere(place, _))) => match place {
+                sources::Place::Project => "the project",
+                sources::Place::Conan => "Conan",
+                _ => "its source",
+            },
             (None, None) => "?",
         };
         let mut asked = r.asked.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
@@ -737,8 +996,15 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         let _ = writeln!(out, "Optional, not here ({}): organic add NAME... for the ones you want.", opt.len());
     }
     if !unknown.is_empty() {
-        let _ = writeln!(out, "Not on conda-forge{}: {}", if need_vcpkg { ", not in vcpkg, and organic has no recipe" } else { "" }, unknown.join(", "));
-        let _ = writeln!(out, "  (If you build one yourself: ORGANIC_PREFIX=folder makes organic use it.)");
+        let _ = writeln!(out, "Nobody has these (conda-forge, vcpkg, ConanCenter, xmake, Homebrew, Debian): {}", unknown.join(", "));
+        let _ = writeln!(out, "  `organic search NAME` looks on GitHub too. ORGANIC_PREFIX=folder uses one you built yourself.");
+    }
+    for e in &unread {
+        let _ = writeln!(out, "Couldn't be asked: {e}");
+    }
+    let fetched: Vec<&str> = s.declared.iter().map(|(n, _)| n.as_str()).filter(|n| !rows.iter().any(|r| sources::norm(&r.name) == sources::norm(n))).collect();
+    if !fetched.is_empty() {
+        let _ = writeln!(out, "Its build files can get these themselves: {}", fetched.join(", "));
     }
     let _ = out.flush();
     drop(out);
@@ -751,7 +1017,15 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             let _ = writeln!(ctx.stderr, "organic: scan --add adds to the project in the current directory: cd to {} first", qcore::display_path(&root));
             return 2;
         }
-        return manage("add", &req, ctx);
+        // Those whose address only the project knows.
+        let args: Vec<String> = req
+            .iter()
+            .map(|n| match rows.iter().find(|r| r.name == *n).and_then(|r| r.source.clone()) {
+                Some(scan::Source::Elsewhere(sources::Place::Project, spec)) => format!("{n}={spec}"),
+                _ => n.clone(),
+            })
+            .collect();
+        return manage("add", &args, ctx);
     }
     0
 }
@@ -829,13 +1103,6 @@ fn search(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     }
     let _ = out.flush();
     drop(out);
-    let own: Vec<ports::About> = ports::all().filter(|a| a.name.contains(&term) || a.description.to_lowercase().contains(&term) || ports::find(&term) == Some(a.name)).collect();
-    if !own.is_empty() {
-        let _ = writeln!(ctx.stdout, "\norganic's own recipes (built from the project's source; `organic add NAME`):");
-        for a in own {
-            let _ = writeln!(ctx.stdout, "  {:<30} {:<14} {}  {}", a.name, a.version, a.license, a.description);
-        }
-    }
     if let Some(vcpkg) = project::find_vcpkg(ctx.env) {
         let cmd = format!("\"{}\" search {} 2>&1", vcpkg.display(), term.replace(['"', '&', '|', '<', '>', ';'], ""));
         if let Ok(mut r) = ctx.host.popen_read(&cmd) {
@@ -849,6 +1116,33 @@ fn search(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
                     let _ = writeln!(ctx.stdout, "  {l}");
                 }
             }
+        }
+    }
+    let ix = sources::Indexes::load();
+    let hits = ix.search(&term);
+    if !hits.is_empty() {
+        let _ = writeln!(ctx.stdout, "\nelsewhere (ConanCenter's packages; the others' sources, built here):");
+        for f in hits.iter().take(20) {
+            let (index, add) = match f.place {
+                sources::Place::Conan => ("ConanCenter", format!("conan:{}", f.name)),
+                sources::Place::Xmake => ("xmake", format!("xmake:{}", f.name)),
+                sources::Place::Homebrew => ("Homebrew", format!("homebrew:{}", f.name)),
+                _ => ("Debian", format!("debian:{}", f.name)),
+            };
+            let _ = writeln!(ctx.stdout, "  {add:<30} {:<14} {}", f.version, [index, &f.license, &f.about].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", "));
+        }
+        if hits.len() > 20 {
+            let _ = writeln!(ctx.stdout, "  ... and {} more", hits.len() - 20);
+        }
+    }
+    for (p, e) in &ix.failed {
+        let _ = writeln!(ctx.stderr, "organic: {} couldn't be asked: {e}", p.name());
+    }
+    let repos = sources::github(&term);
+    if !repos.is_empty() {
+        let _ = writeln!(ctx.stdout, "\nGitHub (anyone can put anything there; `organic add https://github.com/OWNER/NAME`):");
+        for (repo, stars, language, about) in repos {
+            let _ = writeln!(ctx.stdout, "  {repo:<30} {:<14} {}{about}", format!("{stars} stars"), if language.is_empty() { String::new() } else { format!("{language}, ") });
         }
     }
     0
@@ -868,8 +1162,14 @@ fn info(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         }
     };
     let Some(r) = rs.first() else {
-        if let Some(a) = ports::find(name).and_then(ports::about) {
-            let _ = writeln!(ctx.stdout, "{} {} (organic's own recipe: built from source)\n  about     {}\n  source    {}\n  license   {}", a.name, a.version, a.description, a.homepage, a.license);
+        if let Some(f) = sources::Indexes::load().find(&scan::other_names(&[name.to_lowercase()]), false).first() {
+            let _ = writeln!(ctx.stdout, "{} {} (from {})", f.name, f.version, f.place.name());
+            let needs = f.needs.join(", ");
+            for (k, v) in [("about", &f.about), ("license", &f.license), ("source", &f.spec), ("needs", &needs)] {
+                if !v.is_empty() {
+                    let _ = writeln!(ctx.stdout, "  {k:<9} {v}");
+                }
+            }
             return 0;
         }
         let _ = writeln!(ctx.stderr, "organic: no package '{name}' on {} (try `organic search {name}`)", chan.base);
@@ -933,6 +1233,14 @@ mod tests {
 
     fn data(name: &str) -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)).unwrap()
+    }
+
+    #[test]
+    fn needs_come_first() {
+        let pairs = |s: &str| s.split(' ').map(|p| p.split_once('<').unwrap_or((p, ""))).map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(super::needs_first(&pairs("a b c d"), &pairs("b<a c<b c<a")).join(" "), "c b a d");
+        // Two that need each other don't hang it.
+        assert_eq!(super::needs_first(&pairs("a b"), &pairs("b<a a<b")).len(), 2);
     }
 
     #[test]

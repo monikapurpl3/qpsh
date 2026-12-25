@@ -2505,3 +2505,62 @@ status 2
 make: *** attempt to use unsupported feature: 'lib.a((symbol))'.  Stop.
 status 2
 [exit 0]
+
+
+
+=== vpath-variable
+cmd: make; make -f late.mk; make -f simple.mk
+--- Makefile
+E = obj
+SRC = src
+VPATH = $(SRC):$(OTHER)
+.SUFFIXES: .$(E) .c
+all: a.$(E) d/b.$(E) c.x
+.c.$(E):
+> @echo $< '->' $@
+%.x: %.y
+> @echo $< '->' $@
+OTHER = more
+--- late.mk
+VPATH = $(D)
+all: a.x
+%.x: %.c
+> @echo $<
+D = src
+--- simple.mk
+D = src
+VPATH := $(D)
+D = none
+all: a.x
+%.x: %.c
+> @echo $<
+--- src/a.c
+--- src/d/b.c
+--- more/c.y
+--- expect
+src/a.c -> a.obj
+src/d/b.c -> d/b.obj
+more/c.y -> c.x
+src/a.c
+src/a.c
+[exit 0]
+
+
+
+=== substitution-from-a-variable
+--- Makefile
+S = a.c b.cc d/c.asm x.h
+P = .c=.c.o .asm=.asm.o .cc=.cc.o
+objs = $(foreach p,$(P),$(filter %.o,$(1:$(p))))
+C := :
+N = S
+$(info [$(call objs,$(S))])
+$(info [$(S:$(word 1,$(P)))] [$(S$(C).c=.x)] [$($(N):%.c=%.y)] [$($(N)$(C)%.c=o/%.z)])
+$(info [$(S:.c)] [$(none:.c=.o)] [$(S:%=<%>)] [$(S:.c=%)])
+all: ;
+--- expect
+[a.c.o d/c.asm.o b.cc.o]
+[a.c.o b.cc d/c.asm x.h] [a.x b.cc d/c.asm x.h] [a.y b.cc d/c.asm x.h] [o/a.z b.cc d/c.asm x.h]
+[] [] [<a.c> <b.cc> <d/c.asm> <x.h>] [a% b.cc d/c.asm x.h]
+make: 'all' is up to date.
+[exit 0]

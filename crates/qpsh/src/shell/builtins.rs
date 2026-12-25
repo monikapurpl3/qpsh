@@ -5,7 +5,7 @@ use super::io::{read_record, Fd};
 use super::lookup::{self, Resolved};
 use super::parser::is_name;
 use super::vars::{Value, Var};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 pub fn special(name: &str) -> Option<BuiltinFn> {
@@ -917,7 +917,17 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
     let fd = sh.fds.get(fdn).cloned();
     let mut items = Vec::new();
     let mut n = 0;
-    while let Ok(Some(mut r)) = read_record(fd.as_ref(), delim, None) {
+    // Without -n it takes everything: no need to go record by record.
+    let mut all = Vec::new();
+    if count == 0 {
+        let _ = crate::shell::io::FdReader::new(fd.as_ref()).read_to_end(&mut all);
+    }
+    let mut records = all.split_inclusive(|&b| b == delim);
+    while let Some(mut r) = if count == 0 { records.next().map(<[u8]>::to_vec) } else { read_record(fd.as_ref(), delim).unwrap_or(None) } {
+        let ended = r.last() == Some(&delim);
+        if ended {
+            r.pop();
+        }
         n += 1;
         if n <= skip {
             continue;
@@ -926,7 +936,7 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
             r.pop();
         }
         let mut s = String::from_utf8_lossy(&r).into_owned();
-        if !trim && delim != 0 {
+        if !trim && ended && delim != 0 {
             s.push(delim as char);
         }
         items.push(s);
@@ -1699,7 +1709,7 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "pipefail" => o.pipefail = on,
         "monitor" | "m" => o.monitor = on,
         "ignoreeof" => o.ignoreeof = on,
-        "posix" => o.posix = on,
+        "posix" => sh.set_posix(on),
         "emacs" => o.emacs = on,
         "vi" => o.emacs = !on,
         "hashall" | "h" => o.hashall = on,
@@ -2183,7 +2193,11 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     let src = match read {
         Ok(b) => crate::shell::exec::decode_script(b),
         Err(e) => {
-            sh.error(format!("{file}: {}", qcore::strerror(&e)));
+            if sh.opts.posix && !file.contains(['/', '\\']) && e.kind() == std::io::ErrorKind::NotFound {
+                sh.error(format!(".: {file}: file not found"));
+            } else {
+                sh.error(format!("{file}: {}", qcore::strerror(&e)));
+            }
             // An ordinary failure (`. ./conf || true`); it ends a script
             // only in POSIX mode, where `.` is a special builtin.
             return if sh.opts.posix && !sh.interactive { Err(Ctl::Error(1)) } else { Ok(1) };
@@ -3138,7 +3152,10 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         // in its process): it handles it at its next command, and its
         // foreground command is stopped.
         if pid == super::exec::global().pid && sh.subshell > 0 && sh.bashpid != 0 {
-            if !check_only {
+            if super::exec::OVER.load(std::sync::atomic::Ordering::SeqCst) {
+                sh.error(format!("kill: ({pid}) - No such process"));
+                st = 1;
+            } else if !check_only {
                 sh.top_sig.send(num);
             }
             continue;
@@ -3621,6 +3638,7 @@ fn b_caller(sh: &mut Shell, argv: &[String]) -> R {
 fn b_sh(sh: &mut Shell, argv: &[String]) -> R {
     let mut child = sh.new_child();
     child.is_bash = argv[0] == "bash";
+    child.set_posix(super::exec::posix_name(&argv[0]));
     if child.is_bash {
         child.set_shell_vars();
     }

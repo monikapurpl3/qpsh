@@ -51,6 +51,9 @@ fn main() {
         Ok(h) => h.join().unwrap_or(70),
         Err(_) => 70,
     };
+    if code != 130 {
+        shell::exec::wait_background();
+    }
     sys::restore_console_cp();
     exit(code);
 }
@@ -76,8 +79,31 @@ fn prog_name(a0: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
+/// Started by Perl (PERL5SHELL) to run a command. Perl quotes the command
+/// only if it has spaces and no quotes: any other is there as it is, as
+/// cmd.exe takes it, and has to be read from the command line itself.
+/// `system LIST` comes this way too when Windows can't start the program
+/// (a script); `words` are its arguments.
+fn perl_command(line: &str, words: &[String]) -> Vec<String> {
+    let run = |c: &str| vec!["qpsh".to_string(), "-c".into(), c.to_string()];
+    let list = |w: &[String]| [run("\"$@\""), vec!["qpsh".into()], w.to_vec()].concat();
+    let raw = line.split_once(" --perl -c ").map_or("", |(_, r)| r);
+    match raw.matches('"').count() {
+        0 if words.len() > 1 => list(words),
+        // The command in quotes, or a program's name given with them.
+        2 if raw.starts_with('"') && raw.ends_with('"') => {
+            let inner = &raw[1..raw.len() - 1];
+            if Path::new(inner).is_file() { list(&[inner.to_string()]) } else { run(inner) }
+        }
+        _ => run(raw),
+    }
+}
+
 fn real_main(mut args: Vec<String>) -> i32 {
     cpu::check();
+    if args.len() > 3 && args[1] == "--perl" && args[2] == "-c" {
+        args = perl_command(&sys::command_line(), &args[3..]);
+    }
     if args.get(1).is_some_and(|a| a == "--elevated") {
         // Started by `doas` through Windows' consent prompt. (Before the
         // Ctrl-C handler: joining another console removes it.)
@@ -119,6 +145,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
     match name.as_str() {
         "qpsh" | "sh" | "bash" | "dash" | "ash" | "ksh" => {
             sh.is_bash = name == "bash";
+            sh.set_posix(shell::exec::posix_name(&name));
             sh.set_shell_vars();
             let st = run_shell_args(&mut sh, &args, true);
             shell::exec::flush_pending_io();
@@ -144,6 +171,13 @@ fn real_main(mut args: Vec<String>) -> i32 {
                     Ok(s) | Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) | Err(Ctl::CmdFail(s)) | Err(Ctl::Return(s)) => s,
                     Err(_) => 1,
                 }
+            } else if let Some(script) = script_beside() {
+                sh.set_shell_vars();
+                let mut a = args.clone();
+                a[0] = qcore::display_path(&script);
+                let st = sh.run_external(&script, &a);
+                shell::exec::flush_pending_io();
+                st
             } else {
                 // Unknown name: behave as the shell.
                 sh.set_shell_vars();
@@ -151,6 +185,14 @@ fn real_main(mut args: Vec<String>) -> i32 {
             }
         }
     }
+}
+
+/// qpsh linked as `NAME.exe` next to a script `NAME`: Windows' own programs
+/// (Perl, CMake, Python...) can only start the former. organic makes these
+/// links for the scripts of the libraries it builds.
+fn script_beside() -> Option<PathBuf> {
+    let script = shell::exec::global().exe.with_extension("");
+    matches!(shell::lookup::classify_file(&script), shell::lookup::FileKind::Script(Some(_))).then_some(script)
 }
 
 /// qpsh linked as a tool organic can supply (`perl.exe`, made by
@@ -193,14 +235,11 @@ fn provided_tool(sh: &mut Shell, name: &str, args: &[String]) -> i32 {
         }
     };
     // Windows has no exec: run it and pass its status on.
-    let env = sh.env_pairs();
-    match std::process::Command::new(&exe).args(&args[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).status() {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(e) => {
-            let _ = writeln!(sh.stderr(), "qpsh: {}: {}", qcore::display_path(&exe), qcore::strerror(&e));
-            126
-        }
-    }
+    let mut argv = args.to_vec();
+    argv[0] = qcore::display_path(&exe);
+    let st = sh.run_external(&exe, &argv);
+    shell::exec::flush_pending_io();
+    st
 }
 
 /// Import the process environment into the shell and fill in the POSIX
@@ -281,7 +320,7 @@ fn import_env(sh: &mut Shell, prog: &str) {
         // build helpers) are written for sh. Perl splits this value at
         // spaces, so spaces in the path are escaped.
         let exe = qcore::display_path(&g.exe).replace(' ', "\\ ");
-        let _ = sh.set_exported("PERL5SHELL", format!("{exe} -c"));
+        let _ = sh.set_exported("PERL5SHELL", format!("{exe} --perl -c"));
     }
     let lvl: i64 = get(sh, "SHLVL").and_then(|s| s.parse().ok()).unwrap_or(0);
     let _ = sh.set_exported("SHLVL", (lvl + 1).to_string());
@@ -347,7 +386,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
                 }
                 "login" => login = true,
                 "norc" | "noprofile" | "noediting" => norc = norc || long == "norc",
-                "posix" => sh.opts.posix = true,
+                "posix" => sh.set_posix(true),
                 "rcfile" | "init-file" => {
                     i += 1;
                     rcfile = argv.get(i).cloned();
@@ -600,4 +639,24 @@ fn install(args: &[String]) -> i32 {
     let _ = writeln!(out, "\nWindows Terminal profile (Settings > Open JSON file > profiles.list):");
     let _ = writeln!(out, "  {{ \"name\": \"qpsh\", \"commandline\": \"{}\", \"icon\": \"\\u2328\", \"startingDirectory\": \"%USERPROFILE%\" }}", target.display().to_string().replace('\\', "\\\\"));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_from_perl() {
+        let run = |line: &str| perl_command(&format!("C:/q/qpsh.exe --perl -c {line}"), &[]);
+        let c = |s: &str| vec!["qpsh".to_string(), "-c".into(), s.into()];
+        // system("echo a | cat"): Perl puts the command in quotes.
+        assert_eq!(run(r#""echo a | cat""#), c("echo a | cat"));
+        assert_eq!(run(r#"echo "$HOME" x | cat"#), c(r#"echo "$HOME" x | cat"#));
+        // A program's own name in quotes.
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(run(&format!("\"{me}\"")), ["qpsh", "-c", "\"$@\"", "qpsh", &me]);
+        // system("./x", "a b"): a list.
+        let words = ["./x".to_string(), "a b".into()];
+        assert_eq!(perl_command("qpsh.exe --perl -c ./x a b", &words), ["qpsh", "-c", "\"$@\"", "qpsh", "./x", "a b"]);
+    }
 }

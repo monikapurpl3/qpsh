@@ -2,6 +2,72 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
+## 0.2.1 (2026-12-25)
+
+**Building with other compilers**
+
+* FFmpeg's `./configure --toolchain=llvm` and `--cc=clang` work. They stopped with
+  "assembly enabled is not supported on platforms without aligned memory
+  allocations": clang for Windows links with Microsoft's linker, and configure's
+  options are for GNU's. qpsh translates those (`-Wl,--nxcompat`,
+  `--out-implib` and the like). FFmpeg builds with gcc, clang,
+  `cl`, `clang-cl`, Intel's icx, llvm-mingw and zig.
+* The same for libtool with clang, for `cl -c -o x.o x.c`, which make's built-in
+  rules write, and for C++11 options where Microsoft's headers need C++14.
+* `configure` scripts made by autoconf no longer decide that clang and `cl` have no
+  C99 or C11.
+* `which` finds what qpsh loads when it is needed (`cl`, `nmake`, `msbuild`).
+* `tests/projects/build.sh` builds 15 projects from their release archives with
+  gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...
+
+**organic**
+
+* A library that is neither on conda-forge nor in vcpkg is looked for in more
+  places: the project's own build files (CMake's FetchContent, Meson's wraps),
+  ConanCenter, and its own source, which xmake's repository, Homebrew's index or
+  Debian's name with a SHA-256. `organic add` also takes the address of a repository
+  or a source archive. These go in the `[source]` section of `organic.toml`.
+* That replaces the 24 recipes 0.2.0 had. An `organic.toml` that used one keeps
+  working if you `organic remove` the library and add it again.
+* `organic add autoconf automake libtool` builds GNU's own and makes `autoreconf`
+  work.
+
+**Fixed**
+
+* Regular expressions with `^` in only one of several alternatives, such as
+  `^b|z`, could match a `b` in the middle of a line: in `sed` addresses, awk's
+  `~` and `[[ =~ ]]`. **This gave wrong output**, so check results of 0.2.0 and
+  0.1.0 that depended on such a pattern.
+* `tar x` made a folder instead of a file when the 100th byte of a long name
+  was a `/`, and unpacked files with holes (`tar -S`) without the holes, both
+  **without an error**. All four kinds of GNU's sparse files work now.
+* `tar x` no longer hangs on a hard link to a folder, no longer follows `..` in the
+  target of a hard link, skips the label of `tar -V`, says when a file replaces one
+  whose name differs only in upper and lower case, and reads names in Latin-1.
+  Links to names with `:` or `?` work, also with `ln -s`.
+* `tail -f log | grep x`, and the same with `sed`, `cut`, `tr`, `uniq` and the other
+  filters, show each line in a terminal when it comes, not when the input ends.
+  `sed` looks ahead only for `$`, `n` and `N`, so `slow-command | sed 1q` ends at once.
+* `timeout` and `kill` end a tool that waits for a silent pipe
+  or writes to a full one. `timeout 60 make` stops make and removes half-made targets.
+* `sed`, compared with GNU's on more than 30,000 random scripts: escapes, brackets with
+  backslashes, `s///e`, `e`, `-s` and `-i` with several files, `-z`, a last line
+  without a newline, ranges that end before they start, error messages.
+* `grep` and `awk`, compared on 7,000 each: `grep` says `binary file matches`
+  on stderr, `-o` works with `-A` and `-B`, `-T` and `-m0`; patterns that GNU's refuse are
+  refused; awk prints `+inf` and `-nan`, reads only those as such, and `sub` on a missing
+  field sets `NF`.
+* `[[ $x =~ RE ]]` with an invalid RE has status 2.
+* make: `$(1:$(p))` where `p` holds the `a=b`, and variables in `VPATH`.
+* A program that reads a here-string or here-document leaves the rest for the
+  next one.
+* Background jobs of a script that ends go on, as in bash.
+* `ld` and `as` no longer end silently when another program's DLLs come first
+  on `PATH`.
+* A Windows perl that `exec`s is waited for: OpenSSL's build depends on it.
+* `sed` is up to four times faster: `s/fox/cat/` on 20 MB takes 22 ms instead of 90.
+* `find -delete` removes links to folders; `mapfile` reads pipes ten times faster.
+
 ## 0.2.0 (2026-12-25)
 
 **New**

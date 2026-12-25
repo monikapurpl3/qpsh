@@ -716,7 +716,7 @@ pub fn ps(args: &[String], ctx: &mut Ctx) -> i32 {
             widths[k] = widths[k].max(c.chars().count());
         }
     }
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     for r in &rows {
         let mut line = String::new();
         for (k, c) in r.iter().enumerate() {

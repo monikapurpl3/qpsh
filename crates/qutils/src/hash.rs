@@ -990,7 +990,7 @@ pub fn hashsum(args: &[String], ctx: &mut Ctx, prog: &str, mut algo: Algo) -> i3
         return check_files(&files, ctx, prog, algo, &co);
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for f in &files {
         let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
             Ok(s) => s,
@@ -1111,7 +1111,7 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 
 fn check_files(files: &[String], ctx: &mut Ctx, prog: &str, algo: Algo, o: &CheckOpts) -> i32 {
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for cf in files {
         let cname = if cf == "-" { "standard input".to_string() } else { cf.clone() };
         let data = match crate::cat::read_in(&mut *ctx.stdin, ctx.cwd, cf) {

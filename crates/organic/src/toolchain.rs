@@ -73,6 +73,15 @@ impl Family {
             Family::Zig => "vcpkg-zig",
         }
     }
+    /// The same for those organic builds itself ([`crate::source`]).
+    pub fn source_dir(self) -> &'static str {
+        match self {
+            Family::Msvc => "source",
+            Family::Gnu => "source-gnu",
+            Family::Llvm => "source-llvm-mingw",
+            Family::Zig => "source-zig",
+        }
+    }
 }
 
 fn getenv<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
@@ -80,7 +89,7 @@ fn getenv<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 /// The program `name` (or a path to one).
-fn find_program(env: &[(String, String)], name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(env: &[(String, String)], name: &str) -> Option<PathBuf> {
     let file = if name.to_ascii_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
     let native = |s: &str| PathBuf::from(qcore::posix_to_windows(s).unwrap_or_else(|| s.to_string()));
     if name.contains(['/', '\\']) {
@@ -155,7 +164,7 @@ pub fn is_gcc_package(n: &str) -> bool {
 
 /// Whether Visual Studio or its Build Tools are installed (the installer's
 /// records). Looked up once.
-fn have_msvc() -> bool {
+pub(crate) fn have_msvc() -> bool {
     static HAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAVE.get_or_init(|| {
         let data = std::env::var("ProgramData").unwrap_or_else(|_| "C:/ProgramData".into());

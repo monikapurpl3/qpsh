@@ -54,7 +54,9 @@ struct Subst {
     repl: Vec<RPart>,
     global: bool,
     nth: u64,
-    print: u8,
+    print: bool,
+    /// `e`, and whether to print what is run.
+    eval: Option<bool>,
     wfile: Option<Dest>,
     need_caps: bool,
     has_case: bool,
@@ -97,6 +99,9 @@ enum K {
     Exchange,
     Translit(Box<Translit>),
     Zap,
+    /// A command whose output goes first; without one the pattern space is
+    /// it, and becomes its output.
+    Run(Option<String>),
     Nop,
 }
 
@@ -105,6 +110,13 @@ struct Cmd {
     a2: Option<Addr2>,
     neg: bool,
     k: K,
+}
+
+impl Cmd {
+    /// Whether an address is `$`.
+    fn on_last(&self) -> bool {
+        matches!(self.a1, Some(Addr::Last)) || matches!(self.a2, Some(Addr2::A(Addr::Last)))
+    }
 }
 
 struct Prog {
@@ -123,6 +135,8 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     ext: bool,
+    /// What ends an input line.
+    delim: u8,
     regexes: Vec<Regex>,
     wfiles: Vec<String>,
     cmds: Vec<Cmd>,
@@ -133,18 +147,37 @@ struct Parser<'a> {
 
 type PResult<T> = Result<T, String>;
 
-fn hexval(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+
+/// An escape for a character, given what follows its backslash: the
+/// character and how many bytes it takes. A number without digits is its
+/// letter.
+fn escape(s: &[u8]) -> Option<(u8, usize)> {
+    let (base, most) = match *s.first()? {
+        b'a' => return Some((7, 1)),
+        b'f' => return Some((12, 1)),
+        b'r' => return Some((b'\r', 1)),
+        b't' => return Some((b'\t', 1)),
+        b'v' => return Some((11, 1)),
+        b'c' => return s.get(1).map(|c| (c.to_ascii_uppercase() ^ 0x40, 2)),
+        b'd' => (10, 3),
+        b'o' => (8, 3),
+        b'x' => (16, 2),
+        _ => return None,
+    };
+    let digits = s[1..].iter().take(most).map_while(|c| (*c as char).to_digit(base));
+    let (n, v) = digits.fold((0, 0), |(n, v), d| (n + 1, v * base + d));
+    Some(if n == 0 { (s[0], 1) } else { (v as u8, 1 + n) })
 }
 
 impl Parser<'_> {
     fn err<T>(&self, msg: &str) -> PResult<T> {
         Err(format!("-e expression #1, char {}: {}", self.i.min(self.s.len()), msg))
+    }
+
+    /// About the character that comes next.
+    fn err_next<T>(&mut self, msg: &str) -> PResult<T> {
+        self.i += 1;
+        self.err(msg)
     }
 
     fn peek(&self) -> Option<u8> {
@@ -182,7 +215,8 @@ impl Parser<'_> {
         parse_num(std::str::from_utf8(&self.s[st..self.i]).ok()?)
     }
 
-    /// Read text up to an unescaped `delim` (GNU match_slash semantics).
+    /// Read text up to an unescaped `delim` (GNU match_slash semantics). In
+    /// a regex, one in brackets doesn't end it either: `s/[/]/x/`.
     fn delimited(&mut self, delim: u8, regex: bool) -> PResult<Vec<u8>> {
         let mut v = Vec::new();
         loop {
@@ -196,6 +230,11 @@ impl Parser<'_> {
             }
             if c == b'\n' && regex {
                 return Err(String::new());
+            }
+            if c == b'[' && regex {
+                v.push(c);
+                self.brackets(&mut v)?;
+                continue;
             }
             if c == b'\\' {
                 let d = match self.peek() {
@@ -217,62 +256,53 @@ impl Parser<'_> {
         }
     }
 
-    /// Convert GNU sed escapes (`\dNNN \oNNN \xHH \cX`) in a regex.
-    fn convert_regex(&self, r: &[u8]) -> Vec<u8> {
-        let special: &[u8] = if self.ext { b".[]*^$\\+?(){}|" } else { b".[]*^$\\" };
+    /// The rest of a bracket expression, up to its `]`.
+    fn brackets(&mut self, v: &mut Vec<u8>) -> PResult<()> {
+        let start = v.len();
+        // `[:`, `[.` or `[=`, until the same with `]`.
+        let mut class = None;
+        loop {
+            let c = self.peek().filter(|c| *c != b'\n').ok_or_else(String::new)?;
+            self.i += 1;
+            if c == b'\\' && matches!(self.peek(), Some(b'n' | b'\\')) {
+                if self.peek() == Some(b'n') { v.push(b'\n') } else { v.extend(b"\\\\") }
+                self.i += 1;
+                continue;
+            }
+            // First, or after ^, it is a member.
+            let first = v.len() == start || v[start..] == *b"^";
+            v.push(c);
+            match (class, c) {
+                (Some(k), b']') if v.len() > start + 2 && v[v.len() - 2] == k => class = None,
+                (None, b']') if !first => return Ok(()),
+                (None, b'[') => {
+                    class = self.peek().filter(|n| b":.=".contains(n));
+                    if let Some(k) = class {
+                        self.i += 1;
+                        v.push(k);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The escapes in a regex that stand for a character, which then is
+    /// what it always is there: `s/\x5e/` is `s/^/` in GNU sed.
+    fn convert_regex(r: &[u8]) -> Vec<u8> {
         let mut o = Vec::with_capacity(r.len());
         let mut i = 0;
         while i < r.len() {
-            if r[i] == b'\\' && i + 1 < r.len() {
-                let d = r[i + 1];
-                let mut val: Option<(u8, usize)> = None;
-                match d {
-                    b'x' => {
-                        let mut v = 0u32;
-                        let mut k = 0;
-                        while k < 2 && i + 2 + k < r.len() {
-                            match hexval(r[i + 2 + k]) {
-                                Some(h) => v = v * 16 + h as u32,
-                                None => break,
-                            }
-                            k += 1;
-                        }
-                        if k > 0 {
-                            val = Some((v as u8, 2 + k));
-                        }
-                    }
-                    b'd' | b'o' => {
-                        let (base, maxd) = if d == b'd' { (10u32, 3) } else { (8u32, 3) };
-                        let mut v = 0u32;
-                        let mut k = 0;
-                        while k < maxd && i + 2 + k < r.len() && (r[i + 2 + k] as char).is_digit(base) {
-                            v = v * base + (r[i + 2 + k] - b'0') as u32;
-                            k += 1;
-                        }
-                        if k > 0 {
-                            val = Some((v as u8, 2 + k));
-                        }
-                    }
-                    b'c' if i + 2 < r.len() => {
-                        val = Some((r[i + 2].to_ascii_uppercase() ^ 0x40, 3));
-                    }
-                    _ => {}
-                }
-                if let Some((b, adv)) = val {
-                    if special.contains(&b) {
-                        o.push(b'\\');
-                    }
-                    o.push(b);
-                    i += adv;
-                    continue;
-                }
-                o.push(b'\\');
-                o.push(d);
+            if r[i] != b'\\' || i + 1 == r.len() {
+                o.push(r[i]);
+                i += 1;
+            } else if let Some((b, n)) = escape(&r[i + 1..]) {
+                o.push(b);
+                i += 1 + n;
+            } else {
+                o.extend(&r[i..i + 2]);
                 i += 2;
-                continue;
             }
-            o.push(r[i]);
-            i += 1;
         }
         o
     }
@@ -281,11 +311,14 @@ impl Parser<'_> {
         if raw.is_empty() {
             return Ok(None);
         }
-        let pat = self.convert_regex(raw);
+        let pat = Self::convert_regex(raw);
         let cfg = Config {
             syntax: if self.ext { Syntax::Extended } else { Syntax::Basic },
             icase,
             newline: multi,
+            eol: self.delim,
+            check_brackets: true,
+            leading_repeat: qregex::LeadingRepeat::Error,
             ..Config::default()
         };
         match Regex::with_config(&[&pat], &cfg) {
@@ -304,6 +337,7 @@ impl Parser<'_> {
         };
         let (mut icase, mut multi) = (false, false);
         loop {
+            self.skip_ws();
             match self.peek() {
                 Some(b'I') => icase = true,
                 Some(b'M') => multi = true,
@@ -321,7 +355,9 @@ impl Parser<'_> {
                 if self.peek() == Some(b'~') {
                     self.i += 1;
                     let step = self.number().unwrap_or(0);
-                    return Ok(Some(Addr::Step(n, step)));
+                    if step > 0 {
+                        return Ok(Some(Addr::Step(n, step)));
+                    }
                 }
                 Ok(Some(if n == 0 { Addr::Zero } else { Addr::Line(n) }))
             }
@@ -393,41 +429,49 @@ impl Parser<'_> {
         String::from_utf8_lossy(&self.s[st..self.i]).trim_end().to_string()
     }
 
-    /// Text argument of a/i/c (both `a\` NL text and GNU one-liner forms).
+    /// What a, i and c print, as `a\` and a newline before it, or on the
+    /// command's own line.
     fn text(&mut self) -> PResult<Vec<u8>> {
         self.skip_ws();
-        let mut v = Vec::new();
-        if self.peek() == Some(b'\\') {
-            self.i += 1;
-            if self.peek() == Some(b'\n') {
-                self.i += 1;
-            }
-        }
-        if self.i >= self.s.len() {
+        if self.peek().is_none() {
             return self.err("expected \\ after `a', `c' or `i'");
         }
-        while let Some(c) = self.peek() {
+        let mut start = self.i;
+        if self.peek() == Some(b'\\') {
             self.i += 1;
-            if c == b'\\' {
-                match self.peek() {
-                    None => break,
-                    Some(d) => {
-                        self.i += 1;
-                        v.push(d);
-                    }
-                }
-                continue;
+            start = self.i;
+            match self.peek() {
+                None => return Ok(Vec::new()),
+                Some(b'\n') => start += 1,
+                Some(_) => {}
             }
-            if c == b'\n' {
-                break;
-            }
-            v.push(c);
+            // The first character is text, even a backslash before the end
+            // of the line.
+            self.i += 1;
+        }
+        while let Some(c) = self.peek().filter(|c| *c != b'\n') {
+            self.i += if c == b'\\' { 2 } else { 1 };
+        }
+        self.i = self.i.min(self.s.len());
+        let raw = &self.s[start.min(self.i)..self.i];
+        let mut v = Vec::with_capacity(raw.len() + 1);
+        let mut i = 0;
+        while i < raw.len() {
+            let (b, n) = match raw[i + 1..].first() {
+                Some(b'n') if raw[i] == b'\\' => (b'\n', 2),
+                Some(d) if raw[i] == b'\\' => escape(&raw[i + 1..]).map_or((*d, 2), |(b, n)| (b, 1 + n)),
+                None if raw[i] == b'\\' => break,
+                _ => (raw[i], 1),
+            };
+            v.push(b);
+            i += n;
         }
         v.push(b'\n');
+        self.i = self.s.len().min(self.i + 1);
         Ok(v)
     }
 
-    fn replacement(&self, raw: &[u8], delim: u8) -> (Vec<RPart>, usize, bool) {
+    fn replacement(&self, raw: &[u8]) -> (Vec<RPart>, usize, bool) {
         let mut parts = Vec::new();
         let mut lit = Vec::new();
         let mut maxg = 0usize;
@@ -460,11 +504,6 @@ impl Parser<'_> {
                     parts.push(RPart::Group(g));
                 }
                 b'n' => lit.push(b'\n'),
-                b't' => lit.push(b'\t'),
-                b'r' => lit.push(b'\r'),
-                b'f' => lit.push(0x0C),
-                b'v' => lit.push(0x0B),
-                b'a' => lit.push(0x07),
                 b'L' | b'U' | b'l' | b'u' | b'E' => {
                     flush(&mut lit, &mut parts);
                     has_case = true;
@@ -476,27 +515,13 @@ impl Parser<'_> {
                         _ => RPart::End,
                     });
                 }
-                b'x' => {
-                    let mut v = 0u32;
-                    let mut k = 0;
-                    while k < 2 && i < raw.len() {
-                        match hexval(raw[i]) {
-                            Some(h) => v = v * 16 + h as u32,
-                            None => break,
-                        }
-                        i += 1;
-                        k += 1;
+                _ => match escape(&raw[i - 1..]) {
+                    Some((b, n)) => {
+                        lit.push(b);
+                        i += n - 1;
                     }
-                    if k == 0 { lit.push(b'x') } else { lit.push(v as u8) }
-                }
-                b'c' if i < raw.len() => {
-                    lit.push(raw[i].to_ascii_uppercase() ^ 0x40);
-                    i += 1;
-                }
-                _ => {
-                    let _ = delim;
-                    lit.push(d);
-                }
+                    None => lit.push(d),
+                },
             }
         }
         flush(&mut lit, &mut parts);
@@ -514,13 +539,12 @@ impl Parser<'_> {
             let mut i = 0;
             while i < raw.len() {
                 if raw[i] == b'\\' && i + 1 < raw.len() {
-                    o.push(match raw[i + 1] {
-                        b'n' => b'\n',
-                        b't' => b'\t',
-                        b'r' => b'\r',
-                        x => x,
-                    });
-                    i += 2;
+                    let (b, n) = match raw[i + 1] {
+                        b'n' => (b'\n', 1),
+                        x => escape(&raw[i + 1..]).unwrap_or((x, 1)),
+                    };
+                    o.push(b);
+                    i += 1 + n;
                 } else {
                     o.push(raw[i]);
                     i += 1;
@@ -555,7 +579,8 @@ impl Parser<'_> {
             for (i, x) in t.iter_mut().enumerate() {
                 *x = i as u8;
             }
-            for (x, y) in ca.iter().zip(cb.iter()) {
+            // Of two for the same character, the first counts.
+            for (x, y) in ca.iter().zip(cb.iter()).rev() {
                 t[x[0] as usize] = y[0];
             }
             Ok(Translit::Ascii(t))
@@ -578,18 +603,22 @@ impl Parser<'_> {
             Ok(r) => r,
             Err(_) => return self.err("unterminated `s' command"),
         };
-        let (mut global, mut nth, mut print, mut icase, mut multi) = (false, 0u64, 0u8, false, false);
+        let (mut global, mut nth, mut print, mut icase, mut multi) = (false, 0u64, false, false, false);
+        let mut eval = None;
         let mut wfile = None;
         loop {
             match self.peek() {
+                Some(b'g') if global => return self.err_next("multiple `g' options to `s' command"),
                 Some(b'g') => global = true,
-                Some(b'p') => print += 1,
+                Some(b'p') if print || eval == Some(true) => return self.err_next("multiple `p' options to `s' command"),
+                Some(b'p') => print = true,
                 Some(b'i') | Some(b'I') => icase = true,
                 Some(b'm') | Some(b'M') => multi = true,
-                Some(b'e') => return self.err("the `e' flag is not supported"),
+                // A p before it prints what is run, one after it the result.
+                Some(b'e') => eval = Some(std::mem::take(&mut print)),
                 Some(b'0'..=b'9') => {
                     if nth != 0 {
-                        return self.err("multiple number options to `s' command");
+                        return self.err_next("multiple number options to `s' command");
                     }
                     nth = self.number().unwrap_or(0);
                     if nth == 0 {
@@ -603,23 +632,30 @@ impl Parser<'_> {
                     wfile = Some(self.wdest(&f));
                     break;
                 }
-                _ => break,
+                Some(b' ' | b'\t' | b'\r') => {}
+                None | Some(b'\n' | b';' | b'}' | b'#') => break,
+                _ => return self.err_next("unknown option to `s'"),
             }
             self.i += 1;
         }
+        // An error in the regex is reported after the command's end.
+        let end = self.i;
+        self.i += matches!(self.peek(), Some(b'\n' | b';')) as usize;
         let re = self.compile_re(&raw, icase, multi)?;
-        let (repl, maxg, has_case) = self.replacement(&rraw, delim);
+        let (repl, maxg, has_case) = self.replacement(&rraw);
         if let Some(ri) = re {
             if maxg > self.regexes[ri].groups() {
                 return self.err(&format!("invalid reference \\{maxg} on `s' command's RHS"));
             }
         }
+        self.i = end;
         Ok(Subst {
             re,
             repl,
             global,
             nth: nth.max(1),
             print,
+            eval,
             wfile,
             need_caps: maxg > 0,
             has_case,
@@ -636,7 +672,7 @@ impl Parser<'_> {
                 Ok(())
             }
             Some(b'}') | Some(b'#') => Ok(()),
-            _ => self.err("extra characters after command"),
+            _ => self.err_next("extra characters after command"),
         }
     }
 
@@ -668,19 +704,22 @@ impl Parser<'_> {
                             Addr2::Tilde(self.number().unwrap_or(0))
                         }
                         _ => match self.addr()? {
-                            Some(Addr::Zero) => return self.err("invalid usage of line address 0"),
+                            Some(Addr::Zero) => Addr2::A(Addr::Line(0)),
                             Some(a) => Addr2::A(a),
-                            None => return self.err("unexpected `,'"),
+                            None => return self.err_next("unexpected `,'"),
                         },
                     });
                 }
             }
             if matches!(a1, Some(Addr::Zero)) && !matches!(a2, Some(Addr2::A(Addr::Re(_)))) {
-                return self.err("invalid usage of line address 0");
+                return self.err_next("invalid usage of line address 0");
             }
             self.skip_ws();
             let mut neg = false;
             while self.peek() == Some(b'!') {
+                if neg {
+                    return self.err_next("multiple `!'s");
+                }
                 neg = true;
                 self.i += 1;
                 self.skip_ws();
@@ -753,6 +792,9 @@ impl Parser<'_> {
                 b'p' => K::Print,
                 b'P' => K::PrintFirst,
                 b'q' | b'Q' => {
+                    if a2.is_some() {
+                        return self.err("command only uses one address");
+                    }
                     self.skip_ws();
                     let code = self.number().unwrap_or(0) as i32;
                     if c == b'q' { K::Quit(code) } else { K::QuitSilent(code) }
@@ -768,15 +810,15 @@ impl Parser<'_> {
                 b'x' => K::Exchange,
                 b'y' => K::Translit(Box::new(self.translit()?)),
                 b'z' => K::Zap,
-                b'e' => return self.err("the `e' command is not supported"),
+                b'e' => {
+                    self.skip_ws();
+                    K::Run(Some(self.rest_of_line()).filter(|c| !c.is_empty()))
+                }
                 b'v' => {
                     self.label(false);
                     K::Nop
                 }
-                _ => {
-                    self.i -= 1;
-                    return self.err(&format!("unknown command: `{}'", c as char));
-                }
+                _ => return self.err(&format!("unknown command: `{}'", c as char)),
             };
             let is_text = matches!(k, K::Append(_) | K::Insert(_) | K::Change(_));
             self.cmds.push(Cmd { a1, a2, neg, k });
@@ -785,12 +827,12 @@ impl Parser<'_> {
             }
         }
         if !self.blocks.is_empty() {
-            return self.err("unmatched `{'");
+            return Err("-e expression #1, char 0: unmatched `{'".into());
         }
         for (idx, l) in std::mem::take(&mut self.jumps) {
             let t = match self.labels.get(&l) {
                 Some(&t) => t,
-                None => return Err(format!("-e expression #1, char 0: can't find label for jump to `{l}'")),
+                None => return Err(format!("can't find label for jump to `{l}'")),
             };
             match &mut self.cmds[idx].k {
                 K::Branch(x) | K::BranchT(x) | K::BranchTNot(x) => *x = t,
@@ -801,12 +843,13 @@ impl Parser<'_> {
     }
 }
 
-fn compile(script: &[u8], ext: bool) -> PResult<Prog> {
+fn compile(script: &[u8], ext: bool, delim: u8) -> PResult<Prog> {
     let quiet_hash = script.starts_with(b"#n") && (script.len() == 2 || script[2] == b'\n');
     let mut p = Parser {
         s: script,
         i: 0,
         ext,
+        delim,
         regexes: Vec::new(),
         wfiles: Vec::new(),
         cmds: Vec::new(),
@@ -952,12 +995,7 @@ impl Input {
         if self.next.is_none() {
             self.fill(stdin, err, true)?;
         }
-        let l = match self.next.take() {
-            Some(l) => l,
-            None => return Ok(None),
-        };
-        self.fill(stdin, err, !self.separate)?;
-        Ok(Some(l))
+        Ok(self.next.take())
     }
 }
 
@@ -971,9 +1009,20 @@ struct Outs<'a> {
     inplace: Option<(BufWriter<File>, bool)>,
     files: Vec<Option<(BufWriter<File>, bool)>>,
     unbuffered: bool,
+    host: &'a dyn qcore::Host,
 }
 
 impl Outs<'_> {
+    /// What a shell command prints.
+    fn output_of(&mut self, cmd: &str) -> io::Result<Vec<u8>> {
+        self.flush()?;
+        let mut child = self.host.popen_read(cmd)?;
+        let mut out = Vec::new();
+        child.read_to_end(&mut out)?;
+        child.wait();
+        Ok(out)
+    }
+
     fn target(&mut self, d: Dest) -> Option<(&mut dyn Write, &mut bool)> {
         match d {
             Dest::Main => match &mut self.inplace {
@@ -991,6 +1040,11 @@ impl Outs<'_> {
 
     /// Write pattern-space-like data (newline only if `chomped`).
     fn ps(&mut self, d: Dest, data: &[u8], chomped: bool, delim: u8) -> io::Result<()> {
+        // Nearly every line.
+        if d == Dest::Main && chomped && !self.stdout_missing && self.inplace.is_none() {
+            self.stdout.write_all(data)?;
+            return self.stdout.write_all(&[delim]);
+        }
         if d == Dest::Stderr {
             self.stderr.write_all(data)?;
             return self.stderr.write_all(&[delim]);
@@ -1024,6 +1078,14 @@ impl Outs<'_> {
         Ok(())
     }
 
+    /// Lines of a command's own, the last of which ends as the input's do.
+    fn lines(&mut self, text: &[u8], delim: u8) -> io::Result<()> {
+        match text.split_last() {
+            Some((b'\n', t)) => self.ps(Dest::Main, t, true, delim),
+            _ => self.text(Dest::Main, text, delim),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.stdout.flush()?;
         if let Some((w, _)) = &mut self.inplace {
@@ -1039,16 +1101,19 @@ impl Outs<'_> {
 // ---------------------------------------------------------------------------
 // Execution
 
-#[derive(Clone, Copy, Default)]
-struct RangeSt {
-    active: bool,
-    end_line: u64,
+/// Where a command's range of lines is.
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    Before,
+    /// Inside, to this line where that is known.
+    Until(u64),
+    Over,
 }
 
 enum Queued {
     Text(Vec<u8>),
     File(String),
-    Line(Vec<u8>),
+    Line(Vec<u8>, bool),
 }
 
 struct Exec<'p> {
@@ -1059,17 +1124,24 @@ struct Exec<'p> {
     delim: u8,
     ps: Vec<u8>,
     hs: Vec<u8>,
+    /// Whether the pattern space's last line ended in a newline, and the
+    /// hold space's.
     chomped: bool,
+    hs_chomped: bool,
+    /// `q` ends the last line.
+    end_line: bool,
     line: u64,
     tflag: bool,
     queue: Vec<Queued>,
-    ranges: Vec<RangeSt>,
+    ranges: Vec<Range>,
     last_re: Option<usize>,
     quit: Option<i32>,
     cur_file: usize,
     rfiles: HashMap<String, LineReader>,
     cwd: PathBuf,
-    caches: Vec<Option<qregex::Cache>>,
+    caches: Vec<Option<Box<qregex::Cache>>>,
+    /// What `s` writes to, kept for the next line.
+    spare: Vec<u8>,
 }
 
 fn to_upper(c: char) -> char {
@@ -1114,8 +1186,8 @@ fn list_line(data: &[u8], width: usize, delim: u8) -> Vec<u8> {
     let mut o = Vec::new();
     let mut col = 0usize;
     let mut emit = |piece: &[u8], o: &mut Vec<u8>, w: usize| {
-        if width > 1 && col + w > width - 1 {
-            o.extend_from_slice(b"\\\n");
+        if width > 0 && col + w > width - 1 {
+            o.extend_from_slice(&[b'\\', delim]);
             col = 0;
         }
         o.extend_from_slice(piece);
@@ -1124,12 +1196,6 @@ fn list_line(data: &[u8], width: usize, delim: u8) -> Vec<u8> {
     let mut i = 0;
     while i < data.len() {
         let b = data[i];
-        let n = qregex::char_len_at(data, i);
-        if n > 1 && std::str::from_utf8(&data[i..i + n]).is_ok() {
-            emit(&data[i..i + n], &mut o, 1);
-            i += n;
-            continue;
-        }
         let esc: Option<&[u8]> = match b {
             b'\\' => Some(b"\\\\"),
             0x07 => Some(b"\\a"),
@@ -1176,7 +1242,7 @@ impl Exec<'_> {
 
     fn cache(&mut self, i: usize) -> &mut qregex::Cache {
         let re = &self.p.regexes[i];
-        self.caches[i].get_or_insert_with(|| re.new_cache())
+        self.caches[i].get_or_insert_with(|| Box::new(re.new_cache()))
     }
 
     fn match_addr(&mut self, a: Addr, last: bool) -> bool {
@@ -1184,13 +1250,7 @@ impl Exec<'_> {
             Addr::Line(n) => self.line == n,
             Addr::Last => last,
             Addr::Zero => false,
-            Addr::Step(f, s) => {
-                if s == 0 {
-                    self.line == f
-                } else {
-                    self.line >= f && (self.line - f) % s == 0
-                }
-            }
+            Addr::Step(f, s) => self.line >= f && (self.line - f) % s == 0,
             Addr::Re(r) => {
                 match self.regex_idx(r) {
                     Some(i) => {
@@ -1206,64 +1266,64 @@ impl Exec<'_> {
         }
     }
 
+    /// The start of the input, and with -s or -i of each file: line numbers,
+    /// ranges (`0,/re/` is inside), what `R` reads and the hold space.
+    fn start(&mut self) {
+        self.line = 0;
+        self.rfiles.clear();
+        self.hs.clear();
+        self.hs_chomped = true;
+        let fresh = |c: &Cmd| if matches!(c.a1, Some(Addr::Zero)) { Range::Until(0) } else { Range::Before };
+        self.ranges = self.p.cmds.iter().map(fresh).collect();
+    }
+
+    fn in_range(&mut self, ci: usize, a: Addr, b: Addr2, last: bool) -> bool {
+        // One that starts at a line number does so once.
+        let over = if matches!(a, Addr::Line(_) | Addr::Zero) { Range::Over } else { Range::Before };
+        let line = self.line;
+        // `N` can skip a line that starts or ends a range.
+        let (inside, state) = match (self.ranges[ci], a, b) {
+            (Range::Over, ..) => (false, over),
+            (Range::Until(_), _, Addr2::A(Addr::Line(n))) => (line <= n, if line < n { Range::Until(n) } else { over }),
+            (Range::Until(_), _, Addr2::A(x)) => (true, if self.match_addr(x, last) { over } else { Range::Until(0) }),
+            (Range::Until(n), ..) => (true, if line < n { Range::Until(n) } else { over }),
+            (Range::Before, Addr::Line(n), _) if line < n => (false, Range::Before),
+            (Range::Before, Addr::Line(n), Addr2::A(Addr::Line(m))) if line > m => (line == n, over),
+            (Range::Before, _, _) if !matches!(a, Addr::Line(_)) && !self.match_addr(a, last) => (false, Range::Before),
+            (Range::Before, _, _) => {
+                let end = match b {
+                    Addr2::A(Addr::Line(n)) => n,
+                    Addr2::A(Addr::Last) if last => line,
+                    Addr2::A(x @ Addr::Step(..)) if self.match_addr(x, last) => line,
+                    Addr2::A(_) => u64::MAX,
+                    Addr2::Plus(n) => line.saturating_add(n),
+                    // From a multiple of n, to the next one.
+                    Addr2::Tilde(n) => line.checked_div(n).map_or(0, |k| (k + 1).saturating_mul(n)),
+                };
+                (true, if line < end { Range::Until(end) } else { over })
+            }
+        };
+        self.ranges[ci] = state;
+        inside
+    }
+
     fn selected(&mut self, ci: usize, last: bool) -> bool {
         let c = &self.p.cmds[ci];
         let (a1, a2, neg) = (c.a1, c.a2, c.neg);
         let r = match (a1, a2) {
             (None, _) => true,
             (Some(a), None) => self.match_addr(a, last),
-            (Some(a), Some(b)) => {
-                let st = self.ranges[ci];
-                if st.active {
-                    let end = match b {
-                        Addr2::A(Addr::Line(n)) => self.line >= n,
-                        Addr2::A(x) => self.match_addr(x, last),
-                        Addr2::Plus(_) => self.line >= st.end_line,
-                        Addr2::Tilde(n) => n == 0 || self.line % n == 0,
-                    };
-                    if end {
-                        self.ranges[ci].active = false;
-                    }
-                    true
-                } else {
-                    let start = match a {
-                        Addr::Zero => self.line == 1 || self.ranges[ci].end_line == u64::MAX,
-                        _ => self.match_addr(a, last),
-                    };
-                    if !start {
-                        false
-                    } else {
-                        let mut active = true;
-                        let mut end_line = 0;
-                        match b {
-                            Addr2::A(Addr::Line(n)) => active = n > self.line,
-                            Addr2::A(Addr::Re(_)) if matches!(a, Addr::Zero) => {
-                                // 0,/re/: the regex may end the range on line 1.
-                                let x = if let Addr2::A(x) = b { x } else { Addr::Zero };
-                                active = !self.match_addr(x, last);
-                            }
-                            Addr2::A(Addr::Last) => active = !last,
-                            Addr2::A(_) => {}
-                            Addr2::Plus(n) => {
-                                end_line = self.line.saturating_add(n);
-                                active = n > 0;
-                            }
-                            Addr2::Tilde(n) => active = n > 0 && self.line % n != 0,
-                        }
-                        self.ranges[ci] = RangeSt { active, end_line };
-                        true
-                    }
-                }
-            }
+            (Some(a), Some(b)) => self.in_range(ci, a, b, last),
         };
         r != neg
     }
 
     fn flush_queue(&mut self, outs: &mut Outs, stdin: &mut dyn Read) -> io::Result<()> {
         for q in std::mem::take(&mut self.queue) {
+            outs.text(Dest::Main, b"", self.delim)?;
             match q {
                 Queued::Text(t) => outs.text(Dest::Main, &t, self.delim)?,
-                Queued::Line(t) => outs.text(Dest::Main, &t, self.delim)?,
+                Queued::Line(t, ended) => outs.ps(Dest::Main, &t, ended, self.delim)?,
                 Queued::File(f) => {
                     let mut data = Vec::new();
                     if matches!(qcore::special_dev(&f), Some(Dev::Stdin)) || f == "-" {
@@ -1290,26 +1350,22 @@ impl Exec<'_> {
         };
         let p = self.p;
         let re = &p.regexes[ri];
-        let mut cache = self.caches[ri].take().unwrap_or_else(|| re.new_cache());
+        let mut cache = self.caches[ri].take().unwrap_or_else(|| Box::new(re.new_cache()));
         let text = &self.ps;
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = std::mem::take(&mut self.spare);
+        out.clear();
         let (mut pos, mut copied, mut n) = (0usize, 0usize, 0u64);
         let mut did = false;
         let mut prev_end: Option<usize> = None;
         while pos <= text.len() {
-            let caps = if s.need_caps {
-                re.captures_at_with(&mut cache, text, pos)
+            let groups;
+            let (m, caps): (_, &[_]) = if s.need_caps {
+                groups = re.captures_at_with(&mut cache, text, pos).unwrap_or_default();
+                (groups.first().copied().flatten(), &groups)
             } else {
-                re.find_at_with(&mut cache, text, pos).map(|m| vec![Some(m)])
+                (re.find_at_with(&mut cache, text, pos), &[])
             };
-            let caps = match caps {
-                Some(c) => c,
-                None => break,
-            };
-            let (ms, me) = match caps[0] {
-                Some(m) => m,
-                None => break,
-            };
+            let Some((ms, me)) = m else { break };
             if ms == me && prev_end == Some(ms) {
                 if ms >= text.len() {
                     break;
@@ -1325,7 +1381,7 @@ impl Exec<'_> {
                     match part {
                         RPart::Lit(l) => push_cased(&mut out, l, persist, &mut one),
                         RPart::Group(g) => {
-                            if let Some(Some((a, b))) = caps.get(*g) {
+                            if let Some((a, b)) = if *g == 0 { &m } else { caps.get(*g).unwrap_or(&None) } {
                                 push_cased(&mut out, &text[*a..*b], persist, &mut one);
                             }
                         }
@@ -1365,8 +1421,9 @@ impl Exec<'_> {
         self.caches[ri] = Some(cache);
         if did {
             out.extend_from_slice(&self.ps[copied..]);
-            self.ps = out;
+            std::mem::swap(&mut self.ps, &mut out);
         }
+        self.spare = out;
         did
     }
 
@@ -1400,7 +1457,9 @@ impl Exec<'_> {
         let mut pc = 0usize;
         let delim = self.delim;
         while pc < p.cmds.len() {
-            let last = input.next.is_none();
+            // Only `$` has to know whether there is another line: looking may
+            // mean waiting for it (`tail -f log | sed ...`).
+            let last = p.cmds[pc].on_last() && !self.has_more(input, stdin, outs)?;
             if !self.selected(pc, last) {
                 if let K::Block(end) = p.cmds[pc].k {
                     pc = end;
@@ -1413,13 +1472,13 @@ impl Exec<'_> {
             pc += 1;
             match &cmd.k {
                 K::Block(_) | K::EndBlock | K::Nop => {}
-                K::Eq => outs.text(Dest::Main, format!("{}\n", self.line).as_bytes(), delim)?,
+                K::Eq => outs.lines(format!("{}\n", self.line).as_bytes(), delim)?,
                 K::Append(t) => self.queue.push(Queued::Text(t.clone())),
-                K::Insert(t) => outs.text(Dest::Main, t, delim)?,
+                K::Insert(t) => outs.lines(t, delim)?,
                 K::Change(t) => {
-                    let mid_range = cmd.a2.is_some() && !cmd.neg && self.ranges[pc - 1].active;
+                    let mid_range = cmd.a2.is_some() && !cmd.neg && matches!(self.ranges[pc - 1], Range::Until(_));
                     if !mid_range {
-                        outs.text(Dest::Main, t, delim)?;
+                        outs.lines(t, delim)?;
                     }
                     return Ok(Flow::EndCycle(false));
                 }
@@ -1440,7 +1499,7 @@ impl Exec<'_> {
                     }
                 }
                 K::Delete => return Ok(Flow::EndCycle(false)),
-                K::DeleteFirst => match memchr(b'\n', &self.ps) {
+                K::DeleteFirst => match memchr(delim, &self.ps) {
                     None => return Ok(Flow::EndCycle(false)),
                     Some(k) => {
                         self.ps.drain(..=k);
@@ -1449,18 +1508,25 @@ impl Exec<'_> {
                 },
                 K::Fname => {
                     let n = input.files.get(self.cur_file).map(|s| s.as_str()).unwrap_or("-");
-                    outs.text(Dest::Main, format!("{n}\n").as_bytes(), delim)?
+                    outs.lines(format!("{n}\n").as_bytes(), delim)?
                 }
-                K::GetH => self.ps = self.hs.clone(),
+                K::GetH => {
+                    self.ps.clone_from(&self.hs);
+                    self.chomped = self.hs_chomped;
+                }
                 K::GetHAppend => {
-                    self.ps.push(b'\n');
-                    let h = self.hs.clone();
-                    self.ps.extend_from_slice(&h);
+                    self.ps.push(delim);
+                    self.ps.extend_from_slice(&self.hs);
+                    self.chomped = self.hs_chomped;
                 }
-                K::Hold => self.hs = self.ps.clone(),
+                K::Hold => {
+                    self.hs.clone_from(&self.ps);
+                    self.hs_chomped = self.chomped;
+                }
                 K::HoldAppend => {
-                    self.hs.push(b'\n');
+                    self.hs.push(delim);
                     self.hs.extend_from_slice(&self.ps);
+                    self.hs_chomped = self.chomped;
                 }
                 K::List(n) => {
                     let w = n.unwrap_or(self.line_len);
@@ -1469,12 +1535,12 @@ impl Exec<'_> {
                 }
                 K::Next | K::NextAppend => {
                     let append = matches!(cmd.k, K::NextAppend);
-                    if !self.has_more(input, stdin, outs)? {
-                        // GNU: at end of input, n/N autoprint and stop.
-                        return Ok(Flow::EndCycle(!(append && self.posix_last)));
-                    }
                     if !append && !self.quiet {
                         outs.ps(Dest::Main, &self.ps, self.chomped, delim)?;
+                    }
+                    if !self.has_more(input, stdin, outs)? {
+                        // GNU: at end of input, n/N autoprint and stop.
+                        return Ok(Flow::EndCycle(append && !self.posix_last));
                     }
                     self.flush_queue(outs, stdin)?;
                     match input.next_line(stdin, outs.stderr)? {
@@ -1483,10 +1549,11 @@ impl Exec<'_> {
                             self.chomped = ch;
                             self.cur_file = f;
                             if append {
-                                self.ps.push(b'\n');
+                                self.ps.push(delim);
                                 self.ps.extend_from_slice(&l);
+                                input.spare = l;
                             } else {
-                                self.ps = l;
+                                input.spare = std::mem::replace(&mut self.ps, l);
                             }
                         }
                         None => {
@@ -1495,13 +1562,14 @@ impl Exec<'_> {
                         }
                     }
                 }
-                K::Print => outs.ps(Dest::Main, &self.ps, true, delim)?,
+                K::Print => outs.ps(Dest::Main, &self.ps, self.chomped, delim)?,
                 K::PrintFirst => {
-                    let end = memchr(b'\n', &self.ps).unwrap_or(self.ps.len());
-                    outs.ps(Dest::Main, &self.ps[..end], true, delim)?;
+                    let end = memchr(delim, &self.ps);
+                    outs.ps(Dest::Main, &self.ps[..end.unwrap_or(self.ps.len())], self.chomped || end.is_some(), delim)?;
                 }
                 K::Quit(code) => {
                     self.quit = Some(*code);
+                    self.end_line = true;
                     return Ok(Flow::EndCycle(true));
                 }
                 K::QuitSilent(code) => {
@@ -1527,40 +1595,62 @@ impl Exec<'_> {
                         }
                     });
                     let mut l = Vec::new();
-                    if let Ok(Some(_)) = rd.read_line(stdin, b'\n', &mut l) {
-                        l.push(b'\n');
-                        self.queue.push(Queued::Line(l));
+                    if let Ok(Some(ended)) = rd.read_line(stdin, delim, &mut l) {
+                        self.queue.push(Queued::Line(l, ended));
                     }
                 }
                 K::Subst(s) => {
                     if self.subst(s) {
                         self.tflag = true;
-                        for _ in 0..s.print {
-                            outs.ps(Dest::Main, &self.ps, true, delim)?;
+                        if let Some(show) = s.eval {
+                            if show {
+                                outs.ps(Dest::Main, &self.ps, self.chomped, delim)?;
+                            }
+                            self.run_line(outs)?;
+                        }
+                        if s.print {
+                            outs.ps(Dest::Main, &self.ps, self.chomped, delim)?;
                         }
                         if let Some(d) = s.wfile {
-                            outs.ps(d, &self.ps, true, delim)?;
+                            outs.ps(d, &self.ps, self.chomped, delim)?;
                         }
                     }
                 }
-                K::Write(d) => outs.ps(*d, &self.ps, true, delim)?,
+                K::Write(d) => outs.ps(*d, &self.ps, self.chomped, delim)?,
                 K::WriteFirst(d) => {
-                    let end = memchr(b'\n', &self.ps).unwrap_or(self.ps.len());
-                    outs.ps(*d, &self.ps[..end], true, delim)?;
+                    let end = memchr(delim, &self.ps);
+                    outs.ps(*d, &self.ps[..end.unwrap_or(self.ps.len())], self.chomped || end.is_some(), delim)?;
                 }
-                K::Exchange => std::mem::swap(&mut self.ps, &mut self.hs),
+                K::Exchange => {
+                    std::mem::swap(&mut self.ps, &mut self.hs);
+                    std::mem::swap(&mut self.chomped, &mut self.hs_chomped);
+                }
                 K::Translit(t) => self.translit(t),
                 K::Zap => self.ps.clear(),
+                K::Run(None) => {
+                    self.run_line(outs)?;
+                    self.chomped = true;
+                }
+                K::Run(Some(c)) => {
+                    let out = outs.output_of(c)?;
+                    outs.text(Dest::Main, &out, delim)?;
+                }
             }
         }
         Ok(Flow::EndCycle(true))
     }
 
-    fn has_more(&mut self, input: &mut Input, stdin: &mut dyn Read, outs: &mut Outs) -> io::Result<bool> {
-        if input.next.is_some() {
-            return Ok(true);
+    /// The pattern space is a command: its output takes its place.
+    fn run_line(&mut self, outs: &mut Outs) -> io::Result<()> {
+        self.ps = outs.output_of(&String::from_utf8_lossy(&self.ps))?;
+        if self.ps.last() == Some(&self.delim) {
+            self.ps.pop();
         }
-        input.fill(stdin, outs.stderr, true)?;
+        Ok(())
+    }
+
+    fn has_more(&mut self, input: &mut Input, stdin: &mut dyn Read, outs: &mut Outs) -> io::Result<bool> {
+        input.fill(stdin, outs.stderr, !input.separate)?;
         Ok(input.next.is_some())
     }
 
@@ -1576,7 +1666,7 @@ impl Exec<'_> {
                 match input.next_line(stdin, outs.stderr)? {
                     Some((l, ch, f)) => {
                         if input.separate && f != prev_file && self.line > 0 {
-                            self.line = 0;
+                            self.start();
                         }
                         input.spare = std::mem::replace(&mut self.ps, l);
                         self.chomped = ch;
@@ -1599,16 +1689,18 @@ impl Exec<'_> {
                     restart = true;
                 }
             }
-            self.flush_queue(outs, stdin)?;
+            if self.end_line {
+                outs.text(Dest::Main, b"", self.delim)?;
+            }
+            // What `a` and `r` add waits for a line to be read.
+            if !restart && !self.queue.is_empty() {
+                self.flush_queue(outs, stdin)?;
+            }
             if outs.unbuffered {
                 outs.flush()?;
             }
             if let Some(q) = self.quit {
                 return Ok(Some(q));
-            }
-            if restart && self.ps.is_empty() {
-                // `D` emptied the space entirely: behave like `d`.
-                restart = false;
             }
         }
     }
@@ -1808,11 +1900,11 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
         let s = files.remove(0);
         script = s.into_bytes();
     }
-    let prog = match compile(&script, ext) {
+    let prog = match compile(&script, ext, delim) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(ctx.stderr, "{P}: {e}");
-            return 1;
+            return if e.starts_with("can't find label") { 4 } else { 1 };
         }
     };
     if prog.quiet_hash {
@@ -1846,25 +1938,31 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
         ps: Vec::new(),
         hs: Vec::new(),
         chomped: true,
+        hs_chomped: true,
+        end_line: false,
         line: 0,
         tflag: false,
         queue: Vec::new(),
-        ranges: vec![RangeSt::default(); prog.cmds.len()],
+        ranges: Vec::new(),
         last_re: None,
         quit: None,
         cur_file: 0,
         rfiles: HashMap::new(),
         cwd: cwd.clone(),
         caches: (0..prog.regexes.len()).map(|_| None).collect(),
+        spare: Vec::new(),
     };
+    ex.start();
+    let size = ctx.out_buffer(OUTBUF);
     let stdin: &mut dyn Read = &mut *ctx.stdin;
     let mut outs = Outs {
-        stdout: BufWriter::with_capacity(OUTBUF, &mut *ctx.stdout),
+        stdout: BufWriter::with_capacity(size, &mut *ctx.stdout),
         stdout_missing: false,
         stderr: &mut *ctx.stderr,
         inplace: None,
         files: wf,
         unbuffered,
+        host: ctx.host,
     };
     let mut status = 0;
     let mut errors = false;
@@ -1906,10 +2004,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                         }
                     };
                     outs.inplace = Some((BufWriter::with_capacity(OUTBUF, tf), false));
-                    ex.line = 0;
-                    for r in ex.ranges.iter_mut() {
-                        *r = RangeSt::default();
-                    }
+                    ex.start();
                     let mut input = Input { files: vec![f.clone()], idx: 0, cur: None, cur_file: 0, next: None, separate: true, delim, errors: false, cwd: cwd.clone(), spare: Vec::new() };
                     let q = ex.process(&mut input, &mut outs, stdin);
                     let (mut w, _) = outs.inplace.take().unwrap_or_else(|| unreachable!());

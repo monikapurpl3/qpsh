@@ -106,6 +106,8 @@ struct Opts {
     color: Option<Colors>,
     group_sep: Option<String>,
     initial_tab: bool,
+    /// --line-buffered: lines go out as soon as they are found.
+    flush: bool,
 }
 
 impl Opts {
@@ -223,6 +225,13 @@ impl Matcher {
 struct FileRes {
     count: u64,
     printed: bool,
+    /// Lines that weren't shown, as there is a NUL in the file.
+    binary: bool,
+}
+
+/// What is said instead of a binary file's lines.
+fn binary_note(name: &str) -> String {
+    format!("{P}: {name}: binary file matches\n")
 }
 
 /// Per-file scanning state.
@@ -240,7 +249,9 @@ struct Scan<'a> {
     count: u64,
     printed: bool,
     max_hit: bool,
-    done: bool,
+    hidden: bool,
+    /// The width of numbers with -T.
+    width: usize,
 }
 
 impl Scan<'_> {
@@ -254,7 +265,7 @@ impl Scan<'_> {
         self.lineno
     }
 
-    fn prefix(&mut self, buf: &[u8], ls: usize, off: u64, sep: u8, out: &mut dyn Write) -> io::Result<()> {
+    fn prefix(&mut self, buf: &[u8], ls: usize, off: u64, sep: u8, empty: bool, out: &mut dyn Write) -> io::Result<()> {
         let o = self.o;
         if self.show_name {
             o.fname(self.name, out)?;
@@ -266,7 +277,7 @@ impl Scan<'_> {
         }
         if o.line_number {
             let n = self.lineno_of(buf, ls);
-            let s = n.to_string();
+            let s = format!("{n:0$}", self.width);
             match &o.color {
                 Some(c) => o.sgr(&c.ln, s.as_bytes(), out)?,
                 None => out.write_all(s.as_bytes())?,
@@ -274,14 +285,14 @@ impl Scan<'_> {
             o.sep(sep, out)?;
         }
         if o.byte_offset {
-            let s = off.to_string();
+            let s = format!("{off:0$}", self.width);
             match &o.color {
                 Some(c) => o.sgr(&c.bn, s.as_bytes(), out)?,
                 None => out.write_all(s.as_bytes())?,
             }
             o.sep(sep, out)?;
         }
-        if o.initial_tab && (self.show_name || o.line_number || o.byte_offset) {
+        if o.initial_tab && !empty && (self.show_name || o.line_number || o.byte_offset) {
             out.write_all(b"\t")?;
         }
         Ok(())
@@ -296,8 +307,17 @@ impl Scan<'_> {
                 out.write_all(&g)?;
             }
         }
-        self.prefix(buf, ls, abs, if sel { b':' } else { b'-' }, out)?;
+        if o.only {
+            // (With -v the lines around the selected ones are those that match.)
+            if sel != o.invert {
+                self.print_only(s, buf, ls, le, if sel { b':' } else { b'-' }, out)?;
+            }
+            self.last_end = Some(self.buf_off + le as u64 + 1);
+            self.printed = true;
+            return Ok(());
+        }
         let line = &buf[ls..le];
+        self.prefix(buf, ls, abs, if sel { b':' } else { b'-' }, line.is_empty(), out)?;
         let colored = match &o.color {
             Some(c) if sel != o.invert => Some(if sel { &c.ms } else { &c.mc }),
             _ => None,
@@ -341,7 +361,7 @@ impl Scan<'_> {
         Ok(())
     }
 
-    fn print_only(&mut self, s: &mut Searcher, buf: &[u8], ls: usize, le: usize, out: &mut dyn Write) -> io::Result<()> {
+    fn print_only(&mut self, s: &mut Searcher, buf: &[u8], ls: usize, le: usize, sep: u8, out: &mut dyn Write) -> io::Result<()> {
         let o = self.o;
         let line = &buf[ls..le];
         let mut p = 0;
@@ -349,13 +369,12 @@ impl Scan<'_> {
             match s.find_at(line, p) {
                 Some((a, b)) => {
                     if b > a {
-                        self.prefix(buf, ls, self.buf_off + (ls + a) as u64, b':', out)?;
+                        self.prefix(buf, ls, self.buf_off + (ls + a) as u64, sep, false, out)?;
                         match &o.color {
                             Some(c) => o.sgr(&c.ms, &line[a..b], out)?,
                             None => out.write_all(&line[a..b])?,
                         }
                         out.write_all(&[o.eol])?;
-                        self.printed = true;
                         p = b;
                     } else {
                         p = a + qregex::char_len_at(line, a);
@@ -383,21 +402,15 @@ impl Scan<'_> {
         let o = self.o;
         self.count += 1;
         if o.quiet || o.list || o.list_non {
-            self.done = true;
             return Ok(true);
         }
         if !o.count {
-            if self.binary {
-                writeln!(out, "Binary file {} matches", self.name)?;
-                self.printed = true;
-                self.done = true;
+            // The start of the file was looked at, but a NUL can come later.
+            if self.binary || o.eol == b'\n' && o.bin != BinMode::Text && memchr(0, &buf[ls..le]).is_some() {
+                self.hidden = true;
                 return Ok(true);
             }
-            if o.only {
-                if !o.invert {
-                    self.print_only(s, buf, ls, le, out)?;
-                }
-            } else {
+            {
                 if o.before > 0 {
                     let lower = match self.last_end {
                         Some(e) if e >= self.buf_off => ((e - self.buf_off) as usize).min(ls),
@@ -513,6 +526,7 @@ fn grep_input(
     rdr: &mut dyn Read,
     name: &str,
     show_name: bool,
+    size: Option<u64>,
     out: &mut dyn Write,
     buf: &mut Vec<u8>,
 ) -> io::Result<FileRes> {
@@ -533,7 +547,8 @@ fn grep_input(
         count: 0,
         printed: false,
         max_hit: false,
-        done: false,
+        hidden: false,
+        width: if !o.initial_tab { 0 } else { size.map_or(i64::MAX as u64, |n| n + o.line_number as u64).max(1).ilog10() as usize + 1 },
     };
     if o.max_count == Some(0) {
         return Ok(FileRes::default());
@@ -567,6 +582,14 @@ fn grep_input(
                 sc.binary = true;
             }
         }
+        if sc.binary {
+            // As in GNU grep: a NUL ends a line of a binary file.
+            for b in &mut buf[filled..filled + n] {
+                if *b == 0 {
+                    *b = b'\n';
+                }
+            }
+        }
         filled += n;
         // Complete lines end after the last terminator (or at EOF).
         let b = if eof {
@@ -578,7 +601,11 @@ fn grep_input(
             }
         };
         if b > start {
-            if sc.region(s, &buf[..], start, b, out)? {
+            let done = sc.region(s, &buf[..], start, b, out)?;
+            if o.flush {
+                out.flush()?;
+            }
+            if done {
                 break;
             }
         }
@@ -603,8 +630,7 @@ fn grep_input(
         sc.ln_pos = sc.ln_pos.saturating_sub(keep);
         sc.buf_off += keep as u64;
     }
-    let _ = sc.done;
-    Ok(FileRes { count: sc.count, printed: sc.printed })
+    Ok(FileRes { count: sc.count, printed: sc.printed, binary: sc.hidden })
 }
 
 // ---------------------------------------------------------------------------
@@ -686,8 +712,12 @@ fn search_file(o: &Opts, m: &Matcher, s: &mut Searcher, display: &str, path: &Pa
             return fo;
         }
     };
-    match grep_input(o, m, s, &mut f, display, show_name, &mut fo.out, buf) {
+    let size = f.metadata().ok().map(|m| m.len());
+    match grep_input(o, m, s, &mut f, display, show_name, size, &mut fo.out, buf) {
         Ok(res) => {
+            if res.binary {
+                fo.err.extend_from_slice(binary_note(display).as_bytes());
+            }
             fo.selected = res.count > 0;
             fo.printed = res.printed;
             let _ = trailer(o, display, show_name, &res, &mut fo.out);
@@ -1007,6 +1037,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
         color: None,
         group_sep: Some("--".to_string()),
         initial_tab: false,
+        flush: false,
     };
     let mut operands: Vec<String> = Vec::new();
     let mut i = 1;
@@ -1172,7 +1203,8 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
                 "color" | "colour" => {
                     color_mode = if v.is_empty() { "auto".to_string() } else { v };
                 }
-                "line-buffered" | "binary" | "unix-byte-offsets" => {}
+                "line-buffered" => o.flush = true,
+                "binary" | "unix-byte-offsets" => {}
                 "directories" => {
                     o.dirs = match v.as_str() {
                         "read" => Dirs::Read,
@@ -1340,11 +1372,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     o.after = after.or(context).unwrap_or(0);
     o.before = before.or(context).unwrap_or(0);
-    o.context_on = (after.is_some() || before.is_some() || context.is_some()) && !o.only;
-    if o.only {
-        o.after = 0;
-        o.before = 0;
-    }
+    o.context_on = after.is_some() || before.is_some() || context.is_some();
     let color = match color_mode.as_str() {
         "always" | "yes" | "force" => true,
         "never" | "no" | "none" => false,
@@ -1365,6 +1393,10 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
         o.color = Some(c);
     }
 
+    if o.max_count == Some(0) && !o.list_non {
+        return 1;
+    }
+
     // Compile.
     let nl = o.eol == b'\n';
     let cfg = Config {
@@ -1376,6 +1408,12 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
         word: word && !line,
         line,
         anchor_nl: false,
+        lines: nl,
+        leading_repeat: qregex::LeadingRepeat::Ignored,
+        c_escapes: perl,
+        lone_paren: !perl,
+        check_brackets: true,
+        ..Config::default()
     };
     let re = match Regex::with_config(&pats, &cfg) {
         Ok(r) => r,
@@ -1491,69 +1529,61 @@ fn run_seq(ctx: &mut Ctx, o: &Opts, m: &Matcher, cwd: &Path, ops: &[String], mul
     let mut buf = Vec::new();
     let sep = o.group_sep_line();
     let mut used = false;
-    let mut out = BufWriter::with_capacity(OUTBUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(OUTBUF), &mut *ctx.stdout);
     for it in items {
         if qcore::interrupted() {
             break;
         }
-        match it {
+        let (name, path, show_name) = match it {
             Item::Err(msg) => {
                 st.error = true;
                 if !o.no_messages {
                     out.flush()?;
                     let _ = writeln!(ctx.stderr, "{msg}");
                 }
+                continue;
             }
-            Item::Stdin { show_name } => {
-                let label = o.label.clone();
-                let mut fo = Vec::new();
-                let res = grep_input(o, m, &mut s, &mut *ctx.stdin, &label, show_name, &mut fo, &mut buf);
-                match res {
-                    Ok(r) => {
-                        if r.printed && used && o.context_on {
-                            if let Some(g) = &sep {
-                                out.write_all(g)?;
-                            }
-                        }
-                        used |= r.printed;
-                        out.write_all(&fo)?;
-                        trailer(o, &label, show_name, &r, &mut out)?;
-                        if r.count > 0 {
-                            st.selected = true;
-                            if o.quiet {
-                                break;
-                            }
-                        }
+            Item::Stdin { show_name } => (o.label.clone(), None, show_name),
+            Item::File { display, path, show_name } => (display, Some(path), show_name),
+        };
+        let mut file;
+        let mut size = None;
+        let input: &mut dyn Read = match path {
+            None => &mut *ctx.stdin,
+            Some(p) => match open_file(Path::new(""), &p.to_string_lossy()) {
+                Ok(f) => {
+                    size = f.metadata().ok().map(|m| m.len());
+                    file = qcore::signals::FileReader(f);
+                    &mut file
+                }
+                Err(e) => {
+                    st.error = true;
+                    if !o.no_messages {
+                        out.flush()?;
+                        let _ = writeln!(ctx.stderr, "{P}: {name}: {}", qcore::strerror(&e));
                     }
-                    Err(e) => {
-                        out.write_all(&fo)?;
-                        st.error = true;
-                        if !o.no_messages {
-                            out.flush()?;
-                            let _ = writeln!(ctx.stderr, "{P}: {label}: {}", qcore::strerror(&e));
-                        }
+                    continue;
+                }
+            },
+        };
+        match search_direct(o, m, &mut s, input, &name, show_name, size, &mut buf, &mut out, &sep, &mut used)? {
+            Ok(res) => {
+                if res.binary {
+                    out.flush()?;
+                    let _ = write!(ctx.stderr, "{}", binary_note(&name));
+                }
+                if res.count > 0 {
+                    st.selected = true;
+                    if o.quiet {
+                        break;
                     }
                 }
             }
-            Item::File { display, path, show_name } => {
-                let fo = search_file_direct(o, m, &mut s, &display, &path, show_name, &mut buf, &mut out, &sep, &mut used);
-                match fo {
-                    Ok((sel, err)) => {
-                        if let Some(msg) = err {
-                            st.error = true;
-                            if !o.no_messages {
-                                out.flush()?;
-                                let _ = ctx.stderr.write_all(&msg);
-                            }
-                        }
-                        if sel {
-                            st.selected = true;
-                            if o.quiet {
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
+            Err(e) => {
+                st.error = true;
+                if !o.no_messages {
+                    out.flush()?;
+                    let _ = writeln!(ctx.stderr, "{P}: {name}: {}", qcore::strerror(&e));
                 }
             }
         }
@@ -1561,31 +1591,27 @@ fn run_seq(ctx: &mut Ctx, o: &Opts, m: &Matcher, cwd: &Path, ops: &[String], mul
     out.flush()
 }
 
-/// Search a file writing directly to `out` (sequential path). Returns
-/// (selected, error message).
+/// Search one input, writing directly to `out` (sequential path). The outer
+/// error is `out`'s, the inner one the input's.
 #[allow(clippy::too_many_arguments)]
-fn search_file_direct(
+fn search_direct(
     o: &Opts,
     m: &Matcher,
     s: &mut Searcher,
-    display: &str,
-    path: &Path,
+    input: &mut dyn Read,
+    name: &str,
     show_name: bool,
+    size: Option<u64>,
     buf: &mut Vec<u8>,
     out: &mut dyn Write,
     sep: &Option<Vec<u8>>,
     used: &mut bool,
-) -> io::Result<(bool, Option<Vec<u8>>)> {
-    let mut f = match open_file(Path::new(""), &path.to_string_lossy()) {
-        Ok(f) => f,
-        Err(e) => return Ok((false, Some(format!("{P}: {display}: {}\n", qcore::strerror(&e)).into_bytes()))),
-    };
+) -> io::Result<io::Result<FileRes>> {
     // Write through a small adapter that emits the group separator before
     // the first byte of this file's output when needed.
     struct SepW<'a> {
         inner: &'a mut dyn Write,
         pending: Option<&'a [u8]>,
-        wrote: bool,
         err: Option<io::Error>,
     }
     impl Write for SepW<'_> {
@@ -1596,7 +1622,6 @@ fn search_file_direct(
             if let Some(p) = self.pending.take() {
                 self.inner.write_all(p)?;
             }
-            self.wrote = true;
             match self.inner.write_all(b) {
                 Ok(()) => Ok(b.len()),
                 Err(e) => {
@@ -1611,26 +1636,20 @@ fn search_file_direct(
         }
     }
     let pending = if *used && o.context_on && o.print_lines() { sep.as_deref() } else { None };
-    let mut w = SepW { inner: out, pending, wrote: false, err: None };
-    let r = grep_input(o, m, s, &mut f, display, show_name, &mut w, buf);
+    let mut w = SepW { inner: out, pending, err: None };
+    let r = grep_input(o, m, s, input, name, show_name, size, &mut w, buf);
     if let Some(e) = w.err.take() {
         return Err(e);
     }
     w.pending = None;
     match r {
         Ok(res) => {
-            if res.printed {
-                *used = true;
-            }
-            trailer(o, display, show_name, &res, &mut w)?;
-            Ok((res.count > 0, None))
+            *used |= res.printed;
+            trailer(o, name, show_name, &res, &mut w)?;
+            Ok(Ok(res))
         }
-        Err(e) => {
-            if qcore::is_broken_pipe(&e) {
-                return Err(e);
-            }
-            Ok((false, Some(format!("{P}: {display}: {}\n", qcore::strerror(&e)).into_bytes())))
-        }
+        Err(e) if qcore::is_broken_pipe(&e) => Err(e),
+        Err(e) => Ok(Err(e)),
     }
 }
 
@@ -1744,7 +1763,7 @@ fn run_parallel(ctx: &mut Ctx, o: &Opts, m: &Matcher, cwd: &Path, ops: &[String]
         }
         // Ordered writer (this thread).
         let mut used = false;
-        let mut out = BufWriter::with_capacity(OUTBUF, &mut *ctx.stdout);
+        let mut out = BufWriter::with_capacity(ctx.out_buffer(OUTBUF), &mut *ctx.stdout);
         let res: io::Result<()> = (|| {
             loop {
                 let fo = {

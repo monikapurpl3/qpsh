@@ -54,6 +54,8 @@ pub(crate) struct Prog {
     pub any_prefix: bool,
     pub icase: bool,
     pub flag_mask: u8,
+    /// What ends a line for `^` and `$`.
+    pub eol: u8,
 }
 
 #[inline]
@@ -382,7 +384,7 @@ pub(crate) fn nullable(n: &Node) -> bool {
     }
 }
 
-pub(crate) fn compile(node: &Node, ngroups: u32, icase: bool, backrefs: bool) -> Result<Prog, Error> {
+pub(crate) fn compile(node: &Node, ngroups: u32, icase: bool, backrefs: bool, eol: u8) -> Result<Prog, Error> {
     let mut c = Compiler { insts: Vec::new(), sets: Vec::new(), guard: backrefs, nloops: 0 };
     let m = c.push(Inst::Match)?;
     let s1 = c.push(Inst::Save(1, m))?;
@@ -445,7 +447,7 @@ pub(crate) fn compile(node: &Node, ngroups: u32, icase: bool, backrefs: bool) ->
         }
     }
     if looks & (Look::LineStart.bit() | Look::LineEnd.bit()) != 0 {
-        mark(b'\n' as usize, b'\n' as usize);
+        mark(eol as usize, eol as usize);
     }
     if flag_mask & F_WORD != 0 {
         for b in 0..256usize {
@@ -484,6 +486,7 @@ pub(crate) fn compile(node: &Node, ngroups: u32, icase: bool, backrefs: bool) ->
         any_prefix,
         icase,
         flag_mask,
+        eol,
     })
 }
 

@@ -202,19 +202,14 @@ fn sys_now() -> SystemTime {
 }
 
 /// Windows link-target text for a POSIX-ish target spelling.
-fn win_target_text(t: &str) -> String {
-    let s = qcore::posix_to_windows(t).unwrap_or_else(|| t.to_string());
-    s.replace('/', "\\")
-}
-
 /// Create a symbolic link with the Windows fallbacks (junction / copy).
 /// Returns an optional warning.
-fn make_symlink(cwd: &Path, target: &str, link: &Path) -> Result<Option<String>, io::Error> {
+pub fn make_symlink(cwd: &Path, target: &str, link: &Path) -> Result<Option<String>, io::Error> {
     let parent = link.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
-    let resolved = if qcore::is_absolute(target) { qcore::resolve(cwd, target) } else { parent.join(target) };
+    let resolved = if qcore::is_absolute(target) { qcore::resolve(cwd, target) } else { qcore::join_name(&parent, target) };
     let tmd = fs::metadata(&resolved).ok();
     let is_dir = tmd.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-    let text = win_target_text(target);
+    let text = qcore::link_text(target);
     match win::create_symlink(link, std::ffi::OsStr::new(&text), is_dir) {
         Ok(()) => Ok(None),
         Err(e) => {
@@ -225,6 +220,9 @@ fn make_symlink(cwd: &Path, target: &str, link: &Path) -> Result<Option<String>,
                 let abs = fs::canonicalize(&resolved).unwrap_or(resolved.clone());
                 if win::create_junction(link, &abs).is_ok() {
                     return Ok(Some(format!("warning: cannot create symbolic link '{disp}' ({why}); created a junction instead")));
+                }
+                if parent.canonicalize().is_ok_and(|p| p.starts_with(&abs)) {
+                    return Err(e); // it would be copied into itself
                 }
                 copy_tree_simple(&resolved, link)?;
                 Ok(Some(format!("warning: cannot create symbolic link '{disp}' ({why}); copied the directory instead")))
@@ -531,7 +529,7 @@ pub fn rm(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let cwd = ctx.cwd;
     let tty = ctx.stdin_tty;
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut io = RmIo { out: &mut out, err: &mut *ctx.stderr, inp: &mut *ctx.stdin, tty };
     let mut status = 0;
     for op in &ops {
@@ -691,7 +689,7 @@ impl Copier<'_> {
             };
         }
         if o.symlink {
-            return match win::create_symlink(&j.dst, std::ffi::OsStr::new(&win_target_text(&j.sd)), false) {
+            return match win::create_symlink(&j.dst, std::ffi::OsStr::new(&qcore::link_text(&j.sd)), false) {
                 Ok(()) => Ok(o.verbose.then(|| format!("{} -> {}", squote(&j.sd), squote(&j.dd)))),
                 Err(e) => Err(format!("cannot create symbolic link {}: {}", squote(&j.dd), emsg(&e))),
             };
@@ -1130,7 +1128,7 @@ pub fn cp(args: &[String], ctx: &mut Ctx) -> i32 {
         plan_targets("cp", ctx.stderr, cwd, &ops, target.as_deref(), no_target)
     };
     let Some(plan) = plan else { return 1 };
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut c = Copier { o, cwd, out: &mut out, err: &mut *ctx.stderr, inp: &mut *ctx.stdin, status: 0 };
     for (sd, dst, dd) in plan {
         if qcore::interrupted() {
@@ -1239,7 +1237,7 @@ pub fn mv(args: &[String], ctx: &mut Ctx) -> i32 {
     let ops = g.operands();
     let cwd = ctx.cwd;
     let Some(plan) = plan_targets("mv", ctx.stderr, cwd, &ops, target.as_deref(), no_target) else { return 1 };
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut status = 0;
     for (sd, dst, dd) in plan {
         if qcore::interrupted() {
@@ -1408,7 +1406,7 @@ pub fn mkdir(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let mut status = 0;
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     for op in &ops {
         if parents {
             for pre in prefixes(op) {
@@ -1496,7 +1494,7 @@ pub fn rmdir(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let mut status = 0;
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     for op in &ops {
         let mut cur = op.trim_end_matches(['/', '\\']).to_string();
         if cur.is_empty() {
@@ -1799,7 +1797,7 @@ pub fn ln(args: &[String], ctx: &mut Ctx) -> i32 {
         }
     }
     let mut status = 0;
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     for (target, link, ld) in plan {
         let kind = if sym { "symbolic link" } else { "hard link" };
         if let Ok(lmd) = fs::symlink_metadata(&link) {
@@ -2142,7 +2140,7 @@ pub fn chmod(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let mut status = 0;
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     let err = &mut *ctx.stderr;
     for op in &ops {
         let p = qcore::resolve(ctx.cwd, op);
@@ -2289,7 +2287,7 @@ pub fn install(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let ops = g.operands();
     let cwd = ctx.cwd;
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     let mut status = 0;
     let mkdirs = |s: &str, out: &mut dyn Write, err: &mut dyn Write| -> bool {
         for pre in prefixes(s) {

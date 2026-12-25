@@ -287,6 +287,15 @@ pub fn create_symlink(link: &Path, target: &OsStr, dir: bool) -> io::Result<()> 
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Let the file have holes that take no space, where the disk can do that.
+pub fn set_sparse(f: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x900C4;
+    let (none, mut n) = (std::ptr::null_mut(), 0);
+    // SAFETY: the handle is open; this call takes and returns no data.
+    unsafe { DeviceIoControl(f.as_raw_handle(), FSCTL_SET_SPARSE, none, 0, none, 0, &mut n, std::ptr::null_mut()) };
+}
+
 /// Create a directory junction at `link` pointing to absolute `target`.
 pub fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
     let mut t = target.to_string_lossy().replace('/', "\\");

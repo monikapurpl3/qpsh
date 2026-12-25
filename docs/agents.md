@@ -14,7 +14,7 @@ packages, and don't set up Visual Studio environments by hand.
 ## Is it there?
 
 ```powershell
-qpsh --version                      # qpsh 0.2.0 (x86_64-pc-windows-msvc, COMMIT)
+qpsh --version                      # qpsh 0.2.1 (x86_64-pc-windows-msvc, COMMIT)
 ```
 
 The usual install folder is `%USERPROFILE%\.qpsh\bin`. It also contains
@@ -129,8 +129,9 @@ conda-forge into organic's global environment, with one line on stderr
 (`QPSH_AUTO_PERL=0` disables this); `qpsh --install` links a `perl.exe`
 stand-in, so configure scripts that look for perl find it. Perl's
 `system()`, backticks and pipes run in qpsh when the command has a
-redirection or a pipe (`PERL5SHELL`); without one, Windows perl splits
-the command at spaces itself.
+redirection or a pipe (`PERL5SHELL`), and so do scripts; without one, Windows
+perl splits the command at spaces itself. When perl `exec`s a program, qpsh
+waits for that program.
 
 Inside qpsh, `find`, `sort` and `timeout` are the POSIX versions, not
 Windows' own. `link` is MSVC's linker once Visual Studio is loaded.
@@ -152,9 +153,15 @@ qpsh: loaded the MSVC x64 environment for 'cl' (set QPSH_AUTO_ENV=0 to disable)
 
 The same goes for clang, flang and nvcc, which need MSVC's libraries, and
 for Intel's compilers (oneAPI). This works in make recipes, for `command
--v cl`, and for wrappers such as `ccache cl`. Never run `vcvarsall.bat` or
+-v cl`, `which cl`, and for wrappers such as `ccache cl`. Never run `vcvarsall.bat` or
 set `INCLUDE`/`LIB` by hand. To load explicitly, use `vsenv` (MSVC, x64 by
 default) or `oneapi`.
+
+To choose the compiler, tell the build as usual: `./configure CC=clang
+CXX=clang++`, `CC=cl CXX=cl`, FFmpeg's `--toolchain=llvm` or `--toolchain=msvc`.
+clang for Windows links with Microsoft's kind of linker; qpsh translates the GNU
+linker options that `configure` and libtool give it (`-Wl,--out-implib`,
+`-Wl,--gc-sections`, `-lm`).
 
 ## Libraries: organic
 
@@ -162,7 +169,7 @@ Run organic from the project root:
 
 ```sh
 organic scan                        # what the project's build files ask for
-organic search png                  # what exists (conda-forge, and vcpkg if installed)
+organic search png                  # what exists, and where
 organic add zlib libpng "openssl>=3"
 organic                             # which library prefixes are active here
 pkg-config --cflags --libs libpng zlib
@@ -215,10 +222,19 @@ pkg-config --cflags --libs libpng zlib
   builds the same versions; `organic update` moves to vcpkg's newest.
 * In a project with `vcpkg.json`, `organic add` uses vcpkg alone. In a
   project with `pixi.toml`, it uses pixi.
-* A few libraries are in neither (`davs2`, `xavs2`, `xvidcore`, `libplacebo`,
-  `librist`, `zvbi`...). organic has recipes for them: `organic add NAME`
-  works the same way and builds them from their own source through vcpkg.
+* A library that is in neither is looked for in the project's own build
+  files (FetchContent, Meson wraps), in ConanCenter, and in the lists of
+  xmake, Homebrew and Debian, which name each project's source and its
+  SHA-256. `organic add NAME` says where it found it, builds it here into
+  `.organic/source` with its own CMake, Meson, configure or make, and pins it
+  in the `[source]` section. If nobody lists it, `organic search NAME` shows
+  GitHub's matches; `organic add https://github.com/OWNER/NAME` (or the address
+  of a `.tar.gz`) builds that one. That runs the build files of whoever made
+  it: ask the user before you add an address they didn't give you. A library
+  written for Unix may only build with `CC=gcc`; organic says so.
 * Tools go global: `organic add -g ninja nasm bison flex`.
+* `organic add autoconf automake libtool` gets GNU's own (and a perl), so
+  `autoreconf -fi && ./configure` works on a checkout without `configure`.
 * Downloads are checked against the SHA-256 in the channel's index and in
   `organic.lock`; packages aren't signed.
 * A project's folders go in front of `PATH` on `cd`, but only those organic

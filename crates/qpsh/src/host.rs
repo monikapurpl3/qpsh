@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const THREAD_STACK: usize = 32 << 20;
 
@@ -61,15 +62,14 @@ pub fn run_applet(sh: &mut Shell, f: AppletFn, canon: &str, argv: &[String]) -> 
 pub fn with_ctx(sh: &mut Shell, canon: &str, argv: &[String], body: impl FnOnce(&[String], &mut qcore::Ctx) -> i32) -> i32 {
     let env = sh.env_pairs();
     let mut stdin = FdReader::new(sh.fds.get(0));
-    let mut stdout = FdWriter::new(sh.fds.get(1));
-    let mut stderr = FdWriter::new(sh.fds.get(2));
+    let (mut stdout, mut stderr, held) = FdWriter::for_tool(sh.fds.get(1), sh.fds.get(2));
     let stdout_tty = sh.fds.get(1).is_some_and(|f| f.is_console());
     let stdin_tty = sh.fds.get(0).is_some_and(|f| f.is_console());
     let mut args: Vec<String> = argv.to_vec();
     if let Some(a0) = args.first_mut() {
         *a0 = canon.to_string();
     }
-    let host = AppletHost { base: sh };
+    let host = AppletHost { base: sh, held };
     let mut ctx = qcore::Ctx {
         stdin: &mut stdin,
         stdout: &mut stdout,
@@ -91,9 +91,52 @@ pub fn with_ctx(sh: &mut Shell, canon: &str, argv: &[String], body: impl FnOnce(
     }
 }
 
+/// Wait for a command with a time limit and send it `sig` when time is up,
+/// then KILL if it has to be. A signal for the waiting tool itself goes on to
+/// the command; then the error is its number.
+fn limited<T>(t: Duration, sig: u32, opts: &qcore::RunOpts, wait: impl Fn(Duration) -> Option<T>, send: impl Fn(u32)) -> Result<T, u32> {
+    const SLICE: Duration = Duration::from_millis(20);
+    let mut passed_on = None;
+    let mut watch = |t: Option<Duration>| {
+        let end = t.map(|t| Instant::now() + t);
+        loop {
+            let left = end.map_or(SLICE, |e| e.saturating_duration_since(Instant::now()));
+            let slice = if qcore::signals::can_be_killed() || end.is_none() { left.min(SLICE) } else { left };
+            if let Some(r) = wait(slice) {
+                return Some(r);
+            }
+            if end.is_some_and(|e| Instant::now() >= e) {
+                return None;
+            }
+            if let (Some(n), None) = (qcore::signals::pending_kill(), passed_on) {
+                send(n);
+                passed_on = Some(n);
+            }
+        }
+    };
+    let mut r = watch(Some(t));
+    if r.is_none() {
+        send(sig);
+        opts.sent.set(sig);
+        r = watch(opts.kill_after);
+    }
+    let r = r.or_else(|| {
+        send(qcore::signals::KILL);
+        opts.sent.set(qcore::signals::KILL);
+        watch(None)
+    });
+    match (passed_on, r) {
+        (Some(n), _) => Err(n),
+        (None, Some(r)) => Ok(r),
+        (None, None) => Err(opts.sent.get()),
+    }
+}
+
 /// Host services for applets (awk's `system()`, `xargs`, `find -exec`...).
 pub struct AppletHost<'a> {
     pub base: &'a Shell,
+    /// The tool's output that the terminal doesn't show yet.
+    held: Option<Arc<crate::shell::io::Held>>,
 }
 
 impl AppletHost<'_> {
@@ -102,11 +145,21 @@ impl AppletHost<'_> {
     /// functions, unexported variables, options or traps), with `$0` set
     /// to `sh`, the same umask and file descriptors.
     fn sub(&self) -> Shell {
+        if let Some(h) = &self.held {
+            let _ = h.show();
+        }
         self.base.sh_c_child()
     }
 }
 
 impl qcore::Host for AppletHost<'_> {
+    fn locate(&self, name: &str) -> Option<PathBuf> {
+        match crate::shell::lookup::resolve(&mut self.sub(), name) {
+            crate::shell::lookup::Resolved::External(p) => Some(p),
+            _ => None,
+        }
+    }
+
     fn system(&self, cmd: &str) -> i32 {
         let mut s = self.sub();
         let st = apart(self.base, || run_cmd(&mut s, cmd));
@@ -141,24 +194,9 @@ impl qcore::Host for AppletHost<'_> {
                 if matches!(lookup::classify_file(&p), lookup::FileKind::Native) {
                     let st = match s.spawn_external(&p, argv) {
                         Ok(child) => {
-                            let ms = t.as_millis().min(u32::MAX as u128 - 1) as u32;
-                            match child.wait_timeout(ms) {
-                                Some(code) => sys::map_exit_code(code).0,
-                                None => {
-                                    child.signal(sig);
-                                    opts.sent.set(sig);
-                                    let code = match opts.kill_after {
-                                        Some(k) => child.wait_timeout(k.as_millis().min(u32::MAX as u128 - 1) as u32),
-                                        None => Some(child.wait()),
-                                    };
-                                    sys::map_exit_code(code.unwrap_or_else(|| {
-                                        child.terminate(qcore::signals::KILL);
-                                        opts.sent.set(qcore::signals::KILL);
-                                        child.wait()
-                                    }))
-                                    .0
-                                }
-                            }
+                            let wait = |t: Duration| child.wait_timeout(t.as_millis().min(u32::MAX as u128 - 1) as u32);
+                            let code = limited(t, sig, opts, wait, |n| if n == qcore::signals::KILL { child.terminate(n) } else { child.signal(n) });
+                            code.map_or_else(|n| 128 + n as i32, |c| sys::map_exit_code(c).0)
                         }
                         Err(e) => {
                             let _ = writeln!(s.stderr(), "{}: {}", argv[0], qcore::strerror(&e));
@@ -187,27 +225,15 @@ impl qcore::Host for AppletHost<'_> {
                 let _ = tx.send(st);
             });
             let Ok(h) = h else { return 126 };
-            return match rx.recv_timeout(t) {
-                Ok(st) => {
-                    let _ = h.join();
-                    st
-                }
-                Err(_) => {
-                    signal.raise(sig);
-                    opts.sent.set(sig);
-                    let mut st = match opts.kill_after {
-                        Some(k) => rx.recv_timeout(k).ok(),
-                        None => rx.recv().ok(),
-                    };
-                    if st.is_none() && !h.is_finished() {
-                        signal.raise(qcore::signals::KILL);
-                        opts.sent.set(qcore::signals::KILL);
-                        st = rx.recv().ok();
-                    }
-                    let _ = h.join();
-                    st.unwrap_or(128 + opts.sent.get() as i32)
-                }
+            let wait = |t: Duration| match rx.recv_timeout(t) {
+                Ok(st) => Some(st),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                // The thread panicked.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(70),
             };
+            let st = limited(t, sig, opts, wait, |n| signal.raise(n));
+            let _ = h.join();
+            return st.unwrap_or_else(|n| 128 + n as i32);
         }
         let st = apart(self.base, || {
             let r = s.exec_argv(argv, &[], &[]);

@@ -8,6 +8,7 @@ pub mod exec;
 pub mod expand;
 pub mod histexp;
 pub mod io;
+pub mod gnuld;
 pub mod lookup;
 pub mod parser;
 pub mod print;

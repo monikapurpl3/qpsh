@@ -1475,7 +1475,9 @@ impl Make {
                 max_par = max_par.max(running);
                 let host = self.host.clone();
                 let tx2 = tx.clone();
+                let view = qcore::signals::view();
                 let spawn = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+                    qcore::signals::set_view(view);
                     let r = run_job_contained(&*host, job);
                     let _ = tx2.send(Ev::Done(id, r));
                 });
@@ -1526,6 +1528,7 @@ impl Make {
                             self.forget_mtime(&nm);
                         }
                     } else {
+                        let killed = qcore::signals::pending_kill();
                         let is_int = r.status == 130 || qcore::interrupted();
                         if !is_int && !g.nodes[id].optional {
                             self.show_include(g, goals, id, quiet_goals, &mut shown);
@@ -1534,7 +1537,13 @@ impl Make {
                         if is_int {
                             interrupted = true;
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
-                            self.host.write_err(format!("{prefix}: *** [{}: {}] Interrupt\n", loc(&file, r.failed_line), n.name).as_bytes());
+                            let what = match killed {
+                                Some(1) => "Hangup",
+                                Some(9) => "Killed",
+                                Some(15) => "Terminated",
+                                _ => "Interrupt",
+                            };
+                            self.host.write_err(format!("{prefix}: *** [{}: {}] {what}\n", loc(&file, r.failed_line), n.name).as_bytes());
                         } else if !n.optional {
                             let file = n.recipe.as_ref().map(|r| r.file.to_string()).unwrap_or_default();
                             self.host.write_err(format!("{prefix}: *** [{}: {}] Error {}\n", loc(&file, r.failed_line), n.name, r.status).as_bytes());
@@ -1562,7 +1571,7 @@ impl Make {
                         }
                         failed_targets.push(n.name.clone());
                         if is_int || !n.optional {
-                            status = if is_int { 130 } else { 2 };
+                            status = if is_int { killed.map_or(130, |n| 128 + n as i32) } else { 2 };
                         }
                         g.nodes[id].failed = true;
                         if !self.opts.keep_going && !quiet_goals || is_int {

@@ -2145,3 +2145,680 @@ echo "$n $m"
 --- expect
 0 0
 [exit 0]
+
+=== case-keeps-the-status
+--- script
+f() { return $1; }
+f 3; case a in a) ;; esac; echo 1:$?
+f 3; case a in b) ;; esac; echo 2:$?
+f 3; case a in a) echo in:$? ;; esac; echo 3:$?
+f 3; case a in a) ;& b) ;; esac; echo 4:$?
+f 3; case a in a) f 4 ;& b) ;; esac; echo 5:$?
+f 3; case a in a) f 4 ;;& a) ;; esac; echo 6:$?
+f 3; case a in a) ;;& *) f 5;; esac; echo 7:$?
+f 3; case $(f 4; echo a) in a) ;; esac; echo 8:$?
+f 3; case a in a) echo $?;; esac >/dev/null; echo 9:$?
+f 3; for i in; do :; done; echo 10:$?
+f 3; while false; do :; done; echo 11:$?
+f 3; if false; then :; fi; echo 12:$?
+f 3; for ((;0;)); do :; done; echo 13:$?
+f 3; [[ a == b ]]; echo 14:$?
+f 3; { :; }; echo 15:$?
+f 3; eval ''; echo 16:$?; f 3; eval ' '; echo 17:$?; f 3; eval '#x'; echo 18:$?
+f 3; . /dev/null; echo 19:$?
+f 3; x=; echo 20:$?; f 3; x=$(f 6); echo 21:$?; f 3; >/dev/null; echo 22:$?; f 3; $(f 6); echo 23:$?; f 3; $(:); echo 24:$?
+g() { case $1 in a) ;; esac; }; f 3; g a; echo 25:$?; h() { :; return; }; f 3; h; echo 26:$?; k() { f 7; return; }; k; echo 27:$?
+f 3; select i in; do :; done; echo 28:$?; f 3; until true; do :; done; echo 29:$?
+f 3; (case a in a) ;; esac); echo 30:$?; f 3 | case a in a) ;; esac; echo 31:$?; trap 'echo t:$?' EXIT; f 3; case a in a) exit;; esac
+--- expect
+1:0
+2:0
+in:3
+3:0
+4:0
+5:0
+6:0
+7:5
+8:0
+9:0
+10:0
+11:0
+12:0
+13:0
+14:1
+15:0
+16:0
+17:0
+18:0
+19:0
+20:0
+21:6
+22:0
+23:6
+24:0
+25:0
+26:0
+27:7
+28:0
+29:0
+30:0
+31:0
+t:3
+[exit 3]
+
+=== select-menu-and-status
+--- script
+for n in 3 12 30; do set -- $(seq 1 $n | sed 's/^/item/'); printf '\n2\nx\n' | (select i; do echo "[$i] $REPLY"; done; echo "rc $?"); done 2>&1
+for a in 1 2; do select i in a b; do echo $i; break 2; done <<<1; done; echo "rc $?"
+select i in a 'b c' "$(printf 'd%.0s' {1..70})"; do f() { return 4; }; f; continue; done <<<1; echo "rc $?"
+--- expect
+1) item1
+2) item2
+3) item3
+#? 1) item1
+2) item2
+3) item3
+#? [item2] 2
+#? [] x
+#? 
+rc 1
+1) item1     3) item3	 5) item5    7) item7	 9) item9   11) item11
+2) item2     4) item4	 6) item6    8) item8	10) item10  12) item12
+#? 1) item1     3) item3	 5) item5    7) item7	 9) item9   11) item11
+2) item2     4) item4	 6) item6    8) item8	10) item10  12) item12
+#? [item2] 2
+#? [] x
+#? 
+rc 1
+1) item1     6) item6	11) item11  16) item16	21) item21  26) item26
+2) item2     7) item7	12) item12  17) item17	22) item22  27) item27
+3) item3     8) item8	13) item13  18) item18	23) item23  28) item28
+4) item4     9) item9	14) item14  19) item19	24) item24  29) item29
+5) item5    10) item10	15) item15  20) item20	25) item25  30) item30
+#? 1) item1     6) item6	11) item11  16) item16	21) item21  26) item26
+2) item2     7) item7	12) item12  17) item17	22) item22  27) item27
+3) item3     8) item8	13) item13  18) item18	23) item23  28) item28
+4) item4     9) item9	14) item14  19) item19	24) item24  29) item29
+5) item5    10) item10	15) item15  20) item20	25) item25  30) item30
+#? [item2] 2
+#? [] x
+#? 
+rc 1
+1) a
+2) b
+#? a
+rc 0
+1) a
+2) b c
+3) dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+#? #? 
+rc 1
+[exit 0]
+
+=== aliases-of-builtins
+--- script
+alias test=false
+test x = x && echo bad1 || echo aliased
+alias echo='printf %s\\n '
+echo hi there
+alias exit='echo X;' 
+exit 3
+unalias exit
+alias if='echo'
+
+alias export='echo E'; export A=1; alias local='echo L'; f() { local x=1; }; f
+alias .='echo dot'; . foo; alias :='echo colon'; : a; alias return='echo R'; g() { return 4; }; g; alias \[='echo br'; [ a = b ]
+alias cd='echo CD' break='echo BR'; cd /; for i in 1; do break; done
+--- expect
+bad1
+hi there
+[exit 3]
+
+=== input-shared-with-programs
+--- script
+big=$(seq 1 30000)
+x() { where.exe cmd.exe >/dev/null; }        # a program that never reads its input
+r() { findstr.exe . | tr -d '\r'; }          # one that reads all of it
+while read -r l; do echo "a$l"; [ "$l" = 1 ] && x; done <<<$'1\n2\n3'
+while IFS= read -r l; do echo "b$l"; [ "$l" = 1 ] && x; done <<'E'
+1
+2 \x
+3
+E
+{ read a; x; read b; r; echo "c $a $b"; read d || echo "none left"; } <<<$'z\ny\nx\nw'
+n=0; while read -r l; do n=$((n+1)); [ $n = 5 ] && x; last=$l; done <<<"$big"; echo "$n $last"
+{ read a; x; read b; mapfile -t m; echo "$a $b ${#m[@]} ${m[-1]}"; } <<<"$big"
+{ read a; x; mapfile -t -n 3 m; echo "${m[*]}"; read -n 4 q; echo "q=$q"; read -d 9 r; echo "r=$r"; read -N 6 s; printf '%q\n' "$s"; } <<<"$big"
+{ read a; x; wc -l; } <<<"$big"
+{ x; (read a; echo "sub $a"); read b; echo "$b"; } <<<"$big"
+seq 1 20000 | { read a; x; n=0; while read -r l; do n=$((n+1)); last=$l; done; echo "$a $n $last"; }
+seq 1 20000 | { read a; mapfile -t -n 5 m; echo "${m[@]}"; read z; echo $z; r | tail -1; }
+printf 'a\\\nb\\tc\nd' | { read p; echo "[$p]"; read p; echo "$? [$p]"; read p; echo "$? [$p]"; }
+long=$(printf 'word%.0s ' {1..500}); { read -r a; read -r b; read -r c; echo "${#a} ${#b} $c"; } < <(echo "$long"; echo "$long"; echo end)
+(printf 'ab'; sleep .3; printf 'c\nnext\n') | { read p; echo $p; read p; echo $p; }
+(printf 'part'; sleep 1) | { read -t .2 p; echo "$? [$p]"; }
+printf 'h\0i\0' | { read -r -d '' p; read -r -d '' q; echo "$p$q"; }
+exec 5<<<$'p\nq\nr'; read -u 5 a; x <&5; read -u 5 b; r <&5; echo "$a$b"
+source /dev/stdin <<<'echo sourced'
+r <<<"$big" | tail -1
+--- expect
+a1
+a2
+a3
+b1
+b2 \x
+b3
+x
+w
+c z y
+none left
+30000 30000
+1 2 29998 30000
+2 3 4
+q=5
+r=6
+7
+8
+$'\n10\n11'
+29999
+sub 1
+2
+1 19999 20000
+2 3 4 5 6
+7
+20000
+[abtc]
+1 [d]
+1 []
+2499 2499 end
+abc
+next
+142 [part]
+hi
+r
+pq
+sourced
+30000
+[exit 0]
+
+=== mapfile-delimiters
+--- script
+s() { declare -p m; }
+printf 'a\nb' | { mapfile m; s; }; printf '\n' | { mapfile m; s; }; printf '\n\nx' | { mapfile -t m; s; }; printf '' | { mapfile m; s; }
+printf 'a:b:c' | { mapfile -d : m; s; }; printf 'a\nb' | { mapfile -n 5 m; s; }; printf 'a\nb\nc\n' | { mapfile -s 1 -t m; s; }; printf 'a\0b\0' | { mapfile -d '' m; s; }
+printf '1\n2\n3\n4' > t; { mapfile -t -n 2 m; read a; read b || echo "end $b"; } < t; declare -p m a b
+{ mapfile -s 2 -n 1 m; cat; } < t; echo; s
+--- expect
+declare -a m=([0]=$'a\n' [1]="b")
+declare -a m=([0]=$'\n')
+declare -a m=([0]="" [1]="" [2]="x")
+declare -a m=()
+declare -a m=([0]="a:" [1]="b:" [2]="c")
+declare -a m=([0]=$'a\n' [1]="b")
+declare -a m=([0]="b" [1]="c")
+declare -a m=([0]="a" [1]="b")
+end 4
+declare -a m=([0]="1" [1]="2")
+declare -- a="3"
+declare -- b="4"
+4
+declare -a m=([0]=$'3\n')
+[exit 0]
+
+=== background-outlives-the-script
+--- script
+bash -c '(sleep .3; echo one > late1) &'
+bash -c '(sleep .3; echo two > late2) & exit 3'; echo "$?"
+echo "$(bash -c '(sleep .3; echo three > late3) >/dev/null 2>&1 & echo now')"
+bash -c 'f() { sleep .3; echo four > late4; }; f & { sleep .3; echo five > late5; } & trap "echo bye" EXIT'
+bash -c 'sleep .3 && echo six > late6 &'
+sleep 1; cat late[1-6]
+--- expect
+3
+now
+bye
+one
+two
+three
+four
+five
+six
+[exit 0]
+
+=== sed-escapes-and-brackets
+--- script
+printf 'a\tb/c.n\\\n' > t
+for s in 's/[\t/]/_/g' 's/[\n]/_/g' 's/[\\n]/_/g' 's/[\.]/_/g' 's/[/]/_/' 's/\x2e/_/' 's/\x5ea/_/' 's/a/\x41\d66\o103/' 's/a/\x26/' 'y/a\t/\x62-/' 'y/aa/xz/' 's/\w/[&]/2g'; do sed "$s" t; done
+for s in 's/a/b/k' 's/a/b/gg' 's/a/b/2 3' 'p]' 'k' '1,p' '{p' 'bx' '1!!p' 'y/a/b/g' 's/a/\1/;p' '/a\(/ p' '1,2q' '0p' 'a'; do sed "$s" t; echo "$?"; done 2>&1
+--- expect
+a_b_c.n\
+a	b/c.n\
+a	b/c.__
+a	b/c_n_
+a	b_c.n\
+_	b/c.n\
+_	b/c.n\
+ABC	b/c.n\
+&	b/c.n\
+b-b/c.n\
+x	b/c.n\
+a	[b]/[c].[n]\
+sed: -e expression #1, char 7: unknown option to `s'
+1
+sed: -e expression #1, char 8: multiple `g' options to `s' command
+1
+sed: -e expression #1, char 9: multiple number options to `s' command
+1
+sed: -e expression #1, char 2: extra characters after command
+1
+sed: -e expression #1, char 1: unknown command: `k'
+1
+sed: -e expression #1, char 3: unexpected `,'
+1
+sed: -e expression #1, char 0: unmatched `{'
+1
+sed: can't find label for jump to `x'
+4
+sed: -e expression #1, char 3: multiple `!'s
+1
+sed: -e expression #1, char 7: extra characters after command
+1
+sed: -e expression #1, char 8: invalid reference \1 on `s' command's RHS
+1
+sed: -e expression #1, char 6: Unmatched ( or \(
+1
+sed: -e expression #1, char 4: command only uses one address
+1
+sed: -e expression #1, char 2: invalid usage of line address 0
+1
+sed: -e expression #1, char 1: expected \ after `a', `c' or `i'
+1
+[exit 0]
+
+=== sed-text
+--- script
+for t in 'a x\ty' 'a\text' 'a\\text' 'i\
+\ta\
+  b' 'c \x41;p}' 'a\' 'a \\
+p' '$!{a x
+}' 'a\  x'; do echo L | sed "$t"; echo --; done
+echo L | sed -e 'a\' -e '  x' -e p
+printf 'a\nb\n' | sed '$!N;1a }
+P;D'
+--- expect
+L
+x	y
+--
+L
+text
+--
+L
+	ext
+--
+	a
+  b
+L
+--
+x41;p}
+--
+L
+--
+L
+L
+
+--
+L
+--
+L
+  x
+--
+L
+L
+  x
+a
+b
+[exit 0]
+
+=== sed-ranges
+--- script
+for r in 2,~2 2,~3 1,~4 2,2~3 0~3,+1 2,0~4 2,1 '2,3!' 0,/1/ 1,/1/ '$,1' 1,0; do echo "$r: $(seq 7 | sed -n "${r}p" | tr '\n' ' ')"; done
+seq 9 | sed '2{N;N};1,3s/^/x/' | tr '\n' ' '; echo
+seq 9 | sed '1{N;N};2,5s/^/x/' | tr '\n' ' '; echo
+seq 9 | sed '2{N;N;N};1,+1s/^/x/' | tr '\n' ' '; echo
+printf 'abc\nbc\nxz\n' | sed -E '/^b|z/s/^/>/'
+printf 'abc\nbc\nxz\n' | awk '/^b|z/'; [[ abc =~ ^b|z ]]; echo "$?"
+--- expect
+2,~2: 2 3 4 
+2,~3: 2 3 
+1,~4: 1 2 3 4 
+2,2~3: 2 
+0~3,+1: 3 4 6 7 
+2,0~4: 2 3 4 
+2,1: 2 
+2,3!: 1 4 5 6 7 
+0,/1/: 1 
+1,/1/: 1 2 3 4 5 6 7 
+$,1: 7 
+1,0: 1 
+x1 2 3 4 5 6 7 8 9 
+x1 2 3 x4 x5 6 7 8 9 
+x1 x2 3 4 5 6 7 8 9 
+abc
+>bc
+>xz
+bc
+xz
+1
+[exit 0]
+
+=== sed-last-line-without-newline
+--- script
+for s in p '$q' x G 'h;G' '1h;$G' '$!{h;d};x' '$!N;P;D' '$r /dev/null' '$a x' '$=' N '$c x'; do printf 'a\nb' | sed "$s" | od -An -c | tr -s ' \n' ' '; echo " $s"; done
+for s in p G 'N;s/^/>/Mg' 'N;P;D' = 'i\
+x' 'c x' l 'H;$!d;x'; do printf 'a\nb\0c\0' | sed -z "$s" | od -An -c | tr -s ' \n' ' '; echo " $s"; done
+--- expect
+ a \n a \n b \n b  p
+ a \n b \n  $q
+ \n a \n  x
+ a \n \n b \n \n  G
+ a \n a \n b \n b  h;G
+ a \n b \n a \n  1h;$G
+ a \n  $!{h;d};x
+ a \n b  $!N;P;D
+ a \n b \n  $r /dev/null
+ a \n b \n x \n  $a x
+ a \n 2 \n b  $=
+ a \n b  N
+ a \n x \n  $c x
+ a \n b \0 a \n b \0 c \0 c \0  p
+ a \n b \0 \0 c \0 \0  G
+ > a \n b \0 > c \0  N;s/^/>/Mg
+ a \n b \0 c \0  N;P;D
+ 1 \0 a \n b \0 2 \0 c \0  =
+ x \0 a \n b \0 x \0 c \0  i\
+x
+ x \0 x \0  c x
+ a \ n b $ \0 a \n b \0 c $ \0 c \0  l
+ \0 a \n b \0 c \0  H;$!d;x
+[exit 0]
+
+=== sed-each-file-by-itself
+--- script
+seq 5 > a; printf '1\n2\n3\n4' > b
+for s in 'n;d' 'H;$!d;x' '0,/1/s/^/z/' '/3/,/9/s/^/x/' '$!N;P;D' 2q 'R a'; do sed -s "$s" a b | tr '\n' ' '; echo; done
+for s in 'n;d' 'H;$!d;x;s/\n/,/g' '0,/1/s/^/z/' 2q '$a end'; do cp a c; cp b d; sed -i.old "$s" c d; echo "$s:"; cat c; echo --; cat d; done; cat c.old d.old | tr '\n' ' '
+printf 'echo hi\nx\n' | sed '1e'; printf 'x\n' | sed 's/x/echo run/e;p'; echo x | sed 'e echo before'
+--- expect
+1 3 5 1 3 
+ 1 2 3 4 5  1 2 3 4
+z1 2 3 4 5 z1 2 3 4
+1 2 x3 x4 x5 1 2 x3 x4
+1 2 3 4 5 1 2 3 4
+1 2 
+1 1 2 2 3 3 4 4 5 5 1 1 2 2 3 3 4 4 
+n;d:
+1
+3
+5
+--
+1
+3
+H;$!d;x;s/\n/,/g:
+,1,2,3,4,5
+--
+,1,2,3,40,/1/s/^/z/:
+z1
+2
+3
+4
+5
+--
+z1
+2
+3
+42q:
+1
+2
+--
+1
+2
+3
+4$a end:
+1
+2
+3
+4
+5
+end
+--
+1
+2
+3
+4
+end
+1 2 3 4 5 1 2 3 4hi
+x
+run
+run
+before
+x
+[exit 0]
+
+=== grep-details
+--- script
+export LC_ALL=C.UTF-8
+printf 'a)b\n*a\nab\n\nab\\t\n' > f
+printf 'x1\0y\nab\nx2\n' > bin
+g() { grep "$@" 2>/dev/null; echo "= $?"; }
+echo "binary: the note goes to stderr, NULs end lines"
+g x bin; g -c x bin; g -c '' bin; g -a -c '' bin; g -v -c ab bin
+grep x bin 2>&1 | cat
+echo "a repetition of nothing"
+g -E '*a' f; g -E 'x|*b' f; g -E '^*b' f; g -E '{1}b' f
+echo "parenthesis without partner"
+g -E 'a)' f; g -E 'x|)' f; grep '\)' f 2>&1; echo "= $?"
+echo "escapes and anchors"
+g 'ab\\\t' f; g 'b\'"'" f; g '\`a' f
+g '[:space:]' f; grep '[:space:]' f 2>&1
+echo "no lines wanted"
+g -m0 a f; g -m0 '[' f; g -m0 a missing; g -m0 -c a f
+echo "-T"
+seq 25 > n; g -T -n '^2$' n; g -T -b -n 3 n; g -T -H 4 n; seq 5 | grep -T -n 2
+printf '\n' | grep -T -H ''
+echo "-o with context"
+seq 9 | grep -o -A1 '[25]'; seq 4 | grep -v -o -C1 2; echo "= $?"
+
+--- expect
+binary: the note goes to stderr, NULs end lines
+= 0
+2
+= 0
+4
+= 0
+3
+= 0
+3
+= 0
+grep: bin: binary file matches
+a repetition of nothing
+a)b
+*a
+ab
+ab\t
+= 0
+a)b
+ab
+ab\t
+= 0
+a)b
+ab
+ab\t
+= 0
+a)b
+ab
+ab\t
+= 0
+parenthesis without partner
+a)b
+= 0
+a)b
+= 0
+grep: Unmatched ) or \)
+= 2
+escapes and anchors
+ab\t
+= 0
+a)b
+ab
+= 0
+a)b
+ab
+ab\t
+= 0
+= 2
+grep: character class syntax is [[:space:]], not [:space:]
+no lines wanted
+= 1
+= 1
+= 1
+= 1
+-T
+ 2:	2
+= 0
+ 3: 4:	3
+13:27:	13
+23:57:	23
+= 0
+n:	4
+n:	14
+n:	24
+= 0
+                  2:	2
+(standard input):
+-o with context
+2
+--
+5
+2
+= 0
+[exit 0]
+
+=== awk-nonfinite
+--- script
+awk 'BEGIN { x = 2^1024; print x, -x, x - x, "+inf" + 0, "-INF" + 1, "+nan" + 0, "inf" + 0, "nan" + 0, "+infinity" + 0, "+infx" + 0 }'
+awk 'BEGIN { x = 2^1024; printf "%d|%f|%G|%X|%s|%x\n", x, -x, x, x, x, -x; print length(x), x "", x % 3 }'
+awk 'BEGIN { printf "%x|%o|%u|%X|%12x|%-12x|%.2x\n", 2^64, 2^70, 1e30, -1e300, 1e30, 1e30, 1e30 }'
+awk 'BEGIN { printf "%g|%e|%.0f|%5.1f|%d\n", -0.0, -0.0, -0.4, -0.04, -0.4; x = -0.0; print x, -x, x "" }'
+awk 'BEGIN { printf "[%5c][%-3c][%c][%.0c][%c]", "", "", x, "abc", 65 }' | od -c
+printf 'a b\n' | awk '{ sub(/z/, "", $5); print NF; print; print $5 "|"; $1 = $1; print }'
+printf 'a b\n' | awk '{ x = $6; print NF; gsub(/q/, "r", $2); print NF; print }'
+printf 'a)b\nab\n' | awk '/a)/ { print "found", $0 }'
+
+--- expect
++inf -inf -nan +inf -inf +nan 0 0 0 0
++inf|-inf|+INF|+INF|+inf|-inf
+4 +inf -nan
+1.84467e+19|1.18059e+21|1e+30|-1e+300|       1e+30|1e+30       |1e+30
+-0|-0.000000e+00|-0| -0.0|0
+0 0 0
+0000000   [                  \0   ]   [  \0           ]   [  \0   ]   [
+0000020   a   ]   [   A   ]
+0000025
+5
+a b
+|
+a b   
+2
+2
+a b
+found a)b
+[exit 0]
+
+=== regex-invalid
+--- script
+for re in '*a' 'a)' '(*a)' 'a|*b' '^*a' '{1}a' 'a{1' 'a{x' 'a\tb' ')' '()' '(' '[' 'a{2,1}' 'a\' 'a**' '[[:foo:]]' 'a{,1}'; do
+  [[ 'xa)*tb' =~ $re ]]; echo "$re: $? [${BASH_REMATCH[0]}]"
+  [[ 'xa)*tb' =~ $re || x == y ]]; a=$?; [[ ! 'xa)*tb' =~ $re ]]; echo "$a $?"
+done 2>/dev/null
+for i in 1 2 3; do [[ line$i =~ ^l.*([13])$ ]] && echo "${BASH_REMATCH[1]}"; done
+for e in 's/*a/x/' 's/a{1/x/' 's/a)/x/' 's/(+)/x/' 's/a|*b/x/' 's/{/x/'; do echo 'a{1)' | sed -E "$e" 2>&1; done
+
+--- expect
+*a: 2 []
+1 0
+a): 0 [a)]
+0 1
+(*a): 2 [a)]
+1 0
+a|*b: 2 [a)]
+1 0
+^*a: 2 [a)]
+1 0
+{1}a: 2 [a)]
+1 0
+a{1: 2 [a)]
+1 0
+a{x: 2 [a)]
+1 0
+a\tb: 1 []
+1 0
+): 0 [)]
+0 1
+(): 0 []
+0 1
+(: 2 []
+1 0
+[: 2 []
+1 0
+a{2,1}: 2 []
+1 0
+a\: 2 []
+1 0
+a**: 0 []
+0 1
+[[:foo:]]: 2 []
+1 0
+a{,1}: 0 []
+0 1
+1
+3
+sed: -e expression #1, char 7: Invalid preceding regular expression
+sed: -e expression #1, char 8: Unmatched \{
+sed: -e expression #1, char 7: Unmatched ) or \)
+sed: -e expression #1, char 8: Invalid preceding regular expression
+sed: -e expression #1, char 9: Invalid preceding regular expression
+sed: -e expression #1, char 6: Invalid preceding regular expression
+[exit 1]
+
+=== kill-while-waiting
+--- script
+# A tool that waits for a silent pipe, or for room in a full one.
+el() { local ms=$(( (${EPOCHREALTIME/./} - t0) / 1000 )); echo "$1: $((ms < 1900 ? 0 : ms))"; t0=${EPOCHREALTIME/./}; }
+t0=${EPOCHREALTIME/./}
+exec 5< <(sleep 20 2>/dev/null)
+timeout 0.3 cat <&5; el "cat $?"
+timeout 0.3 sort <&5; el "sort $?"
+timeout 0.3 awk '{ print } END { print "end" }' <&5; el "awk $?"
+timeout 0.3 bash -c 'cat <&5 | grep x'; el "pipeline $?"
+timeout 0.3 bash -c 'x=$(cat <&5); echo no'; el "substitution $?"
+timeout 0.3 bash -c 'while read -r l; do :; done <&5'; el "read $?"
+timeout 0.2 timeout 9 sleep 9; el "nested $?"
+{ timeout 0.3 yes >&6; el "yes $?"; } 6>&1 >&2 | sleep 1
+{ timeout 0.3 bash -c 'printf "%070000d" 1' >&6; el "printf $?"; } 6>&1 >&2 | sleep 1
+t0=${EPOCHREALTIME/./}; cat <&5 & sleep 0.2; kill $!; wait $! 2>/dev/null; el "kill $?"
+timeout 0.3 bash -c 'trap "echo bye; exit 3" TERM; sleep 1; echo no' 2>/dev/null; el "trap $?"
+exec 5<&-
+--- expect
+cat 124: 0
+sort 124: 0
+awk 124: 0
+pipeline 124: 0
+substitution 124: 0
+read 124: 0
+nested 124: 0
+yes 124: 0
+printf 124: 0
+kill 143: 0
+bye
+trap 124: 0
+[exit 0]

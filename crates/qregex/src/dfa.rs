@@ -120,14 +120,14 @@ pub(crate) struct DfaCache {
 }
 
 #[inline]
-fn look_ok(l: Look, flags: u8, next: Option<u8>) -> bool {
+fn look_ok(l: Look, flags: u8, next: Option<u8>, eol: u8) -> bool {
     let pw = flags & F_WORD != 0;
     let nw = matches!(next, Some(b) if is_word_byte(b));
     match l {
         Look::Start => flags & F_START != 0,
         Look::End => next.is_none(),
         Look::LineStart => flags & (F_START | F_NL) != 0,
-        Look::LineEnd => matches!(next, None | Some(b'\n')),
+        Look::LineEnd => next.is_none_or(|b| b == eol),
         Look::WordB => pw != nw,
         Look::NotWordB => pw == nw,
         Look::WordStart => !pw && nw,
@@ -219,7 +219,7 @@ impl Dfa {
             F_START
         } else {
             let b = text[pos - 1];
-            (if b == b'\n' { F_NL } else { 0 }) | (if is_word_byte(b) { F_WORD } else { 0 })
+            (if b == self.prog.eol { F_NL } else { 0 }) | (if is_word_byte(b) { F_WORD } else { 0 })
         } & self.prog.flag_mask;
         let si = (anchored as usize) * 8 + flags as usize;
         let v = c.starts[si];
@@ -278,7 +278,7 @@ impl Dfa {
                     Inst::Range(..) | Inst::Set(..) => c.cons.push(pc),
                     Inst::Match => is_match = true,
                     Inst::Look(l, n) => {
-                        if look_ok(l, flags, b) {
+                        if look_ok(l, flags, b, prog.eol) {
                             c.stack.push(n);
                         }
                     }
@@ -311,7 +311,7 @@ impl Dfa {
                     DEAD | m
                 } else {
                     next.sort_unstable();
-                    let nf = ((if b == b'\n' { F_NL } else { 0 }) | (if is_word_byte(b) { F_WORD } else { 0 })) & prog.flag_mask;
+                    let nf = ((if b == prog.eol { F_NL } else { 0 }) | (if is_word_byte(b) { F_WORD } else { 0 })) & prog.flag_mask;
                     next.push(nf as u32);
                     self.intern(c, &next) | m
                 };
@@ -343,7 +343,12 @@ impl Dfa {
                     2 => memchr2(b[0], b[1], h),
                     _ => memchr3(b[0], b[1], b[2], h),
                 };
-                Some((s, r.map_or(text.len(), |k| pos + k)))
+                match r {
+                    Some(k) if k == 0 || self.prog.flag_mask == 0 => Some((s, pos + k)),
+                    // No longer where `^` matches.
+                    Some(k) => Some((self.start_state(c, text, pos + k, false) & ID_MASK, pos + k)),
+                    None => None,
+                }
             }
         }
     }

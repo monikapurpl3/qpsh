@@ -356,7 +356,7 @@ pub fn cat(args: &[String], ctx: &mut Ctx) -> i32 {
         let _ = ctx.stdout.flush();
         return status;
     }
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for f in &files {
         let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
             Ok(s) => s,
@@ -495,7 +495,7 @@ pub fn tac(args: &[String], ctx: &mut Ctx) -> i32 {
         files.push("-".into());
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for f in &files {
         let data = match read_in(&mut *ctx.stdin, ctx.cwd, f) {
             Ok(d) => d,
@@ -779,7 +779,7 @@ pub fn head(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let headers = verbose || (files.len() > 1 && !quiet);
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut first = true;
     for f in &files {
         let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
@@ -1212,7 +1212,7 @@ pub fn tail(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let headers = verbose || (files.len() > 1 && !quiet);
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut first = true;
     let mut fols: Vec<Follower> = Vec::new();
     for f in &files {
@@ -1604,7 +1604,7 @@ pub fn wc(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     let only = total_mode == "only";
     let mut tot = Counts::default();
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for f in &files {
         let name = if explicit { Some(f.as_str()) } else { None };
         let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
@@ -1817,7 +1817,7 @@ where
         files.push("-".into());
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for name in &files {
         let src = match open_in(&mut *ctx.stdin, ctx.cwd, name) {
             Ok(s) => s,

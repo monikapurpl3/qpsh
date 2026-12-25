@@ -30,7 +30,7 @@ pub(crate) fn unit_len(t: &[u8], i: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn look_at(l: Look, t: &[u8], pos: usize) -> bool {
+pub(crate) fn look_at(l: Look, t: &[u8], pos: usize, eol: u8) -> bool {
     let prev = if pos > 0 { Some(t[pos - 1]) } else { None };
     let next = t.get(pos).copied();
     let pw = matches!(prev, Some(b) if is_word_byte(b));
@@ -38,8 +38,8 @@ pub(crate) fn look_at(l: Look, t: &[u8], pos: usize) -> bool {
     match l {
         Look::Start => pos == 0,
         Look::End => next.is_none(),
-        Look::LineStart => matches!(prev, None | Some(b'\n')),
-        Look::LineEnd => matches!(next, None | Some(b'\n')),
+        Look::LineStart => prev.is_none_or(|b| b == eol),
+        Look::LineEnd => next.is_none_or(|b| b == eol),
         Look::WordB => pw != nw,
         Look::NotWordB => pw == nw,
         Look::WordStart => !pw && nw,
@@ -110,7 +110,7 @@ fn add(prog: &Prog, list: &mut Threads, stack: &mut Vec<Frame>, pc: u32, pos: us
                             pc = n;
                         }
                         Inst::Look(l, n) => {
-                            if look_at(l, text, pos) {
+                            if look_at(l, text, pos, prog.eol) {
                                 pc = n;
                             } else {
                                 break;
@@ -323,7 +323,7 @@ fn bt_at(prog: &Prog, c: &mut BtCache, text: &[u8], p: usize, longest: bool, bud
                     pc = n;
                 }
                 Inst::Look(l, n) => {
-                    if look_at(l, text, pos) {
+                    if look_at(l, text, pos, prog.eol) {
                         pc = n;
                     } else {
                         break;

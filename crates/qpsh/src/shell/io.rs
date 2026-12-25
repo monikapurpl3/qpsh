@@ -5,7 +5,7 @@
 use crate::sys;
 use std::io::{self, Read, Write};
 use std::os::windows::io::OwnedHandle;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct HandleFd {
     pub h: OwnedHandle,
@@ -32,6 +32,43 @@ impl HandleFd {
 pub struct DataFd {
     pub data: Vec<u8>,
     pub pos: Mutex<usize>,
+    /// What is left, once a program has it as its input: from then on
+    /// everyone reads this, so what the program leaves is still there.
+    pipe: std::sync::OnceLock<Arc<HandleFd>>,
+}
+
+impl DataFd {
+    /// The pipe for a program, made at the first call.
+    pub fn pipe(&self) -> io::Result<sys::HANDLE> {
+        // Held for the whole call: only one of two callers makes it.
+        let mut pos = self.pos.lock().unwrap();
+        if let Some(p) = self.pipe.get() {
+            return Ok(p.raw());
+        }
+        const ROOM: usize = 65536;
+        let (r, w) = sys::pipe(ROOM as u32)?;
+        let left = &self.data[(*pos).min(self.data.len())..];
+        // This much fits without a reader.
+        let (now, later) = left.split_at(left.len().min(ROOM));
+        let all = |w: &OwnedHandle, mut d: &[u8]| {
+            while !d.is_empty() {
+                match sys::write(sys::raw(w), d) {
+                    Ok(n) if n > 0 => d = &d[n..],
+                    _ => return false,
+                }
+            }
+            true
+        };
+        if later.is_empty() {
+            all(&w, now);
+        } else {
+            let d = left.to_vec();
+            // Ends when all is read, or when the last reader is gone.
+            std::thread::spawn(move || all(&w, &d));
+        }
+        *pos = self.data.len();
+        Ok(self.pipe.get_or_init(|| Arc::new(HandleFd::new(r))).raw())
+    }
 }
 
 #[derive(Clone)]
@@ -74,10 +111,17 @@ impl Fd {
         Fd::from_handle(OwnedHandle::from(f))
     }
     pub fn data(d: Vec<u8>) -> Fd {
-        Fd::Data(Arc::new(DataFd { data: d, pos: Mutex::new(0) }))
+        Fd::Data(Arc::new(DataFd { data: d, pos: Mutex::new(0), pipe: Default::default() }))
     }
     pub fn is_console(&self) -> bool {
         matches!(self, Fd::Handle(h) if h.console)
+    }
+    /// What to read from: the pipe of data that a program has got too.
+    fn source(&self) -> Fd {
+        match self {
+            Fd::Data(d) => d.pipe.get().map_or_else(|| self.clone(), |p| Fd::Handle(p.clone())),
+            _ => self.clone(),
+        }
     }
     pub fn same(&self, other: &Fd) -> bool {
         match (self, other) {
@@ -141,11 +185,92 @@ impl FdTable {
 /// `Write` adapter over an fd.
 pub struct FdWriter {
     fd: Option<Fd>,
+    /// For a tool, not the shell: once it was killed nothing more comes out.
+    tool: bool,
+    /// A tool's output to a terminal, collected for a moment.
+    held: Option<Arc<Held>>,
+    /// What goes out before this: the tool's stdout, for its stderr.
+    before: Option<Arc<Held>>,
+}
+
+/// Output of a tool to a terminal that isn't shown yet. A line at a time would
+/// be slow, and the tool doesn't say when it is going to wait for input or
+/// think for a while: another thread shows it after a moment.
+pub struct Held {
+    fd: Arc<HandleFd>,
+    text: Mutex<Vec<u8>>,
+}
+
+const HOLD: std::time::Duration = std::time::Duration::from_millis(15);
+
+impl Held {
+    fn write(self: &Arc<Self>, buf: &[u8]) -> io::Result<()> {
+        static SHOWER: OnceLock<Option<std::sync::mpsc::Sender<Arc<Held>>>> = OnceLock::new();
+        let mut text = self.text.lock().unwrap();
+        let first = text.is_empty();
+        text.extend_from_slice(buf);
+        if text.len() >= 32768 {
+            return write_console(&self.fd, &std::mem::take(&mut *text));
+        }
+        drop(text);
+        if !first {
+            return Ok(());
+        }
+        let shower = SHOWER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Arc<Held>>();
+            let run = move || {
+                while let Ok(h) = rx.recv() {
+                    std::thread::sleep(HOLD);
+                    let _ = h.show();
+                    for h in rx.try_iter() {
+                        let _ = h.show();
+                    }
+                }
+            };
+            std::thread::Builder::new().spawn(run).ok().map(|_| tx)
+        });
+        match shower {
+            Some(tx) if tx.send(self.clone()).is_ok() => Ok(()),
+            _ => self.show(),
+        }
+    }
+
+    pub fn show(&self) -> io::Result<()> {
+        // Under the lock, so what comes next stays behind it.
+        let mut text = self.text.lock().unwrap();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let r = write_console(&self.fd, &text);
+        text.clear();
+        r
+    }
 }
 
 impl FdWriter {
     pub fn new(fd: Option<&Fd>) -> FdWriter {
-        FdWriter { fd: fd.cloned() }
+        FdWriter { fd: fd.cloned(), tool: false, held: None, before: None }
+    }
+
+    /// The stdout and stderr of a tool, and what has to be shown before
+    /// something else writes to the terminal.
+    pub fn for_tool(out: Option<&Fd>, err: Option<&Fd>) -> (FdWriter, FdWriter, Option<Arc<Held>>) {
+        let held = match out {
+            Some(Fd::Handle(h)) if h.console => Some(Arc::new(Held { fd: h.clone(), text: Default::default() })),
+            _ => None,
+        };
+        let out = FdWriter { fd: out.cloned(), tool: true, held: held.clone(), before: None };
+        (out, FdWriter { fd: err.cloned(), tool: true, held: None, before: held.clone() }, held)
+    }
+
+    fn silenced(&self) -> io::Result<()> {
+        if self.tool && qcore::signals::can_be_killed() && qcore::signals::pending_kill().is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if let Some(h) = &self.before {
+            h.show()?;
+        }
+        Ok(())
     }
 }
 
@@ -205,6 +330,7 @@ pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
 
 impl Write for FdWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.silenced()?;
         match &self.fd {
             None => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
             Some(Fd::Null) => Ok(buf.len()),
@@ -218,7 +344,10 @@ impl Write for FdWriter {
             }
             Some(Fd::Data(_)) => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
             Some(Fd::Handle(h)) => {
-                if h.console {
+                if let Some(held) = &self.held {
+                    held.write(buf)?;
+                    Ok(buf.len())
+                } else if h.console {
                     write_console(h, buf)?;
                     Ok(buf.len())
                 } else {
@@ -230,7 +359,11 @@ impl Write for FdWriter {
     fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
         if let Some(Fd::Handle(h)) = &self.fd {
             if h.console {
-                return write_console(h, buf);
+                self.silenced()?;
+                return match &self.held {
+                    Some(held) => held.write(buf),
+                    None => write_console(h, buf),
+                };
             }
         }
         while !buf.is_empty() {
@@ -243,7 +376,7 @@ impl Write for FdWriter {
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.held.as_ref().map_or(Ok(()), |h| h.show())
     }
 }
 
@@ -282,7 +415,7 @@ pub fn read_console(h: &HandleFd, buf: &mut [u8]) -> io::Result<usize> {
 
 impl Read for FdReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match &self.fd {
+        match &self.fd.as_ref().map(Fd::source) {
             None => Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
             Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => Ok(0),
             Some(Fd::Data(d)) => {
@@ -304,83 +437,36 @@ impl Read for FdReader {
     }
 }
 
-/// Read one byte-delimited record from an fd without over-consuming input
-/// that other commands may need (POSIX `read` semantics). Returns None at
-/// EOF with nothing read.
-pub fn read_record(fd: Option<&Fd>, delim: u8, max: Option<usize>) -> io::Result<Option<Vec<u8>>> {
+/// One record from an fd, with its delimiter unless the input ended first,
+/// without taking input that other commands may need. None at the end.
+pub fn read_record(fd: Option<&Fd>, delim: u8) -> io::Result<Option<Vec<u8>>> {
+    let mut r = ByteReader::new(fd);
     let mut out = Vec::new();
-    let limit = max.unwrap_or(usize::MAX);
-    match fd {
-        None => return Err(io::Error::new(io::ErrorKind::Other, "Bad file descriptor")),
-        Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => return Ok(None),
-        Some(Fd::Data(d)) => {
-            let mut pos = d.pos.lock().unwrap();
-            let start = (*pos).min(d.data.len());
-            if start >= d.data.len() {
-                return Ok(None);
+    let end = loop {
+        let ahead = r.ahead();
+        if !ahead.is_empty() {
+            let end = ahead.iter().position(|&b| b == delim);
+            let n = end.map_or(ahead.len(), |e| e + 1);
+            out.extend_from_slice(&ahead[..n]);
+            r.skip(n);
+            if end.is_some() {
+                break Ok(true);
             }
-            let rem = &d.data[start..];
-            let end = rem.iter().take(limit).position(|&b| b == delim);
-            match end {
-                Some(i) => {
-                    out.extend_from_slice(&rem[..i]);
-                    *pos = start + i + 1;
-                }
-                None => {
-                    let n = rem.len().min(limit);
-                    out.extend_from_slice(&rem[..n]);
-                    *pos = start + n;
-                }
-            }
-            return Ok(Some(out));
+            continue;
         }
-        Some(Fd::Handle(h)) => {
-            if h.console {
-                let mut b = [0u8; 1];
-                loop {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    let n = read_console(h, &mut b)?;
-                    if n == 0 {
-                        if out.is_empty() {
-                            return Ok(None);
-                        }
-                        break;
-                    }
-                    if b[0] == delim {
-                        return Ok(Some(out));
-                    }
-                    out.push(b[0]);
-                }
-                return Ok(Some(out));
-            }
-            // Regular file: read a block and seek back over the unused part.
-            if !sys::is_pipe(h.raw()) {
-                if let Some(r) = read_record_seekable(h, delim, limit)? {
-                    return Ok(r);
+        match r.next() {
+            Ok(Some(b)) => {
+                out.push(b);
+                if b == delim {
+                    break Ok(true);
                 }
             }
-            let mut b = [0u8; 1];
-            loop {
-                if out.len() >= limit {
-                    break;
-                }
-                let n = sys::read(h.raw(), &mut b)?;
-                if n == 0 {
-                    if out.is_empty() {
-                        return Ok(None);
-                    }
-                    break;
-                }
-                if b[0] == delim {
-                    break;
-                }
-                out.push(b[0]);
-            }
+            Ok(None) => break Ok(!out.is_empty()),
+            Err(e) => break Err(e),
         }
-    }
-    Ok(Some(out))
+    };
+    r.finish();
+    Ok(end?.then_some(out))
 }
 
 #[link(name = "kernel32")]
@@ -388,31 +474,45 @@ unsafe extern "system" {
     fn SetFilePointerEx(h: sys::HANDLE, dist: i64, newpos: *mut i64, method: u32) -> i32;
 }
 
-/// Bytes from an fd one at a time, never consuming more than asked for:
-/// a seekable file is read in blocks and the unused part given back by
-/// [`ByteReader::finish`]; pipes and consoles are read a byte at a time.
-pub struct ByteReader<'a> {
-    fd: Option<&'a Fd>,
+/// Bytes from an fd one at a time, never consuming more than asked for: a
+/// file is read in blocks and the unused part given back by
+/// [`ByteReader::finish`], and what waits in a pipe is looked at first and
+/// taken by `finish`. A console is read a byte at a time.
+pub struct ByteReader {
+    fd: Option<Fd>,
     buf: Vec<u8>,
     pos: usize,
-    seekable: bool,
-    /// Fd::Data: where reading started and how much was taken.
-    data_used: usize,
+    kind: Kind,
+    /// Bytes to read one by one before looking ahead in a pipe: that costs
+    /// as much as about eight of them.
+    singles: u32,
     /// read -t: when to give up waiting for input (ErrorKind::TimedOut).
     deadline: Option<std::time::Instant>,
 }
 
-impl<'a> ByteReader<'a> {
-    pub fn new(fd: Option<&'a Fd>) -> ByteReader<'a> {
-        let seekable = match fd {
-            Some(Fd::Handle(h)) if !h.console && !sys::is_pipe(h.raw()) => {
+#[derive(PartialEq)]
+enum Kind {
+    /// `buf` was read, the rest is given back.
+    File,
+    /// `buf` is still in the pipe.
+    Pipe,
+    Other,
+}
+
+impl ByteReader {
+    pub fn new(fd: Option<&Fd>) -> ByteReader {
+        let fd = fd.map(Fd::source);
+        let kind = match &fd {
+            Some(Fd::Handle(h)) if h.console => Kind::Other,
+            Some(Fd::Handle(h)) if sys::is_pipe(h.raw()) => Kind::Pipe,
+            Some(Fd::Handle(h)) => {
                 let mut cur: i64 = 0;
                 // SAFETY: a valid handle; a query that moves nothing.
-                unsafe { SetFilePointerEx(h.raw(), 0, &mut cur, 1) != 0 }
+                if unsafe { SetFilePointerEx(h.raw(), 0, &mut cur, 1) != 0 } { Kind::File } else { Kind::Other }
             }
-            _ => false,
+            _ => Kind::Other,
         };
-        ByteReader { fd, buf: Vec::new(), pos: 0, seekable, data_used: 0, deadline: None }
+        ByteReader { fd, buf: Vec::new(), pos: 0, kind, singles: 8, deadline: None }
     }
 
     pub fn set_deadline(&mut self, d: Option<std::time::Instant>) {
@@ -429,7 +529,7 @@ impl<'a> ByteReader<'a> {
         }
         loop {
             // Data, end of input, or not a pipe: the read won't wait.
-            if sys::pipe_available(h.raw()) != Some(0) {
+            if sys::pipe_available(h.raw()) != Some(0) || qcore::signals::pending_kill().is_some() {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -440,88 +540,92 @@ impl<'a> ByteReader<'a> {
         }
     }
 
-    pub fn next(&mut self) -> io::Result<Option<u8>> {
-        match self.fd {
-            None => Err(io::Error::other("Bad file descriptor")),
-            Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => Ok(None),
-            Some(Fd::Data(d)) => {
-                let pos = *d.pos.lock().unwrap();
-                let at = pos + self.data_used;
-                match d.data.get(at) {
-                    Some(&b) => {
-                        self.data_used += 1;
-                        Ok(Some(b))
-                    }
-                    None => Ok(None),
-                }
-            }
-            Some(Fd::Handle(h)) => {
-                if self.pos < self.buf.len() {
-                    self.pos += 1;
-                    return Ok(Some(self.buf[self.pos - 1]));
-                }
-                if self.seekable {
-                    self.buf.resize(8192, 0);
-                    let n = sys::read(h.raw(), &mut self.buf)?;
-                    self.buf.truncate(n);
-                    self.pos = 0;
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    self.pos = 1;
-                    return Ok(Some(self.buf[0]));
-                }
-                self.wait_ready(h)?;
-                let mut b = [0u8; 1];
-                let n = if h.console { read_console(h, &mut b)? } else { sys::read(h.raw(), &mut b)? };
-                Ok(if n == 0 { None } else { Some(b[0]) })
-            }
-        }
+    /// What is known of the bytes to come; [`ByteReader::skip`] uses them.
+    fn ahead(&self) -> &[u8] {
+        &self.buf[self.pos..]
     }
 
-    /// Give back what was read ahead.
-    pub fn finish(self) {
-        match self.fd {
+    fn skip(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    /// Take the bytes used so far out of the pipe.
+    fn take(&mut self, h: &HandleFd) {
+        let mut left = std::mem::take(&mut self.pos);
+        while left > 0 {
+            match sys::read(h.raw(), &mut self.buf[..left]) {
+                Ok(n) if n > 0 => left -= n,
+                _ => break,
+            }
+        }
+        self.buf.clear();
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<u8>> {
+        if self.pos < self.buf.len() {
+            self.pos += 1;
+            return Ok(Some(self.buf[self.pos - 1]));
+        }
+        // Most lines are short.
+        let size = if self.buf.is_empty() { 128 } else { 8192 };
+        let h = match &self.fd {
+            None => return Err(io::Error::other("Bad file descriptor")),
+            Some(Fd::Null) | Some(Fd::Buffer(_)) | Some(Fd::Clipboard(_)) => return Ok(None),
             Some(Fd::Data(d)) => {
                 let mut pos = d.pos.lock().unwrap();
-                *pos = (*pos + self.data_used).min(d.data.len());
+                *pos = (*pos + std::mem::take(&mut self.pos)).min(d.data.len());
+                let left = &d.data[*pos..];
+                self.buf.clear();
+                self.buf.extend_from_slice(&left[..left.len().min(size)]);
+                self.pos = (!left.is_empty()) as usize;
+                return Ok(self.buf.first().copied());
             }
-            Some(Fd::Handle(h)) if self.seekable && self.pos < self.buf.len() => {
+            Some(Fd::Handle(h)) => h.clone(),
+        };
+        match self.kind {
+            Kind::File => {
+                self.buf.resize(size.max(512), 0);
+                self.pos = 0;
+                let n = sys::read(h.raw(), &mut self.buf);
+                self.buf.truncate(*n.as_ref().unwrap_or(&0));
+                n?;
+            }
+            Kind::Pipe if self.singles > 0 => self.singles -= 1,
+            Kind::Pipe => {
+                self.take(&h);
+                self.buf.resize(1024, 0);
+                let n = sys::pipe_peek(h.raw(), &mut self.buf);
+                self.buf.truncate(n);
+            }
+            Kind::Other => {}
+        }
+        if !self.buf.is_empty() {
+            self.pos = 1;
+            return Ok(Some(self.buf[0]));
+        }
+        if self.kind == Kind::File {
+            return Ok(None);
+        }
+        self.wait_ready(&h)?;
+        let mut b = [0u8; 1];
+        let n = if h.console { read_console(&h, &mut b)? } else { sys::read(h.raw(), &mut b)? };
+        Ok(if n == 0 { None } else { Some(b[0]) })
+    }
+
+    /// Leave the rest to the next reader.
+    pub fn finish(mut self) {
+        match self.fd.take() {
+            Some(Fd::Data(d)) => {
+                let mut pos = d.pos.lock().unwrap();
+                *pos = (*pos + self.pos).min(d.data.len());
+            }
+            Some(Fd::Handle(h)) if self.kind == Kind::Pipe => self.take(&h),
+            Some(Fd::Handle(h)) if self.kind == Kind::File && self.pos < self.buf.len() => {
                 let unused = (self.buf.len() - self.pos) as i64;
                 // SAFETY: a valid handle; moves back over unread bytes.
                 unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
             }
             _ => {}
-        }
-    }
-}
-
-/// Returns Ok(None) if the handle is not seekable.
-fn read_record_seekable(h: &HandleFd, delim: u8, limit: usize) -> io::Result<Option<Option<Vec<u8>>>> {
-    let mut cur: i64 = 0;
-    if unsafe { SetFilePointerEx(h.raw(), 0, &mut cur, 1) } == 0 {
-        return Ok(None);
-    }
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 8192];
-    loop {
-        let n = sys::read(h.raw(), &mut buf)?;
-        if n == 0 {
-            return Ok(Some(if out.is_empty() { None } else { Some(out) }));
-        }
-        let room = limit - out.len();
-        let chunk = &buf[..n.min(room)];
-        if let Some(i) = chunk.iter().position(|&b| b == delim) {
-            out.extend_from_slice(&chunk[..i]);
-            let unused = n as i64 - (i as i64 + 1);
-            unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
-            return Ok(Some(Some(out)));
-        }
-        out.extend_from_slice(chunk);
-        if out.len() >= limit {
-            let unused = n as i64 - chunk.len() as i64;
-            unsafe { SetFilePointerEx(h.raw(), -unused, std::ptr::null_mut(), 1) };
-            return Ok(Some(Some(out)));
         }
     }
 }

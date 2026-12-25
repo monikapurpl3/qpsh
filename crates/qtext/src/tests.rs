@@ -138,7 +138,8 @@ fn grep_files() {
     assert_eq!(c, 2);
     assert_eq!(e, "");
     assert_eq!(g(&["-q", "hello", "nope.txt", "a.txt"]).0, 0);
-    assert_eq!(g(&["hello", "bin.dat"]).1, "Binary file bin.dat matches\n");
+    let (c, o, e) = g(&["hello", "bin.dat"]);
+    assert_eq!((c, o.as_str(), e.as_str()), (0, "", "grep: bin.dat: binary file matches\n"));
     assert_eq!(g(&["-a", "hello", "bin.dat"]).1, "hello\0binary\n");
     assert_eq!(g(&["-c", "hello", "bin.dat"]).1, "1\n");
     assert_eq!(g(&["-I", "hello", "bin.dat"]).0, 1);
@@ -294,7 +295,7 @@ fn sed_commands() {
 fn sed_errors() {
     for s in ["s/a/b", "p;q;x}", "{p", "b nolabel", "s/a/\\1/", "y/ab/c/", "k", "0p", "s/a/b/gg2x"] {
         let (c, _, e) = run_in(&std::env::temp_dir(), "sed", &[s], b"a\n");
-        assert_eq!(c, 1, "{s:?} should fail: {e}");
+        assert_eq!(c, if s == "b nolabel" { 4 } else { 1 }, "{s:?} should fail: {e}");
         assert!(e.starts_with("sed: "), "{e}");
     }
     let (c, _, e) = run_in(&std::env::temp_dir(), "sed", &["p", "no_such_file_qtext"], b"");

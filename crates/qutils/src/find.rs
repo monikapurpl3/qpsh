@@ -973,6 +973,10 @@ impl Finder<'_> {
         let is_dir = n.lmd.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let attempt = |p: &Path| if is_dir { fs::remove_dir(p) } else { fs::remove_file(p) };
         let mut r = attempt(&n.path);
+        if r.is_err() && !is_dir && n.lmd.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+            // A link to a folder: Windows deletes it as one.
+            r = fs::remove_dir(&n.path);
+        }
         if let Err(e) = &r {
             if e.kind() == std::io::ErrorKind::PermissionDenied && meta::clear_readonly(&n.path).is_ok() {
                 r = attempt(&n.path);
@@ -1383,7 +1387,7 @@ pub fn find(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     let cwd = ctx.cwd;
     let mut f = Finder {
-        out: BufWriter::with_capacity(common::BUF, &mut *ctx.stdout),
+        out: BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout),
         err: &mut *ctx.stderr,
         stdin: &mut *ctx.stdin,
         host: ctx.host,
@@ -1614,6 +1618,15 @@ mod tests {
         let r = run_in(find, &["find", "sub", "-name", "sub", "-delete"], b"", t.path());
         assert_eq!(r.code, 1);
         assert!(r.err.contains("cannot delete 'sub'"), "{}", r.err);
+    }
+
+    #[test]
+    fn delete_folder_links() {
+        let t = tree();
+        crate::win::create_junction(&t.join("sub/jn"), &t.join(".hid")).unwrap();
+        let r = run_in(find, &["find", "sub", "-delete"], b"", t.path());
+        assert_eq!((r.code, r.err.as_str()), (0, ""));
+        assert!(!t.join("sub").exists() && t.join(".hid/e").exists());
     }
 
     #[test]

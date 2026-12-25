@@ -8,8 +8,10 @@
 //! on a thread of its own, gets a copy of the view ([`view`], [`set_view`]).
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const INT: u32 = 2;
 pub const KILL: u32 = 9;
@@ -29,6 +31,7 @@ impl Signal {
     pub fn raise(&self, n: u32) {
         self.last.store(n, Ordering::SeqCst);
         self.count.fetch_add(1, Ordering::SeqCst);
+        end_waits(self as *const Signal as usize);
     }
     #[inline]
     pub fn count(&self) -> u64 {
@@ -256,9 +259,176 @@ pub fn accept(h: Handled) {
     });
 }
 
+// ---- threads that wait in a read or write
+//
+// A process that waits for a silent pipe can be killed; a thread can't. It
+// says where it is while it waits, and a signal then cancels the call.
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+    fn CancelSynchronousIo(thread: *mut c_void) -> i32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn PeekNamedPipe(h: *mut c_void, buf: *mut c_void, n: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> i32;
+}
+
+const THREAD_TERMINATE: u32 = 1;
+const ERROR_OPERATION_ABORTED: i32 = 995;
+
+/// A handle to this thread, opened when it first waits.
+struct ThisThread(*mut c_void);
+
+impl Drop for ThisThread {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, not in WAITING any more.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+thread_local! {
+    // SAFETY: plain calls; a null handle is never used.
+    static THREAD: ThisThread = unsafe { ThisThread(OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId())) };
+}
+
+struct Waiting {
+    thread: usize,
+    /// Addresses of the [`Signal`] and the wake flag that can reach it.
+    job: usize,
+    wake: usize,
+}
+
+static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
+
+fn waiting_list() -> std::sync::MutexGuard<'static, Vec<Waiting>> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cancel what the threads that `by` can reach wait for. A thread may be just
+/// about to wait, so look again until none is left (they end quickly).
+fn end_waits(by: usize) {
+    for turn in 0..50 {
+        let list = waiting_list();
+        let mut any = false;
+        for w in list.iter().filter(|w| w.job == by || w.wake == by) {
+            // SAFETY: the thread removes itself before it closes the handle.
+            unsafe { CancelSynchronousIo(w.thread as *mut c_void) };
+            any = true;
+        }
+        drop(list);
+        if !any {
+            return;
+        }
+        if turn > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Set the flag of [`set_wake`], also for a thread that waits.
+pub fn wake(w: &Arc<AtomicBool>) {
+    w.store(true, Ordering::SeqCst);
+    end_waits(Arc::as_ptr(w) as usize);
+}
+
+/// A read or write that may wait for another program. None: a signal for
+/// this thread ended the wait, or was there before and `ready` says that it
+/// would wait.
+pub fn waiting<T>(ready: impl Fn() -> bool, mut call: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
+    if !can_be_killed() {
+        return call().map(Some);
+    }
+    let thread = THREAD.with(|t| t.0) as usize;
+    if thread == 0 {
+        return call().map(Some);
+    }
+    let job = JOB.with(|j| j.borrow().as_ref().map_or(0, |j| Arc::as_ptr(j) as usize));
+    let wake = WAKE.with(|w| w.borrow().as_ref().map_or(0, |w| Arc::as_ptr(w) as usize));
+    waiting_list().push(Waiting { thread, job, wake });
+    let r = loop {
+        if pending_kill().is_some() && !ready() {
+            break Ok(None);
+        }
+        match call() {
+            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED) => {}
+            r => break r.map(Some),
+        }
+    };
+    let mut list = waiting_list();
+    if let Some(i) = list.iter().position(|w| w.thread == thread) {
+        list.swap_remove(i);
+    }
+    r
+}
+
+/// Read from a file that may be a pipe: `cat <(command)`. As with the shell's
+/// own pipes, a signal for this thread is the end of its input.
+pub fn read_file(f: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    if !can_be_killed() {
+        return f.read(buf);
+    }
+    let h = f.as_raw_handle();
+    let ready = || {
+        let mut avail = 0u32;
+        let null = std::ptr::null_mut::<u32>();
+        // SAFETY: the file is open and only `avail` is written.
+        unsafe { PeekNamedPipe(h, null.cast(), 0, null, &mut avail, null) == 0 || avail > 0 }
+    };
+    Ok(waiting(ready, || f.read(buf))?.unwrap_or(0))
+}
+
+/// [`read_file`] as a reader.
+pub struct FileReader(pub std::fs::File);
+
+impl io::Read for FileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_file(&mut self.0, buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_ends_a_read() {
+        use std::io::Read;
+        let (mut r, _w) = io::pipe().unwrap();
+        let j = Arc::new(Signal::new());
+        let view = View::default().limited(j.clone());
+        let h = std::thread::spawn(move || {
+            set_view(view);
+            waiting(|| false, || r.read(&mut [0; 1])).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        j.raise(TERM);
+        assert_eq!(h.join().unwrap(), None);
+    }
+
+    #[test]
+    fn a_signal_ends_a_write() {
+        use std::io::Write;
+        for size in [100, 5000, 100_000] {
+            let (_r, mut w) = io::pipe().unwrap();
+            let j = Arc::new(Signal::new());
+            let view = View::default().limited(j.clone());
+            let h = std::thread::spawn(move || {
+                set_view(view);
+                let buf = vec![b'x'; size];
+                loop {
+                    let r = waiting(|| false, || w.write(&buf));
+                    if !matches!(r, Ok(Some(_))) || pending_kill().is_some() {
+                        break r;
+                    }
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            j.raise(TERM);
+            assert!(!matches!(h.join().unwrap(), Ok(Some(n)) if n == size));
+        }
+    }
 
     #[test]
     fn jobs_and_nested_views() {

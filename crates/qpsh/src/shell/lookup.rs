@@ -535,11 +535,16 @@ pub enum FileKind {
 pub fn classify_file(p: &Path) -> FileKind {
     let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "exe" | "com" => return FileKind::Native,
-        "bat" | "cmd" => return FileKind::Batch,
-        "ps1" => return FileKind::PowerShell,
-        _ => {}
+        "exe" | "com" => FileKind::Native,
+        "bat" | "cmd" => FileKind::Batch,
+        "ps1" => FileKind::PowerShell,
+        _ => classify_content(p),
     }
+}
+
+/// What a file is by what is in it. (automake for Windows has Perl scripts
+/// called aclocal.exe.)
+pub fn classify_content(p: &Path) -> FileKind {
     use std::io::Read;
     let mut f = match std::fs::File::open(p) {
         Ok(f) => f,
@@ -689,16 +694,52 @@ pub fn cmake_needs_cl(path: &Path, argv: &[String], var: impl Fn(&str) -> Option
         && !argv[1..].iter().any(|a| mingw(a) || matches!(a.as_str(), "--build" | "--install" | "-E" | "-P" | "--toolchain") || a.starts_with("-DCMAKE_C_COMPILER") || a.starts_with("-DCMAKE_CXX_COMPILER") || a.starts_with("-DCMAKE_TOOLCHAIN_FILE"))
 }
 
+/// `avutil.lib` with `-libpath:libavutil`, where the file is `libavutil.a`:
+/// what a makefile for gcc makes of `-lavutil` when its compiler is cl. The
+/// file's own name for it; also for cl, which ignores -libpath.
+fn named_libraries(stem: &str, argv: &[String], cwd: &Path, libpath: &dyn Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    let compiler = matches!(stem, "cl" | "clang-cl" | "icx" | "icx-cl" | "icpx" | "ifx");
+    if !compiler && !matches!(stem, "link" | "lld-link") {
+        return None;
+    }
+    let dirs: Vec<PathBuf> = argv.iter().filter_map(|a| libpath(a)).map(|d| cwd.join(qcore::posix_to_windows(&d).unwrap_or(d))).collect();
+    let mut changed = false;
+    let out = argv
+        .iter()
+        .map(|a| {
+            let name = a.strip_suffix(".lib").filter(|n| !n.is_empty() && !n.contains(['/', '\\', ':']) && !n.starts_with('-'));
+            let Some(n) = name.filter(|_| !qcore::is_file(&cwd.join(a))) else { return a.clone() };
+            // The linker finds a.lib itself, behind cl it doesn't look there.
+            let files = [a.clone(), format!("lib{n}.a"), format!("{n}.a")];
+            let found = dirs.iter().find_map(|d| files.iter().position(|f| qcore::is_file(&d.join(f))).map(|i| (i, d)));
+            match found {
+                Some((i, d)) if i > 0 || compiler => {
+                    changed = true;
+                    qcore::display_path(&d.join(&files[i]))
+                }
+                _ => a.clone(),
+            }
+        })
+        .collect();
+    changed.then_some(out)
+}
+
 /// Libraries given the Unix way, `-L<dir> -l<name>` (what pkg-config
 /// prints), for compilers that would ignore them. cl, clang-cl and Intel's
 /// take a library by its file name; zig doesn't look in LIBRARY_PATH.
 /// `list` is that compiler's variable: LIB or LIBRARY_PATH.
 pub fn library_args(path: &Path, argv: &[String], cwd: &Path, list: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
-    let is_lib = |a: &String| a.len() > 2 && a.starts_with("-l") && !a.eq_ignore_ascii_case("-link");
-    if !argv.iter().any(|a| is_lib(a) || a == "-pthread") {
+    const LIBPATH: &str = "-libpath:";
+    let has_path = |a: &str| a.get(..LIBPATH.len()).is_some_and(|p| p.eq_ignore_ascii_case(LIBPATH));
+    let is_lib = |a: &String| a.len() > 2 && a.starts_with("-l") && !a.eq_ignore_ascii_case("-link") && !has_path(a);
+    let libpath = argv.iter().any(|a| has_path(a));
+    if !libpath && !argv.iter().any(|a| is_lib(a) || a == "-pthread") {
         return None;
     }
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    if libpath && !argv.iter().any(is_lib) {
+        return named_libraries(&stem, argv, cwd, &|a| has_path(a).then(|| a[LIBPATH.len()..].to_string()));
+    }
     if stem == "nvcc" && argv.iter().any(|a| a == "-pthread") {
         // cl ignores it (it has threads anyway), nvcc stops.
         return Some(argv.iter().filter(|a| *a != "-pthread").cloned().collect());
@@ -730,6 +771,46 @@ pub fn library_args(path: &Path, argv: &[String], cwd: &Path, list: impl Fn(&str
         }
     }
     Some(out)
+}
+
+/// MinGW's inner programs, `<root>/x86_64-w64-mingw32/bin/ld.exe` (what
+/// libtool finds through gcc) and those that `<root>/bin/gcc.exe` starts,
+/// need DLLs that are in `<root>/bin`. With another program's zlib1.dll or
+/// libintl-8.dll earlier in PATH, ld ends without a word about the error.
+pub fn mingw_inner(path: &Path) -> Option<PathBuf> {
+    let bin = path.parent()?;
+    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    if ["gcc", "g++", "c++", "gfortran", "cc"].iter().any(|c| stem == *c || stem.ends_with(&format!("-{c}"))) {
+        return Some(bin.to_path_buf()).filter(|b| b.parent().is_some_and(|r| qcore::is_file(&r.join(r"x86_64-w64-mingw32\bin\ld.exe"))));
+    }
+    let triple = bin.parent()?;
+    if !triple.file_name()?.to_str()?.ends_with("-w64-mingw32") {
+        return None;
+    }
+    Some(triple.parent()?.join("bin")).filter(|b| b.is_dir())
+}
+
+/// Programs that start a compiler themselves.
+pub fn starts_compilers(path: &Path) -> bool {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    matches!(stem.as_str(), "cmake" | "ctest" | "ninja" | "meson" | "uv" | "uvx" | "conan" | "mingw32-make" | "cargo")
+}
+
+/// PATH with gcc's folder `bin` before the first one that has a DLL of the
+/// same name as one of gcc's; None when it is there already. The folders of
+/// organic's environments stay in front.
+pub fn path_for_gcc(list: &str, bin: &str) -> Option<String> {
+    const DLLS: [&str; 7] = ["zlib1.dll", "libzstd.dll", "libintl-8.dll", "libiconv-2.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll"];
+    let ours: Vec<&str> = DLLS.into_iter().filter(|d| qcore::is_file(&Path::new(bin).join(d))).collect();
+    let same = |d: &str| d.replace('\\', "/").trim_end_matches('/').eq_ignore_ascii_case(bin);
+    let dirs: Vec<&str> = list.split(';').collect();
+    let at = dirs.iter().position(|d| same(d) || !d.is_empty() && !d.contains("organic") && ours.iter().any(|f| qcore::is_file(&Path::new(d).join(f))))?;
+    if same(dirs[at]) {
+        return None;
+    }
+    let mut out = dirs.clone();
+    out.insert(at, bin);
+    Some(out.join(";"))
 }
 
 /// Write a response file for long command lines, if the tool supports it.
@@ -781,6 +862,47 @@ pub fn response_file(path: &Path, argv: &[String]) -> std::io::Result<Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libraries_by_name() {
+        let t = std::env::temp_dir().join(format!("qpsh-named-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("libavutil")).unwrap();
+        std::fs::write(t.join("libavutil/libavutil.a"), "").unwrap();
+        std::fs::write(t.join("here.lib"), "").unwrap();
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let full = qcore::display_path(&t.join("libavutil").join("libavutil.a"));
+        let run = |s: &str| {
+            let a = args(s);
+            library_args(Path::new(&a[0]), &a, &t, |_| None)
+        };
+        assert_eq!(run("link -libpath:libavutil avutil.lib here.lib user32.lib"), Some(args(&format!("link -libpath:libavutil {full} here.lib user32.lib"))));
+        assert_eq!(run("cl a.obj avutil.lib -libpath:libavutil"), Some(args(&format!("cl a.obj {full} -libpath:libavutil"))));
+        assert_eq!(run("link -libpath:libavutil here.lib"), None);
+        assert_eq!(run("gcc -libpath:libavutil avutil.lib"), None);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn dlls_of_gcc() {
+        let t = std::env::temp_dir().join(format!("qpsh-dlls-{}", std::process::id()));
+        for f in ["m/bin/zlib1.dll", "m/bin/gcc.exe", "m/x86_64-w64-mingw32/bin/ld.exe", "ff/zlib1.dll", "organic/zlib1.dll", "no/x.dll"] {
+            let f = t.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let d = |s: &str| qcore::display_path(&t.join(s));
+        let bin = d("m/bin");
+        for p in ["m/bin/gcc.exe", "m/x86_64-w64-mingw32/bin/ld.exe"] {
+            assert_eq!(mingw_inner(&t.join(p)).map(|b| qcore::display_path(&b)), Some(bin.clone()), "{p}");
+        }
+        assert_eq!(mingw_inner(&t.join("ff/gcc.exe")), None);
+        assert_eq!(mingw_inner(&t.join("m/bin/make.exe")), None);
+        let list = |v: &[&str]| v.iter().map(|s| d(s)).collect::<Vec<_>>().join(";");
+        assert_eq!(path_for_gcc(&list(&["organic", "no", "ff", "m/bin"]), &bin), Some(list(&["organic", "no", "m/bin", "ff", "m/bin"])));
+        assert_eq!(path_for_gcc(&list(&["no", "m/bin", "ff"]), &bin), None);
+        assert_eq!(path_for_gcc(&list(&["no"]), &bin), None);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 
     #[test]
     fn path_lists() {

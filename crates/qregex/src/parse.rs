@@ -1,7 +1,7 @@
 //! POSIX BRE/ERE parser (GNU flavour) producing an AST.
 
 use crate::class::{case_variants, Class};
-use crate::{Error, Syntax};
+use crate::{Error, LeadingRepeat, Syntax};
 
 /// Characters >= RAW encode a raw (non-UTF-8) byte: `RAW + byte`.
 pub(crate) const RAW: u32 = 0x110000;
@@ -56,6 +56,17 @@ pub(crate) struct Opts {
     pub newline: bool,
     pub never_nl: bool,
     pub anchor_nl: bool,
+    pub eol: u8,
+    pub lines: bool,
+    pub check_brackets: bool,
+    pub c_escapes: bool,
+    pub lone_paren: bool,
+    pub leading_repeat: LeadingRepeat,
+}
+
+fn negated(mut c: Class) -> Class {
+    c.negate();
+    c
 }
 
 pub(crate) const DUP_MAX: u32 = 32767;
@@ -169,11 +180,20 @@ impl<'a> Parser<'a> {
             }
     }
 
+    /// A group in one alternative can't be referred to in another.
     fn alt(&mut self, depth: u32) -> Result<Node, Error> {
+        let before = self.closed.clone();
         let mut br = vec![self.branch(depth)?];
+        let mut closed = Vec::new();
         while self.at_alt() {
             self.i += if self.ere() { 1 } else { 2 };
+            closed.append(&mut self.closed);
+            self.closed.clone_from(&before);
+            self.closed.resize(self.ngroups as usize, false);
             br.push(self.branch(depth)?);
+            for (all, c) in self.closed.iter_mut().zip(closed.drain(..)) {
+                *all |= c;
+            }
         }
         Ok(if br.len() == 1 { br.pop().unwrap_or(Node::Empty) } else { Node::Alt(br) })
     }
@@ -206,6 +226,15 @@ impl<'a> Parser<'a> {
         Ok(Node::Group(self.base + idx, Box::new(inner)))
     }
 
+    /// At a repetition without anything before it: skip it?
+    fn nothing_to_repeat(&self) -> Result<bool, Error> {
+        match self.o.leading_repeat {
+            LeadingRepeat::Literal => Ok(false),
+            LeadingRepeat::Ignored => Ok(true),
+            LeadingRepeat::Error => Err(err("Invalid preceding regular expression")),
+        }
+    }
+
     fn branch(&mut self, depth: u32) -> Result<Node, Error> {
         let mut items: Vec<Node> = Vec::new();
         fn wrap(items: &mut Vec<Node>, mn: u32, mx: Option<u32>) {
@@ -226,7 +255,7 @@ impl<'a> Parser<'a> {
                         let g = self.group(depth)?;
                         items.push(g);
                     }
-                    b')' => return Err(err("Unmatched ) or \\)")),
+                    b')' if !self.o.lone_paren => return Err(err("Unmatched ) or \\)")),
                     b'*' | b'+' | b'?' if can_rep => {
                         self.i += 1;
                         let (mn, mx) = match c {
@@ -241,6 +270,29 @@ impl<'a> Parser<'a> {
                         self.i += 1;
                         match self.interval()? {
                             Some((mn, mx)) => wrap(&mut items, mn, mx),
+                            None => {
+                                self.i = save + 1;
+                                items.push(lit(b'{' as u32, &self.o));
+                            }
+                        }
+                    }
+                    // For grep they do repeat an anchor.
+                    b'*' | b'+' | b'?' if self.nothing_to_repeat()? => {
+                        self.i += 1;
+                        if c != b'+' {
+                            items.pop();
+                        }
+                    }
+                    b'{' if self.o.leading_repeat != LeadingRepeat::Literal => {
+                        self.nothing_to_repeat()?;
+                        let save = self.i;
+                        self.i += 1;
+                        match self.interval()? {
+                            Some((least, _)) => {
+                                if least == 0 {
+                                    items.pop();
+                                }
+                            }
                             None => {
                                 self.i = save + 1;
                                 items.push(lit(b'{' as u32, &self.o));
@@ -353,6 +405,7 @@ impl<'a> Parser<'a> {
         let mut c = Class::full();
         if self.o.newline || self.o.never_nl {
             c.remove(b'\n' as u32);
+            c.remove(self.o.eol as u32);
         }
         Node::Class(Box::new(c))
     }
@@ -361,6 +414,7 @@ impl<'a> Parser<'a> {
         c.negate();
         if self.o.newline || self.o.never_nl {
             c.remove(b'\n' as u32);
+            c.remove(self.o.eol as u32);
         }
         Node::Class(Box::new(c))
     }
@@ -368,6 +422,7 @@ impl<'a> Parser<'a> {
     fn pos_class(&self, mut c: Class) -> Node {
         if self.o.never_nl {
             c.remove(b'\n' as u32);
+            c.remove(self.o.eol as u32);
         }
         Node::Class(Box::new(c))
     }
@@ -381,21 +436,22 @@ impl<'a> Parser<'a> {
         self.i += 2;
         Ok(match d {
             b'w' => self.pos_class(Class::word()),
-            b'W' => self.neg_class(Class::word()),
+            // Unlike `[^...]`, these match a newline in newline mode.
+            b'W' => self.pos_class(negated(Class::word())),
             b's' => self.pos_class(Class::space()),
-            b'S' => self.neg_class(Class::space()),
+            b'S' => self.pos_class(negated(Class::space())),
             b'b' => Node::Look(Look::WordB),
             b'B' => Node::Look(Look::NotWordB),
             b'<' => Node::Look(Look::WordStart),
             b'>' => Node::Look(Look::WordEnd),
-            b'`' => Node::Look(Look::Start),
-            b'\'' => Node::Look(Look::End),
-            b'n' => lit(b'\n' as u32, &self.o),
-            b't' => lit(b'\t' as u32, &self.o),
-            b'r' => lit(b'\r' as u32, &self.o),
-            b'f' => lit(0x0C, &self.o),
-            b'v' => lit(0x0B, &self.o),
-            b'a' => lit(0x07, &self.o),
+            b'`' => Node::Look(if self.o.lines { Look::LineStart } else { Look::Start }),
+            b'\'' => Node::Look(if self.o.lines { Look::LineEnd } else { Look::End }),
+            b'n' if self.o.c_escapes => lit(b'\n' as u32, &self.o),
+            b't' if self.o.c_escapes => lit(b'\t' as u32, &self.o),
+            b'r' if self.o.c_escapes => lit(b'\r' as u32, &self.o),
+            b'f' if self.o.c_escapes => lit(0x0C, &self.o),
+            b'v' if self.o.c_escapes => lit(0x0B, &self.o),
+            b'a' if self.o.c_escapes => lit(0x07, &self.o),
             b'1'..=b'9' => {
                 let k = (d - b'0') as u32;
                 if k > self.ngroups || !self.closed[k as usize - 1] {
@@ -432,8 +488,10 @@ impl<'a> Parser<'a> {
     fn interval(&mut self) -> Result<Option<(u32, Option<u32>)>, Error> {
         let ere = self.ere();
         let invalid = |s: &Self| -> Result<Option<(u32, Option<u32>)>, Error> {
-            if ere {
+            if ere && s.o.leading_repeat != LeadingRepeat::Error {
                 Ok(None)
+            } else if ere {
+                Err(err("Unmatched \\{"))
             } else if s.i >= s.p.len() {
                 Err(err("Unmatched \\{"))
             } else {
@@ -505,12 +563,17 @@ impl<'a> Parser<'a> {
             self.i += 1;
         }
         let mut first = true;
+        let start = self.i;
         loop {
             let c = match self.peek() {
                 None => return Err(err(UNMATCHED_BRACKET)),
                 Some(c) => c,
             };
             if c == b']' && !first {
+                let set = &self.p[start..self.i];
+                if self.o.check_brackets && !neg && set.len() > 2 && set[0] == b':' && set[set.len() - 1] == b':' {
+                    return Err(err("character class syntax is [[:space:]], not [:space:]"));
+                }
                 self.i += 1;
                 break;
             }

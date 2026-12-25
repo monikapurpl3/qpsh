@@ -116,6 +116,7 @@ impl Pool {
             stdout: Some(sys::raw(&resp_w)),
             stderr: err,
             new_group: false,
+            execs: false,
         })?;
         drop((req_r, resp_w));
         let done = sys::event()?;

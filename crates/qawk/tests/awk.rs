@@ -280,7 +280,7 @@ fn printf_formats() {
     p(r#"x = sprintf("%03d-%s", 7, "z"); print x"#, "007-z\n");
     p(r#"printf "%d %s\n", "0x1A", "x""#, "0 x\n");
     p(r#"printf "%5s|%-4s|\n", "é", "ñ""#, "    é|ñ   |\n");
-    p(r#"printf "%c", ""; print "|""#, "|\n");
+    p(r#"printf "%c", ""; print "|""#, "\0|\n");
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn number_output() {
     p("OFMT = \"%.2f\"; print 3.14159, 2", "3.14 2\n");
     p("CONVFMT = \"%.2f\"; x = 3.14159 \"\"; print x", "3.14\n");
     p("x = 0.1; a[x] = 1; for (k in a) print k", "0.1\n");
-    p("print -0 \"\", 1e300*1e300, -1e300*1e300", "0 inf -inf\n");
+    p("print -0 \"\", 1e300*1e300, -1e300*1e300", "0 +inf -inf\n");
     p("print log(-1) \"\" ~ /nan/", "1\n");
     p("print 1e-5, 123456789, 1234567.5", "1e-05 123456789 1.23457e+06\n");
     p("print 017, 1e3, .5, 5.", "15 1000 0.5 5\n");

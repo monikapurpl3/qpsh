@@ -188,40 +188,24 @@ impl Make {
             self.call_func(fname, args, out);
             return;
         }
-        // Substitution reference $(var:a=b) — find a top-level ':'.
-        let b = content.as_bytes();
-        let mut depth = 0i32;
-        let mut colon = None;
-        for (i, &c) in b.iter().enumerate() {
-            match c {
-                b'(' | b'{' => depth += 1,
-                b')' | b'}' => depth -= 1,
-                b':' if depth == 0 => {
-                    colon = Some(i);
-                    break;
-                }
-                _ => {}
-            }
+        // What is inside is expanded before it is looked at: in $(var:$(p))
+        // the `a=b` can come from p.
+        let expanded;
+        let content = if content.contains('$') {
+            expanded = self.expand(content);
+            expanded.as_str()
+        } else {
+            content
+        };
+        // Substitution reference $(var:a=b).
+        if let Some((name, (from, to))) = content.split_once(':').and_then(|(n, r)| Some((n, r.split_once('=')?))) {
+            let mut val = String::new();
+            self.var_value_into(name, &mut val);
+            let (pat, rep) = if find_percent(from).is_some() { (from.to_string(), to.to_string()) } else { (format!("%{from}"), format!("%{to}")) };
+            out.push_str(&join_words(words(&val).map(|w| patsubst_word(&pat, &rep, w)).collect::<Vec<_>>().iter().map(|s| s.as_str())));
+            return;
         }
-        if let Some(ci) = colon {
-            let rest = &content[ci + 1..];
-            if let Some(eq) = rest.find('=') {
-                let name = self.expand(&content[..ci]);
-                let from = self.expand(&rest[..eq]);
-                let to = self.expand(&rest[eq + 1..]);
-                let mut val = String::new();
-                self.var_value_into(&name, &mut val);
-                let (pat, rep) = if find_percent(&from).is_some() {
-                    (from, to)
-                } else {
-                    (format!("%{from}"), format!("%{to}"))
-                };
-                out.push_str(&join_words(words(&val).map(|w| patsubst_word(&pat, &rep, w)).collect::<Vec<_>>().iter().map(|s| s.as_str())));
-                return;
-            }
-        }
-        let name = if content.contains('$') { self.expand(content) } else { content.to_string() };
-        self.var_value_into(&name, out);
+        self.var_value_into(content, out);
     }
 
     /// Look up a variable: locals, automatics, target scope, globals.

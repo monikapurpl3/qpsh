@@ -238,6 +238,19 @@ fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) ->
     Some(out)
 }
 
+/// The builder's folder in a script that conda doesn't know to have one,
+/// since it is written the Unix way: `/d/bld/NAME_123/_h_env` (gettext's
+/// autopoint). Returns the script with this environment's instead.
+fn unix_prefix(data: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    let t = std::str::from_utf8(data).ok().filter(|t| t.starts_with("#!"))?;
+    let end = t.find("/_h_env").map(|i| i + 7).or_else(|| t.find("/h_env").map(|i| i + 6))?;
+    let start = t[..end].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ':' | ';' | '(')).map_or(0, |i| i + 1);
+    let old = &t[start..end];
+    let b = old.as_bytes();
+    let drive = b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/';
+    drive.then(|| t.replace(old, &prefix.replace('\\', "/")).into_bytes())
+}
+
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
@@ -392,6 +405,9 @@ impl Env {
                     kind = "copy";
                 }
                 None if is_config(&e.path) && std::fs::read(&src).ok().and_then(|d| without_ignore(&d)).is_some_and(|d| std::fs::write(&dst, d).is_ok()) => {
+                    kind = "copy";
+                }
+                None if e.path.starts_with("Library/bin/") && dst.extension().is_none() && std::fs::read(&src).ok().and_then(|d| unix_prefix(&d, &prefix_str)).is_some_and(|d| std::fs::write(&dst, d).is_ok()) => {
                     kind = "copy";
                 }
                 None if e.softlink || std::fs::hard_link(&src, &dst).is_err() => {
@@ -584,6 +600,9 @@ mod tests {
         let t = b"prefix=D:/bld/pkg_h_env/Library\nx=D:\\bld\\pkg_h_env\\bin\n";
         let out = replace_prefix(t, ph, "C:\\proj\\.organic\\env", false).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "prefix=C:/proj/.organic/env/Library\nx=C:\\proj\\.organic\\env\\bin\n");
+        let s = b"#!/bin/sh\nprefix=\"/d/bld/gettext-split_178/_h_env/Library\"\nx=/d/bld/gettext-split_178/_h_env/y\n";
+        assert_eq!(unix_prefix(s, r"C:\p\env").unwrap(), b"#!/bin/sh\nprefix=\"C:/p/env/Library\"\nx=C:/p/env/y\n");
+        assert_eq!(unix_prefix(b"#!/bin/sh\necho /_h_env\n", "C:/p"), None);
         let b = b"\x00abc/ph_long_placeholder/lib\x00tail";
         let out = replace_prefix(b, "/ph_long_placeholder", "/p", true).unwrap();
         assert_eq!(&out, b"\x00abc/p/lib\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00tail");

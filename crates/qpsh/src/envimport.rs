@@ -57,7 +57,7 @@ fn upper_env(env: &[(String, String)]) -> HashMap<String, (String, String)> {
 /// Run `bat args` through cmd and return the resulting full environment.
 fn run_bat(sh: &mut Shell, bat: &Path, args: &[String]) -> Result<Vec<(String, String)>, String> {
     let comspec = sh.get("ComSpec").or_else(|| sh.get("COMSPEC")).unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
-    let env = sh.env_pairs();
+    let env = sh.native_env_pairs();
     let mut inner = String::new();
     inner.push_str("call \"");
     inner.push_str(&bat.to_string_lossy().replace('/', "\\"));
@@ -179,7 +179,7 @@ pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh:
         sh.error(format!("{}: No such file", qcore::display_path(bat)));
         return 1;
     }
-    let env = sh.env_pairs();
+    let env = sh.native_env_pairs();
     let up = upper_env(&env);
     let mut h = fnv(bat.to_string_lossy().to_ascii_lowercase().as_bytes(), 0xcbf29ce484222325);
     h = fnv(&mtime(bat).to_le_bytes(), h);
@@ -322,7 +322,7 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     // The MSVC environment is loaded when vcvars' marker is missing (LIB
     // alone may hold organic's prefix directories).
     let lib_unset = sh.get("VCToolsInstallDir").is_none_or(|v| v.trim().is_empty());
-    let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname");
+    let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname" | "msbuild");
     // Build tools that look for the compiler on PATH themselves (CMake's
     // Makefile and Ninja generators, Meson, Ninja running cl).
     // nvcc only works with cl.
@@ -347,7 +347,7 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++" | "flang" | "flang-new" | "gfortran" | "f77" | "f95" | "fc")
         && path.is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
-            !s.contains("msys") && !s.contains("mingw") && !s.contains("cygwin") && !s.contains("ucrt64") && !s.contains("clang64")
+            !crate::shell::gnuld::mingw_folder(p)
                 && (s.contains("clang") || s.contains("flang") || base.starts_with("clang") || base == "lld-link")
         });
     let intel = is_intel(&base) && path.is_none();

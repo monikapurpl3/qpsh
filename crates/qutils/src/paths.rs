@@ -722,6 +722,9 @@ pub fn which(args: &[String], ctx: &mut Ctx) -> i32 {
                 }
             }
         }
+        if found.is_empty() && !name.contains(['/', '\\']) {
+            found.extend(ctx.host.locate(name).map(|p| qcore::display_path(&p)));
+        }
         if found.is_empty() {
             if !silent {
                 common::err(ctx.stderr, "which", format!("no {name} in ({path})"));

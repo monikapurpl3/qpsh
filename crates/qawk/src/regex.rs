@@ -241,7 +241,7 @@ impl Re {
                 return Ok(Re { kind });
             }
         }
-        let cfg = Config { syntax: Syntax::Extended, icase, ..Config::default() };
+        let cfg = Config { syntax: Syntax::Extended, icase, lone_paren: true, ..Config::default() };
         let rx = Regex::with_config(&[&tr[..]], &cfg).map_err(|e| e.msg)?;
         let cache = RefCell::new(rx.new_cache());
         Ok(Re { kind: Kind::Rx(rx, cache) })

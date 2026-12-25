@@ -1062,7 +1062,13 @@ impl Shell {
         match c {
             CondExpr::Not(a) => Ok(!self.eval_cond(a)?),
             CondExpr::And(a, b) => Ok(self.eval_cond(a)? && self.eval_cond(b)?),
-            CondExpr::Or(a, b) => Ok(self.eval_cond(a)? || self.eval_cond(b)?),
+            CondExpr::Or(a, b) => {
+                if self.eval_cond(a)? {
+                    return Ok(true);
+                }
+                self.cond_status = 1;
+                self.eval_cond(b)
+            }
             CondExpr::Word(w) => Ok(!self.expand_word_str(w)?.is_empty()),
             CondExpr::Unary(op, w) => {
                 let v = self.expand_word_str(w)?;
@@ -1590,12 +1596,25 @@ mod tests {
 impl Shell {
     /// ERE match for `[[ s =~ re ]]`; sets BASH_REMATCH.
     pub fn regex_match(&mut self, s: &str, re: &str) -> Result<bool, Ctl> {
-        let flags = qregex::Flags { icase: self.opts.nocasematch, ..Default::default() };
-        let rx = match qregex::Regex::with_flags(re, qregex::Syntax::Extended, flags) {
-            Ok(r) => r,
-            Err(e) => {
-                self.error(format!("{re}: {e}"));
-                return Ok(false); // bash: status 2, treated as false here
+        let icase = self.opts.nocasematch;
+        let rx = match self.regexes.iter().find(|r| r.0 == re && r.1 == icase) {
+            Some(r) => r.2.clone(),
+            None => {
+                use qregex::{Config, LeadingRepeat, Regex, Syntax};
+                let cfg = Config { syntax: Syntax::Extended, icase, lone_paren: true, leading_repeat: LeadingRepeat::Error, ..Default::default() };
+                match Regex::with_config(&[re], &cfg) {
+                    Ok(r) => {
+                        // The ones of a loop's body.
+                        self.regexes.truncate(7);
+                        self.regexes.insert(0, (re.to_string(), icase, r.clone()));
+                        r
+                    }
+                    Err(e) => {
+                        self.error(format!("[[: invalid regular expression `{re}': {e}"));
+                        self.cond_status = 2;
+                        return Ok(false);
+                    }
+                }
             }
         };
         match rx.captures_at(s.as_bytes(), 0) {

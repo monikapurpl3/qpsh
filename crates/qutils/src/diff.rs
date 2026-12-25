@@ -2271,7 +2271,7 @@ pub fn diff(args: &[String], ctx: &mut Ctx) -> i32 {
     o.horizon = horizon_opt.max(o.context);
     let color = Color { on: o.color, last: Cc::Reset };
     let mut d = Differ {
-        out: BufWriter::with_capacity(common::BUF, &mut *ctx.stdout),
+        out: BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout),
         err: &mut *ctx.stderr,
         stdin: &mut *ctx.stdin,
         stdin_data: None,
@@ -2475,6 +2475,7 @@ pub fn cmp(args: &[String], ctx: &mut Ctx) -> i32 {
         width += 1;
     }
 
+    let size = ctx.out_buffer(common::BUF);
     let stdin = &mut *ctx.stdin;
     let (mut r0, mut r1): (common::Input, common::Input);
     // Only one of the inputs may be stdin; open the other as a file.
@@ -2526,7 +2527,7 @@ pub fn cmp(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         }
     }
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(size, &mut *ctx.stdout);
     let mut b0 = vec![0u8; common::BUF];
     let mut b1 = vec![0u8; common::BUF];
     let mut offset: u64 = 0; // bytes compared so far

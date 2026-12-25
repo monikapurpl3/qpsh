@@ -39,6 +39,35 @@ cmd /d /c dir /b uni | sort
     assert_eq!(code, 0);
 }
 
+/// `exec` in a Windows perl starts the program and ends perl at once; the
+/// command is over when that program is, with its status.
+#[test]
+fn perl_that_execs() {
+    let d = tmp("perl-exec");
+    if qpsh("QPSH_AUTO_PERL=0 type -p perl", &d).1 != 0 {
+        eprintln!("skipped: no perl for Windows on PATH");
+        return;
+    }
+    let script = r#"export QPSH_AUTO_PERL=0; perl -e 'exec "cmd", "/d", "/c", "ping -n 2 127.0.0.1 > nul & echo done & exit 5"'; echo "$?""#;
+    assert_eq!(qpsh(script, &d).0.replace(" \n", "\n"), "done\n5\n");
+}
+
+/// clang writes `a\b.h` in its dependency files. It is the same file as
+/// `a/b.h`, and in a recipe the backslash would be lost.
+#[test]
+fn backslashes_in_dependency_files() {
+    let d = tmp("depfile");
+    let script = r#"
+mkdir sub; echo 1 > sub/b.h; echo x > a.c
+printf 'a.o: a.c\n\tcat $^ > $@\nsub/b.h:\n\t@echo wrong\n-include a.d\n' > Makefile
+printf 'a.o: a.c sub\\b.h \\\n  .\\sub\\b.h\n' > a.d; cat a.d
+touch -d '-1 min' a.c sub/b.h; make; make; touch -d '-30 sec' a.o; touch sub/b.h; make
+"#;
+    let (out, code) = qpsh(script, &d);
+    assert_eq!(out, "a.o: a.c sub\\b.h \\\n  .\\sub\\b.h\ncat a.c sub/b.h > a.o\nmake: 'a.o' is up to date.\ncat a.c sub/b.h > a.o\n");
+    assert_eq!(code, 0);
+}
+
 #[test]
 fn long_paths() {
     let d = tmp("long");

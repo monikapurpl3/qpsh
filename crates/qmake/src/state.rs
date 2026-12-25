@@ -136,6 +136,7 @@ pub struct Make {
     pub extra_suffixes: Vec<(String, String, Recipe)>,
     pub suffix_rules: Vec<(String, String, Option<Recipe>)>,
     pub vpaths: Vec<(String, Vec<String>)>,
+    pub vpath_all: Vec<String>,
     pub default_goal: Option<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
@@ -321,6 +322,12 @@ impl Make {
         self.mtimes.lock().unwrap_or_else(|e| e.into_inner()).other_case(&p)
     }
 
+    /// The folders of the variable VPATH: as it is once the makefiles are
+    /// read, like GNU make, which doesn't look at it again.
+    pub fn set_vpath(&mut self) {
+        self.vpath_all = split_path_list(&self.expand("$(VPATH)"));
+    }
+
     /// Search VPATH / vpath for a prerequisite that does not exist as named.
     pub fn vpath_find(&self, name: &str) -> Option<String> {
         if qcore::is_absolute(name) {
@@ -336,13 +343,10 @@ impl Make {
                 }
             }
         }
-        if let Some(v) = self.vars.get("VPATH").map(|v| v.value.clone()) {
-            let v = if self.vars.get("VPATH").is_some_and(|d| d.recursive) { v } else { v };
-            for d in split_path_list(&v) {
-                let cand = format!("{}/{}", d.trim_end_matches(['/', '\\']), name);
-                if self.exists(&cand) {
-                    return Some(cand);
-                }
+        for d in &self.vpath_all {
+            let cand = format!("{}/{}", d.trim_end_matches(['/', '\\']), name);
+            if self.exists(&cand) {
+                return Some(cand);
             }
         }
         None

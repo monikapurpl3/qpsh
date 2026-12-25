@@ -71,6 +71,7 @@ pub struct Interp<'p, 'c, 'a> {
     pub ofmt: Vec<u8>,
     pub icase: bool,
     pub out: Vec<u8>,
+    out_max: usize,
     pub streams: Vec<OutStream>,
     pub inputs: Vec<(Vec<u8>, Reader)>,
     pub stdin_rd: Reader,
@@ -119,7 +120,10 @@ pub fn arith(op: Op, x: f64, y: f64) -> Result<f64, &'static str> {
             if y == 0.0 {
                 return Err("division by zero attempted in `%'");
             }
-            x % y
+            let r = x % y;
+            // What is not a number is negative, as from the processor (gawk
+            // shows the sign); for the operands' own NaN it stays.
+            if r.is_nan() && !x.is_nan() && !y.is_nan() { -f64::NAN } else { r }
         }
         Op::Pow => pow(x, y),
     })
@@ -188,6 +192,7 @@ fn is_num_expr(e: &Expr) -> bool {
 
 impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
     pub fn new(prog: &'p Program, ctx: &'c mut Ctx<'a>) -> Interp<'p, 'c, 'a> {
+        let out_max = ctx.out_buffer(OUT_BUF);
         let n = prog.global_names.len();
         let dummy: ArrRc = Rc::new(RefCell::new(Array::new()));
         let ga = (0..n).map(|i| if prog.global_array[i] { Rc::new(RefCell::new(Array::new())) } else { dummy.clone() }).collect();
@@ -210,6 +215,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
             ofmt: b"%.6g".to_vec(),
             icase: false,
             out: Vec::with_capacity(OUT_BUF + 4096),
+            out_max,
             streams: Vec::new(),
             inputs: Vec::new(),
             stdin_rd: Reader::new(Src::Stdin),
@@ -294,12 +300,22 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
     // ------------------------------------------------------------ output
 
     pub fn flush_out(&mut self) -> R<()> {
+        self.write_out()?;
+        self.stdout_result(|a| a.ctx.stdout.flush())
+    }
+
+    /// Hand over what was printed (a terminal shows it after a moment).
+    fn write_out(&mut self) -> R<()> {
         if self.out.is_empty() {
             return Ok(());
         }
-        let r = self.ctx.stdout.write_all(&self.out).and_then(|_| self.ctx.stdout.flush());
+        let r = self.stdout_result(|a| a.ctx.stdout.write_all(&a.out));
         self.out.clear();
-        match r {
+        r
+    }
+
+    fn stdout_result(&mut self, f: impl FnOnce(&mut Self) -> std::io::Result<()>) -> R<()> {
+        match f(self) {
             Ok(()) => Ok(()),
             Err(e) if qcore::is_broken_pipe(&e) => Err(Stop::Pipe),
             Err(e) => self.fatal(format!("write error: {}", qcore::strerror(&e))),
@@ -354,8 +370,8 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
         match redir {
             None => {
                 self.out.extend_from_slice(data);
-                if self.out.len() >= OUT_BUF {
-                    self.flush_out()?;
+                if self.out.len() >= self.out_max {
+                    self.write_out()?;
                 }
             }
             Some((kind, target)) => {
@@ -364,8 +380,8 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                 match self.streams[i].sink {
                     Sink::Stdout => {
                         self.out.extend_from_slice(data);
-                        if self.out.len() >= OUT_BUF {
-                            self.flush_out()?;
+                        if self.out.len() >= self.out_max {
+                            self.write_out()?;
                         }
                     }
                     Sink::Stderr => {
@@ -541,6 +557,13 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
         self.rec.fields[i - 1] = v;
         self.rec.text_ok = false;
         Ok(())
+    }
+
+    /// More fields, with the text of the record left as it is.
+    pub fn grow_nf(&mut self, n: usize) {
+        self.rec.materialize();
+        self.rec.fields.resize(n, Value::Uninit);
+        self.rec.nf = n;
     }
 
     pub fn set_nf(&mut self, n: usize) {
@@ -1735,9 +1758,6 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                     }
                     Err(e) => return Err(e),
                 }
-            }
-            if self.ctx.stdout_tty {
-                self.flush_out()?;
             }
         }
     }

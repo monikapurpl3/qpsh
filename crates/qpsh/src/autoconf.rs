@@ -9,13 +9,12 @@ use crate::shell::exec::Shell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-const SITE: &str = "\
-# Defaults for autoconf's configure scripts, written by qpsh. Set CONFIG_SITE
+const SITE: &str = r#"# Defaults for autoconf's configure scripts, written by qpsh. Set CONFIG_SITE
 # to a file of your own to use that instead.
 
 # The build system: MinGW-w64's triple, as in MSYS2 (config.guess says
 # x86_64-pc-mingw64, which few projects know).
-if test -z \"$build_alias\"; then
+if test -z "$build_alias"; then
   case `uname -m` in
   aarch64 | arm64) build_alias=aarch64-w64-mingw32 ;;
   i?86) build_alias=i686-w64-mingw32 ;;
@@ -23,15 +22,31 @@ if test -z \"$build_alias\"; then
   esac
 fi
 
+# Microsoft's headers go without __STDC__, and autoconf takes that for a
+# compiler without any C standard; some projects then stop. An empty value is
+# "none needed".
+case " `echo "$CC" | tr '\\' /` " in
+*[\ /]cl\ * | *[\ /]cl.exe\ *)
+  : "${ac_cv_prog_cc_c11=-std:c11}" "${ac_cv_prog_cc_c99=-std:c11}" "${ac_cv_prog_cc_c89=}" ;;
+*[\ /]clang* | *[\ /]icx*)
+  : "${ac_cv_prog_cc_c11=}" "${ac_cv_prog_cc_c99=}" "${ac_cv_prog_cc_c89=}" ;;
+esac
+
+# GNU Autoconf itself: Perl on Windows starts a program without a shell where
+# it can, and m4 would get its file names with the quotes around them.
+if test "x$PACKAGE_NAME" = "xGNU Autoconf" && test -z "$M4"; then
+  M4='/usr/bin/env m4'
+fi
+
 # The site files configure reads without CONFIG_SITE.
 qpsh_prefix=$prefix
-test \"x$qpsh_prefix\" = xNONE && qpsh_prefix=$ac_default_prefix
-for qpsh_site in \"$qpsh_prefix/share/config.site\" \"$qpsh_prefix/etc/config.site\"; do
-  if test -f \"$qpsh_site\" && test -r \"$qpsh_site\"; then
-    . \"$qpsh_site\"
+test "x$qpsh_prefix" = xNONE && qpsh_prefix=$ac_default_prefix
+for qpsh_site in "$qpsh_prefix/share/config.site" "$qpsh_prefix/etc/config.site"; do
+  if test -f "$qpsh_site" && test -r "$qpsh_site"; then
+    . "$qpsh_site"
   fi
 done
-";
+"#;
 
 /// The site file, written when it is missing or from another version.
 /// configure splits its path at spaces: a user directory with one is given
@@ -56,6 +71,57 @@ fn site_file() -> Option<&'static str> {
     .as_deref()
 }
 
+/// pkg-config's macros for autoconf (PKG_CHECK_MODULES), as a folder for
+/// aclocal. On Unix they come with pkg-config, which is part of qpsh.
+fn macros_dir() -> Option<&'static str> {
+    const PKG_M4: &str = include_str!("../../organic/vendor/pkgconf/pkg.m4");
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("qpsh").join("aclocal");
+        let file = dir.join("pkg.m4");
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(PKG_M4) {
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::write(&file, PKG_M4).ok()?;
+        }
+        Some(qcore::display_path(&dir))
+    })
+    .as_deref()
+}
+
+/// Windows' Perl joins file names with backslashes, which then end up in
+/// makefiles and are lost in the shell. This changes them in what its module
+/// for file names returns, and in Perl's own name ($^X). No spaces: PERL5OPT
+/// is split there.
+const SLASHES: &str = r"-MFile::Spec::Win32;BEGIN{local$^W=0;$^X=~y(\\)(/);for(q(_canon_cat),q(catpath)){my$n=qq(File::Spec::Win32::$_);my$f=\&$n;defined(&$n)&&(*$n=sub{my$r=&$f;$r=~y(\\)(/);$r})}}";
+
+/// PERL5OPT for a build with a GNU toolchain, whose files are written for
+/// Unix (OpenSSL's Configure refuses to go on otherwise). None when it is
+/// set already.
+pub fn slashes(old: Option<String>) -> Option<String> {
+    match old.filter(|v| !v.is_empty()) {
+        Some(v) if v.contains(SLASHES) => None,
+        Some(v) => Some(format!("{v} {SLASHES}")),
+        None => Some(SLASHES.into()),
+    }
+}
+
+/// Variables for autotools' own Perl scripts (automake, autoreconf...).
+pub fn perl_env(script: &str, get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let name = script.rsplit(['/', '\\']).next().unwrap_or(script).to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // automake-1.17 as well.
+    let name = name.split_once('-').map_or(name, |(n, _)| n);
+    if !matches!(name, "autoconf" | "autoheader" | "autom4te" | "autoreconf" | "autoscan" | "autoupdate" | "ifnames" | "automake" | "aclocal") {
+        return Vec::new();
+    }
+    let macros = macros_dir().and_then(|d| match get("ACLOCAL_PATH").filter(|v| !v.is_empty()) {
+        Some(v) if v.contains(d) => None,
+        Some(v) => Some(format!("{v};{d}")),
+        None => Some(d.to_string()),
+    });
+    [("PERL5OPT", slashes(get("PERL5OPT"))), ("ACLOCAL_PATH", macros)].into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+}
+
 /// Before `sh` runs the script `src` from the file `name`.
 pub fn prepare(sh: &mut Shell, name: &str, src: &str) {
     if name.rsplit(['/', '\\']).next() != Some("configure") || sh.get("CONFIG_SITE").is_some_and(|v| !v.is_empty()) {
@@ -64,5 +130,23 @@ pub fn prepare(sh: &mut Shell, name: &str, src: &str) {
     let ours = src.lines().take(12).any(|l| l.contains("Generated by GNU Autoconf"));
     if let Some(f) = ours.then(site_file).flatten() {
         let _ = sh.set_exported("CONFIG_SITE", f.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autotools_perl() {
+        let none = |_: &str| None;
+        let names = |s: &str| perl_env(s, none).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        assert_eq!(names("C:/x/bin/automake-1.17.exe"), ["PERL5OPT", "ACLOCAL_PATH"]);
+        assert_eq!(names("aclocal"), ["PERL5OPT", "ACLOCAL_PATH"]);
+        assert!(names("C:/x/Configure").is_empty());
+        let set = perl_env("autoconf", |v| Some(if v == "PERL5OPT" { "-w".into() } else { "C:/m".into() }));
+        assert!(set[0].1.starts_with("-w -MFile::Spec::Win32;") && set[1].1.starts_with("C:/m;"));
+        // Started by another of them.
+        assert!(perl_env("autom4te", |v| set.iter().find(|(k, _)| *k == v).map(|(_, x)| x.clone())).is_empty());
     }
 }

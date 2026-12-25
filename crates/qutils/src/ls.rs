@@ -1075,7 +1075,7 @@ fn run(args: &[String], ctx: &mut Ctx, prog: &str, default_fmt: Option<Fmt>, def
         colors,
         zone,
         now,
-        out: BufWriter::with_capacity(common::BUF, &mut *ctx.stdout),
+        out: BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout),
         err: &mut *ctx.stderr,
         status: 0,
         need_mode,

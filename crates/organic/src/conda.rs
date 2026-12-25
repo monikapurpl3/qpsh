@@ -812,7 +812,7 @@ impl<'a> Solver<'a> {
         let why: Vec<String> = st.reqs.get(name).into_iter().flatten().chain(st.cons.get(name).into_iter().flatten()).map(|(s, by)| format!("{} (from {})", s.text, label(by))).collect();
         match self.chan.records(name) {
             Ok(r) if r.is_empty() => format!("no package named '{name}' on the channel (needed: {}); try `organic search {name}`", why.join(", ")),
-            Ok(r) if r.iter().all(|x| !self.usable(x)) => format!("{name} is a Python package; install it with pip or uv, or add `python` too if you mean to embed Python (needed: {})", why.join(", ")),
+            Ok(r) if r.iter().all(|x| !self.usable(x)) => format!("{name} is a Python package: `uvx {name}` runs it without installing it (`organic add uv` if you have no uv); add `python` too if you mean to embed Python (needed: {})", why.join(", ")),
             Ok(r) => {
                 let mut vs: Vec<String> = Vec::new();
                 for x in r.iter() {

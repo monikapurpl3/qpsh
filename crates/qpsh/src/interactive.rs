@@ -185,7 +185,7 @@ fn run_dumb(sh: &mut Shell) -> i32 {
         let ps = sh.get(if src.is_empty() { "PS1" } else { "PS2" }).unwrap_or_default();
         let p = expand_prompt(sh, &ps);
         let _ = write!(sh.stderr(), "{p}");
-        let line = match crate::shell::io::read_record(sh.fds.get(0), b'\n', None) {
+        let line = match crate::shell::io::read_record(sh.fds.get(0), b'\n') {
             Ok(Some(l)) => String::from_utf8_lossy(&l).trim_end_matches(['\n', '\r']).to_string(),
             _ => return sh.status,
         };

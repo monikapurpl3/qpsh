@@ -283,6 +283,11 @@ pub trait Host: Sync {
     fn is_tty(&self, _fd: usize) -> bool {
         false
     }
+    /// Where the shell would find a program that isn't on PATH, such as a
+    /// compiler whose environment it loads when it is needed.
+    fn locate(&self, _name: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     /// Width of the terminal attached to stdout, if any.
     fn term_width(&self) -> Option<usize> {
         None
@@ -328,6 +333,13 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// How much a tool collects before it writes to its stdout. Nothing for a
+    /// terminal: the shell does it there, and shows it after a moment
+    /// (`tail -f log | sed ...`).
+    pub fn out_buffer(&self, size: usize) -> usize {
+        if self.stdout_tty { 0 } else { size }
+    }
+
     /// Resolve a user-supplied path against the virtual cwd, translating
     /// POSIX-style paths (see [`resolve`]).
     pub fn path(&self, p: &str) -> PathBuf {
@@ -510,6 +522,19 @@ pub fn join_name(base: &Path, rel: &str) -> PathBuf {
         return to_fs_path(PathBuf::from(s));
     }
     to_fs_path(base.join(rel))
+}
+
+/// What a symbolic link to `target` has to hold: a Windows path, with the
+/// stand-ins of [`to_fs_path`].
+pub fn link_text(target: &str) -> String {
+    let t = posix_to_windows(target).unwrap_or_else(|| target.to_string());
+    let t = if is_windows_absolute(&t) {
+        to_fs_path(PathBuf::from(t)).to_string_lossy().into_owned()
+    } else {
+        // `a:b` is a name, not a drive.
+        to_fs_path(PathBuf::from(format!("./{t}"))).to_string_lossy()[2..].to_string()
+    };
+    t.replace('/', "\\")
 }
 
 /// A file name as read from disk, with the private-use stand-ins (see

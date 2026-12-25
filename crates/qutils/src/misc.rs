@@ -144,7 +144,7 @@ pub fn seq(args: &[String], ctx: &mut Ctx) -> i32 {
             return 1;
         }
     }
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut wrote_any = false;
     // Fast integer path.
     if let (Some(a), Some(s), Some(b), None, false) = (first.int, step.int, last.int, &fmt, width) {
@@ -447,7 +447,7 @@ pub fn factor(args: &[String], ctx: &mut Ctx) -> i32 {
         s.push_str(&String::from_utf8_lossy(&buf));
         nums = s.split_whitespace().map(|x| x.to_string()).collect();
     }
-    let mut out = BufWriter::new(&mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     let mut status = 0;
     for n in &nums {
         let t = n.trim().strip_prefix('+').unwrap_or(n.trim());

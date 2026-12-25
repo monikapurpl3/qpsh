@@ -589,6 +589,9 @@ impl Make {
             words = ar::join_groups(words);
         }
         for w in words {
+            // One file has one name: clang writes `a\b.h` in its dependency
+            // files, and a recipe with that in $^ would lose the backslash.
+            let w = if w.contains('\\') && !w.contains("\\%") { w.replace('\\', "/") } else { w };
             let w = if w.starts_with("./") { Make::plain_name(&w).to_string() } else { w };
             if qcore::has_glob_meta(&w) && !w.contains('%') {
                 let g = self.glob(&w);

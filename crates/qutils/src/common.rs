@@ -329,7 +329,7 @@ impl Read for Input<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Input::Stdin(r) => r.read(buf),
-            Input::File(f) => f.read(buf),
+            Input::File(f) => qcore::signals::read_file(f, buf),
             Input::Null => Ok(0),
             Input::Zero => {
                 buf.fill(0);

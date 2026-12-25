@@ -190,7 +190,7 @@ pub fn date(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let fmt = fmt.unwrap_or_else(|| "%a %b %e %H:%M:%S %Z %Y".into());
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut status = 0;
     let emit = |out: &mut dyn Write, t: (i64, u32)| -> std::io::Result<()> {
         let tm = time::to_tm(t.0, t.1, &zone);

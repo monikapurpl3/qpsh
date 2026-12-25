@@ -296,6 +296,7 @@ pub fn uniq(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let inname = ops.first().map(|s| s.as_str()).unwrap_or("-");
+    let tty_size = ctx.out_buffer(BUF);
     let input = match common::open_input(&mut *ctx.stdin, ctx.cwd, inname) {
         Ok(i) => i,
         Err(e) => {
@@ -312,6 +313,7 @@ pub fn uniq(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     let mut ebuf = Vec::new();
     let mut sink = io::sink();
+    let size = if matches!(sel, OutSel::Stdout) { tty_size } else { BUF };
     let w: &mut dyn Write = match &mut sel {
         OutSel::Stdout => &mut *ctx.stdout,
         OutSel::Stderr => &mut ebuf,
@@ -319,7 +321,7 @@ pub fn uniq(args: &[String], ctx: &mut Ctx) -> i32 {
         OutSel::File(f) => f,
         OutSel::Clipboard(w) => w,
     };
-    let mut out = BufWriter::with_capacity(BUF, w);
+    let mut out = BufWriter::with_capacity(size, w);
     let r = uniq_run(&cfg, input, &mut out, ctx.stderr, inname);
     let r = r.and_then(|_| out.flush().map_err(Fail::W));
     drop(out);
@@ -334,8 +336,10 @@ fn uniq_run(cfg: &UniqCfg, input: impl Read, out: &mut dyn Write, stderr: &mut d
     let mut have = false;
     let mut count: u64 = 0;
     let mut groups_printed = false;
+    // Without options a line is out when it comes, not when the next one does.
+    let at_once = !cfg.dup && !cfg.uniq && !cfg.count && cfg.all_rep.is_none() && cfg.group.is_none();
     let emit = |out: &mut dyn Write, line: &[u8], count: u64| -> io::Result<()> {
-        if cfg.all_rep.is_some() || cfg.group.is_some() {
+        if at_once || cfg.all_rep.is_some() || cfg.group.is_some() {
             return Ok(());
         }
         let show = match (cfg.dup, cfg.uniq) {
@@ -396,6 +400,10 @@ fn uniq_run(cfg: &UniqCfg, input: impl Read, out: &mut dyn Write, stderr: &mut d
                 if matches!(sep, Sep::Prepend | Sep::Both) || (sep == Sep::Prepend && !have) {
                     out.write_all(&[d])?;
                 }
+                out.write_all(line)?;
+                out.write_all(&[d])?;
+            }
+            if at_once {
                 out.write_all(line)?;
                 out.write_all(&[d])?;
             }
@@ -602,7 +610,7 @@ pub fn cut(args: &[String], ctx: &mut Ctx) -> i32 {
         files.push("-".into());
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     for f in &files {
         let input = match common::open_input(&mut *ctx.stdin, ctx.cwd, f) {
             Ok(i) => i,
@@ -798,8 +806,9 @@ pub fn paste(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         }
     }
+    let size = ctx.out_buffer(BUF);
     let mut stdin_lr = LineReader::with_delim(&mut *ctx.stdin, eol);
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(size, &mut *ctx.stdout);
     let r: Result<(), Fail> = (|| {
         if serial {
             for (idx, rd) in readers.iter_mut().enumerate() {
@@ -1064,7 +1073,7 @@ pub fn join(args: &[String], ctx: &mut Ctx) -> i32 {
             a.cmp(b)
         }
     };
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let empty_v = empty.clone().unwrap_or_default();
     let write_line = |out: &mut dyn Write, l1: Option<&Vec<&[u8]>>, l2: Option<&Vec<&[u8]>>| -> io::Result<()> {
         let jkey: &[u8] = match (l1, l2) {
@@ -1304,7 +1313,7 @@ pub fn comm(args: &[String], ctx: &mut Ctx) -> i32 {
         pre3.extend_from_slice(&odelim);
     }
     let mut counts = [0u64; 3];
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut disorder = false;
     let do_check = check != Some(false);
     let r: Result<(), Fail> = (|| {
@@ -1734,7 +1743,7 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let any_delete = del;
     let any_squeeze = sq;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut buf = vec![0u8; BUF];
     let mut obuf = vec![0u8; BUF];
     // The last character written, for -s (256: none yet).
@@ -1816,7 +1825,7 @@ fn tr_chars(ctx: &mut Ctx, set1: &[u32], set2: &[u32], compl: bool, del: bool, s
     // -s without translating or deleting squeezes set1 (or its complement).
     let sq_compl = sq && compl && !translating && !del;
     let selected = |c: u32| in1.contains(&c) != compl;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut data = Vec::new();
     loop {
         if qcore::interrupted() {
@@ -1994,6 +2003,7 @@ pub fn shuf(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     let mut ebuf = Vec::new();
     let mut sink = io::sink();
+    let size = if matches!(sel, OutSel::Stdout) { ctx.out_buffer(BUF) } else { BUF };
     let w: &mut dyn Write = match &mut sel {
         OutSel::Stdout => &mut *ctx.stdout,
         OutSel::Stderr => &mut ebuf,
@@ -2001,7 +2011,7 @@ pub fn shuf(args: &[String], ctx: &mut Ctx) -> i32 {
         OutSel::File(f) => f,
         OutSel::Clipboard(w) => w,
     };
-    let mut out = BufWriter::with_capacity(BUF, w);
+    let mut out = BufWriter::with_capacity(size, w);
     let mut st = seed;
     let rnd = |st: &mut u64, n: u64| -> u64 {
         // Unbiased bounded random via rejection.
@@ -2172,7 +2182,7 @@ pub fn column(args: &[String], ctx: &mut Ctx) -> i32 {
         .into_iter()
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .collect();
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let r: io::Result<()> = (|| {
         if table {
             let is_sep = |c: u8| match &seps {
@@ -2361,7 +2371,7 @@ pub fn tsort(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut done = vec![false; n];
     let mut remaining = n;
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let r: io::Result<()> = (|| {
         while remaining > 0 {
             while let Some(v) = queue.pop_front() {
@@ -2911,7 +2921,7 @@ pub fn numfmt(args: &[String], ctx: &mut Ctx) -> i32 {
     });
     let ops = g.operands();
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     // Convert one token; Ok(Some(text)) converted, Ok(None) keep original.
     let mut convert = |tok: &str, stderr: &mut dyn Write| -> Result<Option<String>, i32> {
         match nf.parse(tok) {
@@ -3717,7 +3727,7 @@ pub fn csplit(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     if !quiet {
-        let mut out = BufWriter::new(&mut *ctx.stdout);
+        let mut out = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
         for s in &sizes {
             let _ = writeln!(out, "{s}");
         }

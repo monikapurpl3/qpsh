@@ -73,6 +73,11 @@ impl Project {
         let d = if self.global { self.root.clone() } else { self.root.join(".organic") };
         d.join(family.vcpkg_dir())
     }
+    /// Where the `[source]` libraries go for a family of compilers.
+    pub fn source_dir(&self, family: Family) -> PathBuf {
+        let d = if self.global { self.root.clone() } else { self.root.join(".organic") };
+        d.join(family.source_dir())
+    }
     pub fn lock(&self) -> PathBuf {
         self.root.join(LOCK)
     }
@@ -80,11 +85,13 @@ impl Project {
 
 // ------------------------------------------------------------ organic.toml
 
-/// `[dependencies]` (conda-forge) and `[vcpkg]` entries and the channel,
-/// in file order.
+/// `[dependencies]` (conda-forge), `[vcpkg]` and `[source]` entries and the
+/// channel, in file order.
 pub struct Manifest {
     pub deps: Vec<(String, String)>,
     pub vcpkg: Vec<(String, String)>,
+    /// Where each comes from ([`crate::source::Spec`]).
+    pub source: Vec<(String, String)>,
     pub channel: String,
     /// `toolchain = "gnu"` or `"msvc"`: whose C++ libraries to use.
     pub toolchain: Option<String>,
@@ -93,6 +100,9 @@ pub struct Manifest {
 
 pub const DEPS: &str = "dependencies";
 pub const VCPKG: &str = "vcpkg";
+pub const SOURCE: &str = "source";
+
+const LISTS: [&str; 3] = [DEPS, VCPKG, SOURCE];
 
 fn unquote(v: &str) -> String {
     let v = v.trim();
@@ -103,7 +113,7 @@ fn unquote(v: &str) -> String {
 impl Manifest {
     pub fn read(path: &Path) -> Manifest {
         let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
-        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, text: text.clone() };
+        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), source: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, text: text.clone() };
         let mut section = String::new();
         for line in text.lines() {
             let t = line.trim();
@@ -119,6 +129,7 @@ impl Manifest {
             match section.as_str() {
                 DEPS => m.deps.push((k, v)),
                 VCPKG => m.vcpkg.push((k, v)),
+                SOURCE => m.source.push((k, v)),
                 "organic" if k == "channel" => m.channel = v,
                 "organic" if k == "toolchain" => m.toolchain = Some(v),
                 _ => {}
@@ -141,18 +152,17 @@ impl Manifest {
     }
 
     /// Set (or add) an entry of a section. A library lives in one of
-    /// `[dependencies]` and `[vcpkg]` only.
+    /// `[dependencies]`, `[vcpkg]` and `[source]` only.
     pub fn set_in(&mut self, which: &str, name: &str, spec: &str) {
         if self.text.trim().is_empty() {
             self.text = Manifest::new_text();
         }
-        let other = match which {
-            DEPS => Some(VCPKG),
-            VCPKG => Some(DEPS),
-            _ => None,
-        };
-        if let Some(other) = other.filter(|o| self.list(o).iter().any(|(k, _)| k == name)) {
-            self.remove_from(other, name);
+        if LISTS.contains(&which) {
+            for other in LISTS.iter().filter(|o| **o != which) {
+                if self.list(other).iter().any(|(k, _)| k == name) {
+                    self.remove_from(other, name);
+                }
+            }
         }
         let line = format!("{name} = \"{spec}\"");
         let mut lines: Vec<String> = self.text.lines().map(|l| l.to_string()).collect();
@@ -187,17 +197,20 @@ impl Manifest {
                         lines.push("# Libraries conda-forge doesn't have, built from source by vcpkg".into());
                         lines.push("# into .organic/vcpkg. Versions come from vcpkg's baseline (organic.lock).".into());
                     }
+                    if which == SOURCE {
+                        lines.push("# Libraries neither of them has: where each comes from. Built into".into());
+                        lines.push("# .organic/source, with ConanCenter's recipe (conan:) or its own build files.".into());
+                    }
                     lines.push(format!("[{which}]"));
                     lines.push(line);
                 }
             }
         }
         self.text = lines.join("\n") + "\n";
-        let list = match which {
-            DEPS => &mut self.deps,
-            VCPKG => &mut self.vcpkg,
-            _ => return,
-        };
+        if !LISTS.contains(&which) {
+            return;
+        }
+        let list = self.list_mut(which);
         match list.iter_mut().find(|(k, _)| k == name) {
             Some(d) => d.1 = spec.to_string(),
             None => list.push((name.to_string(), spec.to_string())),
@@ -205,18 +218,33 @@ impl Manifest {
     }
 
     fn list(&self, which: &str) -> &[(String, String)] {
-        if which == DEPS { &self.deps } else { &self.vcpkg }
+        match which {
+            DEPS => &self.deps,
+            VCPKG => &self.vcpkg,
+            _ => &self.source,
+        }
+    }
+
+    fn list_mut(&mut self, which: &str) -> &mut Vec<(String, String)> {
+        match which {
+            DEPS => &mut self.deps,
+            VCPKG => &mut self.vcpkg,
+            _ => &mut self.source,
+        }
+    }
+
+    /// Whether a section has this library.
+    pub fn has(&self, name: &str) -> bool {
+        LISTS.iter().any(|l| self.list(l).iter().any(|(k, _)| k == name))
     }
 
     /// Remove a library from whichever section has it.
     pub fn remove(&mut self, name: &str) -> bool {
-        let a = self.remove_from(DEPS, name);
-        let b = self.remove_from(VCPKG, name);
-        a || b
+        LISTS.iter().fold(false, |was, l| self.remove_from(l, name) | was)
     }
 
     fn remove_from(&mut self, which: &str, name: &str) -> bool {
-        let list = if which == DEPS { &mut self.deps } else { &mut self.vcpkg };
+        let list = self.list_mut(which);
         let before = list.len();
         list.retain(|(k, _)| k != name);
         let removed = before != list.len();
@@ -557,7 +585,7 @@ fn with_path(mut env: Vec<(String, String)>, path: String) -> Vec<(String, Strin
 
 /// `env` with the project's own programs on PATH: a gcc that was installed
 /// a moment ago isn't on this shell's yet.
-fn with_env_bin(p: &Project, env: Vec<(String, String)>) -> Vec<(String, String)> {
+pub(crate) fn with_env_bin(p: &Project, env: Vec<(String, String)>) -> Vec<(String, String)> {
     let bin = p.env_dir().join("Library").join("bin");
     if !bin.is_dir() {
         return env;
@@ -716,7 +744,7 @@ fn planned(out: &str) -> (Vec<String>, Vec<String>) {
     (asked, needed)
 }
 
-fn sq(s: &str) -> String {
+pub(crate) fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -807,14 +835,6 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         // vcpkg's helper programs too: there may be no MSVC.
         opts.extend(["--host-triplet".into(), triplet.clone()]);
     }
-    // Organic's own recipes, for what vcpkg doesn't have.
-    let own: Vec<&str> = m.vcpkg.iter().filter_map(|(n, _)| crate::ports::find(n)).collect();
-    if !own.is_empty() {
-        let theirs = crate::scan::vcpkg_ports(ctx.env);
-        for name in own.into_iter().filter(|n| !theirs.iter().any(|t| t == n)) {
-            opts.push(format!("--overlay-ports={}", qcore::display_path(&crate::ports::write(name)?)));
-        }
-    }
     // A dry run first: a name vcpkg doesn't know fails before anything is
     // built, with a message about the name rather than vcpkg's plan.
     let root = exe.parent().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
@@ -838,7 +858,7 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     };
     if let Some(i) = out.find("does not contain an entry for port ") {
         let port = out[i + 35..].split_whitespace().next().unwrap_or("").to_string();
-        return Err(format!("{port}: neither conda-forge nor vcpkg has a package of that name (try `organic search {port}`)"));
+        return Err(format!("{port}: vcpkg has no package of that name (try `organic search {port}`)"));
     }
     if st != 0 {
         let tail: Vec<&str> = out.lines().rev().take(15).collect();

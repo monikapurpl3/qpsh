@@ -314,3 +314,32 @@ fn progress() {
     drop(t);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// `tail -f log | grep x`: a filter that writes to a terminal shows each line
+/// when it comes, not when its input ends.
+#[test]
+fn filters_show_lines_at_once() {
+    let d = temp("filters");
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0")]);
+    t.send("", "$ ");
+    t.send("slow() { printf '%s\\n' ab''ba; sleep 0.6; printf '%s\\n' od''do; }\r", "$ ");
+    let mut late = Vec::new();
+    for filter in [
+        "cat", "grep '[a-z]'", "grep -v x", "grep -o '[a-z]*'", "sed s/x/y/", "sed -n p", "awk '{ print }'", "awk '{ printf \"%s\\n\", $0 }'", "tr x y", "cut -c1-9", "cut -d, -f1", "uniq", "nl", "head -n 5", "tail -n +1", "paste -", "expand", "fold", "rev", "tee log",
+        "xargs -n1 echo", "cat -A",
+    ] {
+        t.send(&format!("slow | {filter}\r"), "\r\n");
+        t.send("", "abba");
+        let at = Instant::now();
+        t.send("", "oddo");
+        if at.elapsed() < Duration::from_millis(300) {
+            late.push(filter);
+        }
+        t.send("", "$ ");
+    }
+    assert!(late.is_empty(), "these wait for the end of their input: {late:?}");
+    t.send("exit\r", "\n");
+    t.wait();
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}

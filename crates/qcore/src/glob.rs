@@ -552,6 +552,54 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// The end of the leading folders written as a Windows path
+/// (`"$LOCALAPPDATA"/*`), where a backslash is a separator: no file name on
+/// Windows has one. Quoted text comes with its backslashes doubled; after a
+/// drive, a single one from an unquoted variable is a separator as well.
+fn windows_root(pat: &str, extglob: bool) -> Option<usize> {
+    if !pat.contains('\\') {
+        return None;
+    }
+    let b = pat.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let (mut start, mut end, mut i, mut backslash) = (0, 0, 0, false);
+    while i < b.len() {
+        let sep = match (b[i], b.get(i + 1)) {
+            (b'/', _) => 1,
+            (b'\\', Some(b'\\')) => 2,
+            (b'\\', Some(c)) if drive && (c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'$' | b'~' | b'{')) => 1,
+            (b'\\', _) => {
+                i += 2;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if has_glob_meta_ext(&pat[start..i], extglob) {
+            break;
+        }
+        backslash |= b[i] == b'\\';
+        i += sep;
+        (start, end) = (i, i);
+    }
+    (backslash && end > 0).then_some(end)
+}
+
+/// [`windows_root`] as the path it stands for.
+fn windows_path(root: &str) -> String {
+    let mut out = String::with_capacity(root.len());
+    let mut it = root.chars().peekable();
+    while let Some(c) = it.next() {
+        match it.peek() {
+            Some(n) if c == '\\' && !n.is_ascii_alphanumeric() && !matches!(n, '.' | '_' | '$' | '~' | '{') => out.extend(it.next()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Expand `pattern` relative to `cwd`. Returns matches sorted in byte order,
 /// spelled like the pattern (relative stays relative; `/c/x` stays `/c/x`).
 /// Empty result means "no match" (the shell then keeps the word literally).
@@ -565,9 +613,12 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
     }
     let pat = pattern;
     // Separate root prefix.
+    let windows = windows_root(pat, opts.extglob).map(|end| (windows_path(&pat[..end]), end));
     let (root, rest) = {
         let b = pat.as_bytes();
-        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        if let Some((root, end)) = &windows {
+            (root.as_str(), &pat[*end..])
+        } else if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
             (&pat[..3], &pat[3..])
         } else if pat.starts_with('/') {
             // The leading literal components are the root, resolved as a
@@ -673,7 +724,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
 fn join_disp(disp: &str, name: &str) -> String {
     if disp.is_empty() {
         name.to_string()
-    } else if disp.ends_with('/') {
+    } else if disp.ends_with(['/', '\\']) {
         format!("{disp}{name}")
     } else {
         format!("{disp}/{name}")
@@ -724,6 +775,29 @@ mod tests {
 
     fn m(p: &str, t: &str) -> bool {
         fnmatch(p, t, FnmatchFlags::default())
+    }
+
+    #[test]
+    fn windows_paths() {
+        let d = std::env::temp_dir().join(format!("qcore glob (x) {}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub").join("f.txt"), "").unwrap();
+        let w = d.to_string_lossy().replace('/', "\\");
+        // As the shell passes quoted text: special characters escaped.
+        let q: String = w.chars().flat_map(|c| if "\\()".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+        let g = |p: String| glob(Path::new("C:/"), &p);
+        assert_eq!(g(format!("{q}/*")), [format!("{w}/sub")]);
+        assert_eq!(g(format!("{q}\\\\s*/f*")), [format!("{w}\\sub/f.txt")]);
+        // An unquoted variable's.
+        let dir = std::env::temp_dir().join(format!("qcore-glob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.c"), "").unwrap();
+        let u = dir.to_string_lossy().replace('/', "\\");
+        assert_eq!(g(format!("{u}/*.c")), [format!("{u}/a.c")]);
+        assert_eq!(windows_root("a\\*b/*", false), None);
+        assert_eq!(windows_root("a/b/*", false), None);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -544,7 +544,7 @@ pub fn stat(args: &[String], ctx: &mut Ctx) -> i32 {
         return 1;
     }
     let zone = time::zone_from_env(ctx.env);
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut status = 0;
     for f in &files {
         let text = if fs {
@@ -1144,7 +1144,7 @@ pub fn du(args: &[String], ctx: &mut Ctx) -> i32 {
     if files.is_empty() {
         files.push(".".into());
     }
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut status = 0;
     let mut grand = 0u64;
     let mut grand_t = i64::MIN;
@@ -1651,7 +1651,7 @@ pub fn df(args: &[String], ctx: &mut Ctx) -> i32 {
     let widths: Vec<usize> = (0..fields.len())
         .map(|i| table.iter().map(|row| row[i].chars().count()).max().unwrap_or(0).max(min_width(fields[i])))
         .collect();
-    let mut out = BufWriter::with_capacity(common::BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(common::BUF), &mut *ctx.stdout);
     let mut text = String::new();
     for row in &table {
         let mut line = String::new();

@@ -64,11 +64,36 @@ pub struct Config {
     /// `^` and `$` also match after/before `\n`, without changing what
     /// `.` and `[^...]` match (GNU regex `newline_anchor`, used by m4).
     pub anchor_nl: bool,
+    /// What separates lines for `newline`: 0 in `sed -z`.
+    pub eol: u8,
+    /// Each line is a text of its own: \\` and \\' are its ends (grep).
+    pub lines: bool,
+    /// `[:space:]` is an error, not a set of letters (grep, sed).
+    pub check_brackets: bool,
+    /// \\n, \\t and so on mean those characters, as in Perl. In POSIX and GNU
+    /// syntax a backslash before a letter without a meaning is ignored.
+    pub c_escapes: bool,
+    /// In extended syntax `)` without a `(` is a letter (grep, awk).
+    pub lone_paren: bool,
+    /// A `*`, `+`, `?` or `{1}` in extended syntax with nothing to repeat.
+    pub leading_repeat: LeadingRepeat,
+}
+
+/// See [`Config::leading_repeat`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LeadingRepeat {
+    /// Those characters (awk).
+    #[default]
+    Literal,
+    /// Nothing (grep).
+    Ignored,
+    /// An error (sed, bash).
+    Error,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { syntax: Syntax::Basic, fixed: false, icase: false, newline: false, never_nl: false, word: false, line: false, anchor_nl: false }
+        Config { syntax: Syntax::Basic, fixed: false, icase: false, newline: false, never_nl: false, word: false, line: false, anchor_nl: false, eol: b'\n', lines: false, check_brackets: false, c_escapes: false, lone_paren: false, leading_repeat: LeadingRepeat::Literal }
     }
 }
 
@@ -136,7 +161,7 @@ impl Regex {
     /// patterns, like grep's `-e P1 -e P2`). Patterns may be arbitrary bytes.
     /// Group numbers continue across patterns.
     pub fn with_config<P: AsRef<[u8]>>(pats: &[P], cfg: &Config) -> Result<Regex, Error> {
-        let o = Opts { syntax: cfg.syntax, icase: cfg.icase, newline: cfg.newline, never_nl: cfg.never_nl, anchor_nl: cfg.anchor_nl };
+        let o = Opts { syntax: cfg.syntax, icase: cfg.icase, newline: cfg.newline, never_nl: cfg.never_nl, anchor_nl: cfg.anchor_nl, eol: cfg.eol, lines: cfg.lines, check_brackets: cfg.check_brackets, c_escapes: cfg.c_escapes, lone_paren: cfg.lone_paren, leading_repeat: cfg.leading_repeat };
         let mut branches = Vec::with_capacity(pats.len());
         let mut ngroups = 0u32;
         let mut backrefs = false;
@@ -166,21 +191,21 @@ impl Regex {
         } else if cfg.word {
             node = Node::Cat(vec![Node::Look(parse::Look::NotWordPrev), node, Node::Look(parse::Look::NotWordNext)]);
         }
-        Self::from_node(node, ngroups, backrefs, cfg.icase)
+        Self::from_node(node, ngroups, backrefs, cfg.icase, cfg.eol)
     }
 
-    fn from_node(node: Node, ngroups: u32, backrefs: bool, icase: bool) -> Result<Regex, Error> {
+    fn from_node(node: Node, ngroups: u32, backrefs: bool, icase: bool, eol: u8) -> Result<Regex, Error> {
         let info = prog::lit_info(&node);
         let mut lit = Vec::new();
         let lit = if !backrefs && prog::pure_literal(&node, &mut lit) { Some(Finder::new(&lit)) } else { None };
         let req = if lit.is_none() && !info.req.is_empty() { Some(Finder::new(&info.req)) } else { None };
         let prefix = if lit.is_none() && !info.prefix.is_empty() { Some(Finder::new(&info.prefix)) } else { None };
         let anchored_start = prog::anchored_start(&node);
-        let p = prog::compile(&node, ngroups, icase, backrefs)?;
+        let p = prog::compile(&node, ngroups, icase, backrefs, eol)?;
         let dfa = Dfa::new(p, &info.prefix);
         let relaxed = if backrefs {
             let r = prog::relax(&node);
-            let rp = prog::compile(&r, ngroups, icase, false)?;
+            let rp = prog::compile(&r, ngroups, icase, false, eol)?;
             Some(Dfa::new(rp, &info.prefix))
         } else {
             None

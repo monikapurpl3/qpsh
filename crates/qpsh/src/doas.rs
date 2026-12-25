@@ -136,7 +136,7 @@ fn start_elevated(exe: &str, params: &str, end: OwnedHandle) -> std::io::Result<
         if ok == 0 || info.process.is_null() {
             return Err(err);
         }
-        Ok(sys::Child { pid: GetProcessId(info.process), handle: OwnedHandle::from_raw_handle(info.process.cast()), end: Some(end) })
+        Ok(sys::Child { end: Some(end), ..sys::Child::new(OwnedHandle::from_raw_handle(info.process.cast()), GetProcessId(info.process)) })
     }
 }
 

@@ -225,8 +225,12 @@ fn gnu_escapes() {
     assert_eq!(find("\\`a", B, "aa"), Some((0, 1)));
     assert_eq!(find("a\\'", B, "aa"), Some((1, 2)));
     assert_eq!(re("\\`a", B).find_at(b"aa", 1), None);
-    assert_eq!(fstr("a\\tb", B, "a\tb"), Some("a\tb"));
-    assert_eq!(fstr("a\\nb", B, "a\nb"), Some("a\nb"));
+    // A backslash before a letter without a meaning is ignored: sed and awk
+    // translate \\t and \\n before they get here.
+    assert_eq!(fstr("a\\tb", B, "a\tb"), None);
+    assert_eq!(fstr("a\\tb", B, "atb"), Some("atb"));
+    let c = Config { c_escapes: true, ..Config::default() };
+    assert!(Regex::with_config(&["a\\tb"], &c).unwrap().is_match(b"a\tb"));
     assert_eq!(fstr("\\q", B, "q"), Some("q"));
 }
 
@@ -463,3 +467,64 @@ fn random_cross_check() {
     }
 }
 
+/// A random pattern of a few pieces.
+fn pattern(rnd: &mut impl FnMut(usize) -> usize, depth: usize) -> String {
+    const ATOMS: [&str; 22] = [
+        "a", "b", "c", "ab", "d", " ", ".", "[ab]", "[^a]", "\\w", "\\W", "\\b", "\\B", "\\<", "\\>", "^", "$", "\\`", "\\'", "\n", "é", "x",
+    ];
+    let mut out = String::new();
+    for _ in 0..1 + rnd(3) {
+        let atom = ATOMS[rnd(ATOMS.len())];
+        let group = depth < 2 && rnd(4) == 0;
+        match group {
+            true => out += &format!("({})", pattern(rnd, depth + 1)),
+            false => out += atom,
+        }
+        if (group || atom.len() == 1 && !"^$".contains(atom) || atom.starts_with('[')) && rnd(3) == 0 {
+            out += ["*", "+", "?", "{2}", "{0,2}"][rnd(5)];
+        }
+    }
+    if depth < 2 && rnd(3) == 0 {
+        out += "|";
+        out += &pattern(rnd, depth + 1);
+    }
+    out
+}
+
+#[test]
+fn fast_paths_against_the_plain_matcher() {
+    let mut seed = 88172645463325252u64;
+    let mut rnd = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    for _ in 0..if cfg!(debug_assertions) { 4000 } else { 40000 } {
+        let p = pattern(&mut rnd, 0);
+        let cfg = Config { syntax: E, icase: rnd(5) == 0, newline: rnd(4) == 0, anchor_nl: rnd(8) == 0, ..Config::default() };
+        let r = Regex::with_config(&[&p], &cfg).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        let inner = &r.inner;
+        let mut c = r.new_cache();
+        for _ in 0..12 {
+            let t: String = (0..rnd(10)).map(|_| ['a', 'b', 'c', 'd', ' ', 'x', '\n', 'é', 'A'][rnd(9)]).collect();
+            let start = if rnd(3) == 0 { t.char_indices().nth(1).map_or(0, |x| x.0) } else { 0 };
+            let b = t.as_bytes();
+            let plain = nfa::pike(&inner.dfa.prog, &mut c.pike, b, start, false, None).map(|v| (v[0], v[1]));
+            let about = || format!("pattern {p:?} {cfg:?} text {t:?} start {start}");
+            assert_eq!(inner.find_at(&mut c, b, start), plain, "find: {}", about());
+            assert_eq!(inner.shortest_match_at(&mut c, b, start).is_some(), plain.is_some(), "shortest: {}", about());
+            assert_eq!(inner.captures_at(&mut c, b, start).and_then(|v| v[0]), plain, "captures: {}", about());
+            if start == 0 {
+                assert_eq!(inner.is_match(&mut c, b), plain.is_some(), "is_match: {}", about());
+            }
+        }
+    }
+}
+
+#[test]
+fn start_only_at_the_start() {
+    for (p, t, want) in [("^b|z", "abc", false), ("z|^x?b", "abc", false), ("^b|z", "bc", true), ("^b|z", "az", true)] {
+        assert_eq!(re(p, E).is_match(t.as_bytes()), want, "{p} {t}");
+    }
+}

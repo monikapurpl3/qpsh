@@ -1342,7 +1342,7 @@ pub fn file(args: &[String], ctx: &mut Ctx) -> i32 {
         usage_err(ctx.stderr, "file", "missing file operand");
         return 1;
     }
-    let mut o = BufWriter::new(&mut *ctx.stdout);
+    let mut o = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     let mut st = 0;
     for n in &names {
         let p = resolve(ctx.cwd, n);
@@ -1428,7 +1428,7 @@ pub fn tree(args: &[String], ctx: &mut Ctx) -> i32 {
     if roots.is_empty() {
         roots.push(".".into());
     }
-    let mut w = BufWriter::new(&mut *ctx.stdout);
+    let mut w = BufWriter::with_capacity(ctx.out_buffer(8192), &mut *ctx.stdout);
     let (mut nd, mut nf) = (0usize, 0usize);
     for r in &roots {
         let _ = writeln!(w, "{}", tree_name(&resolve(ctx.cwd, r), r, &o));

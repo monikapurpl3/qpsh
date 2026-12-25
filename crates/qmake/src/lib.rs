@@ -460,6 +460,7 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         extra_suffixes: Vec::new(),
         suffix_rules: Vec::new(),
         vpaths: Vec::new(),
+        vpath_all: Vec::new(),
         default_goal: None,
         cwd,
         env,
@@ -803,6 +804,7 @@ fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>, goals:
     }
     let mut g = build::Graph::new();
     g.makefile_goals = true;
+    m.set_vpath();
     let ids = m.plan_goals(&mut g, &names, true);
     let goal_ids: Vec<usize> = ids
         .into_iter()
@@ -923,6 +925,7 @@ fn run(e: &Env) -> i32 {
             return 0;
         }
         let mut g = build::Graph::new();
+        m.set_vpath();
         let ids = m.plan_goals(&mut g, &goals, false);
         let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();
         let (st, _) = m.execute(&mut g, &goal_ids, false, e.js.clone());

@@ -15,7 +15,7 @@ use crate::sys;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -159,6 +159,19 @@ impl Job {
 
 }
 
+/// The script is over: `kill -0 $$` says so.
+pub static OVER: AtomicBool = AtomicBool::new(false);
+
+/// Let background subshells finish, which in bash outlive the shell: they
+/// are threads of this process and would end with it. Ctrl-C leaves.
+pub fn wait_background() {
+    OVER.store(true, Ordering::SeqCst);
+    let running = || global().jobs.lock().unwrap().iter_mut().any(|j| matches!(j.kind, JobKind::Thread(..)) && j.poll().is_none());
+    while running() && !qcore::interrupted() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// A script file's text. Windows editors may save UTF-8 with a byte order
 /// mark, which would otherwise be part of the first command, and Windows
 /// PowerShell 5's `>` writes UTF-16: both are read as the text they are.
@@ -199,7 +212,7 @@ impl TopSignal {
         let trapped = n < 32 && self.trapped.load(Ordering::SeqCst) & 1 << n != 0;
         if !trapped || matches!(n, 1 | 2 | 3 | 9 | 15) {
             if let Some(w) = self.wake.lock().unwrap().as_ref() {
-                w.store(true, Ordering::SeqCst);
+                qcore::signals::wake(w);
             }
         }
     }
@@ -268,6 +281,49 @@ pub struct Frame {
     pub src: Arc<str>,
     pub line: u32,
     pub func: bool,
+}
+
+/// `select`'s list in columns, as bash lays it out (with tabs).
+fn select_menu(items: &[String], width: usize) -> String {
+    let digits = |n: usize| n.to_string().len();
+    let (n, all) = (items.len(), digits(items.len()));
+    let widest = items.iter().map(|i| qcore::width::str_width(i)).max().unwrap_or(0) + all + 4;
+    let cols = (width / widest).max(1);
+    let mut rows = n.div_ceil(cols);
+    if rows == 1 {
+        rows = n;
+    }
+    let first = digits(rows);
+    let mut out = String::new();
+    for row in 0..rows {
+        let (mut i, mut pos) = (row, 0);
+        loop {
+            let num = if pos == 0 { first } else { all };
+            out.push_str(&format!("{:>num$}) {}", i + 1, items[i]));
+            let mut from = pos + num + 2 + qcore::width::str_width(&items[i]);
+            i += rows;
+            if i >= n {
+                break;
+            }
+            pos += widest;
+            while from < pos {
+                if pos / 8 > from / 8 {
+                    out.push('\t');
+                    from += 8 - from % 8;
+                } else {
+                    out.push(' ');
+                    from += 1;
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Shells that run in POSIX mode by their name, as bash called `sh` does.
+pub fn posix_name(name: &str) -> bool {
+    matches!(name, "sh" | "dash" | "ash")
 }
 
 impl Shell {
@@ -512,6 +568,10 @@ pub struct Shell {
     pub traps: Arc<HashMap<String, String>>,
     pub locals: Vec<Vec<(String, Option<Var>)>>,
     pub loop_depth: u32,
+    /// What `[[ ]]` returns for false: 2 after an invalid regex.
+    pub cond_status: i32,
+    /// Regexes `[[ =~ ]]` used last (and whether they ignore case).
+    pub regexes: Vec<(String, bool, qregex::Regex)>,
     pub func_depth: u32,
     pub source_depth: u32,
     pub subshell: u32,
@@ -618,6 +678,8 @@ impl Shell {
             traps: Arc::new(HashMap::new()),
             locals: Vec::new(),
             loop_depth: 0,
+            cond_status: 1,
+            regexes: Vec::new(),
             func_depth: 0,
             source_depth: 0,
             subshell: 0,
@@ -702,6 +764,8 @@ impl Shell {
             traps: Arc::new(HashMap::new()),
             locals: Vec::new(),
             loop_depth: 0,
+            cond_status: 1,
+            regexes: Vec::new(),
             func_depth: 0,
             source_depth: 0,
             subshell: 0,
@@ -1237,6 +1301,15 @@ impl Shell {
         self.env_cache.as_ref().unwrap().1.clone()
     }
 
+    /// The same with PATH as native programs take it.
+    pub fn native_env_pairs(&mut self) -> Vec<(String, String)> {
+        let mut pairs = self.env_pairs().to_vec();
+        for (_, v) in pairs.iter_mut().filter(|(k, _)| k == "PATH") {
+            *v = lookup::native_path_list(v);
+        }
+        pairs
+    }
+
     pub fn env_block(&mut self) -> Arc<Vec<u16>> {
         self.ensure_env_cache();
         self.env_cache.as_ref().unwrap().2.clone()
@@ -1252,11 +1325,7 @@ impl Shell {
                 continue;
             }
             if let Some(val) = v.value.as_ref().and_then(|v| v.scalar()) {
-                if k == "PATH" {
-                    pairs.push((k.clone(), lookup::native_path_list(val)));
-                } else {
-                    pairs.push((k.clone(), val.to_string()));
-                }
+                pairs.push((k.clone(), val.to_string()));
             }
         }
         pairs.sort();
@@ -1266,17 +1335,18 @@ impl Shell {
 
     /// The environment block a native program gets for these variables.
     fn native_block(pairs: &[(String, String)]) -> Vec<u16> {
-        // Native programs don't know /c/x.
-        let converted: Vec<(usize, String)> = if std::env::var_os("QPSH_NOARGCONV").is_none() {
+        // Native programs don't know /c/x. (Scripts, make and applets get
+        // PATH as the shell has it, with slashes.)
+        let on = std::env::var_os("QPSH_NOARGCONV").is_none();
+        let converted: Vec<(usize, String)> = {
             let native = |k: &str, v: &str| match k {
-                "PATH" => None,
+                "PATH" => Some(lookup::native_path_list(v)),
+                _ if !on => None,
                 // cmd takes the slashes of %TEMP%/x for options.
                 "TMP" | "TEMP" if v.contains('/') => Some(lookup::convert_env(v).unwrap_or_else(|| v.to_string()).replace('/', "\\")),
                 _ => lookup::convert_env(v),
             };
             pairs.iter().enumerate().filter_map(|(i, (k, v))| Some((i, native(k, v)?))).collect()
-        } else {
-            Vec::new()
         };
         if converted.is_empty() {
             return sys::env_block(pairs);
@@ -1881,7 +1951,8 @@ impl Shell {
                         }
                     }
                     if hit {
-                        st = sh.run(&arm.body)?;
+                        // `a) ;;` is 0 whatever came before.
+                        st = if matches!(&arm.body, Node::List(b) if b.is_empty()) { 0 } else { sh.run(&arm.body)? };
                         match arm.term {
                             CaseTerm::Break => break,
                             CaseTerm::FallThrough => {
@@ -1934,8 +2005,10 @@ impl Shell {
             }),
             Node::Cond { expr, redirs, line } => self.with_redirs(redirs, |sh| {
                 sh.lineno = *line;
+                sh.cond_status = 1;
                 let st = match sh.eval_cond(expr) {
-                    Ok(b) => (!b) as i32,
+                    Ok(true) => 0,
+                    Ok(false) => sh.cond_status,
                     Err(Ctl::CmdFail(s)) => s,
                     Err(Ctl::Error(s)) => {
                         if sh.interactive {
@@ -1968,20 +2041,32 @@ impl Shell {
             Some(w) => self.expand_words(w)?,
             None => self.positional.clone(),
         };
-        let mut st = 0;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut menu = true;
         loop {
             {
                 let mut e = self.stderr();
-                for (i, it) in items.iter().enumerate() {
-                    let _ = writeln!(e, "{}) {}", i + 1, it);
+                if menu {
+                    let cols = self.get("COLUMNS").and_then(|c| c.parse().ok()).unwrap_or(80);
+                    let _ = e.write_all(select_menu(&items, cols).as_bytes());
                 }
                 let ps3 = self.get("PS3").unwrap_or_else(|| "#? ".into());
                 let _ = write!(e, "{ps3}");
             }
-            let line = match read_record(self.fds.get(0), b'\n', None) {
+            let line = match read_record(self.fds.get(0), b'\n') {
                 Ok(Some(l)) => String::from_utf8_lossy(&l).trim().to_string(),
-                _ => return Ok(1),
+                _ => {
+                    let _ = writeln!(self.stdout());
+                    return Ok(1);
+                }
             };
+            // An empty answer shows the list again.
+            menu = line.is_empty();
+            if menu {
+                continue;
+            }
             let _ = self.set("REPLY", line.clone());
             let choice = line.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= items.len());
             let _ = self.set(var, choice.map(|n| items[n - 1].clone()).unwrap_or_default());
@@ -1989,13 +2074,13 @@ impl Shell {
             let r = self.run(body);
             self.loop_depth -= 1;
             match r {
-                Ok(s) => st = s,
-                Err(Ctl::Break(_)) => break,
-                Err(Ctl::Continue(_)) => {}
+                Ok(_) | Err(Ctl::Continue(0 | 1)) => {}
+                Err(Ctl::Break(n)) if n > 1 => return Err(Ctl::Break(n - 1)),
+                Err(Ctl::Break(_)) => return Ok(0),
+                Err(Ctl::Continue(n)) => return Err(Ctl::Continue(n - 1)),
                 Err(e) => return Err(e),
             }
         }
-        Ok(st)
     }
 
     pub fn with_redirs<F: FnOnce(&mut Shell) -> R>(&mut self, redirs: &[Redir], f: F) -> R {
@@ -2966,6 +3051,12 @@ impl Shell {
 
     // ------------------------------------------------------------ external programs
 
+    /// POSIX mode. Aliases are always expanded then, as in bash.
+    pub fn set_posix(&mut self, on: bool) {
+        self.opts.posix = on;
+        self.opts.expand_aliases = on || self.interactive;
+    }
+
     /// Run an external file (native program or script) and wait.
     pub fn run_external(&mut self, path: &Path, argv: &[String]) -> i32 {
         let mut imported = crate::envimport::auto_import(self, &argv[0], Some(path));
@@ -2984,6 +3075,13 @@ impl Shell {
                     imported = crate::envimport::auto_import(self, t, None);
                 }
             }
+            // `uvx meson setup b`, `uv tool run conan@2 build .`
+            if path.file_stem().is_some_and(|s| ["uv", "uvx", "pipx"].iter().any(|n| s.eq_ignore_ascii_case(n))) {
+                let tool = |a: &String| ["meson", "cmake", "conan", "ninja"].into_iter().find(|t| a.split(['@', '=', '>', '<', '~']).next() == Some(t));
+                if argv[1..].iter().find_map(tool).is_some() {
+                    imported = crate::envimport::auto_import(self, "meson", Some(path));
+                }
+            }
         }
         if imported {
             lookup::clear_cache();
@@ -2997,7 +3095,10 @@ impl Shell {
         match lookup::classify_file(path) {
             lookup::FileKind::Native => match self.spawn_external(path, argv) {
                 Ok(child) => self.wait_program(&child, &argv[0], Some(path)),
-                Err(e) => self.spawn_error(&argv[0], &e),
+                Err(e) => match (e.raw_os_error(), lookup::classify_content(path)) {
+                    (Some(193 | 216), lookup::FileKind::Script(Some(i))) => self.run_script_file(path, argv, Some(i)),
+                    _ => self.spawn_error(&argv[0], &e),
+                },
             },
             lookup::FileKind::Batch => {
                 let comspec = self.get("ComSpec").or_else(|| self.get("COMSPEC")).unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
@@ -3066,7 +3167,8 @@ impl Shell {
                 self.error(format!("{name}: No such file or directory"));
                 127
             }
-            Some(193) => {
+            // Not a program, or one for another processor.
+            Some(193 | 216) => {
                 self.error(format!("{name}: cannot execute binary file: Exec format error"));
                 126
             }
@@ -3132,6 +3234,8 @@ impl Shell {
     /// Script with a shebang (or none): run in-process when it is a shell
     /// script, else via the interpreter named in the shebang.
     fn run_script_file(&mut self, path: &Path, argv: &[String], interp: Option<(String, Vec<String>)>) -> i32 {
+        // A script without #! runs in this shell, not in sh.
+        let named = interp.is_some();
         let (iname, iargs) = match interp {
             None => ("sh".to_string(), Vec::new()),
             Some(x) => x,
@@ -3148,6 +3252,7 @@ impl Shell {
             };
             let mut sh = self.new_child();
             sh.is_bash = base == "bash";
+            sh.set_posix(named && posix_name(&base));
             if sh.is_bash {
                 sh.set_shell_vars();
             }
@@ -3187,10 +3292,19 @@ impl Shell {
                         return st;
                     }
                 }
-                match self.spawn_external(&p, &full) {
+                let vars = if base.starts_with("perl") { crate::autoconf::perl_env(&argv[0], |v| self.get(v)) } else { Vec::new() };
+                let saved: Vec<(String, Option<Var>)> = vars.iter().map(|(k, _)| (k.to_string(), self.vars.get(*k).cloned())).collect();
+                for (k, v) in vars {
+                    let _ = self.set_exported(k, v);
+                }
+                let st = match self.spawn_external(&p, &full) {
                     Ok(child) => self.wait_child(&child, &argv[0]),
                     Err(e) => self.spawn_error(&argv[0], &e),
+                };
+                if !saved.is_empty() {
+                    self.restore_vars(saved);
                 }
+                st
             }
             Resolved::Builtin(f) | Resolved::Special(f) => f(self, &full).unwrap_or(1),
             _ => {
@@ -3203,8 +3317,16 @@ impl Shell {
     /// Build the command line for a native program and spawn it.
     pub fn spawn_external(&mut self, path: &Path, argv: &[String]) -> std::io::Result<sys::Child> {
         let conv = std::env::var_os("QPSH_NOARGCONV").is_none();
-        let with_libs = if conv { lookup::library_args(path, argv, &self.cwd, |v| self.get(v)) } else { None };
+        let libtool = if conv { super::gnuld::libtool_args(path, argv, &self.cwd) } else { None };
+        let argv = libtool.as_deref().unwrap_or(argv);
+        let with_libs = if conv { super::gnuld::msvc_args(path, argv, &self.cwd, |v| self.get(v)).or_else(|| super::gnuld::windres_args(path, argv)).or_else(|| lookup::library_args(path, argv, &self.cwd, |v| self.get(v))) } else { None };
         let argv = with_libs.as_deref().unwrap_or(argv);
+        let plain = if conv { super::gnuld::without_cygwin(path, argv).or_else(|| super::gnuld::newer_cxx(path, argv)).or_else(|| super::gnuld::cl_args(path, argv)) } else { None };
+        let argv = plain.as_deref().unwrap_or(argv);
+        let runtime = if conv { super::gnuld::runtime_args(path, argv, || self.get("LIB")) } else { None };
+        let argv = runtime.as_deref().unwrap_or(argv);
+        let builtins = if conv { super::gnuld::builtins_args(path, argv, || self.get("CMPLR_ROOT")) } else { None };
+        let argv = builtins.as_deref().unwrap_or(argv);
         let mut line = String::with_capacity(256);
         let app = path.to_string_lossy().replace('/', "\\");
         sys::quote_arg(&mut line, &app, false);
@@ -3218,20 +3340,21 @@ impl Shell {
             }
             sys::quote_arg(&mut line, a, false);
         }
+        let env = self.env_for(path, argv);
         if line.len() > 32000 {
             if let Some(rsp) = lookup::response_file(path, argv)? {
                 let mut l2 = String::new();
                 sys::quote_arg(&mut l2, &app, false);
                 l2.push_str(" @");
                 sys::quote_arg(&mut l2, &rsp.to_string_lossy(), false);
-                let r = self.spawn_raw(path, &l2);
+                let r = self.spawn_env(path, &l2, env.clone());
                 // The file is removed when the child has had time to read it:
                 // schedule deletion after the process ends.
                 if let Ok(c) = &r {
                     let h = sys::dup(sys::raw(&c.handle)).ok();
                     std::thread::spawn(move || {
                         if let Some(h) = h {
-                            let ch = sys::Child { handle: h, pid: 0, end: None };
+                            let ch = sys::Child::new(h, 0);
                             ch.wait();
                         }
                         let _ = std::fs::remove_file(rsp);
@@ -3244,14 +3367,52 @@ impl Shell {
                 return Err(std::io::ErrorKind::ArgumentListTooLong.into());
             }
         }
-        if conv && self.get("VCToolsInstallDir").is_some() && lookup::cmake_needs_cl(path, argv, |v| self.get(v)) && !organic::family_from(&self.cwd, &crate::envimport::family_env(self)).0.mingw() {
+        self.spawn_env(path, &line, env)
+    }
+
+    /// The environment for a program: this shell's, with what some need to
+    /// find the right compiler or the right DLLs.
+    fn env_for(&mut self, path: &Path, argv: &[String]) -> Arc<Vec<u16>> {
+        if self.get("VCToolsInstallDir").is_some() && lookup::cmake_needs_cl(path, argv, |v| self.get(v)) && !organic::family_from(&self.cwd, &crate::envimport::family_env(self)).0.mingw() {
             let mut pairs = self.env_pairs().to_vec();
             pairs.retain(|(k, _)| k != "CC" && k != "CXX");
             pairs.extend(["CC", "CXX"].map(|v| (v.to_string(), "cl".to_string())));
             pairs.sort();
-            return self.spawn_env(path, &line, Arc::new(Self::native_block(&pairs)));
+            return Arc::new(Self::native_block(&pairs));
         }
-        self.spawn_raw(path, &line)
+        if path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("perl")) {
+            let gnu = || argv.iter().skip(1).any(|a| a.starts_with("mingw")) || organic::family_from(&self.cwd, &crate::envimport::family_env(self)).0.mingw();
+            if let Some(v) = crate::autoconf::slashes(self.get("PERL5OPT")).filter(|_| gnu()) {
+                let mut pairs = self.env_pairs().to_vec();
+                pairs.retain(|(k, _)| k != "PERL5OPT");
+                pairs.push(("PERL5OPT".into(), v));
+                pairs.sort();
+                return Arc::new(Self::native_block(&pairs));
+            }
+        }
+        // The toolchain's own DLLs, not those of another program in PATH.
+        let new = if let Some(bin) = lookup::mingw_inner(path) {
+            let bin = qcore::display_path(&bin);
+            let list = self.get("PATH").unwrap_or_default();
+            let first = list.split(';').next().unwrap_or("").replace('\\', "/");
+            (!first.trim_end_matches('/').eq_ignore_ascii_case(&bin)).then(|| format!("{bin};{list}"))
+        } else if lookup::starts_compilers(path) {
+            // The gcc that it will find: $CC, else the first.
+            let cc = self.get("CC").filter(|c| !c.is_empty()).unwrap_or_else(|| "gcc".into());
+            let gcc = match self.resolve(&cc) {
+                Resolved::External(p) => lookup::mingw_inner(&p),
+                _ => None,
+            };
+            gcc.and_then(|bin| lookup::path_for_gcc(&self.get("PATH")?, &qcore::display_path(&bin)))
+        } else {
+            None
+        };
+        let Some(new) = new else { return self.env_block() };
+        let mut pairs = self.env_pairs().to_vec();
+        for (_, v) in pairs.iter_mut().filter(|(k, _)| k == "PATH") {
+            v.clone_from(&new);
+        }
+        Arc::new(Self::native_block(&pairs))
     }
 
     /// Spawn with this shell's fds, cwd and environment.
@@ -3272,6 +3433,7 @@ impl Shell {
             stderr: handles[2],
             // Ctrl-C isn't for background jobs, nor under trap '' INT.
             new_group: self.starts_job || qcore::signals::shielded(),
+            execs: app.file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().starts_with("perl")),
         };
         let follows = crate::status::active() && [1, 2].iter().any(|&n| self.fds.get(n).is_some_and(|f| f.is_console()));
         if follows {
@@ -3290,7 +3452,7 @@ impl Shell {
                 // Tie the I/O threads to the child: wait in a guard.
                 let h = sys::dup(sys::raw(&child.handle))?;
                 let waiter = std::thread::spawn(move || {
-                    let c = sys::Child { handle: h, pid: 0, end: None };
+                    let c = sys::Child::new(h, 0);
                     c.wait();
                     for t in threads {
                         let _ = t.join();
@@ -3350,27 +3512,7 @@ impl Shell {
                     shared_buf = Some((b.clone(), sys::raw(&w)));
                     keep.push(w);
                 }
-                Some(Fd::Data(d)) => {
-                    let (r, w) = sys::pipe(65536)?;
-                    let d2 = d.clone();
-                    threads.push(std::thread::spawn(move || {
-                        let data = {
-                            let mut pos = d2.pos.lock().unwrap();
-                            let start = (*pos).min(d2.data.len());
-                            *pos = d2.data.len();
-                            d2.data[start..].to_vec()
-                        };
-                        let mut off = 0;
-                        while off < data.len() {
-                            match sys::write(sys::raw(&w), &data[off..]) {
-                                Ok(n) if n > 0 => off += n,
-                                _ => break,
-                            }
-                        }
-                    }));
-                    handles[i] = Some(sys::raw(&r));
-                    keep.push(r);
-                }
+                Some(Fd::Data(d)) => handles[i] = Some(d.pipe()?),
             }
         }
         Ok(ChildStd { handles, keep, threads })

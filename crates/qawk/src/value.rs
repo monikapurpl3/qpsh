@@ -123,12 +123,11 @@ pub fn parse_prefix(s: &[u8]) -> (f64, usize) {
         }
     }
     if nd + nfrac == 0 {
-        // +inf / -nan (gawk accepts these only with an explicit sign)
-        if ds == 1 && n >= 4 {
+        // +inf / -nan (gawk accepts these only with a sign, as a whole word)
+        if ds == 1 && n >= 4 && s.get(4).is_none_or(|&c| is_space(c)) {
             let w = &s[1..4];
             if w.eq_ignore_ascii_case(b"inf") {
-                let len = if n >= 9 && s[1..9].eq_ignore_ascii_case(b"infinity") { 9 } else { 4 };
-                return (if neg { f64::NEG_INFINITY } else { f64::INFINITY }, len);
+                return (if neg { f64::NEG_INFINITY } else { f64::INFINITY }, 4);
             }
             if w.eq_ignore_ascii_case(b"nan") {
                 return (if neg { -f64::NAN } else { f64::NAN }, 4);
@@ -224,9 +223,9 @@ pub fn num_to_bytes(out: &mut Vec<u8>, n: f64, fmt: &[u8]) {
     if let Some(i) = as_int(n) {
         push_i64(out, i);
     } else if n.is_nan() {
-        out.extend_from_slice(if n.is_sign_negative() { b"-nan" } else { b"nan" });
+        out.extend_from_slice(if n.is_sign_negative() { b"-nan" } else { b"+nan" });
     } else if n.is_infinite() {
-        out.extend_from_slice(if n < 0.0 { b"-inf" } else { b"inf" });
+        out.extend_from_slice(if n < 0.0 { b"-inf" } else { b"+inf" });
     } else if n == n.trunc() {
         // integral but beyond i64: print all digits, like gawk
         use std::io::Write;

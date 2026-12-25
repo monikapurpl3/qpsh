@@ -64,7 +64,7 @@ impl Reader {
             let dst = &mut self.buf[self.end..];
             let r = match &mut self.src {
                 Some(Src::Stdin) => stdin.read(dst),
-                Some(Src::File(f)) => f.read(dst),
+                Some(Src::File(f)) => qcore::signals::read_file(f, dst),
                 Some(Src::Pipe(p)) => p.read(dst),
                 None => Ok(0),
             };

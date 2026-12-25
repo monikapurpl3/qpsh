@@ -338,6 +338,7 @@ fn codec_main(args: &[String], ctx: &mut Ctx, c: &Codec) -> i32 {
         return 1;
     }
     let name = ops.first().cloned().unwrap_or_else(|| "-".into());
+    let size = ctx.out_buffer(BUF);
     let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, &name) {
         Ok(s) => s,
         Err(e) => {
@@ -345,7 +346,7 @@ fn codec_main(args: &[String], ctx: &mut Ctx, c: &Codec) -> i32 {
             return 1;
         }
     };
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(size, &mut *ctx.stdout);
     let r = if decode { codec_decode(c, &mut src, &mut out, ign) } else { codec_encode(c, &mut src, &mut out, wrap) };
     let fl = out.flush();
     match r {
@@ -391,7 +392,7 @@ fn drive(prog: &str, files: &[String], ctx: &mut Ctx, mut skip: u64, mut limit: 
         files.push("-".into());
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut buf = vec![0u8; BUF];
     'files: for f in &files {
         if limit == Some(0) {
@@ -1857,7 +1858,7 @@ pub fn strings(args: &[String], ctx: &mut Ctx) -> i32 {
         files.push("-".into());
     }
     let mut status = 0;
-    let mut out = BufWriter::with_capacity(BUF, &mut *ctx.stdout);
+    let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut buf = vec![0u8; BUF];
     for f in &files {
         let mut src = match open_in(&mut *ctx.stdin, ctx.cwd, f) {
