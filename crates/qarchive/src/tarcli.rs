@@ -728,8 +728,8 @@ fn safe_name(name: &str, absolute: bool) -> (String, Option<String>) {
     let mut s = name;
     let mut removed = String::new();
     let b = s.as_bytes();
-    // A drive (C:/, C:\\, a bare C:); a:b is a name with a colon.
-    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\') {
+    // A drive (C:/, C:\\); a: and a:b are names with a colon.
+    if b.len() >= 3 && b[1] == b':' && b[0].is_ascii_alphabetic() && (b[2] == b'/' || b[2] == b'\\') {
         removed.push_str(&s[..2]);
         s = &s[2..];
     }
@@ -751,6 +751,7 @@ fn mode_string(kind: Kind, mode: u32) -> String {
         Kind::CharDev => 'c',
         Kind::BlockDev => 'b',
         Kind::Fifo => 'p',
+        Kind::Other(b'V') => 'V',
         _ => '-',
     };
     let mut s = String::from(t);
@@ -795,6 +796,7 @@ impl Lister {
         match e.kind {
             Kind::Symlink => s.push_str(&format!(" -> {}", e.link)),
             Kind::Hardlink => s.push_str(&format!(" link to {}", e.link)),
+            Kind::Other(b'V') => s.push_str("--Volume Header--"),
             _ => {}
         }
         s
@@ -1340,6 +1342,9 @@ fn members(ctx: &mut Ctx, o: &Opts, op: Op, src: &mut dyn Source, names: &[Strin
             }
             continue;
         }
+        if e.kind == Kind::Other(b'V') {
+            continue; // the archive's label
+        }
         let path = qcore::join_name(base, safe.trim_end_matches('/'));
         match e.kind {
             Kind::Dir => {
@@ -1368,6 +1373,15 @@ fn members(ctx: &mut Ctx, o: &Opts, op: Op, src: &mut dyn Source, names: &[Strin
                 // A later member of the same name wins.
                 if !seen.insert(key(&path)) {
                     write(None);
+                    // One that differs in upper and lower case only is another file elsewhere.
+                    if let Ok(there) = path.canonicalize() {
+                        let there = there.to_string_lossy().replace('\\', "/");
+                        let there = qcore::from_fs_name(&there);
+                        let tail = there.len().checked_sub(safe.len()).and_then(|i| there.get(i..)).unwrap_or(&safe);
+                        if tail != safe && tail.to_lowercase() == safe.to_lowercase() {
+                            prog_err(ctx, format!("{safe}: replaces '{tail}', which is the same name on Windows"));
+                        }
+                    }
                 }
                 // Only the keep/skip modes need to know what is there.
                 if o.old != Old::Overwrite && path.symlink_metadata().is_ok() {
@@ -1429,7 +1443,19 @@ fn members(ctx: &mut Ctx, o: &Opts, op: Op, src: &mut dyn Source, names: &[Strin
                     if !o.transforms.is_empty() {
                         t = apply_transforms(&t, &o.transforms);
                     }
-                    Some(qcore::join_name(base, &safe_name(&t, o.absolute).0))
+                    let (mut t, mut removed) = safe_name(&t, o.absolute);
+                    // Never to a file outside: from after the last `..`.
+                    if !o.absolute && has_dotdot(&t) {
+                        let end = t.rfind("..").map_or(0, |i| i + 2);
+                        let end = end + (t.len() - end).min(1);
+                        removed = Some(removed.unwrap_or_default() + &t[..end]);
+                        t.drain(..end);
+                    }
+                    if let Some(r) = removed.filter(|r| !warned_prefix.contains(r)) {
+                        prog_err(ctx, format!("Removing leading `{r}' from hard link targets"));
+                        warned_prefix.push(r);
+                    }
+                    Some(qcore::join_name(base, &t))
                 } else {
                     None
                 };
@@ -1491,7 +1517,20 @@ fn write_large(ar: &mut Reader, p: &Path, mode: u32, mtime: Option<i64>, unlink:
         Err(e) => return Ok(Err(("open", e))),
     };
     let mut script = None;
+    let mut holes = false;
     loop {
+        let hole = ar.hole();
+        if hole > 0 {
+            // Without this Windows writes the zeros after all.
+            if !std::mem::replace(&mut holes, true) {
+                qutils::win::set_sparse(&f);
+            }
+            if let Err(e) = f.seek(SeekFrom::Current(hole as i64)).and_then(|at| f.set_len(at)) {
+                return Ok(Err(("write", e)));
+            }
+            ar.pass(hole);
+            continue;
+        }
         let b = ar.data()?;
         if b.is_empty() || qcore::interrupted() {
             break;
@@ -1511,14 +1550,28 @@ fn write_large(ar: &mut Reader, p: &Path, mode: u32, mtime: Option<i64>, unlink:
 /// would change.
 fn finish_extract(ctx: &mut Ctx, o: &Opts, later: Later) -> i32 {
     let mut status = 0;
-    for (path, link, kind, target) in &later.links {
+    // Hard links first, so that none goes through a symlink of the archive;
+    // but one to such a symlink itself has to wait for it.
+    let symlink = |p: &Path| later.links.iter().any(|(l, _, k, _)| *k == Kind::Symlink && l == p);
+    let turn = |(_, _, kind, target): &&(PathBuf, String, Kind, Option<PathBuf>)| match target {
+        _ if *kind == Kind::Symlink => 1,
+        Some(t) if later.links.len() > 1 && symlink(t) => 2,
+        _ => 0,
+    };
+    let mut links: Vec<_> = later.links.iter().collect();
+    links.sort_by_cached_key(turn);
+    for (path, link, kind, target) in links {
         let _ = remove_existing(path);
         let r = match kind {
             Kind::Hardlink => {
                 let t = target.as_ref().unwrap();
-                std::fs::hard_link(t, path).or_else(|_| std::fs::copy(t, path).map(|_| ()))
+                // (Windows' own copying doesn't return if it is a folder.)
+                std::fs::hard_link(t, path).or_else(|e| match std::fs::metadata(t) {
+                    Ok(m) if !m.is_file() => Err(e),
+                    _ => std::fs::copy(t, path).map(|_| ()),
+                })
             }
-            _ => make_symlink(path, link),
+            _ => qutils::fileops::make_symlink(path.parent().unwrap_or(path), link, path).map(|_| ()),
         };
         if let Err(e) = r {
             let shown = qcore::display_path(path);
@@ -1634,39 +1687,6 @@ fn set_mtime_dir(p: &Path, t: i64) {
 
 /// A symlink (file or directory kind by its target); where Windows does
 /// not allow symlinks, a copy of the target.
-fn make_symlink(path: &Path, link: &str) -> std::io::Result<()> {
-    let target_rel = link.replace('/', "\\");
-    let resolved = path.parent().map(|d| d.join(&target_rel)).unwrap_or_else(|| PathBuf::from(&target_rel));
-    let is_dir = resolved.is_dir();
-    let r = if is_dir { std::os::windows::fs::symlink_dir(&target_rel, path) } else { std::os::windows::fs::symlink_file(&target_rel, path) };
-    match r {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if resolved.is_file() {
-                std::fs::copy(&resolved, path).map(|_| ())
-            } else if is_dir {
-                copy_dir(&resolved, path)
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let t = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &t)?;
-        } else {
-            std::fs::copy(e.path(), &t)?;
-        }
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------ creating
 
 /// What the archive is written to.
@@ -1803,7 +1823,7 @@ impl Builder<'_> {
             gid: self.o.group.as_ref().map(|x| x.1).unwrap_or(1000),
             size,
             mtime: self.o.mtime.unwrap_or_else(|| unix_time(meta.modified())),
-            link: if is_link { std::fs::read_link(&p).map(|l| l.to_string_lossy().replace('\\', "/")).unwrap_or_default() } else { String::new() },
+            link: if is_link { qutils::meta::link_target(&p).unwrap_or_default() } else { String::new() },
             uname: if self.o.numeric { String::new() } else { self.o.owner.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
             gname: if self.o.numeric { String::new() } else { self.o.group.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| self.user.clone()) },
             devmajor: 0,

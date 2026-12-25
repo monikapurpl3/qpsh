@@ -315,3 +315,92 @@ fn zstd_parallel_jobs() {
     }
 }
 
+
+/// A header of 512 bytes as GNU tar writes it, with `more` put in it.
+fn header(name: &str, flag: u8, size: usize, more: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut h = vec![0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..107].copy_from_slice(b"0000644");
+    h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+    h[156] = flag;
+    h[257..265].copy_from_slice(b"ustar  \0");
+    for (at, b) in more {
+        h[*at..at + b.len()].copy_from_slice(b);
+    }
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    h
+}
+
+fn padded(b: &[u8]) -> Vec<u8> {
+    let mut v = b.to_vec();
+    v.resize(b.len().next_multiple_of(512), 0);
+    v
+}
+
+/// The members of an archive: name, kind, contents.
+fn members(mut a: &[u8]) -> Vec<(String, crate::tar::Kind, Vec<u8>)> {
+    let mut r = crate::tar::Reader::new(&mut a);
+    let mut out = Vec::new();
+    while let Some(e) = r.next().unwrap() {
+        let mut v = Vec::new();
+        r.all(&mut v).unwrap();
+        assert_eq!(v.len() as u64, e.size);
+        out.push((e.path, e.kind, v));
+    }
+    out
+}
+
+/// What GNU tar -S writes: only the parts that aren't zeros, in each of the
+/// four ways there have been.
+#[test]
+fn tar_files_with_holes() {
+    use crate::tar::Kind;
+    let mut whole = vec![0u8; 3000];
+    whole[1000..1005].copy_from_slice(b"hello");
+    whole[2000..2003].copy_from_slice(b"end");
+    let plain = [header("after", b'0', 1, &[]), padded(b"x")].concat();
+    let pax = |records: &[&str], data: &[u8]| {
+        let mut text = String::new();
+        for r in records {
+            let n = r.len() + 2;
+            text += &format!("{} {r}\n", n + (n + 2).to_string().len());
+        }
+        [header("p", b'x', text.len(), &[]), padded(text.as_bytes()), header("GNUSparseFile.1/s", b'0', data.len(), &[]), padded(data), plain.clone()].concat()
+    };
+    let old = |data: &[u8], size: &[u8]| {
+        let map = b"00000001750\x0000000000005\x0000000003720\x0000000000003\x0000000005670\x0000000000000\x00";
+        [header("s", b'S', data.len(), &[(386, map), (483, size)]), padded(data), plain.clone()].concat()
+    };
+    let with_map = [padded(b"3\n1000\n5\n2000\n3\n3000\n0\n"), b"helloend".to_vec()].concat();
+    let archives = [
+        old(b"helloend", b"00000005670\0"),
+        pax(&["GNU.sparse.name=s", "GNU.sparse.size=3000", "GNU.sparse.numblocks=2", "GNU.sparse.offset=1000", "GNU.sparse.numbytes=5", "GNU.sparse.offset=2000", "GNU.sparse.numbytes=3"], b"helloend"),
+        pax(&["GNU.sparse.size=3000", "GNU.sparse.name=s", "GNU.sparse.map=1000,5,2000,3,3000,0"], b"helloend"),
+        pax(&["GNU.sparse.major=1", "GNU.sparse.minor=0", "GNU.sparse.name=s", "GNU.sparse.realsize=3000"], &with_map),
+    ];
+    for a in archives {
+        assert!(members(&a) == [("s".into(), Kind::File, whole.clone()), ("after".into(), Kind::File, b"x".to_vec())]);
+    }
+    // More than there is, or not in the file.
+    for a in [old(b"helloen", b"00000005670\0"), old(b"helloend", b"00000000670\0")] {
+        let mut a = &a[..];
+        let mut r = crate::tar::Reader::new(&mut a);
+        assert!(matches!(r.next(), Err(crate::tar::ReadError::Bad)));
+        assert_eq!(r.next().unwrap().unwrap().path, "after");
+    }
+}
+
+/// The header has only the start of a long name; if that ends in a slash it
+/// is still a file. Names in Latin-1 stay different.
+#[test]
+fn tar_names() {
+    use crate::tar::Kind;
+    let long = format!("{}/{}", "d".repeat(99), "file");
+    let a = [header("././@LongLink", b'L', long.len() + 1, &[]), padded(format!("{long}\0").as_bytes()), header(&long[..100], b'0', 1, &[]), padded(b"x"), header("old/", b'0', 0, &[]), header("", b'0', 0, &[(0, b"caf\xe9")])].concat();
+    let m = members(&a);
+    assert_eq!((m[0].0.as_str(), m[0].1), (long.as_str(), Kind::File));
+    assert_eq!(m[1].1, Kind::Dir);
+    assert_eq!(m[2].0, "café");
+}

@@ -63,8 +63,13 @@ fn octal(f: &[u8]) -> Option<u64> {
 }
 
 fn cstr(f: &[u8]) -> String {
-    let n = f.iter().position(|&b| b == 0).unwrap_or(f.len());
-    String::from_utf8_lossy(&f[..n]).into_owned()
+    text(&f[..f.iter().position(|&b| b == 0).unwrap_or(f.len())])
+}
+
+/// Names that aren't UTF-8 are from an old Linux, nearly always Latin-1.
+/// (With U+FFFD for each such byte, different names would become the same.)
+fn text(b: &[u8]) -> String {
+    std::str::from_utf8(b).map_or_else(|_| b.iter().map(|&b| b as char).collect(), str::to_string)
 }
 
 fn checksum_ok(h: &[u8]) -> bool {
@@ -91,7 +96,7 @@ fn pax_records(data: &[u8]) -> Vec<(String, String)> {
         }
         let rec = &data[i + sp + 1..i + n - 1];
         if let Some(eq) = rec.iter().position(|&b| b == b'=') {
-            out.push((String::from_utf8_lossy(&rec[..eq]).into_owned(), String::from_utf8_lossy(&rec[eq + 1..]).into_owned()));
+            out.push((text(&rec[..eq]), text(&rec[eq + 1..])));
         }
         i += n;
     }
@@ -144,6 +149,22 @@ impl From<io::Error> for ReadError {
     }
 }
 
+/// A file of which the archive has only what isn't zeros.
+struct Sparse {
+    /// What there is: where it goes, and its size. In order.
+    pieces: std::collections::VecDeque<(u64, u64)>,
+    /// How far the file was read, holes included.
+    at: u64,
+    size: u64,
+}
+
+static ZEROS: [u8; 65536] = [0; 65536];
+
+/// Offsets and sizes in a header of GNU's old kind of sparse file.
+fn pieces(b: &[u8]) -> Option<Vec<(u64, u64)>> {
+    b.chunks_exact(24).take_while(|c| c[0] != 0).map(|c| Some((octal(&c[..12])?, octal(&c[12..])?))).collect()
+}
+
 /// Reads members one after the other.
 pub struct Reader<'a> {
     src: &'a mut dyn Source,
@@ -153,6 +174,8 @@ pub struct Reader<'a> {
     left: u64,
     pad: u64,
     global: Vec<(String, String)>,
+    /// If the member is a file with holes.
+    sparse: Option<Sparse>,
     found: bool,
     /// Go on after blocks of zeros (tar -i).
     pub ignore_zeros: bool,
@@ -160,7 +183,7 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub fn new(src: &'a mut dyn Source) -> Reader<'a> {
-        Reader { src, pos: 0, left: 0, pad: 0, global: Vec::new(), found: false, ignore_zeros: false }
+        Reader { src, pos: 0, left: 0, pad: 0, global: Vec::new(), sparse: None, found: false, ignore_zeros: false }
     }
 
     /// Where the next header is.
@@ -170,6 +193,14 @@ impl<'a> Reader<'a> {
 
     /// The next piece of the contents; empty at their end.
     pub fn data(&mut self) -> Result<&[u8], ReadError> {
+        let hole = self.hole();
+        if hole > 0 {
+            return Ok(&ZEROS[..hole.min(ZEROS.len() as u64) as usize]);
+        }
+        let most = match &self.sparse {
+            Some(s) => s.pieces.front().map_or(0, |(from, n)| from + n - s.at),
+            None => 1 << 30,
+        };
         if self.left == 0 {
             return Ok(&[]);
         }
@@ -177,11 +208,32 @@ impl<'a> Reader<'a> {
         if b.is_empty() {
             return Err(ReadError::Truncated);
         }
-        Ok(&b[..b.len().min(self.left.min(1 << 30) as usize)])
+        Ok(&b[..b.len().min(self.left.min(most) as usize)])
+    }
+
+    /// How many zeros come next that the archive leaves out.
+    pub fn hole(&mut self) -> u64 {
+        let Some(s) = &mut self.sparse else { return 0 };
+        while s.pieces.front().is_some_and(|(from, n)| s.at >= from + n) {
+            s.pieces.pop_front();
+        }
+        s.pieces.front().map_or(s.size, |p| p.0).saturating_sub(s.at)
+    }
+
+    /// Pass over that many of them.
+    pub fn pass(&mut self, n: u64) {
+        if let Some(s) = &mut self.sparse {
+            s.at += n;
+        }
     }
 
     /// `n` bytes of that piece are dealt with.
     pub fn used(&mut self, n: usize) {
+        let hole = self.hole();
+        self.pass(n as u64);
+        if hole > 0 {
+            return;
+        }
         self.src.consume(n);
         self.pos += n as u64;
         self.left -= n as u64;
@@ -190,10 +242,13 @@ impl<'a> Reader<'a> {
     /// The contents, or what is left of them. After an error `v` has what
     /// there was.
     pub fn all(&mut self, v: &mut Vec<u8>) -> Result<(), ReadError> {
-        v.reserve(self.left.min(16 << 20) as usize);
-        while self.left > 0 {
+        v.reserve(self.sparse.as_ref().map_or(self.left, |s| s.size).min(16 << 20) as usize);
+        loop {
             let b = self.data()?;
             let n = b.len();
+            if n == 0 {
+                break;
+            }
             v.extend_from_slice(b);
             self.used(n);
         }
@@ -237,6 +292,7 @@ impl<'a> Reader<'a> {
         let mut long_name: Option<String> = None;
         let mut long_link: Option<String> = None;
         let mut pax: Vec<(String, String)> = Vec::new();
+        self.sparse = None;
         loop {
             let left = std::mem::take(&mut self.left) + std::mem::take(&mut self.pad);
             self.skip(left)?;
@@ -289,12 +345,12 @@ impl<'a> Reader<'a> {
             let mut e = Entry {
                 path,
                 kind: match flag {
-                    b'0' | 0 | b'7' => Kind::File,
+                    b'0' | 0 | b'7' | b'S' => Kind::File,
                     b'1' => Kind::Hardlink,
                     b'2' => Kind::Symlink,
                     b'3' => Kind::CharDev,
                     b'4' => Kind::BlockDev,
-                    b'5' => Kind::Dir,
+                    b'5' | b'D' => Kind::Dir,
                     b'6' => Kind::Fifo,
                     c => Kind::Other(c),
                 },
@@ -309,10 +365,6 @@ impl<'a> Reader<'a> {
                 devmajor: if ustar { octal(&h[329..337]).unwrap_or(0) as u32 } else { 0 },
                 devminor: if ustar { octal(&h[337..345]).unwrap_or(0) as u32 } else { 0 },
             };
-            // Old archives mark directories with a trailing slash.
-            if e.kind == Kind::File && e.path.ends_with('/') {
-                e.kind = Kind::Dir;
-            }
             if let Some(n) = long_name.take() {
                 e.path = n;
             }
@@ -340,14 +392,102 @@ impl<'a> Reader<'a> {
                     _ => {}
                 }
             }
+            // Old archives mark directories with a trailing slash. (Not one
+            // that is only the end of what the header has of a long name.)
+            if e.kind == Kind::File && e.path.ends_with('/') {
+                e.kind = Kind::Dir;
+            }
             // A link's size, if any, is that of what it links to.
             if e.kind == Kind::Hardlink {
                 e.size = 0;
             }
             self.left = e.size;
             self.pad = e.size.wrapping_neg() % BLOCK as u64;
+            if flag == b'S' {
+                self.old_sparse(&h, &mut e)?;
+            } else if e.kind == Kind::File && pax.iter().any(|(k, _)| k.starts_with("GNU.sparse.")) {
+                self.pax_sparse(&pax, &mut e)?;
+            }
             return Ok(Some(e));
         }
+    }
+}
+
+impl Reader<'_> {
+    /// Where the pieces go is in the header and in blocks after it.
+    fn old_sparse(&mut self, h: &[u8; BLOCK], e: &mut Entry) -> Result<(), ReadError> {
+        let mut all = pieces(&h[386..482]).ok_or(ReadError::Bad)?;
+        let mut more = h[482] != 0;
+        while more {
+            let (b, n) = self.block()?;
+            if n < BLOCK {
+                return Err(ReadError::Truncated);
+            }
+            all.extend(pieces(&b[..504]).ok_or(ReadError::Bad)?);
+            more = b[504] != 0;
+        }
+        self.holes(all, octal(&h[483..495]), e)
+    }
+
+    /// The same as extended headers, in one of three versions.
+    fn pax_sparse(&mut self, pax: &[(String, String)], e: &mut Entry) -> Result<(), ReadError> {
+        let num = |s: &str| s.parse::<u64>().map_err(|_| ReadError::Bad);
+        let (mut all, mut size, mut in_data) = (Vec::new(), None, false);
+        for (k, v) in pax {
+            match k.as_str() {
+                "GNU.sparse.name" => e.path = v.clone(),
+                "GNU.sparse.size" | "GNU.sparse.realsize" => size = Some(num(v)?),
+                "GNU.sparse.offset" => all.push((num(v)?, 0)),
+                "GNU.sparse.numbytes" => all.last_mut().ok_or(ReadError::Bad)?.1 = num(v)?,
+                "GNU.sparse.map" => {
+                    let n = v.split(',').filter(|s| !s.is_empty()).map(num).collect::<Result<Vec<_>, _>>()?;
+                    all = n.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                }
+                "GNU.sparse.major" => in_data = num(v)? >= 1,
+                _ => {}
+            }
+        }
+        if in_data {
+            // Lines before the contents: how many pieces, then two for each.
+            let (mut text, mut lines, mut want) = (Vec::new(), 0, None);
+            while want.is_none_or(|w| lines < w) {
+                let (b, n) = self.block()?;
+                if n < BLOCK {
+                    return Err(ReadError::Truncated);
+                }
+                self.left = self.left.checked_sub(BLOCK as u64).ok_or(ReadError::Bad)?;
+                lines += b.iter().filter(|&&c| c == b'\n').count() as u64;
+                text.extend_from_slice(&b);
+                if want.is_none() && lines > 0 {
+                    let first = text.split(|&c| c == b'\n').next().unwrap_or_default();
+                    let count = num(&String::from_utf8_lossy(first))?;
+                    want = Some(count.checked_mul(2).and_then(|n| n.checked_add(1)).ok_or(ReadError::Bad)?);
+                }
+            }
+            let text = String::from_utf8_lossy(&text);
+            let n = text.split('\n').skip(1).take(want.unwrap_or(1) as usize - 1).map(num).collect::<Result<Vec<_>, _>>()?;
+            all = n.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+        }
+        self.holes(all, size, e)
+    }
+
+    fn holes(&mut self, pieces: Vec<(u64, u64)>, size: Option<u64>, e: &mut Entry) -> Result<(), ReadError> {
+        let size = size.ok_or(ReadError::Bad)?;
+        // One after the other, in the file, and as much as there is here.
+        let (mut end, mut sum) = (0u64, 0u64);
+        for (from, n) in &pieces {
+            if *from < end {
+                return Err(ReadError::Bad);
+            }
+            end = from.checked_add(*n).ok_or(ReadError::Bad)?;
+            sum += n;
+        }
+        if end > size || sum != self.left {
+            return Err(ReadError::Bad);
+        }
+        e.size = size;
+        self.sparse = Some(Sparse { pieces: pieces.into(), at: 0, size });
+        Ok(())
     }
 }
 
