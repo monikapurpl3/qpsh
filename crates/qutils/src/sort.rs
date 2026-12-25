@@ -229,7 +229,8 @@ impl Cfg {
 
     #[inline]
     fn ignored(&self, o: &KOpts, c: u8) -> bool {
-        (o.dict && !(c.is_ascii_alphanumeric() || self.blanks[c as usize])) || (o.nonprint && !(0x20..0x7f).contains(&c))
+        // (With both it is -d, which keeps tabs.)
+        if o.dict { !(c.is_ascii_alphanumeric() || self.blanks[c as usize]) } else { o.nonprint && !(0x20..0x7f).contains(&c) }
     }
 
     // -----------------------------------------------------------------------
@@ -266,7 +267,7 @@ impl Cfg {
             Mode::Num => sortable(num_f64(s, &self.blanks)),
             Mode::Gen => gen_pk(s),
             Mode::Human => {
-                let ord = unit_order(s, &self.blanks);
+                let ord = unit_order(s, &self.blanks, k.o.fold);
                 (((ord + 16) as u64) << 58) | (sortable(num_f64(s, &self.blanks)) >> 6)
             }
             Mode::Month => month(s, &self.blanks) as u64,
@@ -318,6 +319,11 @@ impl Cfg {
         (i < a.len()).cmp(&(j < b.len()))
     }
 
+    /// What `-d`, `-i` and `-f` leave of a key.
+    fn filter(&self, s: &[u8], o: &KOpts) -> Vec<u8> {
+        s.iter().filter(|&&c| !self.ignored(o, c)).map(|c| if o.fold { c.to_ascii_uppercase() } else { *c }).collect()
+    }
+
     fn cmp_key(&self, a: &[u8], b: &[u8], k: &Key) -> Ordering {
         let x = self.key_slice(a, k);
         let y = self.key_slice(b, k);
@@ -325,10 +331,11 @@ impl Cfg {
             Mode::Text => self.cmp_text(x, y, &k.o),
             Mode::Num => numcmp(x, y, &self.blanks),
             Mode::Gen => gen_pk(x).cmp(&gen_pk(y)),
-            Mode::Human => unit_order(x, &self.blanks)
-                .cmp(&unit_order(y, &self.blanks))
+            Mode::Human => unit_order(x, &self.blanks, k.o.fold)
+                .cmp(&unit_order(y, &self.blanks, k.o.fold))
                 .then_with(|| numcmp(x, y, &self.blanks)),
             Mode::Month => month(x, &self.blanks).cmp(&month(y, &self.blanks)),
+            Mode::Ver if k.o.filtered() => filevercmp(&self.filter(x, &k.o), &self.filter(y, &k.o)),
             Mode::Ver => filevercmp(x, y),
             Mode::Random => self.hash(x, &k.o).cmp(&self.hash(y, &k.o)).then_with(|| self.cmp_text(x, y, &k.o)),
         };
@@ -476,8 +483,8 @@ fn num_f64(s: &[u8], blanks: &[bool; 256]) -> f64 {
 
 const POW10: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
 
-/// GNU find_unit_order for `-h`.
-fn unit_order(s: &[u8], blanks: &[bool; 256]) -> i32 {
+/// GNU find_unit_order for `-h`; with `-f`, `m` is `M` too.
+fn unit_order(s: &[u8], blanks: &[bool; 256], fold: bool) -> i32 {
     let mut i = 0;
     while i < s.len() && blanks[s[i] as usize] {
         i += 1;
@@ -500,7 +507,7 @@ fn unit_order(s: &[u8], blanks: &[bool; 256]) -> i32 {
         i += 1;
     }
     if maxd > b'0' {
-        let ord = match s.get(i) {
+        let ord = match s.get(i).map(|c| if fold { c.to_ascii_uppercase() } else { *c }).as_ref() {
             Some(b'K') | Some(b'k') => 1,
             Some(b'M') => 2,
             Some(b'G') => 3,
@@ -776,6 +783,7 @@ fn set_opt(o: &mut KOpts, c: char, start: Option<bool>) -> bool {
         'g' => o.mode = Mode::Gen,
         'h' => o.mode = Mode::Human,
         'M' => o.mode = Mode::Month,
+        'V' if o.mode == Mode::Random => {}
         'V' => o.mode = Mode::Ver,
         'R' => o.mode = Mode::Random,
         _ => return false,
@@ -836,16 +844,14 @@ fn parse_key(spec: &str) -> Result<(Key, String), String> {
     Ok((Key { sf: sf - 1, sc, ef, ec, o }, letters))
 }
 
+/// What GNU says about options that can't go together in one key: only one
+/// way to compare numbers or months, and then nothing that leaves out
+/// characters. (`-R` and `-V` can: it is `-R` then.)
 fn incompatible(letters: &str) -> Option<String> {
-    let modes: String = letters.chars().filter(|c| "ghMnRV".contains(*c)).collect::<String>();
-    let mut uniq: Vec<char> = modes.chars().collect();
-    uniq.sort_unstable();
-    uniq.dedup();
-    if uniq.len() > 1 {
-        let s: String = uniq.iter().collect();
-        return Some(format!("options '-{s}' are incompatible"));
-    }
-    None
+    let has = |c: char| letters.contains(c);
+    let orders = "ghMn".chars().filter(|&c| has(c)).count() + "diRV".chars().any(has) as usize;
+    let shown = |c: &char| has(*c) && !(*c == 'i' && has('d'));
+    (orders > 1).then(|| format!("options '-{}' are incompatible", "dfghiMnRV".chars().filter(shown).collect::<String>()))
 }
 
 const L_CHECK: char = '\u{E100}';
@@ -1022,16 +1028,6 @@ pub fn sort(args: &[String], ctx: &mut Ctx) -> i32 {
         }
     }
     let mut files = g.operands();
-    if let Some(m) = incompatible(&gletters) {
-        err(ctx.stderr, prog, m);
-        return 2;
-    }
-    for (_, l) in &keys {
-        if let Some(m) = incompatible(l) {
-            err(ctx.stderr, prog, m);
-            return 2;
-        }
-    }
     if let Some(f0) = files0 {
         if !files.is_empty() {
             usage_err(ctx.stderr, prog, format!("extra operand {}\nfile operands cannot be combined with --files0-from", common::squote(&files[0])));
@@ -1060,11 +1056,15 @@ pub fn sort(args: &[String], ctx: &mut Ctx) -> i32 {
     }
 
     // Keys: inherit global options when a key has none.
+    let mut wrong = None;
     let mut keyv: Vec<Key> = keys
         .into_iter()
-        .map(|(mut k, _)| {
-            if !k.o.any() {
+        .map(|(mut k, letters)| {
+            if k.o.any() {
+                wrong = wrong.take().or_else(|| incompatible(&letters));
+            } else {
                 k.o = gopts;
+                wrong = wrong.take().or_else(|| incompatible(&gletters));
             }
             k
         })
@@ -1075,11 +1075,16 @@ pub fn sort(args: &[String], ctx: &mut Ctx) -> i32 {
         go.rev = false;
         if go.any() {
             go.rev = gopts.rev;
+            wrong = incompatible(&gletters);
             keyv.push(Key { sf: 0, sc: 0, ef: usize::MAX, ec: 0, o: go });
         }
     }
     if keyv.is_empty() && gopts.rev {
         global_rev = true;
+    }
+    if let Some(m) = wrong {
+        err(ctx.stderr, prog, m);
+        return 2;
     }
 
     // Seed for -R.
@@ -1773,6 +1778,11 @@ mod tests {
         // -d / -i
         assert_eq!(s(&["-d"], "b-c\nb+a\n"), "b+a\nb-c\n");
         assert_eq!(s(&["-k1,1d", "-k2"], "a.b 2\nab 1\n"), "ab 1\na.b 2\n");
+        assert_eq!(s(&["-s", "-d", "-i"], "a\tb\na\t\u{1}a\naa\n"), "a\t\u{1}a\na\tb\naa\n");
+        // which also counts for -V, and -f for -h's units
+        assert_eq!(s(&["-s", "-V", "-f"], "b2\nA10\na9\n"), "a9\nA10\nb2\n");
+        assert_eq!(s(&["-s", "-V", "-d"], "a.10\na9\n"), "a9\na.10\n");
+        assert_eq!(s(&["-h", "-f"], "1m\n2K\n3\n"), "3\n2K\n1m\n");
         // per-key fold
         assert_eq!(s(&["-k1f"], "b\nA\na\nB\n"), "A\na\nB\nb\n");
         // -R groups identical keys
@@ -1811,6 +1821,25 @@ mod tests {
         let (c, _, e) = run(sort, &["sort", "-ng"], b"");
         assert_eq!(c, 2);
         assert!(e.contains("incompatible"));
+        // As GNU's 9.5; None: allowed.
+        for (o, wrong) in [
+            ("-R -V", None),
+            ("-f -M", None),
+            ("-d -k1,1n", None),
+            ("-n -g -k1b,1", None),
+            ("-n -g -k1,1", Some("gn")),
+            ("-d -i -n", Some("dn")),
+            ("-i -g -f", Some("fgi")),
+            ("-i -k1,1 -M", Some("iM")),
+            ("-k2b,2Mr -k1,1hV", Some("hV")),
+        ] {
+            let args: Vec<&str> = std::iter::once("sort").chain(o.split(' ')).collect();
+            let (c, out, e) = run(sort, &args, b"a\n");
+            match wrong {
+                None => assert_eq!((c, out.as_str(), e.as_str()), (0, "a\n", ""), "{o}"),
+                Some(w) => assert_eq!((c, e), (2, format!("sort: options '-{w}' are incompatible\n")), "{o}"),
+            }
+        }
         let (c, _, e) = run(sort, &["sort", "-t", "ab"], b"");
         assert_eq!(c, 2);
         assert!(e.contains("multi-character tab"));

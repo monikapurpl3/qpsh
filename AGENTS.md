@@ -34,7 +34,7 @@ not used: it is unreliable).
 | `crates/qawk` | awk |
 | `crates/qarchive` | tar, xz/lzma (liblzma), zstd (libzstd), bzip2 |
 | `crates/qdev` | patch, m4 |
-| `crates/organic` | prefixes, pkg-config, conda-forge client, vcpkg/pixi backends |
+| `crates/organic` | prefixes, pkg-config, conda-forge client, vcpkg/pixi backends, recipes for libraries that neither has (`ports/`) |
 
 Applets are `fn(&[String], &mut qcore::Ctx) -> i32`. Use `Ctx` for stdio,
 the working directory and the environment, never process globals: qpsh
@@ -72,6 +72,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
 * `python -I bench/throughput.py --help` does the same for files of 2 GiB, where
   only the tool's own speed counts. Small calls mostly measure MSYS2's process
   start: don't quote them as a tool's speed.
+* `python -I bench/fuzz.py --help` gives a tool random input and options and
+  compares it with the reference. Only `sort` so far. Speed tests don't find
+  wrong output: run it after changing how a tool works.
 * The real-world check is `qpsh examples/build-ffmpeg.sh msvc` (also
   `clang` and `gcc`). It needs network access and takes a few minutes.
 
