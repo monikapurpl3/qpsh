@@ -1,0 +1,91 @@
+# Builds other people's projects with qpsh and each compiler, and puts the
+# results on the wiki page "Projects".
+name: Projects
+
+on:
+  push:
+    branches: [main]
+    paths: ['crates/**', 'tests/projects/**', 'Cargo.*', '.github/workflows/projects.yml']
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: projects-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qpsh:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --release -p qpsh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: qpsh
+          path: target/release/qpsh.exe
+          retention-days: 7
+
+  build:
+    needs: qpsh
+    runs-on: windows-2025
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang, cl]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: qpsh
+          path: bin
+      - name: Build the projects with ${{ matrix.compiler }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          bin/qpsh.exe tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} | Tee-Object results-${{ matrix.compiler }}.txt
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: results-${{ matrix.compiler }}
+          path: results-${{ matrix.compiler }}.txt
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: logs-${{ matrix.compiler }}
+          path: ${{ runner.temp }}/projects/*.log
+
+  table:
+    needs: build
+    if: always() && needs.build.result != 'skipped' && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: results-*
+          merge-multiple: true
+      - name: Make the table
+        run: |
+          sh tests/projects/table.sh "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" results-*.txt > Projects.md
+          cat Projects.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Put it in the wiki
+        if: github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.wiki.git" wiki
+          cp Projects.md wiki/
+          cd wiki
+          git add Projects.md
+          git diff --cached --quiet && exit
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Projects: results of ${GITHUB_SHA%"${GITHUB_SHA#???????}"}"
+          git push

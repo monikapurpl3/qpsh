@@ -125,13 +125,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return 0;
     }
-    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--agent-guide") {
-        // How AI agents should drive qpsh, matching this build.
-        let _ = std::io::stdout().write_all(include_str!("../../../docs/agents.md").as_bytes());
-        return 0;
-    }
-    if name == "qpsh" && args.get(1).is_some_and(|a| a == "--install") {
-        return install(&args[2..]);
+    if let Some(st) = (name == "qpsh").then(|| own_option(&args)).flatten() {
+        return st;
     }
     // Whatever the name: make.exe starts itself for this.
     if args.len() == 2 && args[1] == "--make-worker" {
@@ -179,11 +174,27 @@ fn real_main(mut args: Vec<String>) -> i32 {
                 shell::exec::flush_pending_io();
                 st
             } else {
-                // Unknown name: behave as the shell.
+                // Unknown name (qpsh-0.2.exe): behave as the shell.
+                if let Some(st) = own_option(&args) {
+                    return st;
+                }
                 sh.set_shell_vars();
                 run_shell_args(&mut sh, &args, true)
             }
         }
+    }
+}
+
+/// What only qpsh has, not another shell it stands in for.
+fn own_option(args: &[String]) -> Option<i32> {
+    match args.get(1)?.as_str() {
+        "--agent-guide" => {
+            // How AI agents should drive qpsh, matching this build.
+            let _ = std::io::stdout().write_all(include_str!("../../../docs/agents.md").as_bytes());
+            Some(0)
+        }
+        "--install" => Some(install(&args[2..])),
+        _ => None,
     }
 }
 

@@ -1,21 +1,10 @@
 # qpsh (qpsh POSIX Shell / formerly Quick POSIX Shell)
 
-**A native POSIX environment for Windows**: a `bash`-compatible shell, GNU
-`make`, the usual Unix tools and a library manager in one program, with no
+**Unix builds on Windows that just work**: a `bash`-compatible shell, GNU
+`make`, the usual Unix tools and a library manager in one native program, with no
 MSYS2 or Cygwin underneath.
 
-Real projects, with the same compiler on the same PC (32 threads):
-
-| | qpsh | MSYS2 |
-|---|---:|---:|
-| FFmpeg 9.1 (MSVC): `configure` | 30 s | 107 s |
-| FFmpeg: `make -j32` | 78 s | 121 s |
-| FFmpeg: `make`, nothing to do | 0.8 s | 2.9 s |
-| xz 5.8 (gcc): `configure` | 17 s | 122 s |
-| sed 4.9 (gcc): `configure` | 56 s | 231 s |
-
-[More numbers](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks): big files, small
-commands, and where MSYS2 is faster.
+[![Projects](https://github.com/monikapurpl3/qpsh/actions/workflows/projects.yml/badge.svg)](https://github.com/monikapurpl3/qpsh/wiki/Projects)
 
 ```
 $ organic add zlib libpng
@@ -24,9 +13,10 @@ $ clang main.c $(pkg-config --cflags --libs libpng zlib)
 $ ./configure && make -j32
 ```
 
-* **Fast.** MSYS2 imitates Unix's `fork()` for every little command; qpsh
-  runs them inside one process. On big files, too, its tools are as fast as GNU's
-  or faster.
+* **Builds real projects** as their own instructions say, with gcc, clang or Visual
+  Studio's `cl`: curl, OpenSSL, SQLite, libvpx, FFmpeg...
+  [The table](https://github.com/monikapurpl3/qpsh/wiki/Projects) is made anew with
+  every change.
 * **No setup.** Run `cl`, clang, gcc or Intel's compilers, and their
   environment is loaded when it's needed.
 * **Libraries included.** `organic add zlib`, and your compiler, CMake,
@@ -35,6 +25,20 @@ $ ./configure && make -j32
   builds work with the compilers, conda-forge, vcpkg and tools that Windows
   already has. [What it is, and what it
   isn't](https://github.com/monikapurpl3/qpsh/wiki#what-it-is-and-what-it-isnt)
+* **Good for AI agents.** One program that runs the bash they write anyway and says
+  what to do when something is missing, with [a guide](docs/agents.md) for them.
+* **Fast.** MSYS2 imitates Unix's `fork()` for every little command; qpsh
+  runs them inside one process.
+
+| the same compiler on the same PC (32 threads) | qpsh | MSYS2 |
+|---|---:|---:|
+| FFmpeg 9.1 (MSVC): `configure` | 30 s | 107 s |
+| FFmpeg: `make -j32` | 78 s | 121 s |
+| FFmpeg: `make`, nothing to do | 0.8 s | 2.9 s |
+| xz 5.8 (gcc): `configure` | 17 s | 122 s |
+
+[More numbers](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks): big files, small
+commands, and where MSYS2 is faster.
 
 ## Install
 

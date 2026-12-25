@@ -414,7 +414,8 @@ impl Interp<'_, '_, '_> {
         };
         if let crate::interp::Place::Field(i) = place {
             // The field exists from here on, also when nothing gets replaced.
-            if i > self.nf() {
+            // (Asking for NF splits the line: not for $0.)
+            if i > 0 && i > self.nf() {
                 self.grow_nf(i);
             }
         }

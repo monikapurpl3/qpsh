@@ -58,6 +58,7 @@
   refused; awk prints `+inf` and `-nan`, reads only those as such, and `sub` on a missing
   field sets `NF`.
 * `[[ $x =~ RE ]]` with an invalid RE has status 2.
+* `--install` works whatever the file is called (`qpsh-new.exe --install`).
 * make: `$(1:$(p))` where `p` holds the `a=b`, and variables in `VPATH`.
 * A program that reads a here-string or here-document leaves the rest for the
   next one.

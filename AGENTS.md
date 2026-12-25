@@ -77,6 +77,10 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   ssh. `python -I bench/fuzzfiles.py` checks `tar` and the compressors against
   Python's, damaged and hostile archives included. Speed tests don't find wrong
   output: run these after changing how a tool works.
+* `python -I bench/profile.py --help` shows with VTune where the time goes in each part, in
+  qpsh and in MSYS2.
+* `.github/workflows/projects.yml` builds the 15 projects of
+  `tests/projects/build.sh` on GitHub after each push and writes the wiki page "Projects".
 * The real-world checks need network access and take a few minutes:
   `qpsh examples/build-ffmpeg.sh msvc` (also `clang` and `gcc`), and
   `qpsh tests/projects/build.sh gcc` (also `clang` and `cl`), which builds 15
