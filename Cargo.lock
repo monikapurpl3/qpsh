@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "organic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qarchive",
  "qcore",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "qarchive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
  "qregex",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "qawk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
  "qregex",
@@ -29,11 +29,11 @@ dependencies = [
 
 [[package]]
 name = "qcore"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "qdev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
  "qregex",
@@ -41,14 +41,14 @@ dependencies = [
 
 [[package]]
 name = "qmake"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
 ]
 
 [[package]]
 name = "qpsh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "organic",
  "qarchive",
@@ -63,11 +63,11 @@ dependencies = [
 
 [[package]]
 name = "qregex"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "qtext"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
  "qregex",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "qutils"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "qcore",
  "qregex",

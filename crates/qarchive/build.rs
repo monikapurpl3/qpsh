@@ -151,7 +151,7 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
             (src, obj)
         })
         .collect();
-    let native = env("CARGO_ENCODED_RUSTFLAGS").is_some_and(|f| f.contains("target-cpu=native"));
+    let cpu = env("CARGO_ENCODED_RUSTFLAGS").and_then(|f| f.split('\x1f').filter_map(|w| w.trim_start_matches("-C").strip_prefix("target-cpu=")).last().map(|c| c.to_string()));
     let avx2 = env("CARGO_CFG_TARGET_FEATURE").is_some_and(|f| f.split(',').any(|f| f == "avx2"));
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -189,11 +189,15 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
                 if tc.clang && name == "qzstd" {
                     c.arg("/clang:-fgnuc-version=11.0");
                 }
-                // For this processor, if the Rust side is.
-                if tc.clang && native {
-                    c.arg("/clang:-march=native");
-                } else if !tc.clang && avx2 {
-                    c.arg("/arch:AVX2");
+                // For the processor that the Rust side is for.
+                match &cpu {
+                    Some(cpu) if tc.clang => {
+                        c.arg(format!("/clang:-march={cpu}"));
+                    }
+                    _ if !tc.clang && avx2 => {
+                        c.arg("/arch:AVX2");
+                    }
+                    _ => {}
                 }
                 c.arg(format!("/Fo{}", obj.display())).arg(src);
                 match c.output() {

@@ -276,3 +276,41 @@ fn links_and_less() {
     drop(t);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// A quiet `configure` shows the line it is at, and removes it again; make
+/// counts recipes that print by themselves (`@echo CC ...`).
+#[test]
+fn progress() {
+    let d = temp("progress");
+    std::fs::write(
+        d.join("configure"),
+        "#!/bin/sh\n# checks\nn=0\nwhile [ $n -lt 24 ]; do\n  n=$((n + 1)); sleep 0.1\ndone\necho found\necho again\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("Makefile"),
+        "Q = @\nall: a.o b.o\n\t@echo linked\n%.o:\n\t$(Q)echo \"CC $@\"\n\t@touch $@\nhelp:\n\t@echo targets: all\n.PHONY: all help\n",
+    )
+    .unwrap();
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0")]);
+    t.send("", "$ ");
+    let s = t.send("./configure\r", "again\r\n");
+    let at = s.find("configure: line 5 of 8").unwrap_or_else(|| panic!("no progress: {s}"));
+    let found = s.find("found\r\n").unwrap();
+    // It is gone before the script's own output.
+    assert!(at < found && s[..found].ends_with("\r<ESC>[K"), "{s:?}");
+    // Not in what goes into a file.
+    let s = t.send("QPSH_PROGRESS=0 ./configure > log; cat log\r", "again\r\n");
+    assert!(!s.contains("line 5 of"), "{s:?}");
+    let s = t.send("make\r", "linked\r\n");
+    assert!(s.contains("CC a.o") && s.contains("[1/3]") && s.contains("[2/3]") && !s.contains("[3/3]"), "{s:?}");
+    let s = t.send("make help; echo end\r", "\nend\r\n");
+    assert!(s.contains("targets: all") && !s.contains("/1]"), "{s:?}");
+    // Piped, make's output is as it always was.
+    let s = t.send("rm *.o; make | cat; echo end\r", "\nend\r\n");
+    assert!(s.contains("\nCC a.o\r\nCC b.o\r\nlinked") && !s.contains("/3]"), "{s:?}");
+    t.send("exit\r", "\n");
+    t.wait();
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}

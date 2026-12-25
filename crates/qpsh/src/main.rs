@@ -6,6 +6,8 @@
 
 mod applets;
 mod autoconf;
+mod cpu;
+mod dlls;
 mod doas;
 mod envimport;
 mod host;
@@ -14,6 +16,7 @@ mod lineedit;
 mod makeworker;
 mod osc;
 mod shell;
+mod status;
 mod sys;
 mod zigcc;
 
@@ -74,6 +77,7 @@ fn prog_name(a0: &str) -> String {
 }
 
 fn real_main(mut args: Vec<String>) -> i32 {
+    cpu::check();
     if args.get(1).is_some_and(|a| a == "--elevated") {
         // Started by `doas` through Windows' consent prompt. (Before the
         // Ctrl-C handler: joining another console removes it.)
@@ -332,7 +336,9 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         if let Some(long) = a.strip_prefix("--") {
             match long {
                 "version" => {
-                    let _ = writeln!(sh.stdout(), "qpsh {VERSION} (x86_64-pc-windows-msvc)");
+                    let commit = env!("QPSH_COMMIT");
+                    let sep = if commit.is_empty() { "" } else { ", " };
+                    let _ = writeln!(sh.stdout(), "qpsh {VERSION} (x86_64-pc-windows-msvc{sep}{commit})");
                     return 0;
                 }
                 "help" => {
@@ -451,6 +457,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         sh.positional = rest[1..].to_vec();
         // A shebang with options (#!/bin/sh -e) applies when run as `sh file`? No:
         // only when executed directly. Plain `sh file` ignores it, like bash.
+        let _following = status::follow(sh, &name, &src);
         return sh.run_script(&src);
     }
     if read_stdin {

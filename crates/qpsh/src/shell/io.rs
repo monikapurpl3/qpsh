@@ -14,12 +14,14 @@ pub struct HandleFd {
     carry: Mutex<Vec<u8>>,
     /// UTF-8 bytes read from the console but not yet consumed.
     rcarry: Mutex<Vec<u8>>,
+    /// Goes before the first thing written to the console.
+    first: Arc<Mutex<String>>,
 }
 
 impl HandleFd {
     pub fn new(h: OwnedHandle) -> HandleFd {
         let console = sys::is_console(sys::raw(&h));
-        HandleFd { h, console, carry: Mutex::new(Vec::new()), rcarry: Mutex::new(Vec::new()) }
+        HandleFd { h, console, carry: Mutex::new(Vec::new()), rcarry: Mutex::new(Vec::new()), first: Default::default() }
     }
     pub fn raw(&self) -> sys::HANDLE {
         sys::raw(&self.h)
@@ -89,6 +91,21 @@ impl Fd {
     }
 }
 
+impl Fd {
+    /// The same console, with `first` before the first thing written to it
+    /// (by any fd that shares `first`). None if it isn't a console.
+    fn console_with(&self, first: &Arc<Mutex<String>>) -> Option<Fd> {
+        match self {
+            Fd::Handle(h) if h.console => {
+                let mut h = HandleFd::new(sys::dup(h.raw()).ok()?);
+                h.first = first.clone();
+                Some(Fd::Handle(Arc::new(h)))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct FdTable {
     pub fds: Vec<Option<Fd>>,
@@ -103,6 +120,21 @@ impl FdTable {
             self.fds.resize(n + 1, None);
         }
         self.fds[n] = fd;
+    }
+    /// Put `first` before the first output to a console on fds 1 and 2.
+    pub fn announce(&mut self, first: &Arc<Mutex<String>>) {
+        let both = matches!((self.get(1), self.get(2)), (Some(a), Some(b)) if a.same(b));
+        if let Some(fd) = self.get(1).and_then(|f| f.console_with(first)) {
+            if both {
+                self.set(2, Some(fd.clone()));
+            }
+            self.set(1, Some(fd));
+        }
+        if !both {
+            if let Some(fd) = self.get(2).and_then(|f| f.console_with(first)) {
+                self.set(2, Some(fd));
+            }
+        }
     }
 }
 
@@ -143,6 +175,7 @@ fn utf8_complete_prefix(b: &[u8]) -> usize {
 }
 
 pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
+    let _quiet = crate::status::active().then(crate::status::output);
     let mut carry = h.carry.lock().unwrap();
     let data: std::borrow::Cow<[u8]> = if carry.is_empty() {
         std::borrow::Cow::Borrowed(buf)
@@ -156,6 +189,9 @@ pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
     // Text that isn't UTF-8 comes from a program writing in the ANSI code
     // page: show it as that rather than as U+FFFD.
     let mut w: Vec<u16> = Vec::with_capacity(done.len());
+    if !done.is_empty() {
+        w.extend(std::mem::take(&mut *h.first.lock().unwrap()).encode_utf16());
+    }
     for chunk in done.utf8_chunks() {
         w.extend(chunk.valid().encode_utf16());
         if !chunk.invalid().is_empty() {
@@ -225,6 +261,7 @@ impl FdReader {
 pub fn read_console(h: &HandleFd, buf: &mut [u8]) -> io::Result<usize> {
     let mut rc = h.rcarry.lock().unwrap();
     if rc.is_empty() {
+        let _quiet = crate::status::active().then(crate::status::input);
         let mut w = vec![0u16; 4096];
         let n = sys::read_console_w(h.raw(), &mut w)?;
         if n == 0 {

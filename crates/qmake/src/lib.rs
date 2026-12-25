@@ -33,6 +33,10 @@ pub struct RunRequest<'a> {
     /// When set, stdout and stderr go here instead of the terminal
     /// (output synchronisation, `-O`).
     pub capture: Option<&'a mut Vec<u8>>,
+    /// The `[n/total]` of a recipe that prints its own line (`@echo CC
+    /// x.o`): goes before the first thing it writes to the terminal,
+    /// which leaves this empty.
+    pub first: Option<&'a std::sync::Arc<std::sync::Mutex<String>>>,
 }
 
 pub trait MakeHost: Send + Sync {

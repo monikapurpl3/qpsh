@@ -141,6 +141,8 @@ struct Job {
     target: String,
     file: Arc<str>,
     progress: String,
+    /// The recipe shows no commands: `progress` goes before what it says.
+    quiet: bool,
     prefix: String,
 }
 
@@ -185,6 +187,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
     } else {
         job.lines.iter().map(|l| (l.text.clone(), l.silent, l.ignore, l.force, l.lineno)).collect()
     };
+    let first = (job.quiet && !job.dry && !job.progress.is_empty()).then(|| Arc::new(std::sync::Mutex::new(job.progress.clone())));
     for (text, silent, ignore, force, lineno) in scripts {
         if qcore::interrupted() {
             return JobResult { status: 130, failed_line: lineno, command: text, output: out };
@@ -210,7 +213,11 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
             shell: &job.shell,
             shellflags: &job.flags,
             capture: if job.sync { Some(&mut cap) } else { None },
+            first: first.as_ref(),
         });
+        if let (Some(f), false) = (&first, cap.is_empty()) {
+            out.extend_from_slice(std::mem::take(&mut *f.lock().unwrap()).as_bytes());
+        }
         out.extend_from_slice(&cap);
         if st != 0 {
             if ignore {
@@ -1413,7 +1420,10 @@ impl Make {
                 if started > total {
                     total = started;
                 }
-                let prog = if progress && lines.iter().any(|l| !l.silent) {
+                // Recipes that print a line of their own (CC x.o) have the
+                // count there; what a phony target says (help) stays as it is.
+                let quiet = lines.iter().all(|l| l.silent);
+                let prog = if progress && !(quiet && g.nodes[id].phony) {
                     let w = total.to_string().len();
                     if color {
                         format!("\x1b[1;34m[{started:>w$}/{total}]\x1b[0m ")
@@ -1442,6 +1452,7 @@ impl Make {
                     target: g.nodes[id].name.clone(),
                     file: recipe_file,
                     progress: prog,
+                    quiet,
                     prefix: prefix.clone(),
                 };
                 g.nodes[id].ran = true;

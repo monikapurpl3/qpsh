@@ -474,6 +474,16 @@ pub fn screen_info(h: HANDLE) -> Option<CONSOLE_SCREEN_BUFFER_INFO> {
     if unsafe { GetConsoleScreenBufferInfo(h, &mut info) } != 0 { Some(info) } else { None }
 }
 
+/// The cursor's column on a console, from 0.
+pub fn cursor_column(h: HANDLE) -> Option<i16> {
+    screen_info(h).map(|i| i.dwCursorPosition.X)
+}
+
+/// Whether a process has ended.
+pub fn has_ended(process: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(process, 0) == 0 }
+}
+
 /// Terminal width of the console attached to `h` (window width).
 pub fn console_width(h: HANDLE) -> Option<usize> {
     let i = screen_info(h)?;

@@ -1,7 +1,10 @@
 # Build qpsh with profile-guided optimization: build it with counters, run
 # bench/train.sh with that, and build it again with what was counted.
 #
-#   qpsh bench/pgo.sh [CARGO BUILD OPTION...]
+#   qpsh bench/pgo.sh [--cpu=NAME] [CARGO BUILD OPTION...]
+#
+# --cpu=x86-64-v3 builds for every processor with AVX2 (Intel since 2013, AMD
+# since 2015) instead of this one's: for programs that others will run.
 #
 # The result is target/pgo/release/qpsh.exe ($CARGO_TARGET_DIR is
 # respected); target/release stays as it is, as Windows can't overwrite a
@@ -22,6 +25,13 @@ if [ ! -f "$tools/llvm-profdata.exe" ]; then
   echo "pgo: getting llvm-profdata (rustup component add llvm-tools)"
   rustup component add llvm-tools
 fi
+case ${1-} in
+--cpu=*)
+  cpu=${1#*=}
+  shift
+  set -- --config "$flags=['-Ctarget-cpu=$cpu']" "$@"
+  ;;
+esac
 build() { cargo build --release -p qpsh --config 'profile.release.lto="thin"' "$@"; }
 
 echo "pgo: 1/3 building with counters"

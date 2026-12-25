@@ -2404,6 +2404,9 @@ impl Shell {
 
     fn run_simple(&mut self, assigns: &[Assign], words: &[Word], redirs: &[Redir], line: u32) -> R {
         self.lineno = line;
+        if crate::status::active() {
+            crate::status::at(self, line);
+        }
         self.cmdsub_status = None;
         self.refresh_libraries();
         // Declaration builtins with array literals: `local a=(x y)`.
@@ -2993,7 +2996,7 @@ impl Shell {
         }
         match lookup::classify_file(path) {
             lookup::FileKind::Native => match self.spawn_external(path, argv) {
-                Ok(child) => self.wait_child(&child, &argv[0]),
+                Ok(child) => self.wait_program(&child, &argv[0], Some(path)),
                 Err(e) => self.spawn_error(&argv[0], &e),
             },
             lookup::FileKind::Batch => {
@@ -3084,6 +3087,11 @@ impl Shell {
     }
 
     pub fn wait_child(&mut self, child: &sys::Child, name: &str) -> i32 {
+        self.wait_program(child, name, None)
+    }
+
+    /// Wait for a program; `exe` is its file, if known.
+    fn wait_program(&mut self, child: &sys::Child, name: &str, exe: Option<&Path>) -> i32 {
         use qcore::signals;
         let before = signals::CONSOLE.count();
         let code = if !signals::can_be_killed() {
@@ -3114,6 +3122,12 @@ impl Shell {
         }
         let (st, msg) = sys::map_exit_code(code);
         if let Some(m) = msg {
+            let dll = exe.filter(|_| code == 0xC0000135).and_then(|e| crate::dlls::missing(e, &lookup::split_path_list(&self.get_str("PATH"))));
+            let m = match dll {
+                Some((dll, None)) => format!("DLL not found: {dll}"),
+                Some((dll, Some(by))) => format!("DLL not found: {dll}, which {by} needs"),
+                None => m.to_string(),
+            };
             self.error(format!("{name}: {m} (exit code 0x{code:08X})"));
         }
         st
@@ -3153,6 +3167,7 @@ impl Shell {
             for a in &iargs {
                 apply_shebang_opt(&mut sh, a);
             }
+            let _following = crate::status::follow(&sh, &name, &src);
             return run_child_shell(self, &mut sh, |sh| sh.run_script(&src));
         }
         // Other interpreter: builtin/applet (awk, sed...) or PATH program.
@@ -3262,7 +3277,14 @@ impl Shell {
             // Ctrl-C isn't for background jobs, nor under trap '' INT.
             new_group: self.starts_job || qcore::signals::shielded(),
         };
+        let follows = crate::status::active() && [1, 2].iter().any(|&n| self.fds.get(n).is_some_and(|f| f.is_console()));
+        if follows {
+            drop(crate::status::output());
+        }
         let r = sys::spawn(&req);
+        if let (true, Ok(c)) = (follows, &r) {
+            crate::status::child(c);
+        }
         drop(keep); // close our pipe ends so EOF propagates
         if threads.is_empty() {
             return r;

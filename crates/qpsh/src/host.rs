@@ -454,7 +454,13 @@ impl qmake::MakeHost for QMakeHost {
                 cap.extend_from_slice(&buf.lock().unwrap());
                 st
             }
-            None => self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, self.fds.clone()),
+            None => {
+                let mut fds = self.fds.clone();
+                if let Some(first) = req.first.filter(|f| !f.lock().unwrap().is_empty()) {
+                    fds.announce(first);
+                }
+                self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, fds)
+            }
         }
     }
 
