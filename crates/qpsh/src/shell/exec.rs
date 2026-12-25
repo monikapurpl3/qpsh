@@ -3122,12 +3122,8 @@ impl Shell {
         }
         let (st, msg) = sys::map_exit_code(code);
         if let Some(m) = msg {
-            let dll = exe.filter(|_| code == 0xC0000135).and_then(|e| crate::dlls::missing(e, &lookup::split_path_list(&self.get_str("PATH"))));
-            let m = match dll {
-                Some((dll, None)) => format!("DLL not found: {dll}"),
-                Some((dll, Some(by))) => format!("DLL not found: {dll}, which {by} needs"),
-                None => m.to_string(),
-            };
+            let why = exe.filter(|_| matches!(code, 0xC0000135 | 0xC0000139)).and_then(|e| crate::dlls::problem(e, &lookup::split_path_list(&self.get_str("PATH"))));
+            let m = why.as_deref().unwrap_or(m);
             self.error(format!("{name}: {m} (exit code 0x{code:08X})"));
         }
         st

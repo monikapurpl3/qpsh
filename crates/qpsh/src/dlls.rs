@@ -1,13 +1,20 @@
-//! Which DLL is missing? Windows only says that one is
-//! (STATUS_DLL_NOT_FOUND), so look the program's imports up as its loader
-//! does: next to the program, in Windows, on PATH.
+//! Why can't a program start? Windows only says that a DLL is missing
+//! (STATUS_DLL_NOT_FOUND) or lacks a function (STATUS_ENTRYPOINT_NOT_FOUND),
+//! so look the program's imports up as its loader does: next to the
+//! program, in Windows, on PATH.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// The DLLs a program or DLL names in its import table, and whether it is
-/// a 32-bit one.
-fn imports(file: &[u8]) -> Option<(Vec<String>, bool)> {
+/// What a program or DLL needs from which DLLs, and has for others.
+struct Image {
+    needs: Vec<(String, Vec<String>)>,
+    has: HashSet<String>,
+    /// A 32-bit one.
+    narrow: bool,
+}
+
+fn image(file: &[u8]) -> Option<Image> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(file.get(at..at + 2)?.try_into().ok()?) as usize);
     let u32_at = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize);
     let pe = u32_at(0x3c)?;
@@ -24,52 +31,83 @@ fn imports(file: &[u8]) -> Option<(Vec<String>, bool)> {
             (start..start + len).contains(&rva).then(|| rva - start + raw)
         })
     };
-    let mut names = Vec::new();
-    // The second data directory.
-    let rva = u32_at(optional + if narrow { 96 } else { 112 } + 8)?;
-    let mut at = if rva == 0 { return Some((names, narrow)) } else { offset(rva)? };
+    let text = |rva: usize| {
+        let t = file.get(offset(rva)?..)?;
+        let end = t.iter().take(8192).position(|&c| c == 0)?;
+        Some(String::from_utf8_lossy(&t[..end]).into_owned())
+    };
+    let mut it = Image { needs: Vec::new(), has: HashSet::new(), narrow };
+    // The first two data directories: exports and imports.
+    let directory = optional + if narrow { 96 } else { 112 };
+    let (exports, imports) = (u32_at(directory)?, u32_at(directory + 8)?);
+    if exports != 0 {
+        let at = offset(exports)?;
+        let names = u32_at(at + 32)?;
+        for n in 0..u32_at(at + 24)? {
+            it.has.insert(text(u32_at(offset(names)? + 4 * n)?)?);
+        }
+    }
+    let mut at = if imports == 0 { return Some(it) } else { offset(imports)? };
     loop {
         let name = u32_at(at + 12)?;
         if name == 0 {
-            return Some((names, narrow));
+            return Some(it);
         }
-        let text = file.get(offset(name)?..)?;
-        let end = text.iter().take(260).position(|&c| c == 0)?;
-        names.push(String::from_utf8_lossy(&text[..end]).into_owned());
+        let mut functions = Vec::new();
+        let mut f = offset(Some(u32_at(at)?).filter(|&t| t != 0).or(u32_at(at + 16))?)?;
+        loop {
+            let (rva, high) = (u32_at(f)?, if narrow { 0 } else { u32_at(f + 4)? });
+            if rva == 0 && high == 0 {
+                break;
+            }
+            // By number if the highest bit is set.
+            if (if narrow { rva } else { high }) >> 31 == 0 {
+                functions.push(text(rva + 2)?);
+            }
+            f += if narrow { 4 } else { 8 };
+        }
+        it.needs.push((text(name)?, functions));
         at += 20;
     }
 }
 
-/// The first DLL that `program` can't find with these folders on PATH, and
-/// the DLL that needs it if it isn't the program itself.
-pub fn missing(program: &Path, path: &[String]) -> Option<(String, Option<String>)> {
-    let read = |p: &Path| imports(&std::fs::read(p).ok()?);
-    let (names, narrow) = read(program)?;
+/// What keeps `program` from starting with these folders on PATH: a DLL
+/// that isn't there, or one that lacks a function, and who needs it.
+pub fn problem(program: &Path, path: &[String]) -> Option<String> {
+    let read = |p: &Path| image(&std::fs::read(p).ok()?);
+    let first = read(program)?;
     let windows = PathBuf::from(std::env::var_os("SystemRoot")?);
-    let system = windows.join(if narrow { "SysWOW64" } else { "System32" });
+    let system = windows.join(if first.narrow { "SysWOW64" } else { "System32" });
     let own = program.parent()?.to_path_buf();
     let dirs: Vec<PathBuf> = [own, system.clone(), windows].into_iter().chain(path.iter().map(PathBuf::from)).collect();
-    let mut seen = HashSet::new();
-    let mut todo: Vec<(Vec<String>, Option<String>)> = vec![(names, None)];
-    while let Some((names, by)) = todo.pop() {
-        for n in names {
-            let l = n.to_ascii_lowercase();
+    let mut seen: HashMap<String, (PathBuf, HashSet<String>)> = HashMap::new();
+    let mut todo = vec![(first.needs, String::new())];
+    let mut lacking = None;
+    while let Some((needs, by)) = todo.pop() {
+        for (dll, functions) in needs {
+            let l = dll.to_ascii_lowercase();
             // api-ms-win-*.dll are names for parts of Windows, not files.
-            if l.starts_with("api-ms-") || l.starts_with("ext-ms-") || !seen.insert(l) {
+            if l.starts_with("api-ms-") || l.starts_with("ext-ms-") {
                 continue;
             }
-            match dirs.iter().find(|d| d.join(&n).is_file()) {
-                None => return Some((n, by)),
-                Some(d) if *d != system => {
-                    if let Some((more, _)) = read(&d.join(&n)) {
-                        todo.push((more, Some(n)));
-                    }
+            if !seen.contains_key(&l) {
+                let Some(d) = dirs.iter().find(|d| d.join(&dll).is_file()) else {
+                    return Some(format!("DLL not found: {dll}{by}"));
+                };
+                let file = d.join(&dll);
+                let Some(i) = read(&file) else { continue };
+                if *d != system {
+                    todo.push((i.needs, format!(", which {dll} needs")));
                 }
-                _ => {}
+                seen.insert(l.clone(), (file, i.has));
+            }
+            let (file, has) = &seen[&l];
+            if let Some(f) = functions.iter().find(|f| lacking.is_none() && !has.contains(*f)) {
+                lacking = Some(format!("DLL of another version: {} has no {f}{by}", qcore::display_path(file)));
             }
         }
     }
-    None
+    lacking
 }
 
 #[cfg(test)]
@@ -80,9 +118,10 @@ mod tests {
     fn what_is_missing() {
         let me = std::env::current_exe().unwrap();
         let file = std::fs::read(&me).unwrap();
-        let (names, narrow) = imports(&file).unwrap();
-        assert!(!narrow && names.iter().any(|n| n.eq_ignore_ascii_case("kernel32.dll")), "{names:?}");
-        assert_eq!(missing(&me, &[]), None);
+        let it = image(&file).unwrap();
+        let names: Vec<String> = it.needs.iter().map(|n| n.0.clone()).collect();
+        assert!(!it.narrow && names.iter().any(|n| n.eq_ignore_ascii_case("kernel32.dll")), "{names:?}");
+        assert_eq!(problem(&me, &[]), None);
         // The same program, wanting a DLL that isn't there.
         let d = std::env::temp_dir().join(format!("qpsh-dlls-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -92,9 +131,16 @@ mod tests {
             bad[i..i + 8].copy_from_slice(b"nothere1");
         }
         std::fs::write(d.join("x.exe"), &bad).unwrap();
-        assert_eq!(missing(&d.join("x.exe"), &[]), Some(("nothere1.dll".into(), None)));
+        assert_eq!(problem(&d.join("x.exe"), &[]), Some("DLL not found: nothere1.dll".into()));
+        // Or a function that its DLL hasn't.
+        let mut bad = file.clone();
+        let at = bad.windows(12).position(|w| w == b"\0CloseHandle").unwrap();
+        bad[at + 1..at + 6].copy_from_slice(b"Avoid");
+        std::fs::write(d.join("y.exe"), &bad).unwrap();
+        let p = problem(&d.join("y.exe"), &[]).unwrap().to_lowercase();
+        assert!(p.starts_with("dll of another version: c:/windows/system32/kernel32.dll has no avoidhandle"), "{p}");
         std::fs::remove_dir_all(&d).unwrap();
         // Not a program, or half of one.
-        assert!(imports(b"MZ").is_none() && imports(b"").is_none() && (1..40).all(|i| imports(&file[..i * 50]).is_none()));
+        assert!(image(b"MZ").is_none() && image(b"").is_none() && (1..40).all(|i| image(&file[..i * 50]).is_none()));
     }
 }

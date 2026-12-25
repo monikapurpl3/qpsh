@@ -21,7 +21,8 @@
 * `sort`: `-f`, `-d` and `-i` count for `-V`, and `-f` for the units of `-h`; `-d`
   with `-i` keeps tabs; options that exclude each other are refused as in GNU's.
 * When a program can't start because of a missing DLL, qpsh says which:
-  `./ffmpeg: DLL not found: uavs3d.dll`.
+  `./ffmpeg: DLL not found: uavs3d.dll`. The same when a DLL of another version
+  comes first on `PATH`.
 * `qpsh.exe` has version information, and says so instead of crashing when it was
   built for a newer processor than the one it runs on.
 
