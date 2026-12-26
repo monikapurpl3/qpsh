@@ -43,9 +43,9 @@ commands, and where MSYS2 is faster.
 
 ## Install
 
-There are no ready-made binaries: qpsh is optimized for the exact processor
-it's built on. Building your own is easy. With Git, [Rust](https://rustup.rs)
-and Visual Studio's C++ tools installed:
+There are no ready-made binaries yet, but building your own is easy. It needs a
+processor with AVX2 (Intel since 2013, AMD since 2015). With Git,
+[Rust](https://rustup.rs) and Visual Studio's C++ tools installed:
 
 ```powershell
 git clone https://github.com/monikapurpl3/qpsh
@@ -80,6 +80,11 @@ rest, such as Windows Terminal and a build that is 5 to 6% faster still.
   `qpsh --agent-guide`.
 
   This project was made in love and hatred towards MSYS2 and POSIX ❤️‍🩹
+
+## Code signing policy
+
+[How releases are built and signed](docs/code-signing.md), who approves them, and when
+qpsh goes online.
 
 ## License
 

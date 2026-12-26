@@ -1,6 +1,6 @@
 //! Fast byte-search primitives: `memchr` family, `memrchr`, `count` and a
 //! substring [`Finder`] (SIMD "packed pair" search). Uses AVX2 when the crate
-//! is compiled with it (`-C target-cpu=native`), SSE2 otherwise on x86_64,
+//! is compiled with it (`-C target-cpu=x86-64-v3`), SSE2 otherwise on x86_64,
 //! and portable scalar code elsewhere.
 
 #[cfg(target_arch = "x86_64")]

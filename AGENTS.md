@@ -50,6 +50,12 @@ cargo test -p qpsh --test make            # 93 cases recorded from GNU make 4.4.
 cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activation
 ```
 
+* Every build is for x86-64-v3 (`.cargo/config.toml`): AVX2 may be used everywhere, and
+  what newer processors have only after `is_x86_feature_detected!`.
+* `.github/workflows/release.yml`, started by hand, builds qpsh with a profile, tests it and
+  makes the draft of a release with the version of `Cargo.toml` and its part of
+  `CHANGELOG.md`. Publishing the draft is for the project's owner. `packaging/` has what
+  goes into the archive.
 * If a qpsh you built is running, Windows can't overwrite it: build into
   another folder with `CARGO_TARGET_DIR`.
 * Keep the build at **zero warnings**.

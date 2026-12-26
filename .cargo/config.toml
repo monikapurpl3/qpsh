@@ -1,2 +1,7 @@
+# For every processor with AVX2 (Intel since 2013, AMD since 2015). That's as fast
+# as a build for this PC's own: what newer ones have besides, such as SHA
+# instructions, is looked for while qpsh runs. To build for this PC only:
+#
+#   cargo build --release -p qpsh --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-cpu=native']"
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=native", "-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]

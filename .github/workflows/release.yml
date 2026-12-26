@@ -1,0 +1,126 @@
+# Builds qpsh for other PCs and makes the draft of a release from it. A draft is
+# only seen by the project's members; publishing it on GitHub makes the tag.
+#
+# qpsh.exe is signed if the repository has the variable SIGNPATH_ORGANIZATION_ID
+# and the secret SIGNPATH_API_TOKEN. See docs/code-signing.md.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact: ${{ steps.exe.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release -p qpsh
+      - name: Build it again with a profile
+        run: target/release/qpsh.exe bench/pgo.sh
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+      - name: Collect
+        id: version
+        shell: pwsh
+        run: |
+          $exe = 'target/pgo/release/qpsh.exe'
+          $v = (Get-Item $exe).VersionInfo.ProductVersion
+          "version=$v" >> $env:GITHUB_OUTPUT
+          & $exe --version
+          & $exe packaging/notices.sh notices
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          mkdir out > $null
+          cp $exe out/
+      - uses: actions/upload-artifact@v7
+        id: exe
+        with:
+          name: qpsh-exe
+          path: out/qpsh.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: notices
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: windows-2025
+    # (Someone has to approve each signature.)
+    timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: qpsh-exe
+          path: exe
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: notices
+      - name: Sign
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: qpsh
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.artifact }}
+          wait-for-completion-timeout-in-seconds: 18000
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(needs.build.outputs.version) }}
+      - name: Pack
+        shell: pwsh
+        env:
+          SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          $name = "qpsh-$env:VERSION-windows-x64"
+          $from = 'exe/qpsh.exe'
+          if ($env:SIGNED -eq 'true') {
+            $from = 'signed/qpsh.exe'
+            $s = Get-AuthenticodeSignature $from
+            if ($s.Status -ne 'Valid') { throw "qpsh.exe's signature: $($s.Status)" }
+          }
+          mkdir "pack/$name" > $null
+          cp $from "pack/$name/"
+          cp -Recurse notices/* "pack/$name/"
+          (Get-Content -Raw packaging/README.txt).Replace('@VERSION@', $env:VERSION) | Set-Content -NoNewline "pack/$name/README.txt"
+          mkdir release > $null
+          Compress-Archive "pack/$name" "release/$name.zip"
+          $sum = (Get-FileHash "release/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$sum  $name.zip`n" | Set-Content -NoNewline release/SHA256SUMS
+          & "pack/$name/qpsh.exe" packaging/notes.sh $env:VERSION $env:SIGNED > notes.md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cat notes.md >> $env:GITHUB_STEP_SUMMARY
+          tree /f pack; cat release/SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release/*.zip
+      - name: Make the draft
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = "v$env:VERSION"
+          $draft = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($draft -eq 'false') { throw "$tag is released already: raise the version in Cargo.toml" }
+          if ($draft -eq 'true') { gh release delete $tag --yes }
+          gh release create $tag --draft --target $env:GITHUB_SHA --title "qpsh $env:VERSION" --notes-file notes.md (Get-ChildItem release).FullName
+          exit $LASTEXITCODE

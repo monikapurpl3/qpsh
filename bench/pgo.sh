@@ -3,8 +3,8 @@
 #
 #   qpsh bench/pgo.sh [--cpu=NAME] [CARGO BUILD OPTION...]
 #
-# --cpu=x86-64-v3 builds for every processor with AVX2 (Intel since 2013, AMD
-# since 2015) instead of this one's: for programs that others will run.
+# It's for every processor with AVX2 (Intel since 2013, AMD since 2015), as an
+# ordinary build is. --cpu=native builds for this PC's only.
 #
 # The result is target/pgo/release/qpsh.exe ($CARGO_TARGET_DIR is
 # respected); target/release stays as it is, as Windows can't overwrite a

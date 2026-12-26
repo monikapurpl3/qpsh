@@ -145,10 +145,11 @@ mod tests {
         }
         std::fs::write(d.join("x.exe"), &bad).unwrap();
         assert_eq!(problem(&d.join("x.exe"), &[]), Some("DLL not found: nothere1.dll".into()));
-        // Or a function that its DLL hasn't.
+        // Or a function that its DLL hasn't. (All of them: one is this test's own text.)
         let mut bad = file.clone();
-        let at = bad.windows(12).position(|w| w == b"\0CloseHandle").unwrap();
-        bad[at + 1..at + 6].copy_from_slice(b"Avoid");
+        while let Some(at) = bad.windows(12).position(|w| w == b"\0CloseHandle") {
+            bad[at + 1..at + 6].copy_from_slice(b"Avoid");
+        }
         std::fs::write(d.join("y.exe"), &bad).unwrap();
         let p = problem(&d.join("y.exe"), &[]).unwrap().to_lowercase();
         assert!(p.starts_with("dll of another version: c:/windows/system32/kernel32.dll has no avoidhandle"), "{p}");

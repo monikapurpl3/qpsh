@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What SignPath may sign: qpsh.exe, and only with qpsh's name and the version
+     that .github/workflows/release.yml asks for. This is for the project's
+     "Artifact configuration" on signpath.io, which has no way to read it from here. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="qpsh.exe" product-name="qpsh" product-version="${version}" original-filename="qpsh.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

@@ -1,6 +1,6 @@
 //! Does this processor have what the compiler was told it has? A build for
-//! another one (`target-cpu=native` of a newer PC, or x86-64-v3) would end
-//! at its first unknown instruction, without a word.
+//! another one (x86-64-v3 on a PC without AVX2, or `target-cpu=native` of a
+//! newer PC) would end at its first unknown instruction, without a word.
 
 use std::arch::x86_64::{__cpuid_count, _xgetbv};
 
@@ -62,7 +62,7 @@ pub fn check() {
 mod tests {
     #[test]
     fn runs_here() {
-        // The tests are built for this PC.
+        // The tests are built for x86-64-v3, or for this PC.
         assert_eq!(super::missing(), None);
     }
 }

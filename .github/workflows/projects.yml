@@ -23,8 +23,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      # (For any processor with AVX2: the jobs below run on other PCs.)
-      - run: cargo build --release -p qpsh --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-cpu=x86-64-v3']"
+      - run: cargo build --release -p qpsh
       - uses: actions/upload-artifact@v7
         with:
           name: qpsh

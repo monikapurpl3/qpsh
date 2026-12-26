@@ -45,6 +45,9 @@
 * `wc`, `tr` and `base64` work on 32 bytes at a time.
 * make keeps its threads for the next recipes, and doesn't run `@:`, as GNU's doesn't.
 
+* qpsh is built for every processor with AVX2 (x86-64-v3), not only for the one it is
+  built on, and is as fast. A copy works on other PCs now.
+
 **Shell**
 
 * `[ -p /dev/stdin ]` tells whether something is piped into the script.
