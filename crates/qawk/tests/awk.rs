@@ -105,7 +105,13 @@ fn tmpdir() -> PathBuf {
     d
 }
 
+/// With the stack that qpsh gives its tools: a test has 2 MB, which is too little
+/// for deep recursion in a build without optimization.
 fn run_in(dir: &std::path::Path, args: &[&str], input: &str) -> (i32, String, String) {
+    std::thread::scope(|s| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, || run_here(dir, args, input)).unwrap().join().unwrap())
+}
+
+fn run_here(dir: &std::path::Path, args: &[&str], input: &str) -> (i32, String, String) {
     let out = Shared::default();
     let mut stdout = out.clone();
     let mut stderr: Vec<u8> = Vec::new();

@@ -112,27 +112,40 @@ impl Drop for Terminal {
 }
 
 /// The lines on a screen of 60 columns after `out`, which has only what
-/// the line editor uses.
+/// the line editor uses, or a Windows that redraws the screen itself.
 fn show(out: &str) -> Vec<String> {
     let mut rows: Vec<Vec<char>> = vec![Vec::new()];
-    let (mut r, mut c) = (0, 0);
+    let (mut r, mut c): (usize, usize) = (0, 0);
     let mut it = out.replace("\x1b\\", "\x07").replace("<ST>", "\x07").replace("<BEL>", "\x07").replace("<OSC>", "\x1b]").replace("<ESC>", "\x1b").chars().collect::<Vec<_>>().into_iter();
     while let Some(ch) = it.next() {
         match ch {
             '\r' => c = 0,
             '\n' => r += 1,
+            '\x08' => c = c.min(59).saturating_sub(1),
             '\x1b' => match it.next() {
                 Some(']') => while it.next().is_some_and(|x| x != '\x07') {},
                 _ => {
                     let mut n = String::new();
                     let end = loop {
                         match it.next().unwrap() {
-                            x @ ('0'..='9' | '?') => n.push(x),
+                            x @ ('0'..='9' | '?' | ';') => n.push(x),
                             x => break x,
                         }
                     };
                     let k = n.parse().unwrap_or(1);
+                    rows.resize_with(rows.len().max(r + 1), Vec::new);
                     match end {
+                        'H' => {
+                            let (y, x) = n.split_once(';').unwrap_or((&n, "1"));
+                            (r, c) = (y.parse().unwrap_or(1) - 1, x.parse().unwrap_or(1) - 1);
+                        }
+                        'G' => c = k - 1,
+                        'D' => c = c.min(59).saturating_sub(k),
+                        'K' => rows[r].truncate(c),
+                        'X' => {
+                            let end = rows[r].len().min(c + k);
+                            rows[r].iter_mut().take(end).skip(c).for_each(|x| *x = ' ');
+                        }
                         'A' => r -= k,
                         'B' => r += k,
                         'C' => c = (c + k).min(59),
@@ -159,6 +172,9 @@ fn show(out: &str) -> Vec<String> {
         }
         rows.resize_with(rows.len().max(r + 1), Vec::new);
     }
+    while rows.len() > r + 1 && rows.last().is_some_and(|l| l.iter().all(|x| *x == ' ')) {
+        rows.pop();
+    }
     let mut v: Vec<String> = rows.into_iter().map(|l| l.into_iter().collect::<String>().trim_end().to_string()).collect();
     v.push(format!("cursor {r},{c}"));
     v
@@ -172,8 +188,29 @@ fn temp(name: &str) -> std::path::PathBuf {
 
 const READY: &str = "\x1b]133;B\x1b\\";
 
+/// Does Windows draw the screen anew for the terminal, as it did until 2025? The
+/// tests that look at each byte are for a Windows that passes on what qpsh writes.
+fn redrawn() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let d = temp("redrawn");
+        let mut t = Terminal::start(&d, &[("PS1", "$ ")]);
+        // (Its 25 lines, though qpsh has written one.)
+        let r = t.send("", READY).matches("\r\n").count() > 10;
+        drop(t);
+        let _ = std::fs::remove_dir_all(&d);
+        if r {
+            eprintln!("skipped: this Windows redraws what a program writes to a terminal");
+        }
+        r
+    })
+}
+
 #[test]
 fn title_and_marks() {
+    if redrawn() {
+        return;
+    }
     let d = temp("title");
     let mut t = Terminal::start(&d, &[("PS1", "$ "), ("PS0", "[start]"), ("QPSH_TITLE", "T \\W")]);
     let place = |p: &std::path::Path| {
@@ -261,6 +298,9 @@ fn editing() {
 /// through of a file's.
 #[test]
 fn links_and_less() {
+    if redrawn() {
+        return;
+    }
     let d = temp("links");
     std::fs::write(d.join("a b.txt"), "x \x1b]8;;http://x/\x1b\\link\x1b]8;;\x1b\\ \x1b[31mred\x1b[m \x1b]0;evil\x07 end\n".repeat(60)).unwrap();
     let mut t = Terminal::start(&d, &[("PS1", "$ "), ("LESS", "")]);
@@ -281,6 +321,9 @@ fn links_and_less() {
 /// counts recipes that print by themselves (`@echo CC ...`).
 #[test]
 fn progress() {
+    if redrawn() {
+        return;
+    }
     let d = temp("progress");
     std::fs::write(
         d.join("configure"),
@@ -319,6 +362,9 @@ fn progress() {
 /// when it comes, not when its input ends.
 #[test]
 fn filters_show_lines_at_once() {
+    if redrawn() {
+        return;
+    }
     let d = temp("filters");
     let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0")]);
     t.send("", "$ ");
