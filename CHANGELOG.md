@@ -12,6 +12,7 @@
   options are for GNU's. qpsh translates those (`-Wl,--nxcompat`,
   `--out-implib` and the like). FFmpeg builds with gcc, clang,
   `cl`, `clang-cl`, Intel's icx, llvm-mingw and zig.
+* `--toolchain=msvc --cc=icx-cl`, where Microsoft's `link` has to find Intel's libraries.
 * The same for libtool with clang, for `cl -c -o x.o x.c`, which make's built-in
   rules write, and for C++11 options where Microsoft's headers need C++14.
 * `configure` scripts made by autoconf no longer decide that clang and `cl` have no

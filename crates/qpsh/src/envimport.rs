@@ -358,7 +358,11 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
         let s = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
         s.contains("\\microsoft visual studio\\") || s.contains("\\vc\\tools\\msvc\\") || s.contains("\\windows kits\\")
     });
-    if ((msvc_tool && (path.is_none() || in_vs)) || clang_native || finds_compiler) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
+    let msvc = msvc_tool && (path.is_none() || in_vs);
+    // What Intel's compiler made needs its libraries: once it has run here, its
+    // environment, which has Microsoft's in it, is the one for `link` as well.
+    let intel = intel || (msvc && lib_unset && NOTED_ONEAPI.load(Ordering::Relaxed));
+    if !intel && (msvc || clang_native || finds_compiler) && lib_unset && !VS_FAILED.load(Ordering::Relaxed) {
         let st = vsenv(sh, &["-q".to_string()]);
         if st != 0 {
             VS_FAILED.store(true, Ordering::Relaxed);
