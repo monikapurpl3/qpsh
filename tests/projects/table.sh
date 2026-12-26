@@ -17,7 +17,7 @@ awk '
         version[$1] = $2
         made[$1] = NF > 6 ? $3 " " $4 : $3
         r = $(NF - 1)
-        cell[$1, $(NF - 2)] = r == "ok" ? "✅ " $NF : r == "-" ? "–" : "❌"
+        cell[$1, $(NF - 2)] = r == "ok" ? "✅ " $NF : r == "skipped" ? "–" : "❌"
     }
     END {
         print "| project | version | build system | gcc | clang | cl |\n|---|---|---|---:|---:|---:|"

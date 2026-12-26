@@ -325,15 +325,15 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     let msvc_tool = matches!(base.as_str(), "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname" | "msbuild");
     // Build tools that look for the compiler on PATH themselves (CMake's
     // Makefile and Ninja generators, Meson, Ninja running cl).
-    // nvcc only works with cl.
-    let build_tool = matches!(base.as_str(), "cmake" | "meson" | "ninja" | "nvcc") && path.is_some();
+    // nvcc only works with cl, and jom is an nmake with several jobs.
+    let build_tool = matches!(base.as_str(), "cmake" | "meson" | "ninja" | "nvcc" | "jom") && path.is_some();
     // These find the compiler without any environment, but clang-cl and
     // lld-link take INCLUDE and LIB for a complete one when they are set:
     // with only organic's folders there, the C runtime would be missing.
     let reads_include = matches!(base.as_str(), "cargo" | "rustc") && path.is_some() && sh.get("INCLUDE").is_some_and(|v| !v.trim().is_empty());
     // They get the environment of the compiler they will use: with CC=icx
     // Intel's, and none for gcc.
-    let finds_compiler = (build_tool || reads_include) && (base == "nvcc" || !organic::family_from(&sh.cwd, &family_env(sh)).0.mingw());
+    let finds_compiler = (build_tool || reads_include) && (matches!(base.as_str(), "nvcc" | "jom") || !organic::family_from(&sh.cwd, &family_env(sh)).0.mingw());
     let is_intel = |b: &str| matches!(b, "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp");
     if build_tool {
         let named = ["CC", "CXX", "FC"].iter().filter_map(|k| sh.get(k)).find_map(|v| v.split_whitespace().map(|w| w.trim_end_matches(".exe")).find(|w| is_intel(w)).map(|w| w.to_string()));
@@ -416,6 +416,22 @@ pub fn keeps_gcc(sh: &mut Shell, argv: &[String]) -> bool {
         return false;
     }
     ["gcc", "g++"].iter().all(|c| crate::shell::lookup::find_in_path(sh, c).is_some())
+}
+
+/// Meson with LLVM's clang for Microsoft's libraries, and no word on the linker:
+/// is LLVM's there? Meson makes thin archives with llvm-ar, and Microsoft's
+/// linker, which some versions of clang start, can't read them.
+pub fn meson_wants_lld(sh: &mut Shell, argv: &[String]) -> bool {
+    let meson = |a: &String| a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase().starts_with("meson");
+    if !argv.iter().take(3).any(meson) || !configures(argv) || ["CC_LD", "CXX_LD"].iter().any(|k| sh.get(k).is_some_and(|v| !v.is_empty())) {
+        return false;
+    }
+    let Some(cc) = sh.get("CC").filter(|c| !c.contains(' ')) else { return false };
+    let stem = cc.rsplit(['/', '\\']).next().unwrap_or(&cc).to_ascii_lowercase();
+    if stem.trim_end_matches(".exe") != "clang" || organic::toolchain::of_compiler(&cc, &family_env(sh)) != Some(organic::Family::Msvc) {
+        return false;
+    }
+    crate::shell::lookup::find_in_path(sh, &cc).is_some_and(|p| qcore::is_file(&p.with_file_name("lld-link.exe")))
 }
 
 struct Opts {

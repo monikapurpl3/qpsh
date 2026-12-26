@@ -32,6 +32,19 @@ case " `echo "$CC" | tr '\\' /` " in
   : "${ac_cv_prog_cc_c11=}" "${ac_cv_prog_cc_c99=}" "${ac_cv_prog_cc_c89=}" ;;
 esac
 
+# The tools that are part of qpsh. configure looks for files in $PATH and would
+# take Git's or w64devkit's, which start a program each time, and a folder with
+# a space in its name ("C:/Program Files/Git/usr/bin/sed") breaks it.
+test -z "$SED" && : "${ac_cv_path_SED=/usr/bin/sed}" "${lt_cv_path_SED=/usr/bin/sed}"
+test -z "$GREP" && : "${ac_cv_path_GREP=/usr/bin/grep}"
+test -z "$EGREP" && : "${ac_cv_path_EGREP=/usr/bin/grep -E}"
+test -z "$EGREP_TRADITIONAL" && : "${ac_cv_path_EGREP_TRADITIONAL=/usr/bin/grep -E}"
+test -z "$FGREP" && : "${ac_cv_path_FGREP=/usr/bin/grep -F}"
+test -z "$DD" && : "${ac_cv_path_lt_DD=/usr/bin/dd}"
+test -z "$PKG_CONFIG" && : "${ac_cv_path_PKG_CONFIG=/usr/bin/pkg-config}" "${ac_cv_path_ac_pt_PKG_CONFIG=/usr/bin/pkg-config}"
+test -z "$PKGCONFIG" && : "${ac_cv_path_PKGCONFIG=/usr/bin/pkg-config}" "${ac_cv_path_ac_pt_PKGCONFIG=/usr/bin/pkg-config}"
+: "${INSTALL=/usr/bin/install -c}" "${MKDIR_P=/usr/bin/mkdir -p}"
+
 # GNU Autoconf itself: Perl on Windows starts a program without a shell where
 # it can, and m4 would get its file names with the quotes around them.
 if test "x$PACKAGE_NAME" = "xGNU Autoconf" && test -z "$M4"; then
@@ -124,6 +137,10 @@ pub fn perl_env(script: &str, get: impl Fn(&str) -> Option<String>) -> Vec<(&'st
 
 /// Before `sh` runs the script `src` from the file `name`.
 pub fn prepare(sh: &mut Shell, name: &str, src: &str) {
+    // libtoolize looks for a file called m4 in $PATH.
+    if name.rsplit(['/', '\\']).next() == Some("libtoolize") && sh.get("M4").is_none_or(|v| v.is_empty()) {
+        let _ = sh.set_exported("M4", "/usr/bin/env m4".to_string());
+    }
     if name.rsplit(['/', '\\']).next() != Some("configure") || sh.get("CONFIG_SITE").is_some_and(|v| !v.is_empty()) {
         return;
     }

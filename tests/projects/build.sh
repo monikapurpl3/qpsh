@@ -5,8 +5,8 @@
 #   qpsh tests/projects/build.sh [-w FOLDER] COMPILER [PROJECT...]
 #
 # COMPILER is gcc, clang (LLVM's, for MSVC's libraries) or cl. Each result is
-# one line: project, build system, compiler, ok or FAILED (- when the project
-# isn't for that compiler), seconds. The log is in
+# one line: project, build system, compiler, ok, FAILED or skipped (when the
+# project isn't for that compiler), seconds. The log is in
 # FOLDER/PROJECT-COMPILER.log. Nothing here works around qpsh: a project that
 # needs a trick to build is a bug in qpsh.
 
@@ -16,12 +16,13 @@ compiler=${1:?a compiler: gcc, clang or cl}
 shift
 jobs=${JOBS:-$(nproc)}
 mkdir -p "$work" && cd "$work" || exit
+work=$PWD   # (with / only: "D:\a/b" is a folder, but not for a makefile)
 
 # name | version | build system | SHA-256 | address
 list='
 bzip2|1.0.8|make|ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269|https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
 curl|8.11.1|configure|c7ca7db48b0909743eaef34250da02c19bc61d4f1dcedd6603f109409536ab56|https://curl.se/download/curl-8.11.1.tar.xz
-dav1d|1.5.0|meson|14bd6f5157808ed9aedcafbe50df689d304fd4810ac20be6eec1ab037436afd6|https://downloads.videolan.org/pub/videolan/dav1d/1.5.0/dav1d-1.5.0.tar.xz
+dav1d|1.6.0|meson|bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7|https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz
 jq|1.8.1|autoreconf|2be64e7129cecb11d5906290eba10af694fb9e3e7f9fc208a311dc33ca837eb0|https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-1.8.1.tar.gz
 libjpeg-turbo|3.1.0|cmake|9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93|https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz
 libiconv|1.18|configure|3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8|https://ftpmirror.gnu.org/libiconv/libiconv-1.18.tar.gz
@@ -59,7 +60,7 @@ b_curl_cl() { cmake_build -DCURL_USE_SCHANNEL=ON -DCURL_USE_LIBPSL=OFF -DBUILD_S
 t_curl() { "$inst/bin/curl" -sSI https://curl.se | grep -i '^HTTP.* 200'; }
 b_dav1d() { need uv ninja nasm && uvx meson setup b --prefix="$inst" --buildtype release && ninja -C b && ninja -C b install && "$inst/bin/dav1d" --version; }
 b_jq() { need autoconf automake libtool && autoreconf -fi && autotools_build --with-oniguruma=builtin --disable-shared && echo '{"a":[1,2]}' | "$inst/bin/jq" '.a|add' | grep 3; }
-b_jq_clang() { return 77; } # on Windows, only for MinGW
+b_jq_clang() { return 77; } # needs MinGW's unistd.h, pthread.h, libgen.h
 b_jq_cl() { return 77; }
 b_libiconv() { autotools_build --disable-nls && t_libiconv; }
 b_libiconv_cl() { # INSTALL.windows
@@ -82,7 +83,8 @@ b_lua() { make -j"$jobs" mingw CC="$CC -std=gnu99" && ./src/lua -e 'print(1+1)' 
 b_lua_clang() { cd src && clang -O2 -o lua.exe $(ls ./*.c | grep -v luac.c) && ./lua -e 'print(1+1)' | grep 2; }
 b_lua_cl() { cd src && cl -nologo -O2 -MD -Felua.exe $(ls ./*.c | grep -v luac.c) && ./lua -e 'print(1+1)' | grep 2; }
 b_openssl() { need perl nasm && ./Configure mingw64 --prefix="$inst" no-tests no-docs && make -j"$jobs" && make install_sw && "$inst/bin/openssl" version; }
-b_openssl_cl() { need perl nasm && perl Configure VC-WIN64A --prefix="$inst" no-tests no-docs && nmake && nmake install_sw && "$inst/bin/openssl" version; }
+# (jom is nmake with several jobs: 2 minutes instead of 12 on 32 threads.)
+b_openssl_cl() { need perl nasm jom && perl Configure VC-WIN64A --prefix="$inst" no-tests no-docs /FS && jom -j"$jobs" && jom -j"$jobs" install_sw && "$inst/bin/openssl" version; }
 b_opus() { autotools_build --disable-shared --disable-doc && make -j"$jobs" check TESTS=tests/test_opus_padding.exe; }
 b_opus_cl() { cmake_build -DOPUS_BUILD_TESTING=ON && ./b/test_opus_padding; }
 b_pcre2() { autotools_build --enable-jit && t_pcre2; }
@@ -115,7 +117,7 @@ while IFS='|' read -r name version system sha url; do
     (inst=$work/$dir/i; cd "$dir/src" && "$build") >"$dir.log" 2>&1 </dev/null
     case $? in
         0) result=ok ;;
-        77) result=- ;; # not for this compiler
+        77) printf '%-14s %-8s %-14s %-6s skipped     -\n' "$name" "$version" "$system" "$compiler"; continue ;;
         *) result=FAILED failed=1 ;;
     esac
     printf '%-14s %-8s %-14s %-6s %-7s %4ss\n' "$name" "$version" "$system" "$compiler" "$result" $((SECONDS - start))

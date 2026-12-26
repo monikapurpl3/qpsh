@@ -3794,8 +3794,8 @@ impl Shell {
 
     /// Run an external file (native program or script) and wait.
     pub fn run_external(&mut self, path: &Path, argv: &[String]) -> i32 {
+        let set = |name: &str, value: &str| Assign { raw: None, name: name.into(), index: None, append: false, value: AssignValue::Scalar(Word::lit(value)) };
         if crate::envimport::keeps_gcc(self, argv) {
-            let set = |name: &str, value: &str| Assign { raw: None, name: name.into(), index: None, append: false, value: AssignValue::Scalar(Word::lit(value)) };
             return self.with_temp_assigns(&[set("CC", "gcc"), set("CXX", "g++")], |sh| Ok(sh.run_external(path, argv))).unwrap_or(1);
         }
         let mut imported = crate::envimport::auto_import(self, &argv[0], Some(path));
@@ -3824,6 +3824,9 @@ impl Shell {
         }
         if imported {
             lookup::clear_cache();
+        }
+        if crate::envimport::meson_wants_lld(self, argv) {
+            return self.with_temp_assigns(&[set("CC_LD", "lld"), set("CXX_LD", "lld")], |sh| Ok(sh.run_external(path, argv))).unwrap_or(1);
         }
         // A mode stored by chmod without any x bit: not runnable, as on
         // Unix (files without a stored mode run as Windows allows).

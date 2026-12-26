@@ -22,10 +22,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # (For any processor with AVX2: the jobs below run on other PCs.)
       - run: cargo build --release -p qpsh --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-cpu=x86-64-v3']"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: qpsh
           path: target/release/qpsh.exe
@@ -40,8 +40,8 @@ jobs:
       matrix:
         compiler: [gcc, clang, cl]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v6
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: qpsh
           path: bin
@@ -51,16 +51,22 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           bin/qpsh.exe tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} | Tee-Object results-${{ matrix.compiler }}.txt
           exit $LASTEXITCODE
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: results-${{ matrix.compiler }}
           path: results-${{ matrix.compiler }}.txt
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-${{ matrix.compiler }}
           path: ${{ runner.temp }}/projects/*.log
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: toolbuilds-${{ matrix.compiler }}
+          path: ~/.qpsh/b/*/log.txt
+          if-no-files-found: ignore
 
   table:
     needs: build
@@ -69,8 +75,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v6
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: results-*
           merge-multiple: true

@@ -20,6 +20,14 @@
 * CMake and Meson use the gcc on `PATH`, w64devkit's for example, when no compiler is
   named and the project has no libraries for another one. With Visual Studio
   installed, qpsh made them use `cl`.
+* `configure` uses qpsh's own `sed`, `grep`, `install`, `mkdir` and `pkg-config`, not
+  those of Git or w64devkit that come earlier on `PATH`. With Git's, in
+  `C:\Program Files`, builds stopped with "no acceptable ld found" or "Something went
+  wrong bootstrapping makefile fragments".
+* Meson with clang links with LLVM's linker. Some versions of clang start
+  Microsoft's, which can't read the archives Meson makes.
+* `jom`, an `nmake` with several jobs (`organic add jom`), gets Visual Studio's
+  environment. `libtoolize` works when qpsh isn't installed.
 * `which` finds what qpsh loads when it is needed (`cl`, `nmake`, `msbuild`).
 * `tests/projects/build.sh` builds 15 projects from their release archives with
   gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...
