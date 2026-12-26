@@ -20,6 +20,10 @@ import json
 import os
 import random
 import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cores
 
 G, M = 2 << 30, 512 << 20
 
@@ -103,6 +107,7 @@ def main():
     p.add_argument('--reps', type=int, default=2)
     p.add_argument('--out')
     a = p.parse_args()
+    cores.keep()
     work = os.path.abspath(a.work)
     os.makedirs(os.path.join(work, 'x'), exist_ok=True)
     at = lambda name: os.path.join(work, name)

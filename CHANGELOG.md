@@ -42,6 +42,7 @@
   patterns take shorter ways.
 * `echo "$x" | command` needs no thread and no pipe, and other pipelines use their threads
   again. `echo "$x" | cat` takes 2 µs instead of 75.
+* `wc`, `tr` and `base64` work on 32 bytes at a time.
 
 **Shell**
 

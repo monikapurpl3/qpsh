@@ -22,6 +22,9 @@ unpacked). Look at "tar x + read" next to "tar x".
 """
 import argparse, hashlib, json, os, random, shutil, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cores
+
 LOOP = 50
 
 # (name, kind, command, options). Commands run in an empty directory with
@@ -336,6 +339,7 @@ def main():
     ap.add_argument('--out')
     ap.add_argument('--timeout', type=float, default=300)
     a = ap.parse_args()
+    cores.keep()
     sysdir = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32')
     base = dict(os.environ)
     for k in ['BASH_ENV', 'ENV', 'CDPATH', 'GLOBIGNORE']:

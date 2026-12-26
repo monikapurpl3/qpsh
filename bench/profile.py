@@ -8,7 +8,10 @@ own code, the layer under it (msys-2.0.dll, or ntdll and the like in qpsh), Wind
 and Defender's filter in it. Needs VTune and an administrator's console.
 Prints a table in Markdown; --out keeps the numbers.
 """
-import argparse, csv, io, json, os, shutil, subprocess, time
+import argparse, csv, io, json, os, shutil, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cores
 
 LOG = "awk 'BEGIN { srand(1); for (i = 0; i < 2000000; i++) printf \"2026-12-%02d %05d %s request %d took %d ms\\n\", i % 28 + 1, i, i % 50 ? \"INFO\" : \"ERROR\", rand() * 100000, rand() * 900 }' > log"
 PARTS = [  # part, name, what is run
@@ -53,6 +56,7 @@ a.add_argument('--only', default='')
 a.add_argument('--out')
 a.add_argument('--vtune', default='C:/Program Files (x86)/Intel/oneAPI/vtune/latest/bin64/vtune.exe')
 a = a.parse_args()
+cores.keep()
 work, qpsh = os.path.abspath(a.work), os.path.abspath(a.qpsh)
 os.makedirs(work, exist_ok=True)
 system = 'C:\\Windows\\System32;C:\\Windows'

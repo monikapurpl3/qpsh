@@ -6,9 +6,13 @@
 Two builds: 400 recipes (--recipes) that are only shell work (sed, a test, a
 redirection), and, with --ffmpeg, three of FFmpeg's libraries (libavutil, libswscale,
 libswresample) with gcc and nasm from --gcc (folders, with ; between them). Each
-from clean, one after another. The table has seconds, and how many times faster than one job.
+from clean, one after another; on the fast cores as long as those are enough. The table has
+seconds, and how many times faster than one job.
 """
-import argparse, json, os, subprocess, time
+import argparse, json, os, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cores
 
 a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 a.add_argument('--qpsh', required=True)
@@ -62,10 +66,13 @@ if a.ffmpeg:
     builds['FFmpeg: 3 libraries'] = ('ffmpeg', 'make clean', 'make libavutil/libavutil.a libswscale/libswscale.a libswresample/libswresample.a')
 
 found = {}
+fast = cores.fast()
 for name, (folder, clean, make) in builds.items():
     if a.only and a.only not in name:
         continue
     for j in map(int, a.jobs.split(',')):
+        if fast:
+            cores.keep(fast if j <= fast.bit_count() else (1 << os.cpu_count()) - 1)
         for _ in range(a.reps if j > 2 else 1):
             for sh in shells:
                 run(sh, f'{work}/{folder}-{sh}', clean)

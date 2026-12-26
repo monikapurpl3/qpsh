@@ -107,8 +107,101 @@ static B64_PAIRS: [[u8; 2]; 4096] = {
     t
 };
 
+/// The 24 bytes from `p` + 4 on as 32 characters at `o`.
+///
+/// # Safety
+/// 32 bytes can be read at `p`, and written at `o`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn b64_wide(p: *const u8, o: *mut u8) {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 is there; the rest is the caller's.
+    unsafe {
+        // Each group of three as b a c b, for the shifts by multiplication.
+        let order = _mm256_setr_epi8(5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+        // From a value to its letter: what to add, by kind.
+        let add = _mm256_broadcastsi128_si256(_mm_setr_epi8(65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0));
+        let v = _mm256_shuffle_epi8(_mm256_loadu_si256(p as *const __m256i), order);
+        let hi = _mm256_mulhi_epu16(_mm256_and_si256(v, _mm256_set1_epi32(0x0fc0_fc00)), _mm256_set1_epi32(0x0400_0040));
+        let lo = _mm256_mullo_epi16(_mm256_and_si256(v, _mm256_set1_epi32(0x003f_03f0)), _mm256_set1_epi32(0x0100_0010));
+        let six = _mm256_or_si256(hi, lo);
+        let kind = _mm256_sub_epi8(_mm256_subs_epu8(six, _mm256_set1_epi8(51)), _mm256_cmpgt_epi8(six, _mm256_set1_epi8(25)));
+        _mm256_storeu_si256(o as *mut __m256i, _mm256_add_epi8(six, _mm256_shuffle_epi8(add, kind)));
+    }
+}
+
+/// Whole lines of `line` bytes, a multiple of 3, with their newlines; how many
+/// bytes were done. The first four bytes of `inp` are left out: every step
+/// reads four bytes before its own. (`line` 0: no lines.)
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn b64_encode_wide(inp: &[u8], line: usize, out: &mut Vec<u8>) -> usize {
+    let whole = if line == 0 { 24 } else { line };
+    // The last step of a line does too much, which the next line overwrites.
+    let steps = whole.div_ceil(24);
+    let mut at = 4;
+    let (chars, end) = (whole / 3 * 4, usize::from(line > 0));
+    out.reserve(inp.len() / whole * (chars + end) + steps * 32 + 32);
+    while at + steps * 24 + 4 <= inp.len() && out.capacity() - out.len() > steps * 32 {
+        // SAFETY: the loop's condition: the last step reads up to
+        // at + steps * 24 + 4 and writes 32 bytes, for which there is room.
+        unsafe {
+            let o = out.as_mut_ptr().add(out.len());
+            for i in 0..steps {
+                b64_wide(inp.as_ptr().add(at - 4 + i * 24), o.add(i * 32));
+            }
+            if line > 0 {
+                *o.add(chars) = b'\n';
+            }
+            out.set_len(out.len() + chars + end);
+        }
+        at += whole;
+    }
+    at - 4
+}
+
+/// 32 characters at a time while all are base64's, as far as `out` has room;
+/// how many were read.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn b64_decode_wide(inp: &[u8], out: &mut Vec<u8>) -> usize {
+    use std::arch::x86_64::*;
+    let mut done = 0;
+    // SAFETY: AVX2 is there; the loop's condition keeps reads within `inp` and
+    // writes within the room of `out`, whose length counts what was written.
+    unsafe {
+        let lut = |a: __m128i| _mm256_broadcastsi128_si256(a);
+        // A character is wrong if its two halves have a bit in common here.
+        let low = lut(_mm_setr_epi8(0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1a, 0x1b, 0x1b, 0x1b, 0x1a));
+        let high = lut(_mm_setr_epi8(0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10));
+        let add = lut(_mm_setr_epi8(0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0));
+        let bytes = lut(_mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1));
+        let slash = _mm256_set1_epi8(b'/' as i8);
+        while done + 32 <= inp.len() && out.capacity() - out.len() >= 32 {
+            let v = _mm256_loadu_si256(inp.as_ptr().add(done) as *const __m256i);
+            let upper = _mm256_and_si256(_mm256_srli_epi32(v, 4), slash);
+            let (a, b) = (_mm256_shuffle_epi8(low, _mm256_and_si256(v, slash)), _mm256_shuffle_epi8(high, upper));
+            if _mm256_testz_si256(a, b) == 0 {
+                break;
+            }
+            let six = _mm256_add_epi8(v, _mm256_shuffle_epi8(add, _mm256_add_epi8(_mm256_cmpeq_epi8(v, slash), upper)));
+            let twelve = _mm256_maddubs_epi16(six, _mm256_set1_epi32(0x0140_0140));
+            let whole = _mm256_shuffle_epi8(_mm256_madd_epi16(twelve, _mm256_set1_epi32(0x0001_1000)), bytes);
+            let whole = _mm256_permutevar8x32_epi32(whole, _mm256_setr_epi32(0, 1, 2, 4, 5, 6, -1, -1));
+            _mm256_storeu_si256(out.as_mut_ptr().add(out.len()) as *mut __m256i, whole);
+            out.set_len(out.len() + 24);
+            done += 32;
+        }
+    }
+    done
+}
+
 /// Whole groups of three bytes.
 fn b64_groups(inp: &[u8], out: &mut Vec<u8>) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if inp.len() > 100 {
+        b64_groups(&inp[..6], out);
+        let n = 6 + b64_encode_wide(&inp[2..], 0, out);
+        return b64_groups(&inp[n..], out);
+    }
     let at = out.len();
     out.resize(at + inp.len() / 3 * 4, 0);
     let out = &mut out[at..];
@@ -135,7 +228,21 @@ fn codec_encode(c: &Codec, src: &mut (dyn Read + Send), out: &mut dyn Write, wra
         let mut data = data;
         if c.bits == 6 && wrap > 0 && wrap % 4 == 0 && col == 0 {
             // Whole lines.
-            let lines = data.chunks_exact(wrap / 4 * 3);
+            let line = wrap / 4 * 3;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if data.len() > 2 * line {
+                // The first one is left to the others' way: before a line,
+                // four bytes are read.
+                b64_groups(&data[..line], &mut enc);
+                enc.push(b'\n');
+                let from = line.saturating_sub(4);
+                if line >= 4 {
+                    data = &data[line + b64_encode_wide(&data[from..], line, &mut enc)..];
+                } else {
+                    data = &data[line..];
+                }
+            }
+            let lines = data.chunks_exact(line);
             let rest = lines.remainder();
             for l in lines {
                 b64_groups(l, &mut enc);
@@ -229,6 +336,10 @@ fn codec_decode(c: &Codec, src: &mut dyn Read, out: &mut dyn Write, ignore_garba
         while at < n {
             // Whole groups of base64.
             if c.bits == 6 && ng == 0 && pad == 0 {
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                {
+                    at += b64_decode_wide(&buf[at..n], &mut dec);
+                }
                 while let Some(&[p, q, r, s]) = buf[at..n].first_chunk::<4>() {
                     let (p, q, r, s) = (table[p as usize], table[q as usize], table[r as usize], table[s as usize]);
                     if p | q | r | s > 63 {
@@ -1948,6 +2059,32 @@ mod tests {
     #[test]
     fn base64_roundtrip() {
         assert_eq!(run(base64, &["base64"], b"").1, "");
+        // All lengths and all characters, in lines and in one, as one group
+        // after the other gives them.
+        let slow = |d: &[u8]| -> String {
+            d.chunks(3).flat_map(|g| {
+                let v = g.iter().fold(0usize, |v, &b| v << 8 | b as usize) << (8 * (3 - g.len()));
+                (0..4).map(move |i| if i <= g.len() { B64.alpha[v >> (18 - 6 * i) & 63] as char } else { '=' })
+            }).collect()
+        };
+        let t2 = TempDir::new("b64wide");
+        for n in (0..300).chain([1000, 65535, 65536, 65537, 200_000]) {
+            let d: Vec<u8> = (0..n).map(|i| (i * 167 + i / 256 * 13) as u8).collect();
+            let one = run_in(base64, &["base64", "-w0"], &d, t2.path());
+            assert!(one.out() == slow(&d), "{n}");
+            assert!(run_in(base64, &["base64", "-d"], &one.out, t2.path()).out == d, "{n}");
+            let lines = run_in(base64, &["base64"], &d, t2.path());
+            assert!(lines.out().replace('\n', "") == slow(&d) && run_in(base64, &["base64", "-d"], &lines.out, t2.path()).out == d, "{n}");
+        }
+        // Each wrong character is seen, wherever it is.
+        for c in 0..=255u8 {
+            let mut d = vec![b'A'; 100];
+            d[c as usize % 97] = c;
+            let ok = c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'\n' | b'\r');
+            let r = run_in(base64, &["base64", "-d"], &d, t2.path());
+            assert!(!ok || c != b'\n' || r.code == 1, "{c}");
+            assert_eq!(r.err.contains("invalid input"), !ok || matches!(c, b'\n' | b'\r'), "{c}");
+        }
         assert_eq!(run(base64, &["base64"], b"a").1, "YQ==\n");
         assert_eq!(run(base64, &["base64"], b"ab").1, "YWI=\n");
         assert_eq!(run(base64, &["base64"], b"abc").1, "YWJj\n");

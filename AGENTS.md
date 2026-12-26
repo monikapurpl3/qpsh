@@ -72,6 +72,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
 * `python -I bench/throughput.py --help` does the same for files of 2 GiB, where
   only the tool's own speed counts. Small calls mostly measure MSYS2's process
   start: don't quote them as a tool's speed.
+* The benchmarks keep to the processor's fast cores (`bench/cores.py`): on the slow ones, where
+  Windows puts background work now and then, everything takes twice as long. For your own
+  measurements: `python -I bench/cores.py COMMAND ...`.
 * `python -I bench/fuzz.py --help` gives `sort`, `sed`, `grep` or `awk` random input
   and options, or the shell random scripts, and compares it with the reference, MSYS2's or a Linux PC's over
   ssh. `python -I bench/fuzzfiles.py` checks `tar` and the compressors against

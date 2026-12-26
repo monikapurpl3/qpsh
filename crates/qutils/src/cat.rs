@@ -1360,6 +1360,28 @@ struct Want {
     maxlen: bool,
 }
 
+/// How many words start in `b`, after a word (`in_word`) or not. In blocks of 32
+/// bytes, for which the compiler takes one instruction each.
+fn word_starts(b: &[u8], in_word: &mut bool) -> u64 {
+    let space = |c: u8| (c == b' ') | (c.wrapping_sub(b'\t') < 5);
+    let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return 0 };
+    let mut n = u64::from(!space(first) & !*in_word);
+    *in_word = !space(last);
+    let (before, now) = (&b[..b.len() - 1], &b[1..]);
+    let ((p, p_rest), (c, c_rest)) = (before.as_chunks::<32>(), now.as_chunks::<32>());
+    // (255 blocks fit into the bytes of a sum.)
+    for (p, c) in p.chunks(255).zip(c.chunks(255)) {
+        let mut sum = [0u8; 32];
+        for (p, c) in p.iter().zip(c) {
+            for i in 0..32 {
+                sum[i] += u8::from(space(p[i]) & !space(c[i]));
+            }
+        }
+        n += sum.iter().map(|&s| u64::from(s)).sum::<u64>();
+    }
+    n + p_rest.iter().zip(c_rest).filter(|&(&p, &c)| space(p) & !space(c)).count() as u64
+}
+
 fn wc_count(src: &mut Input, w: Want) -> FR<Counts> {
     let mut c = Counts::default();
     if w.bytes && !w.lines && !w.words && !w.chars && !w.maxlen {
@@ -1400,17 +1422,7 @@ fn wc_count(src: &mut Input, w: Want) -> FR<Counts> {
         c.bytes += n as u64;
         c.lines += memcount(b'\n', chunk) as u64;
         if w.words {
-            let mut words = 0u64;
-            for &b in chunk {
-                let sp = matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
-                if sp {
-                    in_word = false;
-                } else if !in_word {
-                    in_word = true;
-                    words += 1;
-                }
-            }
-            c.words += words;
+            c.words += word_starts(chunk, &mut in_word);
         }
         if w.chars {
             c.chars += chunk.iter().filter(|&&b| (b & 0xC0) != 0x80).count() as u64;
@@ -2535,6 +2547,32 @@ mod tests {
         std::panic::catch_unwind(|| qregex::Regex::new("a", qregex::Syntax::Basic).map(|r| r.is_match(b"a")))
             .map(|r| matches!(r, Ok(true)))
             .unwrap_or(false)
+    }
+
+    /// Words, counted in blocks and one byte after the other.
+    #[test]
+    fn words_in_blocks() {
+        let mut x = 7u64;
+        let text: Vec<u8> = (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ab \n\t\x0b\x0c\r\xc4\x8d\x08\x0e\x1f\0"[x as usize % 14]
+            })
+            .collect();
+        for piece in [1, 2, 31, 32, 33, 34, 64, 255, 8161, 8162, 20_000] {
+            let (mut quick, mut slow) = ((0, false), (0, false));
+            for b in text.chunks(piece) {
+                quick.0 += word_starts(b, &mut quick.1);
+                for c in b {
+                    let space = matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+                    slow = (slow.0 + u64::from(!space && !slow.1), !space);
+                }
+                assert_eq!(quick, slow, "{piece}");
+            }
+        }
+        assert_eq!(word_starts(b"", &mut true), 0);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
-use std::ptr::null_mut;
+use std::ptr::{null_mut, NonNull};
 use std::sync::Mutex;
 
 pub struct Small;
@@ -61,12 +61,14 @@ const CLASS: [u8; MAX / 16 + 1] = {
 /// A free block: the next of its list, and the next list when it is the
 /// first one of a list that a thread has given away.
 struct Free {
-    next: *mut Free,
-    list: *mut Free,
+    next: List,
+    list: List,
 }
 
+type List = Option<NonNull<Free>>;
+
 struct Cache {
-    free: [Cell<*mut Free>; CLASSES],
+    free: [Cell<List>; CLASSES],
     count: [Cell<u32>; CLASSES],
     /// The rest of the chunk that new blocks are cut from.
     at: Cell<*mut u8>,
@@ -86,7 +88,7 @@ thread_local! {
     // Without a destructor: found without a check, and there until the end.
     static CACHE: Cache = const {
         Cache {
-            free: [const { Cell::new(null_mut()) }; CLASSES],
+            free: [const { Cell::new(None) }; CLASSES],
             count: [const { Cell::new(0) }; CLASSES],
             at: Cell::new(null_mut()),
             end: Cell::new(null_mut()),
@@ -103,9 +105,8 @@ impl Drop for Leave {
         CACHE.with(|t| {
             t.state.set(State::Ended);
             for c in 0..CLASSES {
-                let l = t.free[c].replace(null_mut());
                 t.count[c].set(0);
-                if !l.is_null() {
+                if let Some(l) = t.free[c].take() {
                     give(c, l);
                 }
             }
@@ -115,35 +116,33 @@ impl Drop for Leave {
 }
 
 /// Lists for all threads.
-struct Shared(UnsafeCell<[*mut Free; CLASSES]>);
+struct Shared(UnsafeCell<[List; CLASSES]>);
 // SAFETY: only used with LOCK held.
 unsafe impl Sync for Shared {}
-static LISTS: Shared = Shared(UnsafeCell::new([null_mut(); CLASSES]));
+static LISTS: Shared = Shared(UnsafeCell::new([None; CLASSES]));
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// Give a list of blocks to all threads.
-fn give(c: usize, list: *mut Free) {
+fn give(c: usize, list: NonNull<Free>) {
     let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the lock is held, and `list` is a list of free blocks that
     // nobody else has.
     unsafe {
         let all = &mut *LISTS.0.get();
-        (*list).list = all[c];
-        all[c] = list;
+        (*list.as_ptr()).list = all[c];
+        all[c] = Some(list);
     }
 }
 
 /// Take such a list.
-fn take(c: usize) -> *mut Free {
+fn take(c: usize) -> List {
     let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the lock is held.
+    // SAFETY: the lock is held, and what is in the lists are free blocks.
     unsafe {
         let all = &mut *LISTS.0.get();
-        let l = all[c];
-        if !l.is_null() {
-            all[c] = (*l).list;
-        }
-        l
+        let l = all[c]?;
+        all[c] = (*l.as_ptr()).list;
+        Some(l)
     }
 }
 
@@ -152,18 +151,18 @@ fn leave_chunk(mut at: *mut u8, end: *mut u8) {
     let mut c = CLASSES;
     while c > 0 {
         c -= 1;
-        let mut list: *mut Free = null_mut();
+        let mut list: List = None;
         while end as usize - at as usize >= SIZES[c] {
-            let b = at as *mut Free;
+            let Some(b) = NonNull::new(at as *mut Free) else { return };
             // SAFETY: at..end belongs to this thread and is aligned to 16.
             unsafe {
-                (*b).next = list;
+                (*b.as_ptr()).next = list;
                 at = at.add(SIZES[c]);
             }
-            list = b;
+            list = Some(b);
         }
-        if !list.is_null() {
-            give(c, list);
+        if let Some(l) = list {
+            give(c, l);
         }
     }
 }
@@ -181,19 +180,16 @@ fn more(t: &Cache, c: usize) -> *mut u8 {
         }
         State::Ended => {
             // The last destructors of a thread: one block at a time.
-            let l = take(c);
-            if l.is_null() {
+            let Some(l) = take(c) else {
                 // SAFETY: a valid layout. Its origin doesn't matter: it isn't
                 // given back.
                 return unsafe { System.alloc(Layout::from_size_align_unchecked(SIZES[c], 16)) };
-            }
+            };
             // SAFETY: a list that is ours now.
-            unsafe {
-                if !(*l).next.is_null() {
-                    give(c, (*l).next);
-                }
+            if let Some(rest) = unsafe { (*l.as_ptr()).next } {
+                give(c, rest);
             }
-            return l as *mut u8;
+            return l.as_ptr() as *mut u8;
         }
     }
     let size = SIZES[c];
@@ -203,19 +199,18 @@ fn more(t: &Cache, c: usize) -> *mut u8 {
         t.at.set(unsafe { p.add(size) });
         return p;
     }
-    let l = take(c);
-    if !l.is_null() {
+    if let Some(l) = take(c) {
         // SAFETY: a list that is ours now.
         unsafe {
-            let (mut n, mut b) = (0, (*l).next);
+            let (mut n, mut b) = (0, (*l.as_ptr()).next);
             t.free[c].set(b);
-            while !b.is_null() {
+            while let Some(x) = b {
                 n += 1;
-                b = (*b).next;
+                b = (*x.as_ptr()).next;
             }
             t.count[c].set(n);
         }
-        return l as *mut u8;
+        return l.as_ptr() as *mut u8;
     }
     // SAFETY: a valid layout.
     let chunk = unsafe { System.alloc(Layout::from_size_align_unchecked(CHUNK, 16)) };
@@ -236,23 +231,25 @@ fn more(t: &Cache, c: usize) -> *mut u8 {
 #[cold]
 #[inline(never)]
 fn fewer(t: &Cache, c: usize) {
-    if t.state.get() == State::Ended {
-        t.count[c].set(0);
-        return give(c, t.free[c].replace(null_mut()));
-    }
-    let n = t.count[c].get() / 2;
-    // SAFETY: the list has more than n blocks.
-    unsafe {
-        let first = t.free[c].get();
-        let mut b = first;
-        for _ in 1..n {
-            b = (*b).next;
+    let Some(first) = t.free[c].take() else { return };
+    let mut rest = None;
+    let mut left = 0;
+    if t.state.get() != State::Ended {
+        let half = t.count[c].get() / 2;
+        // SAFETY: free blocks of this thread's list.
+        unsafe {
+            let mut b = first;
+            for _ in 1..half {
+                let Some(x) = (*b.as_ptr()).next else { break };
+                b = x;
+            }
+            rest = (*b.as_ptr()).next.take();
         }
-        t.free[c].set((*b).next);
-        t.count[c].set(t.count[c].get() - n);
-        (*b).next = null_mut();
-        give(c, first);
+        left = t.count[c].get() - half;
     }
+    t.free[c].set(rest);
+    t.count[c].set(left);
+    give(c, first);
 }
 
 const LIMIT: [u32; CLASSES] = {
@@ -286,13 +283,10 @@ unsafe impl GlobalAlloc for Small {
         }
         let c = class(l.size());
         CACHE.with(|t| {
-            let b = t.free[c].get();
-            if b.is_null() {
-                return more(t, c);
-            }
-            t.free[c].set(unsafe { (*b).next });
+            let Some(b) = t.free[c].get() else { return more(t, c) };
+            t.free[c].set(unsafe { (*b.as_ptr()).next });
             t.count[c].set(t.count[c].get() - 1);
-            b as *mut u8
+            b.as_ptr() as *mut u8
         })
     }
 
@@ -303,9 +297,10 @@ unsafe impl GlobalAlloc for Small {
         }
         let c = class(l.size());
         CACHE.with(|t| {
-            let b = p as *mut Free;
-            unsafe { (*b).next = t.free[c].get() };
-            t.free[c].set(b);
+            // SAFETY: what is freed was given out, and so isn't null.
+            let b = unsafe { NonNull::new_unchecked(p as *mut Free) };
+            unsafe { (*b.as_ptr()).next = t.free[c].get() };
+            t.free[c].set(Some(b));
             let n = t.count[c].get() + 1;
             t.count[c].set(n);
             if n > LIMIT[c] || t.state.get() == State::Ended {

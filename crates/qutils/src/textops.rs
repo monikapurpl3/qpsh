@@ -1605,6 +1605,35 @@ fn tr_expand(els: &[TrEl], fill_to: Option<usize>) -> Vec<u32> {
     out
 }
 
+/// Characters in a row that all move by as much, as a-z do to A-Z: the first,
+/// how many follow it, how far.
+type Run = (u8, u8, u8);
+
+fn map_runs(map: &[u8; 256]) -> Vec<Run> {
+    let mut v: Vec<Run> = Vec::new();
+    for c in 0..=255u8 {
+        let by = map[c as usize].wrapping_sub(c);
+        match v.last_mut() {
+            Some((from, n, d)) if by != 0 && *d == by && u16::from(*from) + u16::from(*n) + 1 == u16::from(c) => *n += 1,
+            _ if by != 0 => v.push((c, 0, by)),
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Those moves for few runs. The compiler does 32 characters at a time, as
+/// long as the number of runs is known to it.
+fn shift<const N: usize>(b: &mut [u8], runs: &[Run; N]) {
+    for c in b {
+        let mut by = 0;
+        for &(from, n, d) in runs {
+            by |= if c.wrapping_sub(from) <= n { d } else { 0 };
+        }
+        *c = c.wrapping_add(by);
+    }
+}
+
 pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
     const LONG: &[LongOpt] = &[
         lo("complement", HasArg::No, 'c'),
@@ -1743,6 +1772,7 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
     }
     let any_delete = del;
     let any_squeeze = sq;
+    let runs = map_runs(&map);
     let mut out = BufWriter::with_capacity(ctx.out_buffer(BUF), &mut *ctx.stdout);
     let mut buf = vec![0u8; BUF];
     let mut obuf = vec![0u8; BUF];
@@ -1764,8 +1794,12 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
             };
             let chunk = &mut buf[..n];
             if !any_delete && !any_squeeze {
-                for c in chunk.iter_mut() {
-                    *c = map[*c as usize];
+                match runs[..] {
+                    [a] => shift(chunk, &[a]),
+                    [a, b] => shift(chunk, &[a, b]),
+                    [a, b, c] => shift(chunk, &[a, b, c]),
+                    [a, b, c, d] => shift(chunk, &[a, b, c, d]),
+                    _ => chunk.iter_mut().for_each(|c| *c = map[*c as usize]),
                 }
                 out.write_all(chunk)?;
                 continue;
@@ -3747,6 +3781,22 @@ mod tests {
         let (c, o, e) = run(f, args, input.as_bytes());
         assert_eq!(c, 0, "{args:?}: stderr {e}");
         o
+    }
+
+    /// The quick way for few runs does what the table does.
+    #[test]
+    fn tr_runs() {
+        let all: Vec<u8> = (0..=127).chain((0..=127).rev()).collect();
+        for (a, b) in [("a-z", "A-Z"), (" ", "_"), ("a-zA-Z", "n-za-mN-ZA-M"), ("0-9a-f", "f0-9a-e"), ("a-y", "b-z"), ("\\0-\\177", "x")] {
+            let got = run_in(tr, &["tr", a, b], &all, &std::env::temp_dir()).out;
+            for (i, c) in all.iter().enumerate() {
+                let one = run_in(tr, &["tr", a, b], &[*c], &std::env::temp_dir()).out;
+                assert_eq!(got[i], one[0], "{a} {b} {c}");
+            }
+            // (One character at a time and by the table: the same again.)
+            let sets = run_in(tr, &["tr", "-s", a, b], &all, &std::env::temp_dir()).out;
+            assert!(sets.len() <= got.len() && sets.iter().all(|c| got.contains(c)));
+        }
     }
 
     #[test]
