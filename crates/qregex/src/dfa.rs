@@ -214,6 +214,7 @@ impl Dfa {
         tagged
     }
 
+    #[inline]
     fn start_state(&self, c: &mut DfaCache, text: &[u8], pos: usize, anchored: bool) -> u32 {
         let flags = if pos == 0 {
             F_START

@@ -30,8 +30,7 @@ fn run(args: &[String], ctx: &mut Ctx, bracket: bool) -> i32 {
             return 0;
         }
         if a.last() != Some(&"]") {
-            let _ = writeln!(ctx.stderr, "{prog}: missing ']'");
-            return 2;
+            return fault(ctx, prog, &Fault::Bracket);
         }
         a.pop();
     }
@@ -40,8 +39,60 @@ fn run(args: &[String], ctx: &mut Ctx, bracket: bool) -> i32 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {
-            let _ = writeln!(t.ctx.stderr, "{prog}: {e}");
-            2
+            let ctx = t.ctx;
+            fault(ctx, prog, &e)
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Fault {
+    Integer(String),
+    Unary(String),
+    Binary(String),
+    Extra(String),
+    Argument,
+    Paren(Option<String>),
+    Bracket,
+    Regex(String),
+}
+
+/// Say what is wrong: as the built-in command of bash (with the line of the
+/// script), or as coreutils.
+fn fault(ctx: &mut Ctx, prog: &str, f: &Fault) -> i32 {
+    let _ = match ctx.host.builtin_of() {
+        Some(at) => {
+            let text = match f {
+                Fault::Integer(s) => format!("{s}: integer expression expected"),
+                Fault::Unary(s) => format!("{s}: unary operator expected"),
+                Fault::Binary(s) => format!("{s}: binary operator expected"),
+                Fault::Extra(s) if s.starts_with('-') => format!("syntax error: `{s}' unexpected"),
+                Fault::Extra(_) => "too many arguments".into(),
+                Fault::Argument => "argument expected".into(),
+                Fault::Paren(None) => "`)' expected".into(),
+                Fault::Paren(Some(s)) => format!("`)' expected, found {s}"),
+                Fault::Bracket => "missing `]'".into(),
+                Fault::Regex(_) => f.gnu(),
+            };
+            writeln!(ctx.stderr, "{at}: {prog}: {text}")
+        }
+        None => writeln!(ctx.stderr, "{prog}: {}", f.gnu()),
+    };
+    2
+}
+
+impl Fault {
+    fn gnu(&self) -> String {
+        match self {
+            Fault::Integer(s) => format!("invalid integer '{s}'"),
+            Fault::Unary(s) => format!("'{s}': unary operator expected"),
+            Fault::Binary(s) => format!("'{s}': binary operator expected"),
+            Fault::Extra(s) => format!("extra argument '{s}'"),
+            Fault::Argument => "argument expected".into(),
+            Fault::Paren(None) => "')' expected".into(),
+            Fault::Paren(Some(s)) => format!("')' expected, found {}", format_args!("'{s}'")),
+            Fault::Bracket => "missing ']'".into(),
+            Fault::Regex(s) => format!("invalid regular expression '{s}'"),
         }
     }
 }
@@ -67,17 +118,17 @@ fn is_binary(op: &str) -> bool {
     )
 }
 
-fn parse_int(s: &str) -> Result<i128, String> {
+fn parse_int(s: &str) -> Result<i128, Fault> {
     let t = s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n');
     let u = t.strip_prefix('+').unwrap_or(t);
     if u.is_empty() || u.starts_with(['+', '-']) && u.len() == 1 {
-        return Err(format!("invalid integer '{s}'"));
+        return Err(Fault::Integer(s.to_string()));
     }
-    u.parse::<i128>().map_err(|_| format!("invalid integer '{s}'"))
+    u.parse::<i128>().map_err(|_| Fault::Integer(s.to_string()))
 }
 
 impl<'a> Tester<'a, '_, '_> {
-    fn eval_top(&mut self) -> Result<bool, String> {
+    fn eval_top(&mut self) -> Result<bool, Fault> {
         let n = self.a.len();
         let a = self.a;
         match n {
@@ -98,7 +149,7 @@ impl<'a> Tester<'a, '_, '_> {
         }
     }
 
-    fn two(&mut self, i: usize) -> Result<bool, String> {
+    fn two(&mut self, i: usize) -> Result<bool, Fault> {
         let a = self.a;
         if a[i] == "!" {
             return Ok(a[i + 1].is_empty());
@@ -106,10 +157,10 @@ impl<'a> Tester<'a, '_, '_> {
         if is_unary(a[i]) {
             return self.unary(a[i], a[i + 1]);
         }
-        Err(format!("'{}': unary operator expected", a[i]))
+        Err(Fault::Unary(a[i].to_string()))
     }
 
-    fn three(&mut self, i: usize) -> Result<bool, String> {
+    fn three(&mut self, i: usize) -> Result<bool, Fault> {
         let a = self.a;
         if is_binary(a[i + 1]) {
             return self.binary(a[i], a[i + 1], a[i + 2]);
@@ -126,14 +177,14 @@ impl<'a> Tester<'a, '_, '_> {
         if a[i] == "(" && a[i + 2] == ")" {
             return Ok(!a[i + 1].is_empty());
         }
-        Err(format!("'{}': binary operator expected", a[i + 1]))
+        Err(Fault::Binary(a[i + 1].to_string()))
     }
 
-    fn general(&mut self) -> Result<bool, String> {
+    fn general(&mut self) -> Result<bool, Fault> {
         self.pos = 0;
         let v = self.or()?;
         if self.pos < self.a.len() {
-            return Err(format!("extra argument '{}'", self.a[self.pos]));
+            return Err(Fault::Extra(self.a[self.pos].to_string()));
         }
         Ok(v)
     }
@@ -142,7 +193,7 @@ impl<'a> Tester<'a, '_, '_> {
         self.a.get(self.pos).copied()
     }
 
-    fn or(&mut self) -> Result<bool, String> {
+    fn or(&mut self) -> Result<bool, Fault> {
         let mut v = self.and()?;
         while self.peek() == Some("-o") {
             self.pos += 1;
@@ -152,7 +203,7 @@ impl<'a> Tester<'a, '_, '_> {
         Ok(v)
     }
 
-    fn and(&mut self) -> Result<bool, String> {
+    fn and(&mut self) -> Result<bool, Fault> {
         let mut v = self.not()?;
         while self.peek() == Some("-a") {
             self.pos += 1;
@@ -162,7 +213,7 @@ impl<'a> Tester<'a, '_, '_> {
         Ok(v)
     }
 
-    fn not(&mut self) -> Result<bool, String> {
+    fn not(&mut self) -> Result<bool, Fault> {
         if self.peek() == Some("!") {
             self.pos += 1;
             return self.not().map(|v| !v);
@@ -170,9 +221,9 @@ impl<'a> Tester<'a, '_, '_> {
         self.primary()
     }
 
-    fn primary(&mut self) -> Result<bool, String> {
+    fn primary(&mut self) -> Result<bool, Fault> {
         let a = self.a;
-        let Some(t) = self.peek() else { return Err("argument expected".into()) };
+        let Some(t) = self.peek() else { return Err(Fault::Argument) };
         // Binary expression takes precedence when an operator follows.
         if self.pos + 2 < a.len() && is_binary(a[self.pos + 1]) {
             let (l, op, r) = (a[self.pos], a[self.pos + 1], a[self.pos + 2]);
@@ -183,12 +234,12 @@ impl<'a> Tester<'a, '_, '_> {
             self.pos += 1;
             let v = self.or()?;
             if self.peek() != Some(")") {
-                return Err("')' expected".into());
+                return Err(Fault::Paren(self.peek().map(str::to_string)));
             }
             self.pos += 1;
             return Ok(v);
         }
-        if is_unary(t) && t != "-a" && t != "-o" && self.pos + 1 < a.len() {
+        if is_unary(t) && self.pos + 1 < a.len() {
             let arg = a[self.pos + 1];
             self.pos += 2;
             return self.unary(t, arg);
@@ -197,7 +248,7 @@ impl<'a> Tester<'a, '_, '_> {
         Ok(!t.is_empty())
     }
 
-    fn unary(&mut self, op: &str, arg: &str) -> Result<bool, String> {
+    fn unary(&mut self, op: &str, arg: &str) -> Result<bool, Fault> {
         match op {
             "-z" => return Ok(arg.is_empty()),
             "-n" => return Ok(!arg.is_empty()),
@@ -283,11 +334,11 @@ impl<'a> Tester<'a, '_, '_> {
             "-O" | "-G" => true,
             "-N" => meta::mtime(&md) > meta::atime(&md),
             "-b" | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" => false,
-            _ => return Err(format!("'{op}': unary operator expected")),
+            _ => return Err(Fault::Unary(op.to_string())),
         })
     }
 
-    fn binary(&mut self, l: &str, op: &str, r: &str) -> Result<bool, String> {
+    fn binary(&mut self, l: &str, op: &str, r: &str) -> Result<bool, Fault> {
         Ok(match op {
             "=" | "==" => l == r,
             "!=" => l != r,
@@ -305,8 +356,8 @@ impl<'a> Tester<'a, '_, '_> {
                 }
             }
             "-nt" | "-ot" => {
-                let ml = mtime_of(&self.ctx.path(l));
-                let mr = mtime_of(&self.ctx.path(r));
+                let time = |f: &str| if f.is_empty() { None } else { mtime_of(&self.ctx.path(f)) };
+                let (ml, mr) = (time(l), time(r));
                 match (ml, mr) {
                     (Some(a), Some(b)) => {
                         if op == "-nt" {
@@ -320,12 +371,12 @@ impl<'a> Tester<'a, '_, '_> {
                     _ => false,
                 }
             }
-            "-ef" => meta::same_file(&self.ctx.path(l), &self.ctx.path(r)),
+            "-ef" => !l.is_empty() && !r.is_empty() && meta::same_file(&self.ctx.path(l), &self.ctx.path(r)),
             "=~" => match qregex::Regex::new(r, qregex::Syntax::Extended) {
                 Ok(re) => re.is_match(l.as_bytes()),
-                Err(_) => return Err(format!("invalid regular expression '{r}'")),
+                Err(_) => return Err(Fault::Regex(r.to_string())),
             },
-            _ => return Err(format!("'{op}': binary operator expected")),
+            _ => return Err(Fault::Binary(op.to_string())),
         })
     }
 }

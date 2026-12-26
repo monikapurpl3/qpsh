@@ -90,6 +90,7 @@ def run_case(shell, oils, tmpbase, fname, idx, case, timeout, extra_env):
         'LC_ALL': 'C.UTF-8',
         'REPO_ROOT': oils,
         'SH': shell,
+        'PYTHON': sys.executable.replace('\\', '/'),  # for shim/python2
     }
     for k in ('SystemRoot', 'SYSTEMROOT', 'windir', 'TEMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'ProgramFiles', 'ProgramData', 'COMSPEC'):
         if k in os.environ:

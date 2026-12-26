@@ -6,10 +6,11 @@
 //! with `CreateProcessW`. The working directory and environment are virtual
 //! per shell instance, so any number of interpreters run concurrently.
 
+use super::arith::Index;
 use super::ast::*;
 use super::io::*;
 use super::lookup::{self, Resolved};
-use super::parser::Parser;
+use super::parser::{is_name, Parser};
 use super::vars::*;
 use crate::sys;
 use std::collections::HashMap;
@@ -115,6 +116,25 @@ pub enum JobKind {
     Thread(Option<std::thread::JoinHandle<i32>>, Arc<qcore::signals::Signal>),
 }
 
+/// A running `coproc`: its variable, its job, and this shell's fds for it.
+#[derive(Clone)]
+pub struct Coproc {
+    name: String,
+    pid: u32,
+    fds: [usize; 2],
+}
+
+/// `f() { local -n v=$1; }; f v`: the reference has the name of what it
+/// means, the caller's v. That is kept under a name of its own while f runs.
+pub const HIDDEN: &str = "\u{1}ref";
+
+pub fn hidden_name(depth: usize, name: &str) -> String {
+    format!("{HIDDEN}{depth}_{name}")
+}
+
+/// In the owner of a [`Job`]: it is a process substitution of that shell.
+pub const PROCSUB: u64 = 1 << 63;
+
 pub struct Job {
     pub id: usize,
     pub pid: u32,
@@ -130,6 +150,9 @@ pub struct Job {
 impl Job {
     /// `kill -N`.
     pub fn signal(&self, n: u32) {
+        if signal_ignored(n) && matches!(self.kind, JobKind::Proc(_)) {
+            return;
+        }
         match &self.kind {
             JobKind::Proc(c) => c.signal(n),
             JobKind::Thread(_, s) => s.raise(n),
@@ -202,14 +225,75 @@ pub struct TopSignal {
     pub wake: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Signals that shell has a trap for (bit N).
     pub trapped: std::sync::atomic::AtomicU32,
+    /// Signals it ignores: these don't stop its command either.
+    pub ignored: std::sync::atomic::AtomicU32,
+    /// `$$`, 0 until something asks for it. A script, `sh -c` or a recipe of
+    /// make that runs inside this process has a number of its own, as in
+    /// bash: files named with it must not meet.
+    pid: std::sync::atomic::AtomicU32,
+}
+
+/// A process number that no other shell has, in this process or another
+/// qpsh. Windows' own are multiples of 4; this is odd. Windows soon gives a
+/// process the number of one that ended, and scripts name files after `$$`:
+/// so each process counts from another place among 2^29 numbers.
+fn made_up_pid() -> u32 {
+    static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100);
+        AtomicU64::new((t ^ u64::from(global().pid) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32)
+    });
+    0x4000_0000 | (NEXT.fetch_add(1, Ordering::Relaxed) as u32 & 0x1fff_ffff) << 1 | 1
+}
+
+/// The shells whose `$$` was asked for, for kill.
+static SHELLS: Mutex<std::collections::BTreeMap<u32, std::sync::Weak<TopSignal>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The shell in this process whose `$$` is `pid`.
+pub fn shell_by_pid(pid: u32) -> Option<Arc<TopSignal>> {
+    SHELLS.lock().unwrap_or_else(|e| e.into_inner()).get(&pid)?.upgrade()
 }
 
 impl TopSignal {
+    /// `$$` of its shell.
+    pub fn pid(self: &Arc<Self>) -> u32 {
+        match self.pid.load(Ordering::Relaxed) {
+            0 => self.take_pid(made_up_pid()),
+            p => p,
+        }
+    }
+
+    /// `$$` is `pid`, unless it is another already.
+    fn take_pid(self: &Arc<Self>, pid: u32) -> u32 {
+        if let Err(p) = self.pid.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed) {
+            return p;
+        }
+        let mut all = SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= 64 {
+            all.retain(|_, s| s.strong_count() > 0);
+        }
+        all.insert(pid, Arc::downgrade(self));
+        pid
+    }
+
+    /// From now on a signal stops what this thread's shell waits for.
+    fn listen(&self) {
+        let mut slot = self.wake.lock().unwrap();
+        if slot.is_none() {
+            let w = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            qcore::signals::add_wake(w.clone());
+            *slot = Some(w);
+        }
+    }
+
     pub fn send(&self, n: u32) {
         self.pending.store(n, Ordering::SeqCst);
         // A trap runs once the current command is done (USR1 to say
         // something, say); what ends the shell, or is meant to, stops it.
-        let trapped = n < 32 && self.trapped.load(Ordering::SeqCst) & 1 << n != 0;
+        let has = |set: &std::sync::atomic::AtomicU32| n < 32 && set.load(Ordering::SeqCst) & 1 << n != 0;
+        if has(&self.ignored) && n != 9 {
+            return;
+        }
+        let trapped = has(&self.trapped);
         if !trapped || matches!(n, 1 | 2 | 3 | 9 | 15) {
             if let Some(w) = self.wake.lock().unwrap().as_ref() {
                 qcore::signals::wake(w);
@@ -222,50 +306,62 @@ impl TopSignal {
 /// its own view of signals. A Ctrl-C that ended it (status 130) still waits
 /// for `parent`; one it handled doesn't, unless `parent` has an INT trap.
 pub fn run_child_shell(parent: &Shell, child: &mut Shell, f: impl FnOnce(&mut Shell) -> i32) -> i32 {
-    let (st, handled) = qcore::signals::nested(|| f(child));
+    let (st, handled) = qcore::signals::nested(|| {
+        if qcore::signals::can_be_killed() {
+            child.top_sig.listen();
+            if qcore::signals::ignoring_int() {
+                child.top_sig.ignored.store(1 << qcore::signals::INT, Ordering::SeqCst);
+            }
+        }
+        f(child)
+    });
     if st != 130 && !parent.traps.contains_key("INT") {
         qcore::signals::accept(handled);
     }
     st
 }
 
-/// A signal's number (TERM and unknown names: 15).
+/// The signals from 1 on, with Linux' numbers.
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH",
+    "IO", "PWR", "SYS",
+];
+
+/// A signal's number: 0 for EXIT and what isn't a signal (ERR, DEBUG), 15
+/// for unknown names.
 pub fn signal_number(name: &str) -> u32 {
     match name {
-        "HUP" => 1,
-        "INT" => 2,
-        "QUIT" => 3,
-        "ABRT" => 6,
-        "KILL" => 9,
-        "USR1" => 10,
-        "USR2" => 12,
-        "PIPE" => 13,
-        "ALRM" => 14,
-        "CHLD" => 17,
-        "CONT" => 18,
-        "URG" => 23,
-        "WINCH" => 28,
-        _ => 15,
+        "EXIT" | "ERR" | "DEBUG" | "RETURN" => 0,
+        _ => (1..=64).find(|&n| signal_text(n).is_some_and(|t| t == name)).unwrap_or(15),
     }
 }
 
+/// Signal N's name without SIG, the real-time ones (RTMIN+3) included.
+pub fn signal_text(n: u32) -> Option<std::borrow::Cow<'static, str>> {
+    Some(match n {
+        1..=31 => SIGNALS[n as usize - 1].into(),
+        34 => "RTMIN".into(),
+        35..=49 => format!("RTMIN+{}", n - 34).into(),
+        50..=63 => format!("RTMAX-{}", 64 - n).into(),
+        64 => "RTMAX".into(),
+        _ => return None,
+    })
+}
+
 pub fn signal_name(n: u32) -> &'static str {
-    match n {
-        1 => "HUP",
-        2 => "INT",
-        3 => "QUIT",
-        6 => "ABRT",
-        9 => "KILL",
-        10 => "USR1",
-        12 => "USR2",
-        13 => "PIPE",
-        14 => "ALRM",
-        17 => "CHLD",
-        18 => "CONT",
-        23 => "URG",
-        28 => "WINCH",
-        _ => "TERM",
-    }
+    n.checked_sub(1).and_then(|i| SIGNALS.get(i as usize)).copied().unwrap_or("TERM")
+}
+
+/// What a signal without a trap does nothing to a shell for: the default of
+/// some on Unix, and stopping, which Windows has no counterpart for.
+pub fn signal_ignored(n: u32) -> bool {
+    (17..=23).contains(&n) || n == 28
+}
+
+/// Has any code read so far $BASH_COMMAND? (Keeping it costs a little for
+/// each command.)
+fn command_asked() -> bool {
+    super::parser::COMMAND_ASKED.load(Ordering::Relaxed)
 }
 
 /// A fresh identity for a shell or subshell (see Job::owner).
@@ -493,7 +589,7 @@ fn only_input_redir(node: &Node) -> Option<&Redir> {
     loop {
         match n {
             Node::List(items) if items.len() == 1 => n = &items[0].0,
-            Node::Pipeline { cmds, bang: false, timed: false, .. } if cmds.len() == 1 => n = &cmds[0],
+            Node::Pipeline { cmds, bang: false, timed: None, .. } if cmds.len() == 1 => n = &cmds[0],
             Node::Simple { assigns, words, redirs, .. } if assigns.is_empty() && words.is_empty() && redirs.len() == 1 && redirs[0].op == RedirOp::In && redirs[0].fd.is_none_or(|f| f == 0) => return Some(&redirs[0]),
             _ => return None,
         }
@@ -519,6 +615,22 @@ pub struct Global {
     pub ppid: u32,
     pub host: String,
     pub user: String,
+}
+
+/// See [`Shell::temps`].
+#[derive(Clone)]
+pub struct Temp {
+    /// How many functions were running.
+    pub depth: usize,
+    /// For a function: a `local v` there starts with this value.
+    pub call: bool,
+    saved: Vec<(String, Option<Var>)>,
+}
+
+impl Temp {
+    pub fn has(&self, name: &str) -> bool {
+        self.saved.iter().any(|(n, _)| n == name)
+    }
 }
 
 static GLOBAL: OnceLock<Global> = OnceLock::new();
@@ -566,7 +678,15 @@ pub struct Shell {
     pub opts: Opts,
     pub status: i32,
     pub traps: Arc<HashMap<String, String>>,
+    /// In a subshell that has set none itself: the shell's above it, which
+    /// `trap` lists (`old=$(trap)`).
+    pub traps_above: Option<Arc<HashMap<String, String>>>,
     pub locals: Vec<Vec<(String, Option<Var>)>>,
+    /// The assignments before running commands (`v=x f`), innermost last,
+    /// with what the variables were.
+    pub temps: Vec<Temp>,
+    /// The shell that started this one inside the process ($PPID).
+    pub above: Option<Arc<TopSignal>>,
     pub loop_depth: u32,
     /// What `[[ ]]` returns for false: 2 after an invalid regex.
     pub cond_status: i32,
@@ -611,6 +731,19 @@ pub struct Shell {
     pub func_src: Arc<HashMap<String, (Arc<str>, u32)>>,
     /// A fatal expansion error met while assigning (see assign_err).
     pub assign_fatal: Option<Ctl>,
+    /// What an expansion in a redirection failed with.
+    redir_ctl: Option<Ctl>,
+    /// The last command didn't run: a redirection failed.
+    redir_failed: bool,
+    pub trace_pattern: bool,
+    /// Evals, sourced files, traps and command substitutions around what
+    /// runs: `set -x` shows it with as many more `+`.
+    pub trace_depth: u32,
+    pub coprocs: Vec<Coproc>,
+    /// `set -x`: the assignment running shows its value.
+    trace_assign: bool,
+    /// The options that `local -` keeps, by function depth.
+    pub local_opts: Vec<(u32, Opts)>,
     /// Some variable is (or was) a nameref: variable accesses check.
     pub namerefs: bool,
     /// $BASH_COMMAND: the command running, kept only while a trap is set
@@ -630,11 +763,19 @@ pub struct Shell {
     /// Where `kill $$` from a subshell goes (shared with subshells).
     pub top_sig: Arc<TopSignal>,
     /// $BASHPID of a subshell (0: the process id, as $$).
-    pub bashpid: u32,
+    bashpid: Option<std::sync::OnceLock<u32>>,
     /// An ERR trap returned from its function: no second one for the call.
     pub err_returned: bool,
+    /// The tool that runs is a built-in command in bash too.
+    pub as_builtin: bool,
+    /// How background jobs ended that `wait` or `jobs` took out of the job
+    /// table: `wait PID` works again (bash).
+    pub waited: std::collections::VecDeque<(u32, i32)>,
     /// The next program started is a background job.
     pub starts_job: bool,
+    /// This subshell is a job that is one command (`bash x &`): a script it
+    /// runs has the job's number as its $$.
+    is_job: bool,
     /// SIGINT was ignored when this shell started: traps can't change it.
     pub int_ignored: bool,
     /// While the EXIT trap runs: the status before it (a bare `exit`
@@ -646,6 +787,11 @@ pub struct Shell {
     /// The DEBUG / ERR trap is running: it doesn't fire again until done
     /// (bash's per-trap "in progress"; other traps don't block it).
     pub in_debug_trap: bool,
+    pub in_return_trap: bool,
+    /// shopt -u globskipdots
+    pub dot_names: bool,
+    /// `exec > >(...)`: a `wait` would wait for this shell itself.
+    pub holds_procsub: bool,
     pub in_err_trap: bool,
     pub cmdsub_status: Option<i32>,
     pub is_bash: bool,
@@ -661,6 +807,8 @@ impl Shell {
     pub fn new() -> Shell {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:/"));
         let cwd = PathBuf::from(normalize_cwd(&qcore::display_path(&cwd)));
+        let top_sig = Arc::new(TopSignal::default());
+        top_sig.take_pid(global().pid);
         let mut fds = FdTable::default();
         fds.set(0, Some(sys::std_handle(sys::STD_INPUT_HANDLE).map(Fd::from_handle).unwrap_or(Fd::Null)));
         fds.set(1, Some(sys::std_handle(sys::STD_OUTPUT_HANDLE).map(Fd::from_handle).unwrap_or(Fd::Null)));
@@ -676,7 +824,10 @@ impl Shell {
             opts: Opts::default(),
             status: 0,
             traps: Arc::new(HashMap::new()),
+            traps_above: None,
             locals: Vec::new(),
+            temps: Vec::new(),
+            above: None,
             loop_depth: 0,
             cond_status: 1,
             regexes: Vec::new(),
@@ -704,23 +855,36 @@ impl Shell {
             base_source: None,
             func_src: Arc::new(HashMap::new()),
             assign_fatal: None,
+            redir_ctl: None,
+            redir_failed: false,
+            trace_pattern: false,
             namerefs: false,
+            trace_depth: 0,
+            coprocs: Vec::new(),
+            trace_assign: false,
+            local_opts: Vec::new(),
             cur_cmd: String::new(),
             debug_done: false,
             func_exports: false,
             shell_id: next_shell_id(),
             parent_shell: 0,
             started_jobs: false,
-            top_sig: Arc::new(TopSignal::default()),
-            bashpid: 0,
+            top_sig,
+            bashpid: None,
             starts_job: false,
+            is_job: false,
             err_returned: false,
+            as_builtin: false,
+            waited: Default::default(),
             int_ignored: qcore::signals::ignoring_int(),
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
             in_debug_trap: false,
+            in_return_trap: false,
+            dot_names: false,
+            holds_procsub: false,
             in_err_trap: false,
             cmdsub_status: None,
             is_bash: false,
@@ -736,7 +900,8 @@ impl Shell {
     pub fn new_child(&self) -> Shell {
         let mut vars: VarMap = HashMap::with_capacity(self.vars.len());
         for (k, v) in self.vars.iter() {
-            if v.exported && v.value.is_some() {
+            // (Arrays aren't in an environment.)
+            if v.exported && matches!(v.value, Some(Value::Str(_))) {
                 vars.insert(k.clone(), Var { readonly: false, integer: false, case: None, nameref: false, ..v.clone() });
             }
         }
@@ -747,6 +912,11 @@ impl Shell {
         sh.is_bash = self.is_bash;
         sh.umask = self.umask;
         sh.set_shell_vars();
+        sh.above = Some(self.top_sig.clone());
+        // `bash script &`: its $$ is the job's $!.
+        if self.is_job {
+            sh.top_sig.take_pid(self.own_pid());
+        }
         sh
     }
 
@@ -762,7 +932,10 @@ impl Shell {
             opts: Opts::default(),
             status: 0,
             traps: Arc::new(HashMap::new()),
+            traps_above: None,
             locals: Vec::new(),
+            temps: Vec::new(),
+            above: None,
             loop_depth: 0,
             cond_status: 1,
             regexes: Vec::new(),
@@ -790,7 +963,14 @@ impl Shell {
             base_source: None,
             func_src: Arc::new(HashMap::new()),
             assign_fatal: None,
+            redir_ctl: None,
+            redir_failed: false,
+            trace_pattern: false,
             namerefs: false,
+            trace_depth: 0,
+            coprocs: Vec::new(),
+            trace_assign: false,
+            local_opts: Vec::new(),
             cur_cmd: String::new(),
             debug_done: false,
             func_exports: false,
@@ -798,15 +978,21 @@ impl Shell {
             parent_shell: 0,
             started_jobs: false,
             top_sig: Arc::new(TopSignal::default()),
-            bashpid: 0,
+            bashpid: None,
             starts_job: false,
+            is_job: false,
             err_returned: false,
+            as_builtin: false,
+            waited: Default::default(),
             int_ignored: qcore::signals::ignoring_int(),
             exit_trap_status: None,
             last_arg: String::new(),
             umask: 0o022,
             in_trap: false,
             in_debug_trap: false,
+            in_return_trap: false,
+            dot_names: false,
+            holds_procsub: false,
             in_err_trap: false,
             cmdsub_status: None,
             is_bash: false,
@@ -896,17 +1082,27 @@ impl Shell {
     }
 
     /// Clone for a subshell.
+    /// $BASHPID: a subshell has its own, made up when something asks.
+    pub fn own_pid(&self) -> u32 {
+        match &self.bashpid {
+            Some(p) => *p.get_or_init(made_up_pid),
+            None => self.top_sig.pid(),
+        }
+    }
+
     pub fn subshell(&self) -> Shell {
         let mut s = self.clone();
         // It lists the jobs of the nearest shell above it that has any.
         s.parent_shell = if self.started_jobs || self.parent_shell == 0 { self.shell_id } else { self.parent_shell };
         s.started_jobs = false;
         s.shell_id = next_shell_id();
-        s.bashpid = 0x4000_0000 + global().counter.fetch_add(1, Ordering::Relaxed) as u32;
+        s.bashpid = Some(Default::default());
+        s.is_job = false;
         s.subshell += 1;
         s.loop_depth = 0;
         // Traps are reset in subshells, except ignored signals.
         if !s.traps.is_empty() {
+            s.traps_above = Some(self.traps.clone());
             let (errtrace, functrace) = (s.opts.errtrace, s.opts.functrace);
             let kept: HashMap<String, String> = s
                 .traps
@@ -1002,6 +1198,7 @@ impl Shell {
             }
             "SECONDS" => g.start.elapsed().as_secs().to_string(),
             "SHELLOPTS" => super::builtins::SET_O_ALL.iter().copied().filter(|o| self.option_on(o)).collect::<Vec<_>>().join(":"),
+            "BASHOPTS" => super::builtins::shopts(self),
             "LINENO" => self.lineno.to_string(),
             "EPOCHSECONDS" => ((sys::now_filetime() / 10_000_000).saturating_sub(11_644_473_600)).to_string(),
             "EPOCHREALTIME" => {
@@ -1009,9 +1206,10 @@ impl Shell {
                 let secs = (ft / 10_000_000).saturating_sub(11_644_473_600);
                 format!("{}.{:06}", secs, (ft % 10_000_000) / 10)
             }
-            "BASHPID" if self.bashpid != 0 => self.bashpid.to_string(),
-            "BASHPID" | "$" => g.pid.to_string(),
-            "PPID" => g.ppid.to_string(),
+            "BASHPID" if self.bashpid.is_some() => self.own_pid().to_string(),
+            "BASHPID" | "$" => self.top_sig.pid().to_string(),
+            // (A recipe's shell is started by make, which is this process.)
+            "PPID" => self.above.as_ref().map_or(if self.top_sig.pid() == g.pid { g.ppid } else { g.pid }, |a| a.pid()).to_string(),
             "BASH_COMMAND" => self.cur_cmd.clone(),
             "FUNCNAME" => self.stack_entry(0, 'n')?,
             "BASH_SOURCE" => self.stack_entry(0, 's')?,
@@ -1031,6 +1229,50 @@ impl Shell {
         self.vars.get(name).is_some_and(|v| v.is_set()) || self.dynamic(name).is_some()
     }
 
+    /// `NAME` or `NAME[KEY]`: what `read` and `printf -v` can store in.
+    pub fn valid_target(s: &str) -> bool {
+        match s.split_once('[') {
+            Some((name, key)) => is_name(name) && key.len() > 1 && key.ends_with(']'),
+            None => is_name(s),
+        }
+    }
+
+    /// The value of `x` or `a[1]`.
+    fn target_value(&mut self, target: &str) -> Option<String> {
+        let Some((name, key)) = target.strip_suffix(']').and_then(|t| t.split_once('[')) else {
+            return self.get(target);
+        };
+        use super::arith::ArithEnv;
+        let named = self.ref_target(name).filter(|t| !t.contains('['));
+        let key = self.assoc_text_key(named.as_deref().unwrap_or(name), key).into_owned();
+        let index = if self.is_assoc(name) { Index::Key(key) } else { Index::Num(self.arith(&key).ok()?) };
+        self.get_var(name, Some(&index))
+    }
+
+    pub fn set_target(&mut self, target: &str, value: String) -> Result<(), String> {
+        let Some((name, key)) = target.strip_suffix(']').and_then(|t| t.split_once('[')) else {
+            return self.set(target, value);
+        };
+        let named = self.ref_target(name).filter(|t| !t.contains('['));
+        let key = self.assoc_text_key(named.as_deref().unwrap_or(name), key);
+        self.set_elem(name, &key, value, false)
+    }
+
+    /// The key in the argument `NAME[KEY]` of a builtin. Without such a key,
+    /// one written `unset 'n[$k]'` is expanded, as in bash.
+    pub fn assoc_text_key<'a>(&mut self, name: &str, key: &'a str) -> std::borrow::Cow<'a, str> {
+        if key.contains(['$', '\'', '"', '\\']) {
+            if let Some(Value::Assoc(m)) = self.vars.get(name).and_then(|v| v.value.as_ref()) {
+                if !m.contains_key(key) {
+                    if let Ok(k) = super::arith::ArithEnv::expand_index(self, key) {
+                        return k.into();
+                    }
+                }
+            }
+        }
+        key.into()
+    }
+
     /// `-v NAME` or `-v NAME[SUBSCRIPT]` (an array element: the subscript
     /// is arithmetic, negative counts from the end; an associative key).
     pub fn is_set_expr(&mut self, s: &str) -> bool {
@@ -1046,13 +1288,17 @@ impl Shell {
         let all = sub == "@" || sub == "*";
         enum K {
             Arr(Vec<i64>),
-            Assoc(bool, bool),
+            Assoc(bool),
             Str,
             None,
         }
+        let target = self.ref_target(name);
+        let name = target.as_deref().unwrap_or(name);
+        let sub = self.assoc_text_key(name, sub);
+        let sub = sub.as_ref();
         let k = match self.vars.get(name).and_then(|v| v.value.as_ref()) {
             Some(Value::Arr(m)) => K::Arr(m.keys().copied().collect()),
-            Some(Value::Assoc(m)) => K::Assoc(!m.is_empty(), m.contains_key(sub)),
+            Some(Value::Assoc(m)) => K::Assoc(m.contains_key(sub)),
             Some(Value::Str(_)) => K::Str,
             None => K::None,
         };
@@ -1067,7 +1313,8 @@ impl Shell {
                 }
                 keys.binary_search(&i).is_ok()
             }
-            K::Assoc(nonempty, has) => if all { nonempty } else { has },
+            // (Since bash 5.2 `@` is a key like any other here.)
+            K::Assoc(has) => has,
             K::Str => all || self.arith(sub).is_ok_and(|i| i == 0 || i == -1),
             K::None => false,
         }
@@ -1101,6 +1348,13 @@ impl Shell {
             };
         }
         let allexport = self.opts.allexport;
+        if name.len() > 7 && matches!(name, "SHELLOPTS" | "BASHOPTS") {
+            return Err(format!("{name}: readonly variable"));
+        }
+        // (bash takes no notice either.)
+        if name == "FUNCNAME" {
+            return Ok(());
+        }
         if let Some(v) = self.vars.get(name) {
             if v.readonly {
                 return Err(format!("{name}: readonly variable"));
@@ -1141,6 +1395,8 @@ impl Shell {
             }
         }
         match name {
+            "BASH_ARGV0" => self.arg0 = self.get_str("BASH_ARGV0"),
+            "POSIXLY_CORRECT" => self.set_posix(true),
             "PATH" => lookup::path_changed(),
             "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
             _ => {}
@@ -1171,6 +1427,39 @@ impl Shell {
             return self.unset_plain(&t);
         }
         self.unset_plain(name)
+    }
+
+    /// `unset NAME`: a variable that is local to a function further up, or
+    /// was set for a running command (`v=x f`), goes, and what it hid is
+    /// there again. One that is local to this very function stays unset.
+    pub fn unset_scoped(&mut self, name: &str) -> Result<(), String> {
+        let here = self.locals.len();
+        if here == 0 && self.temps.is_empty() || self.namerefs && self.ref_target(name).is_some() || self.vars.get(name).is_some_and(|v| v.readonly) {
+            return self.unset(name);
+        }
+        let find = |f: &[(String, Option<Var>)]| f.iter().position(|(n, _)| n == name);
+        if self.locals.last().is_some_and(|f| find(f).is_some()) {
+            return self.unset(name);
+        }
+        let mut hidden = None;
+        // From the inside out: what is set for a call is around its function.
+        for level in (0..=here).rev() {
+            if let Some(t) = self.temps.iter_mut().rev().filter(|t| t.depth == level).find_map(|t| find(&t.saved).map(|i| t.saved.remove(i).1)) {
+                hidden = Some(t);
+                break;
+            }
+            if let Some(f) = level.checked_sub(1).and_then(|i| self.locals.get_mut(i)) {
+                if let Some(i) = find(f) {
+                    hidden = Some(f.remove(i).1);
+                    break;
+                }
+            }
+        }
+        match hidden {
+            Some(old) => self.restore_vars(vec![(name.to_string(), old)]),
+            None => return self.unset(name),
+        }
+        Ok(())
     }
 
     /// Unset this very variable (`unset -n` on a nameref).
@@ -1209,9 +1498,6 @@ impl Shell {
             return Err(format!("{name}: readonly variable"));
         }
         let is_assoc = matches!(self.vars.get(name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
-        if key.trim().is_empty() && !is_assoc {
-            return Err(format!("{name}[{key}]: bad array subscript"));
-        }
         // declare -i: elements are arithmetic too.
         let mut value = value;
         let mut append = append;
@@ -1219,7 +1505,7 @@ impl Shell {
             let old = if append {
                 match self.vars.get(name).and_then(|v| v.value.as_ref()) {
                     Some(Value::Assoc(m)) => m.get(key).cloned(),
-                    Some(Value::Arr(a)) => key.trim().parse::<i64>().ok().and_then(|k| a.get(&k).cloned()),
+                    Some(Value::Arr(a)) => super::arith::decimal(key.trim()).and_then(|k| a.get(&k).cloned()),
                     _ => None,
                 }
             } else {
@@ -1233,9 +1519,9 @@ impl Shell {
             value = (base + n).to_string();
             append = false;
         }
-        let mut idx = if is_assoc {
+        let mut idx = if is_assoc || key.trim().is_empty() {
             0
-        } else if let Ok(n) = key.trim().parse::<i64>() {
+        } else if let Some(n) = super::arith::decimal(key.trim()) {
             n
         } else {
             self.arith(key)?
@@ -1396,8 +1682,17 @@ impl Shell {
     }
 
     pub fn error(&self, msg: impl std::fmt::Display) {
-        let mut e = self.stderr();
-        let prefix = if self.interactive || self.script_name.is_empty() {
+        let _ = writeln!(self.stderr(), "{}: {msg}", self.error_prefix());
+    }
+
+    /// A message that bash gives without the line.
+    pub fn error_no_line(&self, msg: &str) {
+        let name = if self.interactive || self.script_name.is_empty() { "qpsh" } else { &self.arg0 };
+        let _ = writeln!(self.stderr(), "{name}: {msg}");
+    }
+
+    pub fn error_prefix(&self) -> String {
+        if self.interactive || self.script_name.is_empty() {
             "qpsh".to_string()
         } else if self.script_name == "doas" {
             // The one command that doas runs.
@@ -1409,8 +1704,7 @@ impl Shell {
                 _ => self.script_name.as_str(),
             };
             format!("{name}: line {}", self.lineno)
-        };
-        let _ = writeln!(e, "{prefix}: {msg}");
+        }
     }
 
     // ------------------------------------------------------------ running
@@ -1439,11 +1733,24 @@ impl Shell {
                 if let Some(w) = self.top_sig.wake.lock().unwrap().as_ref() {
                     w.store(false, Ordering::SeqCst);
                 }
+                // A background job without job control ignores it, whatever
+                // it traps.
+                if n == qcore::signals::INT && qcore::signals::ignoring_int() {
+                    continue;
+                }
             }
             if n == 0 {
                 match qcore::signals::take() {
                     Some(s) => n = s,
-                    None => return Ok(trapped),
+                    None => {
+                        // The shell around this one was told to end, which
+                        // it can once this one has.
+                        let own = if self.subshell == 0 { self.top_sig.wake.lock().unwrap().clone() } else { None };
+                        if qcore::signals::woken(own.as_ref()) {
+                            return Err(Ctl::Exit(128 + qcore::signals::TERM as i32));
+                        }
+                        return Ok(trapped);
+                    }
                 }
             }
             let name = signal_name(n);
@@ -1453,9 +1760,9 @@ impl Shell {
                     trapped = n;
                     self.run_trap(&t)?;
                 }
-                _ if matches!(name, "CHLD" | "WINCH" | "CONT" | "URG") => {}
+                _ if signal_ignored(n) => {}
                 _ if n == qcore::signals::INT => return Err(Ctl::Interrupt),
-                _ => return Err(Ctl::Exit(128 + signal_number(name) as i32)),
+                _ => return Err(Ctl::Exit(128 + n as i32)),
             }
         }
     }
@@ -1469,6 +1776,19 @@ impl Shell {
             qcore::signals::accept(handled);
         }
         if self.signalled() { self.check_interrupt() } else { Ok(()) }
+    }
+
+    pub fn remember_job(&mut self, pid: u32, st: i32) {
+        self.waited.retain(|(p, _)| *p != pid);
+        if self.waited.len() >= 1024 {
+            self.waited.pop_front();
+        }
+        self.waited.push_back((pid, st));
+        self.coproc_ended(pid);
+    }
+
+    pub fn job_ended(&self, pid: u32) -> Option<i32> {
+        self.waited.iter().find(|(p, _)| *p == pid).map(|(_, s)| *s)
     }
 
     fn check_errexit(&mut self, st: i32) -> R {
@@ -1510,14 +1830,45 @@ impl Shell {
     /// or DEBUG trap can read it: printing every command costs) and the
     /// DEBUG trap.
     fn before_command(&mut self, n: &Node, line: u32) -> Result<(), Ctl> {
+        self.before(|| super::print::command_line(n), line)
+    }
+
+    /// The same for one part of `for ((a; b; c))`.
+    /// A line of `set -x`.
+    pub fn trace(&mut self, text: &str) {
+        let mut ps4 = self.get_str("PS4");
+        if ps4.contains(['$', '`', '\\']) {
+            self.opts.xtrace = false;
+            let saved = (self.status, self.cmdsub_status);
+            ps4 = crate::interactive::expand_prompt(self, &ps4);
+            (self.status, self.cmdsub_status) = saved;
+            self.opts.xtrace = true;
+        }
+        let first = ps4.chars().next().map(|c| c.to_string().repeat(self.trace_depth as usize)).unwrap_or_default();
+        let line = format!("{first}{ps4}{text}\n");
+        let to = self.get("BASH_XTRACEFD").and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.fds.get(n).cloned());
+        let _ = match to {
+            Some(fd) => FdWriter::new(Some(&fd)).write_all(line.as_bytes()),
+            None => self.stderr().write_all(line.as_bytes()),
+        };
+    }
+
+    fn before_arith(&mut self, w: &Word, line: u32) -> Result<(), Ctl> {
+        if self.traps.is_empty() || self.in_debug_trap || w.parts.is_empty() {
+            return Ok(());
+        }
+        self.before(|| format!("(({}))", super::print::arith_text(w)), line)
+    }
+
+    fn before(&mut self, text: impl FnOnce() -> String, line: u32) -> Result<(), Ctl> {
         let debug = self.traps.get("DEBUG").filter(|t| !t.is_empty()).cloned();
-        if debug.is_none() && !self.traps.contains_key("ERR") {
+        if debug.is_none() && !self.traps.contains_key("ERR") && !command_asked() {
             return Ok(());
         }
         // Inside a trap handler $BASH_COMMAND stays the command that set it
         // off (bash).
         if !self.in_trap {
-            self.cur_cmd = super::print::command_line(n);
+            self.cur_cmd = text();
         }
         if let Some(t) = debug {
             self.lineno = line;
@@ -1545,7 +1896,9 @@ impl Shell {
         let sub_status = self.cmdsub_status;
         let was = self.in_trap;
         self.in_trap = true;
+        self.trace_depth += 1;
         let r = self.eval_string(cmd);
+        self.trace_depth -= 1;
         self.in_trap = was;
         self.status = saved;
         self.cmdsub_status = sub_status;
@@ -1598,7 +1951,8 @@ impl Shell {
     pub fn eval_string_as(&mut self, src: &str, what: Option<&str>) -> R {
         let owned;
         let src = match what {
-            Some(_) if !src.ends_with('\n') => {
+            // (A backslash at the end stays one.)
+            Some(_) if !src.ends_with('\n') && !src.ends_with('\\') => {
                 owned = format!("{src}\n");
                 owned.as_str()
             }
@@ -1612,9 +1966,16 @@ impl Shell {
         let mut st = 0;
         loop {
             p.posix = self.opts.posix;
-            match p.parse_next() {
+            let next = p.parse_next();
+            self.warnings(&mut p);
+            match next {
                 Ok(Some(node)) => {
-                    st = self.run(&node)?;
+                    st = match self.run(&node) {
+                        // The rest of this line is skipped, not what comes
+                        // after the eval (a subshell ends).
+                        Err(Ctl::CmdFail(s)) if self.subshell == 0 => s,
+                        r => r?,
+                    };
                     self.status = st;
                     if self.opts.expand_aliases {
                         p.set_aliases(Some(self.aliases.clone()));
@@ -1650,6 +2011,13 @@ impl Shell {
         Ok(st)
     }
 
+    pub(super) fn warnings(&mut self, p: &mut Parser) {
+        for (line, w) in p.warnings.drain(..) {
+            self.lineno = line;
+            self.error(format!("warning: {w}"));
+        }
+    }
+
     /// Run a whole script source; handles exit and the EXIT trap. Used for
     /// script files, `sh -c`, and recipe execution.
     pub fn run_script(&mut self, src: &str) -> i32 {
@@ -1659,7 +2027,9 @@ impl Shell {
                 p.set_aliases(Some(self.aliases.clone()));
             }
             p.posix = self.opts.posix;
-            let node = match p.parse_next() {
+            let next = p.parse_next();
+            self.warnings(&mut p);
+            let node = match next {
                 Ok(Some(n)) => n,
                 Ok(None) => break,
                 Err(e) => {
@@ -1680,23 +2050,31 @@ impl Shell {
             if self.opts.noexec {
                 continue;
             }
-            match self.run(&node) {
-                Ok(s) | Err(Ctl::CmdFail(s)) => self.status = s,
-                Err(Ctl::Exit(s)) | Err(Ctl::Error(s)) => {
-                    self.status = s;
-                    break;
-                }
-                Err(Ctl::Return(s)) => {
-                    self.status = s;
-                    break;
-                }
-                Err(Ctl::Break(_)) | Err(Ctl::Continue(_)) => {}
-                Err(Ctl::Interrupt) => {
-                    self.status = 130;
-                    break;
-                }
+            if self.run_top(&node) {
+                break;
             }
         }
+        self.end_script()
+    }
+
+    /// Run a command of the script itself. Is that the end of the script?
+    pub(super) fn run_top(&mut self, node: &Node) -> bool {
+        match self.run(node) {
+            Ok(s) | Err(Ctl::CmdFail(s)) => self.status = s,
+            Err(Ctl::Exit(s) | Ctl::Error(s) | Ctl::Return(s)) => {
+                self.status = s;
+                return true;
+            }
+            Err(Ctl::Break(_) | Ctl::Continue(_)) => {}
+            Err(Ctl::Interrupt) => {
+                self.status = 130;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn end_script(&mut self) -> i32 {
         // A signal during the last command.
         if self.signalled() {
             match self.check_interrupt() {
@@ -1712,7 +2090,7 @@ impl Shell {
     /// End a subshell whose commands gave `r`: signals that came during the
     /// last one, its EXIT trap. Returns its status and whether SIGINT ended
     /// it.
-    fn finish(&mut self, r: R) -> (i32, bool) {
+    pub(super) fn finish(&mut self, r: R) -> (i32, bool) {
         let r = match r {
             Ok(_) | Err(Ctl::CmdFail(_) | Ctl::Return(_) | Ctl::Break(_) | Ctl::Continue(_)) if self.signalled() => self.check_interrupt().and(r),
             r => r,
@@ -1739,7 +2117,7 @@ impl Shell {
         }
         match n {
             Node::Simple { assigns, words, redirs, line } => {
-                if !self.traps.is_empty() && !self.in_debug_trap {
+                if (!self.traps.is_empty() || command_asked()) && !self.in_debug_trap {
                     self.before_command(n, *line)?;
                 }
                 self.run_simple(assigns, words, redirs, *line)
@@ -1772,7 +2150,7 @@ impl Shell {
             Node::List(items) => {
                 let mut st = self.status;
                 for (node, bg) in items {
-                    st = if *bg { self.run_background(node) } else { self.run(node)? };
+                    st = if *bg { self.run_background(node, None) } else { self.run(node)? };
                     self.status = st;
                 }
                 Ok(st)
@@ -1794,7 +2172,8 @@ impl Shell {
                     sh.suppress_errexit += 1;
                     let r = sh.run(cond);
                     sh.suppress_errexit -= 1;
-                    if r? == 0 {
+                    sh.status = r?;
+                    if sh.status == 0 {
                         return sh.run(body);
                     }
                 }
@@ -1828,6 +2207,7 @@ impl Shell {
                             }
                             Err(e) => return Err(e),
                         };
+                        sh.status = c;
                         if (c == 0) == *until {
                             break;
                         }
@@ -1869,6 +2249,12 @@ impl Shell {
                     let is_ref = sh.namerefs && sh.vars.get(var.as_str()).is_some_and(|v| v.nameref);
                     for it in items {
                         sh.check_interrupt()?;
+                        if (!sh.traps.is_empty() || command_asked()) && !sh.in_debug_trap {
+                            sh.before_command(n, *line)?;
+                        }
+                        if sh.opts.xtrace {
+                            sh.trace(&super::print::command_line(n));
+                        }
                         if is_ref {
                             if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(var.as_str()) {
                                 v.value = Some(Value::Str(it));
@@ -1898,15 +2284,24 @@ impl Shell {
                 sh.loop_depth -= 1;
                 r
             }),
-            Node::ArithFor { init, cond, step, body, redirs } => self.with_redirs(redirs, |sh| {
-                sh.arith_word(init)?;
+            Node::ArithFor { line, init, cond, step, body, redirs } => self.with_redirs(redirs, |sh| {
+                let line = *line;
+                sh.lineno = line;
+                sh.before_arith(init, line)?;
+                if sh.for_arith(init)?.is_none() {
+                    return sh.check_errexit(1);
+                }
                 let mut st = 0;
                 sh.loop_depth += 1;
                 let r = (|| -> R {
                     loop {
                         sh.check_interrupt()?;
-                        let c = if cond.parts.is_empty() || cond.as_plain().is_some_and(|t| t.trim().is_empty()) { 1 } else { sh.arith_word(cond)? };
-                        if c == 0 {
+                        sh.before_arith(cond, line)?;
+                        let c = if cond.parts.is_empty() || cond.as_plain().is_some_and(|t| t.trim().is_empty()) { Some(1) } else { sh.for_arith(cond)? };
+                        if c.is_none() {
+                            st = 1;
+                        }
+                        if c.unwrap_or(0) == 0 {
                             break;
                         }
                         match sh.run(body) {
@@ -1924,7 +2319,11 @@ impl Shell {
                             }
                             Err(e) => return Err(e),
                         }
-                        sh.arith_word(step)?;
+                        sh.before_arith(step, line)?;
+                        if sh.for_arith(step)?.is_none() {
+                            st = 1;
+                            break;
+                        }
                     }
                     Ok(st)
                 })();
@@ -1932,7 +2331,15 @@ impl Shell {
                 r
             }),
             Node::Select { var, list, body, redirs } => self.with_redirs(redirs, |sh| sh.run_select(var, list, body)),
-            Node::Case { subject, arms, redirs } => self.with_redirs(redirs, |sh| {
+            Node::Coproc { name, body } => self.run_coproc(name, body),
+            Node::Case { line, subject, arms, redirs } => self.with_redirs(redirs, |sh| {
+                sh.lineno = *line;
+                if (!sh.traps.is_empty() || command_asked()) && !sh.in_debug_trap {
+                    sh.before_command(n, sh.lineno)?;
+                }
+                if sh.opts.xtrace {
+                    sh.trace(super::print::command_line(n).trim_end());
+                }
                 let s = sh.expand_word_str(subject)?;
                 let mut st = 0;
                 let mut i = 0;
@@ -1982,7 +2389,7 @@ impl Shell {
                 }
                 Ok(0)
             }
-            Node::Arith { line, .. } | Node::Cond { line, .. } if !self.traps.is_empty() && !self.in_debug_trap && !self.debug_done => {
+            Node::Arith { line, .. } | Node::Cond { line, .. } if (!self.traps.is_empty() || command_asked()) && !self.in_debug_trap && !self.debug_done => {
                 self.before_command(n, *line)?;
                 self.debug_done = true;
                 let r = self.run(n);
@@ -1994,6 +2401,9 @@ impl Shell {
                 // An arithmetic error fails this command (status 1); the
                 // script goes on, as in bash.
                 let s = sh.expand_word_str(expr)?;
+                if sh.opts.xtrace {
+                    sh.trace(&format!("(( {s} ))"));
+                }
                 let st = match sh.arith(&s) {
                     Ok(v) => (v == 0) as i32,
                     Err(e) => {
@@ -2009,7 +2419,6 @@ impl Shell {
                 let st = match sh.eval_cond(expr) {
                     Ok(true) => 0,
                     Ok(false) => sh.cond_status,
-                    Err(Ctl::CmdFail(s)) => s,
                     Err(Ctl::Error(s)) => {
                         if sh.interactive {
                             s
@@ -2025,15 +2434,14 @@ impl Shell {
         }
     }
 
-    pub fn arith_word(&mut self, w: &Word) -> Result<i64, Ctl> {
+    /// One of the three expressions of `for ((;;))`.
+    /// None: it was wrong, and said so.
+    fn for_arith(&mut self, w: &Word) -> Result<Option<i64>, Ctl> {
         let s = self.expand_word_str(w)?;
-        match self.arith(&s) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                self.error(e);
-                Err(Ctl::Error(1))
-            }
+        if self.opts.xtrace && !s.is_empty() {
+            self.trace(&format!("(( {} ))", s.trim_start()));
         }
+        Ok(self.arith(&s).map_err(|e| self.error(format!("((: {e}"))).ok())
     }
 
     fn run_select(&mut self, var: &str, list: &Option<Vec<Word>>, body: &Node) -> R {
@@ -2041,6 +2449,10 @@ impl Shell {
             Some(w) => self.expand_words(w)?,
             None => self.positional.clone(),
         };
+        if self.opts.xtrace {
+            let text: Vec<String> = list.iter().flatten().map(super::print::word).collect();
+            self.trace(&format!("select {var} in {}", if list.is_some() { text.join(" ") } else { "\"$@\"".into() }));
+        }
         if items.is_empty() {
             return Ok(0);
         }
@@ -2083,23 +2495,42 @@ impl Shell {
         }
     }
 
+    /// A compound command with its redirections. One that fails is a failed
+    /// command for `set -e` and the ERR trap.
     pub fn with_redirs<F: FnOnce(&mut Shell) -> R>(&mut self, redirs: &[Redir], f: F) -> R {
+        self.redir_failed = false;
+        let r = self.cmd_redirs(redirs, f);
+        match r {
+            Ok(st) if std::mem::take(&mut self.redir_failed) => self.check_errexit(st),
+            r => r,
+        }
+    }
+
+    /// The same for a simple command, whose status run_simple checks.
+    fn cmd_redirs<F: FnOnce(&mut Shell) -> R>(&mut self, redirs: &[Redir], f: F) -> R {
         if redirs.is_empty() {
             return f(self);
         }
         let saved = self.fds.clone();
         if let Err(st) = self.apply_redirs(redirs) {
             self.fds = saved;
-            return self.check_errexit(st);
+            self.redir_failed = true;
+            // An error in an expansion ends more than the command.
+            return match self.redir_ctl.take() {
+                Some(c) => Err(c),
+                None => Ok(st),
+            };
         }
         // {name}>file outlives the command (bash).
-        let named: Vec<(usize, Option<Fd>)> = redirs
-            .iter()
-            .filter_map(|r| r.fd_var.as_ref())
-            .filter_map(|n| self.get(n).and_then(|v| v.parse::<usize>().ok()))
-            .map(|n| (n, self.fds.get(n).cloned()))
-            .collect();
+        let mut named: Vec<(usize, Option<Fd>)> = Vec::new();
+        for name in redirs.iter().filter_map(|r| r.fd_var.as_ref()) {
+            if let Some(n) = self.target_value(name).and_then(|v| v.parse::<usize>().ok()) {
+                named.push((n, self.fds.get(n).cloned()));
+            }
+        }
         let r = f(self);
+        // (Only this command's: f may have run others.)
+        self.redir_failed = false;
         self.fds = saved;
         for (n, fd) in named {
             self.fds.set(n, fd);
@@ -2107,14 +2538,26 @@ impl Shell {
         r
     }
 
+    /// The message for apply_redirs: said already.
+    fn redir_err(&mut self, c: Ctl) -> String {
+        self.redir_ctl = Some(c);
+        String::new()
+    }
+
     // ------------------------------------------------------------ redirections
 
     pub fn apply_redirs(&mut self, redirs: &[Redir]) -> Result<(), i32> {
         for r in redirs {
-            if let Err(msg) = self.apply_redir(r) {
+            // After `}` or `done` this is lines below the command.
+            let at = std::mem::replace(&mut self.lineno, r.line);
+            let done = self.apply_redir(r);
+            if let Err(msg) = &done {
                 if !msg.is_empty() {
                     self.error(msg);
                 }
+            }
+            self.lineno = at;
+            if done.is_err() {
                 return Err(1);
             }
         }
@@ -2204,48 +2647,51 @@ impl Shell {
         };
         let mut fd = r.fd.unwrap_or(default_fd) as usize;
         if let Some(name) = &r.fd_var {
-            let closing = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut) && self.expand_word_str(&r.target).map_err(|_| String::new())? == "-";
+            let closing = matches!(r.op, RedirOp::DupIn | RedirOp::DupOut) && self.expand_word_str(&r.target).map_err(|c| self.redir_err(c))? == "-";
             if closing {
                 // {name}>&-: close the fd the variable holds.
-                let Some(n) = self.get(name).and_then(|v| v.parse::<usize>().ok()) else {
+                let Some(n) = self.target_value(name).and_then(|v| v.parse::<usize>().ok()) else {
                     return Err(format!("{name}: ambiguous redirect"));
                 };
-                self.fds.set(n, None);
+                self.close_fd(n);
                 return Ok(());
             }
             fd = (10..).find(|n| self.fds.get(*n).is_none()).unwrap_or(10);
-            self.set(name, fd.to_string())?;
+            if self.set_target(name, fd.to_string()).is_err() {
+                self.error(format!("{name}: readonly variable"));
+                return Err(format!("{name}: cannot assign fd to variable"));
+            }
         }
         match r.op {
             RedirOp::HereDoc => {
                 let body = match &r.heredoc {
-                    Some(w) => self.expand_word_str(w).map_err(|_| String::new())?,
+                    Some(w) => self.expand_word_str(w).map_err(|c| self.redir_err(c))?,
                     None => String::new(),
                 };
                 self.fds.set(fd, Some(Fd::data(body.into_bytes())));
             }
             RedirOp::HereStr => {
-                let mut s = self.expand_word_str(&r.target).map_err(|_| String::new())?;
+                let mut s = self.expand_word_str(&r.target).map_err(|c| self.redir_err(c))?;
                 s.push('\n');
                 self.fds.set(fd, Some(Fd::data(s.into_bytes())));
             }
             RedirOp::DupIn | RedirOp::DupOut => {
-                let fields = self.expand_redir_target(&r.target).map_err(|_| String::new())?;
+                let fields = self.expand_redir_target(&r.target).map_err(|c| self.redir_err(c))?;
                 let t = fields.join(" ");
                 if t == "-" {
-                    self.fds.set(fd, None);
+                    self.close_fd(fd);
                 } else if let Some(n) = t.strip_suffix('-').and_then(|s| s.parse::<usize>().ok()) {
                     // n>&m- : move
                     let src = self.fds.get(n).cloned();
                     if src.is_none() {
-                        return Err(format!("{n}: Bad file descriptor"));
+                        return Err(format!("{}: Bad file descriptor", super::print::word(&r.target).trim_end_matches('-')));
                     }
                     self.fds.set(fd, src);
-                    self.fds.set(n, None);
+                    self.close_fd(n);
                 } else if let Ok(n) = t.parse::<usize>() {
                     let src = self.fds.get(n).cloned();
                     if src.is_none() {
-                        return Err(format!("{n}: Bad file descriptor"));
+                        return Err(format!("{}: Bad file descriptor", super::print::word(&r.target).trim_end_matches('-')));
                     }
                     self.fds.set(fd, src);
                 } else if r.op == RedirOp::DupOut && r.fd.is_none_or(|f| f == 1) && fields.len() == 1 {
@@ -2254,15 +2700,15 @@ impl Shell {
                     self.fds.set(1, Some(f.clone()));
                     self.fds.set(2, Some(f));
                 } else {
-                    return Err(format!("{t}: ambiguous redirect"));
+                    return Err(format!("{}: ambiguous redirect", super::print::word(&r.target)));
                 }
             }
             _ => {
                 // Expanded like a command word (splitting, braces, globs):
                 // it must give one file name (bash: "ambiguous redirect").
-                let fields = self.expand_redir_target(&r.target).map_err(|_| String::new())?;
+                let fields = self.expand_redir_target(&r.target).map_err(|c| self.redir_err(c))?;
                 if fields.len() != 1 {
-                    return Err(format!("{}: ambiguous redirect", fields.join(" ")));
+                    return Err(format!("{}: ambiguous redirect", super::print::word(&r.target)));
                 }
                 let t = fields.into_iter().next().unwrap_or_default();
                 if t.is_empty() {
@@ -2296,10 +2742,47 @@ impl Shell {
 
     // ------------------------------------------------------------ pipelines
 
-    fn run_pipeline(&mut self, cmds: &[Node], bang: bool, timed: bool, stderr_pipe: &[bool]) -> R {
+    /// $TIMEFORMAT for these seconds: %R %U %S (%3lR: digits, minutes), %P.
+    fn time_text(&mut self, format: &str, real: f64, user: f64, sys: f64) -> String {
+        let mut out = String::new();
+        if format.is_empty() {
+            return out;
+        }
+        let mut it = format.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let digits = it.next_if(|c| c.is_ascii_digit()).map_or(3, |c| (c as usize - '0' as usize).min(3));
+            let long = it.next_if_eq(&'l').is_some();
+            let t = match it.next() {
+                Some('%') => {
+                    out.push('%');
+                    continue;
+                }
+                Some('P') => {
+                    out.push_str(&format!("{:.2}", if real > 0.0 { (user + sys) * 100.0 / real } else { 0.0 }));
+                    continue;
+                }
+                Some('R') => real,
+                Some('U') => user,
+                Some('S') => sys,
+                other => {
+                    self.error(format!("TIMEFORMAT: `{}': invalid format character", other.unwrap_or('%')));
+                    return String::new();
+                }
+            };
+            out.push_str(&if long { format!("{}m{:.digits$}s", (t / 60.0) as u64, t % 60.0) } else { format!("{t:.digits$}") });
+        }
+        out.push('\n');
+        out
+    }
+
+    fn run_pipeline(&mut self, cmds: &[Node], bang: bool, timed: Option<bool>, stderr_pipe: &[bool]) -> R {
         let t0 = Instant::now();
-        let (u0, s0) = if timed { sys::self_times() } else { (0, 0) };
-        let (cu0, cs0) = if timed { sys::children_times() } else { (0, 0) };
+        let (u0, s0) = if timed.is_some() { sys::self_times() } else { (0, 0) };
+        let (cu0, cs0) = if timed.is_some() { sys::children_times() } else { (0, 0) };
         if bang {
             self.suppress_errexit += 1;
         }
@@ -2311,17 +2794,29 @@ impl Shell {
         if bang {
             self.suppress_errexit -= 1;
         }
-        if timed {
+        if let Some(posix) = timed {
             let el = t0.elapsed().as_secs_f64();
             let (u1, s1) = sys::self_times();
             let (cu1, cs1) = sys::children_times();
             let user = ((u1 - u0) + (cu1 - cu0)) as f64 / 1e7;
             let sys_t = ((s1 - s0) + (cs1 - cs0)) as f64 / 1e7;
-            let fmt = |t: f64| format!("{}m{:.3}s", (t / 60.0) as u64, t % 60.0);
-            let _ = write!(self.stderr(), "\nreal\t{}\nuser\t{}\nsys\t{}\n", fmt(el), fmt(user), fmt(sys_t));
+            let format = match self.get("TIMEFORMAT") {
+                _ if posix => "real %2R\nuser %2U\nsys %2S".to_string(),
+                Some(f) => f,
+                None => "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS".to_string(),
+            };
+            let text = self.time_text(&format, el, user, sys_t);
+            let _ = self.stderr().write_all(text.as_bytes());
         }
         let st = r?;
         let st = if bang { (st == 0) as i32 } else { st };
+        if cmds.len() > 1 {
+            // Its parts ran in other shells: messages and an ERR trap are
+            // about this line.
+            if let Some(Node::Simple { line, .. } | Node::Arith { line, .. } | Node::Cond { line, .. } | Node::For { line, .. } | Node::Case { line, .. }) = cmds.last() {
+                self.lineno = *line;
+            }
+        }
         if cmds.len() > 1 || bang {
             if bang {
                 return Ok(st);
@@ -2333,6 +2828,14 @@ impl Shell {
 
     fn run_pipeline_multi(&mut self, cmds: &[Node], stderr_pipe: &[bool]) -> R {
         let n = cmds.len();
+        // The parts run in subshells, which have no DEBUG trap: it runs here.
+        if self.traps.contains_key("DEBUG") && !self.in_debug_trap && !self.opts.functrace {
+            for c in cmds {
+                if let Node::Simple { line, .. } | Node::Arith { line, .. } | Node::Cond { line, .. } = c {
+                    self.before_command(c, *line)?;
+                }
+            }
+        }
         let mut threads: Vec<std::thread::JoinHandle<i32>> = Vec::with_capacity(n - 1);
         let mut prev_read: Option<Fd> = None;
         for (i, cmd) in cmds.iter().enumerate().take(n - 1) {
@@ -2410,21 +2913,88 @@ impl Shell {
         Ok(st)
     }
 
-    fn run_background(&mut self, node: &Node) -> i32 {
+    /// `coproc NAME command`: a background job with pipes to and from it,
+    /// whose ends here are NAME[0] (to read) and NAME[1] (to write).
+    fn run_coproc(&mut self, name: &Word, body: &Node) -> R {
+        let name = self.expand_word_str(name)?;
+        if !is_name(&name) {
+            self.error(format!("`{name}': not a valid identifier"));
+            return Ok(1);
+        }
+        let (its_in, our_out, our_in, its_out) = match (sys::pipe(65536), sys::pipe(65536)) {
+            (Ok((r, w)), Ok((r2, w2))) => (r, w, r2, w2),
+            (Err(e), _) | (_, Err(e)) => {
+                self.error(format!("pipe: {e}"));
+                return Ok(1);
+            }
+        };
+        self.run_background(body, Some((Fd::from_handle(its_in), Fd::from_handle(its_out))));
+        let pid = self.last_bg.unwrap_or(0);
+        let free = |sh: &Shell, from: usize| (3..=from).rev().find(|&n| sh.fds.get(n).is_none()).unwrap_or(from);
+        let r = free(self, 63);
+        self.fds.set(r, Some(Fd::from_handle(our_in)));
+        let w = free(self, 60);
+        self.fds.set(w, Some(Fd::from_handle(our_out)));
+        self.coprocs.push(Coproc { name: name.clone(), pid, fds: [r, w] });
+        let set = self.set_array(&name, vec![r.to_string(), w.to_string()]).and_then(|()| self.set(&format!("{name}_PID"), pid.to_string()));
+        if let Err(e) = set {
+            self.error(e);
+            return Ok(1);
+        }
+        Ok(0)
+    }
+
+    /// A job ended and was waited for. For a coprocess that is the end of its
+    /// variables (bash), unless there is output that wasn't read yet.
+    fn coproc_ended(&mut self, pid: u32) {
+        let Some(i) = self.coprocs.iter().position(|c| c.pid == pid) else { return };
+        let Coproc { name, fds, .. } = &self.coprocs[i];
+        let (name, fds) = (name.clone(), *fds);
+        self.fds.set(fds[1], None);
+        if let Some(Fd::Handle(h)) = self.fds.get(fds[0]) {
+            if sys::pipe_available(h.raw()).is_some_and(|n| n > 0) {
+                return;
+            }
+        }
+        self.fds.set(fds[0], None);
+        self.coprocs.remove(i);
+        let _ = self.unset_scoped(&name);
+        let _ = self.unset_scoped(&format!("{name}_PID"));
+    }
+
+    /// After a `wait` for everything.
+    pub fn coprocs_ended(&mut self) {
+        for pid in self.coprocs.iter().map(|c| c.pid).collect::<Vec<_>>() {
+            self.coproc_ended(pid);
+        }
+    }
+
+    /// `n>&-`. A coprocess's array shows -1 for it then.
+    fn close_fd(&mut self, n: usize) {
+        self.fds.set(n, None);
+        if let Some((name, i)) = self.coprocs.iter().find_map(|c| Some((c.name.clone(), c.fds.iter().position(|&f| f == n)?))) {
+            let _ = self.set_elem(&name, &i.to_string(), "-1".into(), false);
+        }
+    }
+
+    /// `ends`: the pipes that a coprocess gets as its input and output.
+    fn run_background(&mut self, node: &Node, ends: Option<(Fd, Fd)>) -> i32 {
         // A subshell's `kill $$` must be able to stop this shell's
         // foreground command.
         if self.subshell == 0 {
-            let mut slot = self.top_sig.wake.lock().unwrap();
-            if slot.is_none() {
-                let w = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                qcore::signals::set_wake(Some(w.clone()));
-                *slot = Some(w);
-            }
+            self.top_sig.listen();
         }
         let mut sub = self.subshell();
-        let sub_pid = sub.bashpid;
+        let sub_pid = sub.own_pid();
         sub.starts_job = true;
-        if !self.interactive {
+        // Its copy would keep a coprocess waiting for more input.
+        for c in std::mem::take(&mut sub.coprocs) {
+            sub.fds.set(c.fds[1], None);
+        }
+        if let Some((r, w)) = ends {
+            sub.fds.set(0, Some(r));
+            sub.fds.set(1, Some(w));
+        } else if !self.interactive {
             sub.fds.set(0, Some(Fd::Null));
         }
         let cmdtext = node_summary(node);
@@ -2433,7 +3003,10 @@ impl Shell {
             if assigns.is_empty() && !words.is_empty() {
                 if let Ok(argv) = sub.expand_words(words) {
                     if !argv.is_empty() {
-                        if let Resolved::External(path) = sub.resolve(&argv[0]) {
+                        let what = sub.resolve(&argv[0]);
+                        // (A script runs in here: see new_child.)
+                        sub.is_job = matches!(what, Resolved::External(_) | Resolved::Builtin(_));
+                        if let Resolved::External(path) = what {
                             if sub.apply_redirs(redirs).is_ok() {
                                 if let Ok(child) = sub.spawn_external(&path, &argv) {
                                     let pid = child.pid;
@@ -2472,6 +3045,15 @@ impl Shell {
         0
     }
 
+    /// A process substitution: `wait $!` finds it, `jobs` doesn't.
+    pub(super) fn add_procsub(&mut self, pid: u32, kind: JobKind) {
+        let owner = PROCSUB | self.shell_id;
+        let mut jobs = global().jobs.lock().unwrap();
+        jobs.retain_mut(|j| j.owner != owner || j.poll().is_none());
+        jobs.push(Job { id: 0, pid, owner, cmd: String::new(), kind, status: None, reported: true });
+        self.last_bg = Some(pid);
+    }
+
     fn add_job(&mut self, pid: u32, cmd: String, kind: JobKind) {
         self.started_jobs = true;
         let mut jobs = global().jobs.lock().unwrap();
@@ -2496,6 +3078,23 @@ impl Shell {
         self.refresh_libraries();
         // Declaration builtins with array literals: `local a=(x y)`.
         if words.iter().any(|w| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)))) {
+            // For these two it is text: `let a=(5 + 3)`, `eval a=(x y)`.
+            let cmd = words[0].as_plain().unwrap_or_default();
+            if cmd == "let" || cmd == "eval" {
+                let text = |w: &Word| -> Word {
+                    if !w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_))) {
+                        return w.clone();
+                    }
+                    let t = super::print::word(w);
+                    let parts = match Parser::parse_arith_word(&t, line) {
+                        Ok(a) if cmd == "let" => vec![WordPart::DQuoted(a.parts)],
+                        _ => vec![WordPart::Quoted(t)],
+                    };
+                    Word { raw: None, parts }
+                };
+                let words: Vec<Word> = words.iter().map(text).collect();
+                return self.run_simple(assigns, &words, redirs, line);
+            }
             return self.run_decl_arrays(assigns, words, redirs, line);
         }
         let argv = self.expand_words(words)?;
@@ -2504,8 +3103,14 @@ impl Shell {
             // A failed redirection fails exec (status 1); only POSIX mode
             // ends the shell, as for a special builtin.
             return match self.apply_redirs(redirs) {
-                Ok(()) => Ok(0),
+                Ok(()) => {
+                    self.holds_procsub |= redirs.iter().any(|r| r.target.parts.iter().any(|p| matches!(p, WordPart::ProcSub(..))));
+                    Ok(0)
+                }
                 Err(s) => {
+                    if let Some(c) = self.redir_ctl.take() {
+                        return Err(c);
+                    }
                     if self.interactive || self.subshell > 0 || !self.opts.posix {
                         Ok(s)
                     } else {
@@ -2516,7 +3121,15 @@ impl Shell {
         }
         if argv.is_empty() {
             for a in assigns {
-                if let Err(e) = self.do_assign(a) {
+                if self.opts.xtrace {
+                    self.trace_assign = matches!(a.value, AssignValue::Scalar(_));
+                    if !self.trace_assign {
+                        self.trace(&super::print::assign(a));
+                    }
+                }
+                let done = self.do_assign(a);
+                self.trace_assign = false;
+                if let Err(e) = done {
                     if let Some(msg) = e {
                         self.error(msg);
                     }
@@ -2526,35 +3139,49 @@ impl Shell {
                     return if self.interactive { Ok(1) } else { Err(self.soft_err()) };
                 }
             }
-            if self.opts.xtrace && !assigns.is_empty() {
-                let ps4 = self.get_str("PS4");
-                let text: Vec<String> = assigns.iter().map(|a| format!("{}={}", a.name, self.get_str(&a.name))).collect();
-                let _ = writeln!(self.stderr(), "{ps4}{}", text.join(" "));
-            }
             if !redirs.is_empty() {
                 let saved = self.fds.clone();
                 let r = self.apply_redirs(redirs);
                 self.fds = saved;
                 if let Err(s) = r {
-                    return self.check_errexit(s);
+                    return match self.redir_ctl.take() {
+                        Some(c) => Err(c),
+                        None => self.check_errexit(s),
+                    };
                 }
             }
             let st = self.cmdsub_status.take().unwrap_or(0);
             return self.check_errexit(st);
         }
+        let mut traced = Vec::new();
         if self.opts.xtrace {
-            let ps4 = self.get_str("PS4");
-            let mut text = String::new();
-            for a in assigns {
-                if let AssignValue::Scalar(w) = &a.value {
-                    let v = self.expand_word_str(w).unwrap_or_default();
-                    text.push_str(&format!("{}={} ", a.name, quote_for_trace(&v)));
+            // Each value is expanded here once, for the command as well.
+            // (With the ones before it: a=1 b=$a.)
+            let mut set = assigns.to_vec();
+            let mut saved = Vec::new();
+            for a in &mut set {
+                if let AssignValue::Scalar(w) = &mut a.value {
+                    let v = match self.expand_word_str(w) {
+                        Ok(v) => v,
+                        Err(c) => {
+                            self.restore_vars(saved);
+                            return Err(c);
+                        }
+                    };
+                    if assigns.len() > 1 {
+                        saved.push((a.name.clone(), self.vars.get(&a.name).cloned()));
+                        let _ = self.set(&a.name, v.clone());
+                    }
+                    self.trace(&format!("{}{}={}", a.name, if a.append { "+" } else { "" }, if v.is_empty() { String::new() } else { quote_for_trace(&v) }));
+                    *w = Word { raw: None, parts: vec![WordPart::Quoted(v)] };
                 }
             }
+            self.restore_vars(saved);
             let args: Vec<String> = argv.iter().map(|a| quote_for_trace(a)).collect();
-            text.push_str(&args.join(" "));
-            let _ = writeln!(self.stderr(), "{ps4}{text}");
+            self.trace(&args.join(" "));
+            traced = set;
         }
+        let assigns = if self.opts.xtrace && !assigns.is_empty() { &traced } else { assigns };
         let st = self.exec_argv(&argv, assigns, redirs)?;
         if let Some(l) = argv.last() {
             self.last_arg.clone_from(l);
@@ -2621,6 +3248,15 @@ impl Shell {
                 }
             }
         }
+        if self.opts.xtrace {
+            for a in &arrays {
+                if let AssignValue::Array(elems) = &a.value {
+                    let quoted = |w: &Word| w.as_plain().map_or_else(|| super::print::word(w), |t| format!("'{t}'"));
+                    let text: Vec<String> = elems.iter().map(|el| el.key.as_ref().map_or(String::new(), |k| format!("[{}]=", super::print::word(k))) + &quoted(&el.value)).collect();
+                    self.trace(&format!("{}{}=({})", a.name, if a.append { "+" } else { "" }, text.join(" ")));
+                }
+            }
+        }
         let st = self.run_simple(assigns, &plain, redirs, line)?;
         if !before && st == 0 {
             for a in &arrays {
@@ -2671,12 +3307,17 @@ impl Shell {
         match &a.value {
             AssignValue::Scalar(w) => {
                 let v = self.expand_word_str(w).map_err(|c| self.assign_err(c))?;
+                if std::mem::take(&mut self.trace_assign) {
+                    let index = a.index.as_ref().map(|w| format!("[{}]", super::print::word(w))).unwrap_or_default();
+                    let v = if v.is_empty() { v.clone() } else { quote_for_trace(&v) };
+                    self.trace(&format!("{}{index}{}={v}", a.name, if a.append { "+" } else { "" }));
+                }
                 let r = match &a.index {
                     Some(iw) => {
                         let k = self.expand_word_str(iw).map_err(|c| self.assign_err(c))?;
                         let assoc = matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
-                        if (k == "*" || k == "@") && !assoc {
-                            return Err(Some(format!("{}[{k}]: bad array subscript", a.name)));
+                        if ((k == "*" || k == "@") && !assoc) || (k.is_empty() && (assoc || iw.parts.is_empty())) {
+                            return Err(Some(format!("{}[{}]: bad array subscript", a.name, super::print::word(iw))));
                         }
                         self.set_elem(&a.name, &k, v, a.append)
                     }
@@ -2713,9 +3354,21 @@ impl Shell {
                 let mut items: Vec<(Option<String>, Vec<String>, bool)> = Vec::with_capacity(elems.len());
                 for el in elems {
                     match &el.key {
+                        // (With braces it is an ordinary word.)
+                        Some(kw) if !is_assoc && super::expand::has_braces(&el.value) && super::expand::brace_expand(&el.value).len() > 1 => {
+                            let mut parts = vec![WordPart::Lit("[".into())];
+                            parts.extend(kw.parts.iter().cloned());
+                            parts.push(WordPart::Lit(if el.append { "]+=" } else { "]=" }.into()));
+                            parts.extend(el.value.parts.iter().cloned());
+                            items.push((None, self.expand_words(&[Word { raw: None, parts }]).map_err(|c| self.assign_err(c))?, false));
+                        }
                         Some(kw) => {
                             let key = self.expand_word_str(kw).map_err(|c| self.assign_err(c))?;
                             let val = self.expand_word_str(&el.value).map_err(|c| self.assign_err(c))?;
+                            if key.is_empty() && is_assoc {
+                                self.error(format!("[{}]={}: bad array subscript", super::print::word(kw), super::print::word(&el.value)));
+                                continue;
+                            }
                             items.push((Some(key), vec![val], el.append));
                         }
                         None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|c| self.assign_err(c))?, false)),
@@ -2761,11 +3414,22 @@ impl Shell {
                 };
                 for (k, vals, append) in items {
                     match k {
-                        Some(key) => {
-                            if !is_assoc {
-                                if let Ok(n) = self.arith(&key) {
-                                    next = n + 1;
+                        Some(mut key) => {
+                            // (Worked out once: [i++]=x.)
+                            if !is_assoc && !key.trim().is_empty() {
+                                let mut n = self.arith(&key).map_err(Some)?;
+                                if n < 0 {
+                                    n += match self.var(&a.name).and_then(|v| v.value.as_ref()) {
+                                        Some(Value::Arr(m)) => m.keys().next_back().map(|k| k + 1).unwrap_or(0),
+                                        _ => 0,
+                                    };
                                 }
+                                if n < 0 {
+                                    self.error(format!("[{key}]={}: bad array subscript", vals.concat()));
+                                    continue;
+                                }
+                                next = n + 1;
+                                key = n.to_string();
                             }
                             let val = vals.into_iter().next().unwrap_or_default();
                             self.set_elem(&a.name, &key, val, append).map_err(Some)?;
@@ -2799,7 +3463,7 @@ impl Shell {
             // bash: assignments before a special builtin last for that
             // command and reach the program `exec` starts; in POSIX mode
             // they stay afterwards (and stay exported).
-            Resolved::Special(f) if !self.opts.posix => self.with_temp_assigns(assigns, |sh| sh.with_redirs(redirs, |sh| f(sh, argv))),
+            Resolved::Special(f) if !self.opts.posix => self.with_env(assigns, redirs, |sh| sh.run_builtin(f, argv)),
             Resolved::Special(f) => {
                 for a in assigns {
                     if let Err(e) = self.do_assign(a) {
@@ -2815,21 +3479,27 @@ impl Shell {
                         self.export(&a.name);
                     }
                 }
-                self.with_redirs(redirs, |sh| f(sh, argv))
+                self.cmd_redirs(redirs, |sh| f(sh, argv))
             }
             Resolved::Function(body) => {
-                self.with_temp_assigns(assigns, |sh| sh.with_redirs(redirs, |sh| sh.call_function(name, &body, argv)))
+                if assigns.is_empty() {
+                    return self.cmd_redirs(redirs, |sh| sh.call_function(name, &body, argv));
+                }
+                self.with_temp_scope(assigns, true, |sh| sh.cmd_redirs(redirs, |sh| sh.call_function(name, &body, argv)))
             }
-            Resolved::Builtin(f) => self.with_temp_assigns(assigns, |sh| sh.with_redirs(redirs, |sh| f(sh, argv))),
-            Resolved::Applet(f, canon) => self.with_temp_assigns(assigns, |sh| {
-                sh.with_redirs(redirs, |sh| Ok(crate::host::run_applet(sh, f, canon, argv)))
-            }),
-            Resolved::External(path) => self.with_temp_assigns(assigns, |sh| {
-                sh.with_redirs(redirs, |sh| Ok(sh.run_external(&path, argv)))
-            }),
+            Resolved::Builtin(f) => self.with_env(assigns, redirs, |sh| sh.run_builtin(f, argv)),
+            // (What fails before a program starts fails in its process.)
+            Resolved::Applet(f, canon) => {
+                let r = self.with_env(assigns, redirs, |sh| Ok(crate::host::run_applet(sh, f, canon, argv)));
+                if std::mem::take(&mut self.redir_failed) { Ok(1) } else { r }
+            }
+            Resolved::External(path) => {
+                let r = self.with_env(assigns, redirs, |sh| Ok(sh.run_external(&path, argv)));
+                if std::mem::take(&mut self.redir_failed) { Ok(1) } else { r }
+            }
             Resolved::NotFound if crate::envimport::auto_import(self, name, None) => self.exec_argv(argv, assigns, redirs),
-            Resolved::NotFound => self.with_redirs(redirs, |sh| {
-                if name.contains('/') || name.contains('\\') {
+            Resolved::NotFound => self.cmd_redirs(redirs, |sh| {
+                if name.contains('/') || (name.contains('\\') && name != "\\") {
                     sh.error(format!("{name}: No such file or directory"));
                 } else {
                     sh.error(format!("{name}: command not found"));
@@ -2839,13 +3509,56 @@ impl Shell {
         }
     }
 
+    /// Run `f` with a command's assignments and redirections. What the
+    /// redirections expand doesn't see the assignments, whose own commands
+    /// write to where the shell does: IFS=: read x <<< $*, a=$(b) c 2> d.
+    fn with_env<F: FnOnce(&mut Shell) -> R>(&mut self, assigns: &[Assign], redirs: &[Redir], f: F) -> R {
+        if assigns.is_empty() || redirs.is_empty() {
+            return self.with_temp_assigns(assigns, |sh| sh.cmd_redirs(redirs, f));
+        }
+        let before = self.fds.clone();
+        self.cmd_redirs(redirs, |sh| {
+            let inside = std::mem::replace(&mut sh.fds, before);
+            sh.with_temp_assigns(assigns, |sh| {
+                sh.fds = inside;
+                f(sh)
+            })
+        })
+    }
+
+    /// A built-in command that writes to a pipe nobody reads gets SIGPIPE,
+    /// which is the shell's: `while :; do echo x; done | head -1` must end.
+    fn run_builtin(&mut self, f: BuiltinFn, argv: &[String]) -> R {
+        super::io::broken_pipe();
+        let r = f(self, argv);
+        if !super::io::broken_pipe() || (self.interactive && self.subshell == 0) {
+            return r;
+        }
+        match self.traps.get("PIPE").cloned() {
+            None => return r.and(Err(Ctl::Exit(141))),
+            Some(t) if !t.is_empty() => {
+                self.run_trap(&t)?;
+            }
+            _ => {}
+        }
+        r.map(|_| 1)
+    }
+
     pub fn with_temp_assigns<F: FnOnce(&mut Shell) -> R>(&mut self, assigns: &[Assign], f: F) -> R {
         if assigns.is_empty() {
             return f(self);
         }
+        self.with_temp_scope(assigns, false, f)
+    }
+
+    /// [`Shell::with_temp_assigns`]; `call`: the command is a function.
+    fn with_temp_scope<F: FnOnce(&mut Shell) -> R>(&mut self, assigns: &[Assign], call: bool, f: F) -> R {
         let mut saved: Vec<(String, Option<Var>)> = Vec::with_capacity(assigns.len());
         for a in assigns {
-            saved.push((a.name.clone(), self.vars.get(&a.name).cloned()));
+            // (Through a nameref it is that variable which comes back.)
+            let name = self.ref_target(&a.name).filter(|t| !t.contains('[')).unwrap_or_else(|| a.name.clone());
+            let old = self.vars.get(&name).cloned();
+            saved.push((name, old));
             let r = match &a.value {
                 // bash passes an array literal as its text: B=(b b) cmd
                 // gives cmd B='(b b)'.
@@ -2870,6 +3583,8 @@ impl Shell {
                 // bash: a readonly variable keeps its value and the command
                 // still runs (not in POSIX mode).
                 let ro = e.as_deref().is_some_and(|m| m.ends_with(": readonly variable"));
+                // An expansion that failed ends the whole line.
+                let said = e.is_none();
                 if let Some(m) = e {
                     self.error(m);
                 }
@@ -2880,16 +3595,20 @@ impl Shell {
                 if let Some(c) = self.assign_fatal.take() {
                     return Err(c);
                 }
-                return Ok(1);
+                return if said { Err(self.soft_err()) } else { Ok(1) };
             }
             self.export(&a.name);
         }
         // CC=gcc ./configure: gcc's libraries, for that command.
         self.refresh_libraries();
+        self.temps.push(Temp { depth: self.locals.len(), call, saved });
+        let level = self.temps.len();
         let r = f(self);
         if self.ends_in_exit_trap(&r) {
             return r;
         }
+        self.temps.truncate(level);
+        let saved = self.temps.pop().map(|t| t.saved).unwrap_or_default();
         if saved.iter().any(|(n, _)| matches!(n.as_str(), "CC" | "CXX" | "FC" | organic::toolchain::VAR)) {
             self.organic_stale = true;
         }
@@ -2930,9 +3649,11 @@ impl Shell {
     pub fn eval_contained(&mut self, src: &str) -> R {
         let fds = self.fds.clone();
         let (positional, depth, loops, frames, names, cur) = (self.positional.clone(), self.func_depth, self.loop_depth, self.locals.len(), self.frames.len(), self.cur_source.clone());
+        let temps = self.temps.len();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_string(src))) {
             Ok(r) => r,
             Err(_) => {
+                self.temps.truncate(temps);
                 while self.locals.len() > frames {
                     if let Some(frame) = self.locals.pop() {
                         self.restore_vars(frame);
@@ -3004,10 +3725,12 @@ impl Shell {
         }
         // Not when an exit or an error ends the function.
         if matches!(r, Ok(_) | Err(Ctl::Return(_))) {
-            if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+            if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty() && !self.in_return_trap).cloned() {
+                self.in_return_trap = true;
                 if let Err(e) = self.run_trap(&t) {
                     r = Err(e);
                 }
+                self.in_return_trap = false;
             }
         }
         for (name, t) in [("ERR", hidden_err), ("RETURN", hidden_ret), ("DEBUG", hidden_dbg)] {
@@ -3019,7 +3742,16 @@ impl Shell {
         }
         self.frames.pop();
         self.cur_source = saved_src;
-        if let Some(frame) = self.locals.pop() {
+        let depth = self.locals.len();
+        if let Some(mut frame) = self.locals.pop() {
+            if self.namerefs {
+                let vars = Arc::make_mut(&mut self.vars);
+                for (name, old) in &mut frame {
+                    if let Some(v) = vars.remove(&hidden_name(depth, name)) {
+                        *old = Some(v);
+                    }
+                }
+            }
             let optind_local = frame.iter().any(|(k, _)| k == "OPTIND");
             if !frame.is_empty() {
                 self.restore_vars(frame);
@@ -3036,6 +3768,9 @@ impl Shell {
                     }
                 }
             }
+        }
+        while let Some((_, opts)) = self.local_opts.pop_if(|(depth, _)| *depth == self.func_depth) {
+            self.opts = opts;
         }
         self.func_depth -= 1;
         self.loop_depth = saved_loop;
@@ -3549,6 +4284,7 @@ impl Shell {
         if !(sub.opts.posix || super::builtins::shopt_on(&mut sub, "inherit_errexit")) {
             sub.opts.errexit = false;
         }
+        sub.trace_depth += 1;
         sub.fds.set(1, Some(Fd::Buffer(buf.clone())));
         let ((st, died), handled) = qcore::signals::nested(|| {
             let r = sub.run(node);
@@ -3606,25 +4342,46 @@ pub fn flush_pending_io() {
 }
 
 impl super::arith::ArithEnv for Shell {
-    fn get_var(&mut self, name: &str, index: Option<i64>) -> Option<String> {
-        match index {
-            None => self.get(name),
-            Some(i) => match self.vars.get(name).and_then(|v| v.value.as_ref()) {
-                Some(Value::Arr(a)) => {
-                    let i = if i < 0 { a.keys().next_back().map(|k| k + 1).unwrap_or(0) + i } else { i };
-                    a.get(&i).cloned()
-                }
-                Some(Value::Assoc(m)) => m.get(&i.to_string()).cloned(),
-                Some(Value::Str(s)) if i == 0 => Some(s.clone()),
-                _ => None,
-            },
+    fn get_var(&mut self, name: &str, index: Option<&Index>) -> Option<String> {
+        let Some(index) = index else { return self.get(name) };
+        let target = self.ref_target(name);
+        match (self.vars.get(target.as_deref().unwrap_or(name)).and_then(|v| v.value.as_ref())?, index) {
+            (_, Index::Key(k)) if k.is_empty() => {
+                self.error(format!("{name}[]: bad array subscript"));
+                None
+            }
+            (Value::Arr(a), &Index::Num(i)) => {
+                let i = if i < 0 { a.keys().next_back().map(|k| k + 1).unwrap_or(0) + i } else { i };
+                a.get(&i).cloned()
+            }
+            (Value::Assoc(m), Index::Key(k)) => m.get(k).cloned(),
+            (Value::Assoc(m), Index::Num(i)) => m.get(&i.to_string()).cloned(),
+            (Value::Str(s), Index::Num(0)) => Some(s.clone()),
+            _ => None,
         }
     }
-    fn set_var(&mut self, name: &str, index: Option<i64>, value: i64) -> Result<(), String> {
+    fn set_var(&mut self, name: &str, index: Option<&Index>, value: i64) -> Result<(), String> {
         match index {
             None => self.set(name, value.to_string()),
-            Some(i) => self.set_elem(name, &i.to_string(), value.to_string(), false),
+            Some(Index::Num(i)) => self.set_elem(name, &i.to_string(), value.to_string(), false),
+            Some(Index::Key(k)) if k.is_empty() => Err(format!("`{name}[]': not a valid identifier")),
+            Some(Index::Key(k)) => self.set_elem(name, k, value.to_string(), false),
         }
+    }
+    fn is_assoc(&self, name: &str) -> bool {
+        let target = self.ref_target(name);
+        matches!(self.vars.get(target.as_deref().unwrap_or(name)).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)))
+    }
+    fn expand_index(&mut self, text: &str) -> Result<String, String> {
+        // Only parameters: a variable's value must not be able to run
+        // commands because it is used in arithmetic.
+        let runs = text.contains('`') || text.match_indices("$(").any(|(i, _)| !text[i + 2..].starts_with('('));
+        if !runs {
+            if let Ok(w) = super::parser::Parser::parse_arith_word(text, self.lineno) {
+                return self.expand_word_str(&w).map_err(|_| format!("{text}: bad array subscript"));
+            }
+        }
+        Err(format!("syntax error: invalid arithmetic operator (error token is \"{text}]\")"))
     }
     fn depth(&mut self) -> &mut u32 {
         &mut self.arith_depth
@@ -3666,7 +4423,14 @@ pub fn normalize_cwd(p: &str) -> String {
 }
 
 pub fn quote_for_trace(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "-_./=:,+@%^".contains(c)) {
+    if s == "'" {
+        return "\\'".into();
+    }
+    // As bash: nothing the shell would read as something else.
+    let odd = |c: char| matches!(c, ' ' | '\'' | '"' | '\\' | '|' | '&' | ';' | '(' | ')' | '<' | '>' | '!' | '{' | '}' | '*' | '[' | '?' | ']' | '^' | '$' | '`');
+    if s.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) && !s.contains(odd) {
+        super::builtins::ansi_c_quote(s)
+    } else if !s.contains(['\n', '\t']) && !s.is_empty() && !s.contains(odd) && !s.starts_with(['~', '#']) && !s.contains("=~") && !s.contains(":~") {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))

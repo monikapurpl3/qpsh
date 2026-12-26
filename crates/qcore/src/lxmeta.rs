@@ -121,6 +121,8 @@ pub struct Stat {
     pub mode: Option<u32>,
 }
 
+const REPARSE_POINT: u32 = 0x400;
+
 pub enum StatError {
     NotFound,
     /// This file system (or Windows version) can't answer by name: use
@@ -130,13 +132,15 @@ pub enum StatError {
 }
 
 /// Attributes, size and stored mode of `path` (absolute) in one call,
-/// without opening the file: cheaper than CreateFile + query + close.
+/// without opening the file: cheaper than CreateFile + query + close. Not
+/// for symbolic links: Windows answers for the link itself.
 pub fn stat(path: &Path) -> Result<Stat, StatError> {
     if !path.is_absolute() {
         return Err(StatError::Unsupported);
     }
     let (status, st) = query_by_name(&wide(path));
     match status {
+        0 if st.attrs & REPARSE_POINT != 0 => Err(StatError::Unsupported),
         0 => Ok(Stat { attrs: st.attrs, size: st.eof.max(0) as u64, links: st.links, mode: (st.lx_flags & LX_FILE_METADATA_HAS_MODE != 0).then_some(st.mode) }),
         STATUS_INVALID_INFO_CLASS | STATUS_NOT_IMPLEMENTED | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED => Err(StatError::Unsupported),
         // Object name not found / path not found / invalid name / not a directory.
@@ -170,6 +174,7 @@ pub fn get_mode(path: &Path) -> Option<u32> {
     let w = wide(path);
     let (status, st) = query_by_name(&w);
     match status {
+        0 if st.attrs & REPARSE_POINT != 0 => get_mode_by_handle(&w),
         0 => (st.lx_flags & LX_FILE_METADATA_HAS_MODE != 0).then_some(st.mode),
         STATUS_INVALID_INFO_CLASS | STATUS_NOT_IMPLEMENTED | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED => get_mode_by_handle(&w),
         _ => None,

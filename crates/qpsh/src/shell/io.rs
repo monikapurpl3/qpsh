@@ -117,7 +117,7 @@ impl Fd {
         matches!(self, Fd::Handle(h) if h.console)
     }
     /// What to read from: the pipe of data that a program has got too.
-    fn source(&self) -> Fd {
+    pub fn source(&self) -> Fd {
         match self {
             Fd::Data(d) => d.pipe.get().map_or_else(|| self.clone(), |p| Fd::Handle(p.clone())),
             _ => self.clone(),
@@ -328,6 +328,15 @@ pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static BROKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Did this thread write to a pipe that nobody reads, since the last call?
+pub fn broken_pipe() -> bool {
+    BROKEN.take()
+}
+
 impl Write for FdWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.silenced()?;
@@ -351,7 +360,11 @@ impl Write for FdWriter {
                     write_console(h, buf)?;
                     Ok(buf.len())
                 } else {
-                    sys::write(h.raw(), buf)
+                    sys::write(h.raw(), buf).inspect_err(|e| {
+                        if qcore::is_broken_pipe(e) {
+                            BROKEN.set(true);
+                        }
+                    })
                 }
             }
         }

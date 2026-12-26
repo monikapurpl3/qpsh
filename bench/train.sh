@@ -260,6 +260,7 @@ lib_work() {
 }
 
 head -n 6000 words.txt > small.txt
+awk 'BEGIN { print "n=0"; for (i = 0; i < 500; i++) print "n=$((n + 1)); [ $n -gt 0 ] && x=${PATH%%:*}\nif test -n \"$x\"; then\n  : \"$n\"\nfi"; print "echo $n" }' > commands.sh
 awk 'NR % 50 { print; next } { print $0, "changed" }' small.txt > small2.txt
 r=0
 while [ $r -lt $rounds ]; do
@@ -267,6 +268,9 @@ while [ $r -lt $rounds ]; do
   shell_work 1.$r
   # A new process for each, as when scripts and makefiles are started.
   "$BASH" -c 'for i in 1 2 3 4 5; do x=$(echo $i | sed s/1/2/); done; [ "$x" = 5 ]'
+  # Commands that come in one after another.
+  "$BASH" < commands.sh > /dev/null
+  cat commands.sh | "$BASH" > /dev/null
   make_work $r
   text_work > /dev/null
   file_work > /dev/null

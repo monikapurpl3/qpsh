@@ -154,6 +154,13 @@ pub fn path_changed() {
 pub struct Front {
     at: u64,
     dirs: Arc<Vec<PathBuf>>,
+    /// Some are relative: to where the shell is now.
+    relative: bool,
+}
+
+/// `.` or `bin` in PATH: counted from where the shell is.
+fn relative_dir(d: &str) -> bool {
+    !qcore::is_absolute(d) && !d.starts_with('~')
 }
 
 fn dir_key(d: &str) -> String {
@@ -191,21 +198,24 @@ pub fn overriding(sh: &mut Shell, name: &str) -> Option<PathBuf> {
     if sh.path_front.at != at {
         let list = split_path_list(&sh.get("PATH").unwrap_or_default());
         let quiet = quiet_dirs().lock().unwrap_or_else(|e| e.into_inner());
-        let dirs = list
+        let dirs: Vec<PathBuf> = list
             .iter()
             .map(|d| (d, quiet.get(&dir_key(d)).copied()))
             .take_while(|(_, q)| *q != Some(true))
             .filter(|(_, q)| q.is_none())
-            .map(|(d, _)| qcore::resolve(&sh.cwd, d))
+            .map(|(d, _)| if relative_dir(d) { PathBuf::from(d) } else { qcore::resolve(&sh.cwd, d) })
             .collect();
         drop(quiet);
-        sh.path_front = Front { at, dirs: Arc::new(dirs) };
+        let relative = dirs.iter().any(|d| relative_dir(&d.to_string_lossy()));
+        sh.path_front = Front { at, dirs: Arc::new(dirs), relative };
     }
     if sh.path_front.dirs.is_empty() || super::builtins::is_bash_builtin(name) {
         return None;
     }
-    let dirs = sh.path_front.dirs.clone();
+    let (dirs, relative) = (sh.path_front.dirs.clone(), sh.path_front.relative);
     dirs.iter().find_map(|d| {
+        let here = relative.then(|| qcore::resolve(&sh.cwd, &d.to_string_lossy()));
+        let d = here.as_ref().unwrap_or(d);
         if !dir_has(d, name) {
             return None;
         }
@@ -258,12 +268,17 @@ pub fn pathext_list(sh: &Shell) -> Vec<String> {
 pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
     let path = sh.get("PATH").unwrap_or_default();
     let pathext = sh.get("PATHEXT").unwrap_or_default();
-    let k = key_hash(&path, &pathext);
+    let mut k = key_hash(&path, &pathext);
+    let in_cwd = |k: u64| key_hash(&sh.cwd.to_string_lossy(), &k.to_string());
     let lname = name.to_ascii_lowercase();
     let now = sys::tick_ms();
     {
         let mut g = CACHE.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
+        // This PATH has relative entries: what it finds depends on the folder.
+        if map.get(&k).is_some_and(|m| m.contains_key("")) {
+            k = in_cwd(k);
+        }
         if let Some(m) = map.get(&k) {
             if let Some(e) = m.get(&lname) {
                 match &e.path {
@@ -277,8 +292,14 @@ pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
     let exts = pathext_list(sh);
     let has_ext = name.rfind('.').is_some_and(|i| exts.contains(&name[i..].to_ascii_lowercase()));
     let mut found = None;
+    let mut relative = false;
     'dirs: for dir in split_path_list(&path) {
-        let dir = qcore::posix_to_windows(&dir).unwrap_or(dir);
+        let dir = if relative_dir(&dir) {
+            relative = true;
+            qcore::resolve(&sh.cwd, &dir).to_string_lossy().into_owned()
+        } else {
+            qcore::posix_to_windows(&dir).unwrap_or(dir)
+        };
         let names = find_names(&dir, &format!("{name}*"));
         if names.is_empty() {
             continue;
@@ -313,8 +334,45 @@ pub fn find_in_path(sh: &Shell, name: &str) -> Option<PathBuf> {
     if map.len() > 64 {
         map.clear();
     }
+    if relative && !map.get(&k).is_some_and(|m| m.contains_key("")) {
+        let marked = key_hash(&path, &pathext);
+        if marked == k {
+            map.entry(k).or_default().insert(String::new(), Entry { path: None, at: now });
+            k = in_cwd(k);
+        }
+    }
     map.entry(k).or_default().insert(lname, Entry { path: found.clone(), at: now });
     found
+}
+
+/// Every program `name` on PATH, in its order (`type -a`), and before them
+/// the file of a built-in tool.
+pub fn find_all(sh: &mut Shell, name: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = tool_file(sh, name).into_iter().collect();
+    let exts = pathext_list(sh);
+    let has_ext = name.rfind('.').is_some_and(|i| exts.contains(&name[i..].to_ascii_lowercase()));
+    for dir in split_path_list(&sh.get("PATH").unwrap_or_default()) {
+        let base = qcore::resolve(&sh.cwd, &dir).join(name);
+        let mut names: Vec<PathBuf> = if has_ext { Vec::new() } else { exts.iter().map(|e| PathBuf::from(format!("{}{e}", base.display()))).collect() };
+        names.push(base);
+        if let Some(p) = names.into_iter().find(|p| executable_path(sh, p).is_some_and(|q| q == *p)) {
+            let p = PathBuf::from(qcore::to_slash(&p.to_string_lossy()));
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The file that stands for a built-in tool (`type -P ls`): what a script put
+/// before it on PATH, or its link beside qpsh.
+pub fn tool_file(sh: &mut Shell, name: &str) -> Option<PathBuf> {
+    if crate::applets::find(name).is_none() && !matches!(name, "sh" | "bash" | "make") {
+        return None;
+    }
+    let link = super::exec::global().bin_dir.join(format!("{name}.exe"));
+    overriding(sh, name).or_else(|| link.is_file().then_some(link)).map(|p| PathBuf::from(qcore::to_slash(&p.to_string_lossy())))
 }
 
 /// An executable file named with a path (command -v ./x, type ./x): a
@@ -386,6 +444,10 @@ pub fn applet_disabled(sh: &Shell, name: &str) -> bool {
 
 /// Resolve a command name.
 pub fn resolve(sh: &mut Shell, name: &str) -> Resolved {
+    // (`\` alone is the root folder, never a command.)
+    if name == "\\" {
+        return Resolved::NotFound;
+    }
     let r = resolve_inner(sh, name);
     // A toolchain command that isn't on PATH yet (cl, link, icx, ...):
     // load its environment and look again, also for `command -v`/`type`.
@@ -455,6 +517,10 @@ fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
             }
         }
         return Resolved::NotFound;
+    }
+    // A function's name may have a slash in it (lib/print).
+    if let Some(b) = sh.funcs.get(name) {
+        return Resolved::Function(b.clone());
     }
     let p = qcore::resolve(&sh.cwd, name);
     if let Some(a) = sys::file_attributes(&p) {
@@ -995,7 +1061,7 @@ pub fn path_commands(sh: &Shell) -> Vec<String> {
     let exts: Vec<String> = pathext_list(sh).iter().map(|e| e.to_ascii_lowercase()).collect();
     let mut names: Vec<String> = Vec::new();
     for d in split_path_list(&path) {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(qcore::resolve(&sh.cwd, &d)) else { continue };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             let l = n.to_ascii_lowercase();

@@ -28,6 +28,30 @@ Every `qpsh` invocation is a fresh shell. The working directory and
 variables don't carry over to the next call, so chain steps with `&&` or
 put them in a script.
 
+A program can also keep one shell open: start `qpsh` with pipes and write
+commands to its standard input. Each runs as soon as it is complete, and the
+folder and variables stay. A mark after each tells where its output ends:
+
+```python
+import subprocess
+sh = subprocess.Popen(["qpsh"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+def run(command):
+    sh.stdin.write(f'{command}\necho "=end= $?"\n')
+    sh.stdin.flush()
+    out = []
+    for line in sh.stdout:
+        if line.startswith("=end="):
+            return "".join(out), int(line.split()[1])
+        out.append(line)
+
+run("cd src; x=5")
+run("pwd; echo $x")     # ('C:/project/src\n5\n', 0)
+```
+
+What reads standard input there reads the commands after it, as in bash: give
+such a program `< /dev/null`.
+
 **From PowerShell**, use single quotes so PowerShell leaves `$` alone.
 Double quotes inside work as written:
 

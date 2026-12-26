@@ -16,7 +16,6 @@ pub struct FnmatchFlags {
     pub extglob: bool,
 }
 
-/// True if `s` contains an unescaped glob metacharacter.
 /// Does the pattern use an extended group (`@(`, `?(`, `*(`, `+(`, `!(`)?
 pub fn has_extglob(s: &str) -> bool {
     let c: Vec<char> = s.chars().collect();
@@ -114,6 +113,22 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
                 continue;
             }
         }
+        // [=a=] (as a) and [.a.], [.hyphen.]
+        if ch == '[' && matches!(p.get(j + 1), Some('=' | '.')) {
+            let sign = p[j + 1];
+            if let Some(end) = (j + 2..p.len().saturating_sub(1)).find(|&k| p[k] == sign && p[k + 1] == ']') {
+                let name: String = p[j + 2..end].iter().collect();
+                j = end + 1;
+                match (named_char(&name), sign) {
+                    (Some(x), '.') => ch = x,
+                    (x, _) => {
+                        matched |= x.is_some_and(|x| fold(x, flags.casefold) == cf);
+                        j += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         if ch == '\\' && !flags.noescape && j + 1 < p.len() {
             j += 1;
             ch = p[j];
@@ -141,6 +156,25 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
         j += 1;
     }
     None
+}
+
+/// The character of `[.NAME.]`: itself, or its POSIX name.
+fn named_char(name: &str) -> Option<char> {
+    let mut c = name.chars();
+    if let (Some(x), None) = (c.next(), c.next()) {
+        return Some(x);
+    }
+    const NAMES: &[(&str, char)] = &[
+        ("NUL", '\0'), ("alert", '\x07'), ("backspace", '\x08'), ("tab", '\t'), ("newline", '\n'), ("vertical-tab", '\x0b'), ("form-feed", '\x0c'), ("carriage-return", '\r'),
+        ("ESC", '\x1b'), ("DEL", '\x7f'), ("space", ' '), ("exclamation-mark", '!'), ("quotation-mark", '"'), ("number-sign", '#'), ("dollar-sign", '$'), ("percent-sign", '%'),
+        ("ampersand", '&'), ("apostrophe", '\''), ("left-parenthesis", '('), ("right-parenthesis", ')'), ("asterisk", '*'), ("plus-sign", '+'), ("comma", ','), ("hyphen", '-'),
+        ("hyphen-minus", '-'), ("minus", '-'), ("dash", '-'), ("period", '.'), ("dot", '.'), ("full-stop", '.'), ("slash", '/'), ("solidus", '/'), ("zero", '0'), ("one", '1'), ("two", '2'), ("three", '3'), ("four", '4'),
+        ("five", '5'), ("six", '6'), ("seven", '7'), ("eight", '8'), ("nine", '9'), ("colon", ':'), ("semicolon", ';'), ("less-than-sign", '<'), ("equals-sign", '='), ("greater-than-sign", '>'),
+        ("question-mark", '?'), ("commercial-at", '@'), ("left-square-bracket", '['), ("backslash", '\\'), ("reverse-solidus", '\\'), ("right-square-bracket", ']'), ("circumflex", '^'),
+        ("circumflex-accent", '^'), ("underscore", '_'), ("grave-accent", '`'), ("left-brace", '{'), ("left-curly-bracket", '{'), ("vertical-line", '|'), ("right-brace", '}'),
+        ("right-curly-bracket", '}'), ("tilde", '~'),
+    ];
+    NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }
 
 fn class_match(name: &str, c: char) -> bool {
@@ -236,6 +270,11 @@ mod ext {
                         *i = next;
                         continue;
                     }
+                    if in_group {
+                        // It takes the `)` too: no group.
+                        *i = p.len();
+                        break;
+                    }
                     v.push(Node::Lit('['));
                 }
                 _ => v.push(Node::Lit(c)),
@@ -299,13 +338,11 @@ mod ext {
                 }
                 Node::Star => {
                     for j in 0..=len {
-                        if !s[j] {
+                        // (A leading dot needs a dot in the pattern.)
+                        if !s[j] || self.leading(j) {
                             continue;
                         }
                         out[j] = true;
-                        if self.leading(j) {
-                            continue;
-                        }
                         let mut k = j;
                         while k < len && !self.slash(k) {
                             k += 1;
@@ -357,7 +394,7 @@ mod ext {
                         _ => {
                             // !(..): any span the alternatives don't match.
                             for j in 0..=len {
-                                if !s[j] {
+                                if !s[j] || self.leading(j) {
                                     continue;
                                 }
                                 let mut start = vec![false; len + 1];
@@ -535,6 +572,8 @@ pub struct GlobOpts {
     pub globstar: bool,
     /// Extended groups (bash `extglob`).
     pub extglob: bool,
+    /// `.*` finds `.` and `..` too (bash without `globskipdots`).
+    pub dots: bool,
 }
 
 fn unescape(s: &str) -> String {
@@ -692,6 +731,10 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
                 Err(_) => continue,
             };
             let mut names: Vec<(String, PathBuf, bool)> = Vec::new();
+            if opts.dots {
+                let flags = FnmatchFlags { period: true, ..flags };
+                names.extend([".", ".."].iter().filter(|n| fnmatch(comp, n, flags)).map(|n| (n.to_string(), fs.join(n), true)));
+            }
             for e in rd.flatten() {
                 let name = crate::from_fs_name(&e.file_name().to_string_lossy()).into_owned();
                 if fnmatch(comp, &name, flags) {

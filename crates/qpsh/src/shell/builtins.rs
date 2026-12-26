@@ -293,9 +293,17 @@ fn applet(sh: &mut Shell, name: &str, argv: &[String]) -> i32 {
     }
 }
 
+/// The same for a tool that is a built-in command in bash.
+fn builtin_applet(sh: &mut Shell, name: &str, argv: &[String]) -> i32 {
+    sh.as_builtin = true;
+    let st = applet(sh, name, argv);
+    sh.as_builtin = false;
+    st
+}
+
 impl Shell {
     pub fn run_test(&mut self, argv: &[String]) -> i32 {
-        applet(self, "test", argv)
+        builtin_applet(self, "test", argv)
     }
 }
 
@@ -332,18 +340,26 @@ fn b_test(sh: &mut Shell, argv: &[String]) -> R {
         }
         i += 1;
     }
-    Ok(applet(sh, if argv[0] == "[" { "[" } else { "test" }, &args))
+    Ok(builtin_applet(sh, if argv[0] == "[" { "[" } else { "test" }, &args))
 }
 
 fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
+    const USAGE: &str = "printf [-v var] format [arguments]";
+    if argv.get(1).is_some_and(|a| a != "--help" && a != "--version") {
+        if let Err(st) = check_opts(sh, argv, "v:", USAGE) {
+            return Ok(st);
+        }
+    }
     if argv.len() < 2 || (argv[1] == "-v" && argv.len() < 4) {
-        sh.error("printf: usage: printf [-v var] format [arguments]");
+        if argv.len() == 2 {
+            sh.error("printf: -v: option requires an argument");
+        }
+        usage_line(sh, "printf", USAGE);
         return Ok(2);
     }
     if argv.len() >= 3 && argv[1] == "-v" {
         let var = argv[2].clone();
-        let base = var.split('[').next().unwrap_or("");
-        if !is_name(base) || (var.contains('[') && !var.ends_with(']')) {
+        if !Shell::valid_target(&var) {
             sh.error(format!("printf: `{var}': not a valid identifier"));
             return Ok(2);
         }
@@ -352,58 +368,106 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
         sh.fds.set(1, Some(Fd::Buffer(buf.clone())));
         let mut args = vec!["printf".to_string()];
         args.extend(argv[3..].iter().cloned());
-        let st = applet(sh, "printf", &args);
+        let st = builtin_applet(sh, "printf", &args);
         sh.fds.set(1, saved);
         let v = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-        let r = if let Some(br) = var.find('[') {
-            let key = var[br + 1..].trim_end_matches(']').to_string();
-            sh.set_elem(&var[..br], &key, v, false)
-        } else {
-            sh.set(&var, v)
-        };
-        if let Err(e) = r {
+        if let Err(e) = sh.set_target(&var, v) {
             sh.error(e);
             return Ok(1);
         }
         return Ok(st);
     }
-    Ok(applet(sh, "printf", argv))
+    Ok(builtin_applet(sh, "printf", argv))
 }
 
 // ------------------------------------------------------------ cd / pwd / dirs
 
-fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
+/// The name of the builtin that changes the directory, for its messages.
+struct Cd<'a> {
+    name: &'a str,
+    /// -P: the path without symbolic links.
+    physical: bool,
+    print: bool,
+}
+
+const CD: Cd = Cd { name: "cd", physical: false, print: false };
+
+/// Whether every folder that a `..` of `t` leaves is there: `cd nope/..`
+/// fails, although the path without the two parts is fine.
+fn dots_ok(cwd: &std::path::Path, t: &str) -> bool {
+    let t = qcore::to_slash(t);
+    let mut at = 0;
+    while let Some(i) = t[at..].find("..") {
+        let i = at + i;
+        at = i + 2;
+        let whole = (i == 0 || t.as_bytes()[i - 1] == b'/') && t.as_bytes().get(i + 2).is_none_or(|&c| c == b'/');
+        if whole && !t[..i].trim_end_matches('/').is_empty() && !qcore::resolve(cwd, &t[..i]).is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// `t` from `cwd` with symbolic links followed at each step.
+fn physical_path(cwd: &std::path::Path, t: &str) -> Option<std::path::PathBuf> {
+    let t = qcore::to_slash(t);
+    if qcore::is_absolute(&t) && !t.contains("..") {
+        return std::fs::canonicalize(qcore::resolve(cwd, &t)).ok();
+    }
+    let (mut p, rest) = if qcore::is_absolute(&t) {
+        let root = qcore::resolve(cwd, &t).ancestors().last()?.to_path_buf();
+        (root, t.find('/').map_or("", |i| &t[i..]).to_string())
+    } else {
+        (std::fs::canonicalize(cwd).ok()?, t)
+    };
+    for c in rest.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if c == ".." {
+            p.pop();
+        } else {
+            p = std::fs::canonicalize(p.join(c)).ok()?;
+        }
+    }
+    Some(p)
+}
+
+fn change_dir(sh: &mut Shell, target: &str, cd: &Cd) -> R {
     let mut t = target.to_string();
     let b = t.as_bytes();
     if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         t.push('/');
     }
+    let mut print = cd.print;
     let mut cand = None;
-    if !qcore::is_absolute(&t) && !t.starts_with("./") && !t.starts_with("../") && t != "." && t != ".." {
+    if !t.is_empty() && !qcore::is_absolute(&t) && !t.starts_with("./") && !t.starts_with("../") && t != "." && t != ".." {
         if let Some(cdpath) = sh.get("CDPATH") {
             for d in lookup::split_path_list(&cdpath) {
                 let p = qcore::resolve(&qcore::resolve(&sh.cwd, &d), &t);
                 if p.is_dir() {
                     cand = Some(p);
+                    print = true;
                     break;
                 }
             }
         }
     }
-    let p = cand.unwrap_or_else(|| qcore::resolve(&sh.cwd, &t));
+    let mut p = cand.unwrap_or_else(|| qcore::resolve(&sh.cwd, &t));
+    if cd.physical {
+        if let Some(q) = physical_path(&sh.cwd, &p.to_string_lossy()).filter(|_| print).or_else(|| physical_path(&sh.cwd, &t)) {
+            p = q;
+        }
+    }
     let new = super::exec::normalize_cwd(&qcore::display_path(&p));
     // The working directory as it is on disk (a:b is a\u{F03A}b there).
     let new_fs = qcore::to_fs_path(std::path::PathBuf::from(&new));
-    match crate::sys::file_attributes(&new_fs) {
-        Some(a) if a & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0 => {}
-        Some(_) => {
-            sh.error(format!("cd: {target}: Not a directory"));
-            return Ok(1);
-        }
-        None => {
-            sh.error(format!("cd: {target}: No such file or directory"));
-            return Ok(1);
-        }
+    let what = match crate::sys::file_attributes(&new_fs) {
+        Some(_) if t.contains("..") && !dots_ok(&sh.cwd, &t) => "No such file or directory",
+        Some(a) if a & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0 => "",
+        Some(_) => "Not a directory",
+        None => "No such file or directory",
+    };
+    if !what.is_empty() {
+        sh.error(format!("{}: {target}: {what}", cd.name));
+        return Ok(1);
     }
     let old = qcore::display_path(&sh.cwd);
     sh.cwd = new_fs;
@@ -417,31 +481,39 @@ fn change_dir(sh: &mut Shell, target: &str, print: bool) -> R {
 }
 
 fn b_cd(sh: &mut Shell, argv: &[String]) -> R {
-    let mut args: Vec<&String> = argv[1..].iter().collect();
-    while args.first().is_some_and(|a| matches!(a.as_str(), "-L" | "-P" | "-e" | "-@")) {
-        args.remove(0);
+    if let Err(st) = check_opts(sh, argv, "LPe@", "cd [-L|[-P [-e]] [-@]] [dir]") {
+        return Ok(st);
     }
-    if args.first().is_some_and(|a| a.as_str() == "--") {
-        args.remove(0);
+    let mut args = &argv[1..];
+    let mut cd = CD;
+    while let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1) {
+        args = &args[1..];
+        if a == "--" {
+            break;
+        }
+        if let Some(c) = a.chars().rev().find(|c| matches!(c, 'L' | 'P')) {
+            cd.physical = c == 'P';
+        }
     }
-    let (target, print) = match args.first() {
-        None => match sh.get("HOME") {
-            Some(h) => (h, false),
-            None => {
-                sh.error("cd: HOME not set");
-                return Ok(1);
-            }
-        },
-        Some(a) if a.as_str() == "-" => match sh.get("OLDPWD") {
-            Some(o) => (o, true),
-            None => {
-                sh.error("cd: OLDPWD not set");
-                return Ok(1);
-            }
-        },
-        Some(a) => ((*a).clone(), false),
+    if args.len() > 1 {
+        sh.error("cd: too many arguments");
+        return Ok(1);
+    }
+    let var = match args.first().map(String::as_str) {
+        None => "HOME",
+        Some("-") => {
+            cd.print = true;
+            "OLDPWD"
+        }
+        Some(a) => return change_dir(sh, a, &cd),
     };
-    change_dir(sh, &target, print)
+    match sh.get(var) {
+        Some(d) => change_dir(sh, &d, &cd),
+        None => {
+            sh.error(format!("cd: {var} not set"));
+            Ok(1)
+        }
+    }
 }
 
 fn b_pwd(sh: &mut Shell, argv: &[String]) -> R {
@@ -454,68 +526,131 @@ fn b_pwd(sh: &mut Shell, argv: &[String]) -> R {
     Ok(out(sh, &format!("{p}\n")))
 }
 
-fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
-    let cur = sh.cwd.clone();
-    let mut args: Vec<String> = argv[1..].to_vec();
-    if args.first().is_some_and(|a| a == "--") {
-        args.remove(0);
-    } else if let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1 && !a[1..].chars().all(|c| c.is_ascii_digit())) {
-        sh.error(format!("pushd: {a}: invalid option"));
-        sh.error("pushd: usage: pushd [-n] [+N | -N | dir]");
-        return Ok(2);
+/// +N and -N of pushd, popd and dirs: which entry of the list (0 is the
+/// current directory).
+fn stack_index(a: &str, len: usize) -> Option<Result<usize, ()>> {
+    let n: usize = a.get(1..).filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?.parse().unwrap_or(usize::MAX);
+    match a.as_bytes()[0] {
+        b'+' => Some(if n < len { Ok(n) } else { Err(()) }),
+        b'-' => Some(if n < len { Ok(len - 1 - n) } else { Err(()) }),
+        _ => None,
     }
-    match args.first() {
-        None => {
-            let top = match sh.dirstack.pop() {
-                Some(t) => t,
-                None => {
-                    sh.error("pushd: no other directory");
-                    return Ok(1);
-                }
-            };
-            let st = change_dir(sh, &qcore::display_path(&top), false)?;
-            if st == 0 {
-                sh.dirstack.push(cur);
+}
+
+/// No such entry: bash's two messages.
+fn stack_error(sh: &Shell, name: &str, a: &str) -> i32 {
+    if sh.dirstack.is_empty() {
+        sh.error(format!("{name}: directory stack empty"));
+    } else {
+        sh.error(format!("{name}: {a}: directory stack index out of range"));
+    }
+    1
+}
+
+const PUSHD_USAGE: &str = "pushd [-n] [+N | -N | dir]";
+const POPD_USAGE: &str = "popd [-n] [+N | -N]";
+const PUSHD: Cd = Cd { name: "pushd", ..CD };
+const POPD: Cd = Cd { name: "popd", ..CD };
+
+fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
+    let len = sh.dirstack.len() + 1;
+    let (mut stay, mut i, mut turn) = (false, 1, None);
+    while let Some(a) = argv.get(i) {
+        match stack_index(a, len) {
+            Some(Ok(n)) => turn = Some(n),
+            Some(Err(())) => return Ok(stack_error(sh, "pushd", a)),
+            None if a == "-n" => stay = true,
+            None if a == "--" => {
+                i += 1;
+                break;
             }
+            None if a.starts_with('-') && a.len() > 1 => {
+                sh.error(format!("pushd: {a}: invalid number"));
+                usage_line(sh, "pushd", PUSHD_USAGE);
+                return Ok(2);
+            }
+            None => break,
         }
-        Some(d) => {
-            let st = change_dir(sh, d, false)?;
+        i += 1;
+    }
+    if argv.len() > i + 1 {
+        sh.error("pushd: too many arguments");
+        return Ok(1);
+    }
+    let cur = sh.cwd.clone();
+    match (argv.get(i), turn) {
+        (Some(d), _) if stay => sh.dirstack.push(std::path::PathBuf::from(d)),
+        (Some(d), _) => {
+            let st = change_dir(sh, d, &PUSHD)?;
             if st != 0 {
                 return Ok(st);
             }
             sh.dirstack.push(cur);
+        }
+        // Entry N becomes the current directory, the ones before it go to
+        // the other end.
+        (None, Some(n)) => {
+            let mut all: Vec<std::path::PathBuf> = std::iter::once(cur).chain(sh.dirstack.iter().rev().cloned()).collect();
+            all.rotate_left(n);
+            if !stay {
+                let st = change_dir(sh, &qcore::display_path(&all[0]), &PUSHD)?;
+                if st != 0 {
+                    return Ok(st);
+                }
+            }
+            sh.dirstack = all[1..].iter().rev().cloned().collect();
+        }
+        (None, None) => {
+            let Some(top) = sh.dirstack.last().cloned() else {
+                sh.error("pushd: no other directory");
+                return Ok(1);
+            };
+            if !stay {
+                let st = change_dir(sh, &qcore::display_path(&top), &PUSHD)?;
+                if st != 0 {
+                    return Ok(st);
+                }
+                sh.dirstack.pop();
+                sh.dirstack.push(cur);
+            }
         }
     }
     b_dirs(sh, &["dirs".into()])
 }
 
 fn b_popd(sh: &mut Shell, argv: &[String]) -> R {
-    let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "--").collect();
-    if let Some(a) = args.first() {
-        if a.starts_with('-') && a.len() > 1 && !a[1..].chars().all(|c| c.is_ascii_digit()) {
-            sh.error(format!("popd: {a}: invalid option"));
-        } else if !a.starts_with('+') && !a.starts_with('-') {
-            sh.error(format!("popd: {a}: invalid argument"));
+    let len = sh.dirstack.len() + 1;
+    let (mut stay, mut at) = (false, 0);
+    for a in &argv[1..] {
+        match stack_index(a, len) {
+            Some(Ok(n)) => at = n,
+            Some(Err(())) => return Ok(stack_error(sh, "popd", a)),
+            None if a == "-n" => stay = true,
+            None if a == "--" => break,
+            None => {
+                sh.error(format!("popd: {a}: invalid {}", if a.starts_with('-') { "number" } else { "argument" }));
+                usage_line(sh, "popd", POPD_USAGE);
+                return Ok(2);
+            }
         }
-        sh.error("popd: usage: popd [-n] [+N | -N]");
-        return Ok(2);
     }
-    let top = match sh.dirstack.pop() {
-        Some(t) => t,
-        None => {
-            sh.error("popd: directory stack empty");
-            return Ok(1);
-        }
+    let Some(top) = sh.dirstack.last().cloned() else {
+        sh.error("popd: directory stack empty");
+        return Ok(1);
     };
-    let st = change_dir(sh, &qcore::display_path(&top), false)?;
-    if st != 0 {
-        return Ok(st);
+    if at == 0 && !stay {
+        let st = change_dir(sh, &qcore::display_path(&top), &POPD)?;
+        if st != 0 {
+            return Ok(st);
+        }
     }
+    let k = sh.dirstack.len() - at.max(1);
+    sh.dirstack.remove(k);
     b_dirs(sh, &["dirs".into()])
 }
 
 fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
-    let (mut long, mut lines, mut numbered, mut pick) = (false, false, false, None::<i64>);
+    let (mut long, mut lines, mut numbered, mut pick) = (false, false, false, None::<usize>);
     for a in &argv[1..] {
         match a.as_str() {
             "-c" => {
@@ -528,15 +663,15 @@ fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
                 lines = true;
                 numbered = true;
             }
-            _ if (a.starts_with('+') || a.starts_with('-')) && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()) => {
-                let n: i64 = a[1..].parse().unwrap_or(0);
-                pick = Some(if a.starts_with('+') { n } else { -1 - n });
-            }
-            _ => {
-                sh.error(format!("dirs: {a}: invalid argument"));
-                sh.error("dirs: usage: dirs [-clpv] [+N] [-N]");
-                return Ok(1);
-            }
+            _ => match stack_index(a, sh.dirstack.len() + 1) {
+                Some(Ok(n)) => pick = Some(n),
+                Some(Err(())) => return Ok(stack_error(sh, "dirs", &a[1..])),
+                None => {
+                    sh.error(format!("dirs: {a}: invalid {}", if a.starts_with('-') { "number" } else { "option" }));
+                    usage_line(sh, "dirs", "dirs [-clpv] [+N] [-N]");
+                    return Ok(2);
+                }
+            },
         }
     }
     // ~ for $HOME and paths under it (not for a mere name prefix).
@@ -558,18 +693,9 @@ fn b_dirs(sh: &mut Shell, argv: &[String]) -> R {
     for d in sh.dirstack.iter().rev() {
         v.push(abbrev(&qcore::display_path(d)));
     }
-    if let Some(n) = pick {
-        let i = if n < 0 { v.len() as i64 + n } else { n };
-        return match usize::try_from(i).ok().and_then(|i| v.get(i)) {
-            Some(d) => {
-                let s = format!("{d}\n");
-                Ok(out(sh, &s))
-            }
-            None => {
-                sh.error(format!("dirs: {}: directory stack index out of range", argv.last().cloned().unwrap_or_default()));
-                Ok(1)
-            }
-        };
+    if let Some(d) = pick.and_then(|n| v.get(n)) {
+        let s = format!("{d}\n");
+        return Ok(out(sh, &s));
     }
     let s = if numbered {
         v.iter().enumerate().map(|(i, d)| format!("{i:2}  {d}\n")).collect()
@@ -598,12 +724,24 @@ fn split_read(chars: &[(char, bool)], ifs: &str, nvars: usize) -> Vec<String> {
     let mut fields = Vec::new();
     while i < chars.len() {
         if fields.len() + 1 == nvars {
-            let mut end = chars.len();
-            while end > i && is_ws(chars[end - 1]) {
-                end -= 1;
+            // One more field and what separates it: that field. More: all of
+            // it, but for blanks at the end.
+            let mut end = i;
+            while end < chars.len() && !is_sep(chars[end]) {
+                end += 1;
             }
-            if end > i && is_sep(chars[end - 1]) && !is_ws(chars[end - 1]) && !chars[i..end - 1].iter().any(|&c| is_sep(c) && !is_ws(c)) {
-                end -= 1;
+            let mut next = end;
+            while next < chars.len() && is_ws(chars[next]) {
+                next += 1;
+            }
+            if next < chars.len() && is_sep(chars[next]) {
+                next += 1;
+                while next < chars.len() && is_ws(chars[next]) {
+                    next += 1;
+                }
+            }
+            if next < chars.len() {
+                end = chars.len();
                 while end > i && is_ws(chars[end - 1]) {
                     end -= 1;
                 }
@@ -630,6 +768,16 @@ fn split_read(chars: &[(char, bool)], ifs: &str, nvars: usize) -> Vec<String> {
         }
     }
     fields
+}
+
+/// How many bytes follow the first byte of a character.
+fn rest_of_char(b: u8) -> usize {
+    match b {
+        0xC0..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        0xF0..=0xF7 => 3,
+        _ => 0,
+    }
 }
 
 fn b_read(sh: &mut Shell, argv: &[String]) -> R {
@@ -670,7 +818,14 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                 'e' => {}
                 'p' => prompt = val(),
                 'd' => delim = val().and_then(|s| s.bytes().next()).unwrap_or(0),
-                'n' => nchars = val().and_then(|s| s.parse().ok()),
+                'n' => {
+                    let v = val().unwrap_or_default();
+                    let Ok(n) = v.parse() else {
+                        sh.error(format!("read: {v}: invalid number"));
+                        return Ok(1);
+                    };
+                    nchars = Some(n);
+                }
                 'N' => {
                     nchars = val().and_then(|s| s.parse().ok());
                     exact = true;
@@ -693,6 +848,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                 }
                 _ => {
                     sh.error(format!("read: -{c}: invalid option"));
+                    usage_line(sh, "read", "read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]");
                     return Ok(2);
                 }
             }
@@ -700,6 +856,10 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         i += 1;
     }
     let names: Vec<String> = argv[i..].to_vec();
+    if let Some(n) = names.iter().find(|n| !Shell::valid_target(n)).or(array.as_ref().filter(|a| !is_name(a))) {
+        sh.error(format!("read: `{n}': not a valid identifier"));
+        return Ok(1);
+    }
     let fd = sh.fds.get(fdn).cloned();
     if let Some(p) = &prompt {
         if fd.as_ref().is_some_and(|f| f.is_console()) {
@@ -724,7 +884,11 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         if let Some((h, m)) = console_mode {
             crate::sys::set_console_mode(h, m);
         }
-        return Ok(if fd.is_some() { 0 } else { 1 });
+        let nothing = match &fd {
+            Some(Fd::Handle(h)) => crate::sys::pipe_available(h.raw()) == Some(0),
+            f => f.is_none(),
+        };
+        return Ok(nothing as i32);
     }
     // Read a byte at a time: backslash-newline continues the line (with any
     // delimiter), an escaped byte is literal, -n/-N count characters.
@@ -756,14 +920,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                         if n & 0xC0 != 0x80 {
                             count += 1;
                         }
-                        // The rest of a multibyte character.
-                        let need = match n {
-                            0xC0..=0xDF => 1,
-                            0xE0..=0xEF => 2,
-                            0xF0..=0xF7 => 3,
-                            _ => 0,
-                        };
-                        for _ in 0..need {
+                        for _ in 0..rest_of_char(n) {
                             match reader.next()? {
                                 Some(c) => {
                                     bytes.push(c);
@@ -787,6 +944,18 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
             esc.push(false);
             if b & 0xC0 != 0x80 {
                 count += 1;
+            }
+            // The rest of its character, when it is the last one.
+            if nchars.is_some_and(|n| count >= n) {
+                for _ in 0..rest_of_char(b) {
+                    match reader.next()? {
+                        Some(c) => {
+                            bytes.push(c);
+                            esc.push(false);
+                        }
+                        None => break,
+                    }
+                }
             }
         }
         Ok(())
@@ -829,7 +998,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         None => " \t\n".into(),
     };
     let set_res = if let Some(arr) = array {
-        let fields = split_read(&chars, &ifs, usize::MAX);
+        let fields = if exact { Some(s).filter(|s| !s.is_empty()).into_iter().collect() } else { split_read(&chars, &ifs, usize::MAX) };
         sh.set_array(&arr, fields)
     } else if names.is_empty() {
         sh.set("REPLY", s)
@@ -838,7 +1007,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         let fields = if exact { vec![s.clone()] } else { split_read(&chars, &ifs, names.len()) };
         let mut r = Ok(());
         for (k, n) in names.iter().enumerate() {
-            if let Err(e) = sh.set(n, fields.get(k).cloned().unwrap_or_default()) {
+            if let Err(e) = sh.set_target(n, fields.get(k).cloned().unwrap_or_default()) {
                 r = Err(e);
             }
         }
@@ -867,6 +1036,7 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
     let mut skip = 0usize;
     let mut fdn = 0usize;
     let mut name = "MAPFILE".to_string();
+    let (mut callback, mut quantum) = (None, 5000usize);
     // Options as getopt reads them: -td, and -t -d , alike.
     let mut i = 1;
     while i < argv.len() {
@@ -905,7 +1075,14 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
                 'O' => origin = val.parse().unwrap_or(0),
                 's' => skip = val.parse().unwrap_or(0),
                 'u' => fdn = val.parse().unwrap_or(0),
-                _ => {}
+                'C' => callback = Some(val),
+                _ => match val.parse() {
+                    Ok(n) if n > 0 => quantum = n,
+                    _ => {
+                        sh.error(format!("{}: {val}: invalid callback quantum", argv[0]));
+                        return Ok(1);
+                    }
+                },
             }
             break;
         }
@@ -913,6 +1090,10 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
     }
     if let Some(a) = argv.get(i) {
         name = a.clone();
+        if !is_name(a) {
+            sh.error(format!("{}: `{a}': not a valid identifier", argv[0]));
+            return Ok(1);
+        }
     }
     let fd = sh.fds.get(fdn).cloned();
     let mut items = Vec::new();
@@ -938,6 +1119,11 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
         let mut s = String::from_utf8_lossy(&r).into_owned();
         if !trim && ended && delim != 0 {
             s.push(delim as char);
+        }
+        if let Some(c) = callback.as_ref().filter(|_| (items.len() + 1) % quantum == 0) {
+            // It sees the array as it is so far.
+            let _ = sh.set_array(&name, items.clone());
+            sh.eval_string(&format!("{c} {} {}", origin + items.len() as i64, crate::shell::exec::quote_for_trace(&s)))?;
         }
         items.push(s);
         if count > 0 && items.len() >= count {
@@ -987,7 +1173,7 @@ pub fn ansi_c_quote(s: &str) -> String {
 }
 
 /// A value as declare -p writes it: "..." (or $'...' with control chars).
-fn dq_value(v: &str) -> String {
+pub fn dq_value(v: &str) -> String {
     if has_control(v) {
         ansi_c_quote(v)
     } else {
@@ -995,35 +1181,34 @@ fn dq_value(v: &str) -> String {
     }
 }
 
-fn assoc_key(k: &str) -> String {
+pub fn assoc_key(k: &str) -> String {
     if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)) { k.to_string() } else { dq_value(k) }
 }
 
-fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
-    // bash's order: a A i n r x l u.
+/// A variable's attributes as `declare` takes them, in bash's order.
+pub fn attributes(v: &Var) -> String {
     let mut flags = String::new();
-    match &v.value {
-        Some(Value::Arr(_)) => flags.push('a'),
-        Some(Value::Assoc(_)) => flags.push('A'),
-        _ => {}
-    }
-    if v.integer {
-        flags.push('i');
-    }
-    if v.nameref {
-        flags.push('n');
-    }
-    if v.readonly {
-        flags.push('r');
-    }
-    if v.exported {
-        flags.push('x');
-    }
-    match v.case {
-        Some(false) => flags.push('l'),
-        Some(true) => flags.push('u'),
-        None => {}
-    }
+    let on = [
+        ('a', matches!(v.value, Some(Value::Arr(_)))),
+        ('A', matches!(v.value, Some(Value::Assoc(_)))),
+        ('i', v.integer),
+        ('n', v.nameref),
+        ('r', v.readonly),
+        ('x', v.exported),
+        ('l', v.case == Some(false)),
+        ('u', v.case == Some(true)),
+    ];
+    flags.extend(on.iter().filter(|(_, on)| *on).map(|(c, _)| *c));
+    flags
+}
+
+/// 'text', or $'text' for one with control characters.
+pub fn single_quoted(v: &str) -> String {
+    if v.chars().any(|c| c.is_control()) { ansi_c_quote(v) } else { alias_quote(v) }
+}
+
+pub fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
+    let flags = attributes(v);
     let flags = if flags.is_empty() { "--".to_string() } else { format!("-{flags}") };
     let empty_decl = v.declared_only && v.value.as_ref().is_some_and(|x| x.len() == 0);
     let val = match &v.value {
@@ -1031,6 +1216,7 @@ fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
         None => String::new(),
         Some(Value::Str(s)) => format!("={}", dq_value(s)),
         Some(Value::Arr(a)) => format!("=({})", a.iter().map(|(k, v)| format!("[{k}]={}", dq_value(v))).collect::<Vec<_>>().join(" ")),
+        Some(Value::Assoc(m)) if m.is_empty() => "=()".into(),
         Some(Value::Assoc(m)) => format!("=({} )", crate::shell::vars::assoc_order(m).into_iter().map(|(k, v)| format!("[{}]={}", assoc_key(k), dq_value(v))).collect::<Vec<_>>().join(" ")),
     };
     format!("{cmd} {flags} {name}{val}\n")
@@ -1061,7 +1247,8 @@ fn assign_decl(sh: &mut Shell, name: &str, val: Option<(bool, String)>) -> Resul
             None => {
                 if append {
                     let cur = sh.get_str(base);
-                    sh.set(base, cur + &v)?;
+                    let sum = sh.vars.get(base).is_some_and(|v| v.integer);
+                    sh.set(base, if sum { format!("({}) + ({v})", if cur.is_empty() { "0" } else { &cur }) } else { cur + &v })?;
                 } else {
                     sh.set(base, v)?;
                 }
@@ -1072,7 +1259,7 @@ fn assign_decl(sh: &mut Shell, name: &str, val: Option<(bool, String)>) -> Resul
 }
 
 fn b_export(sh: &mut Shell, argv: &[String]) -> R {
-    if let Err(st) = check_opts(sh, argv, "fnp", "export [-fn] [name[=value] ...] or export -p") {
+    if let Err(st) = check_opts(sh, argv, "aAfnp", "export [-fn] [name[=value] ...] or export -p") {
         return Ok(st);
     }
     let mut unexport = false;
@@ -1128,6 +1315,7 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
     let mut st = 0;
     for a in names {
         let (n, val) = split_decl(&a);
+        trace_assignment(sh, &a);
         if let Err(e) = assign_decl(sh, &n, val) {
             sh.error(format!("export: {e}"));
             st = 1;
@@ -1145,6 +1333,16 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
         }
     }
     Ok(st)
+}
+
+/// `set -x` shows what export and readonly assign as well.
+fn trace_assignment(sh: &mut Shell, a: &str) {
+    if sh.opts.xtrace {
+        if let Some((name, value)) = a.split_once('=') {
+            let value = if value.is_empty() { String::new() } else { crate::shell::exec::quote_for_trace(value) };
+            sh.trace(&format!("{name}={value}"));
+        }
+    }
 }
 
 fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
@@ -1188,6 +1386,7 @@ fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
             st = 1;
             continue;
         }
+        trace_assignment(sh, a);
         if let Err(e) = assign_decl(sh, &n, val) {
             if e.ends_with(": readonly variable") {
                 sh.error(e);
@@ -1255,8 +1454,19 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
             if a.ends_with(']') {
                 let named = sh.ref_target(&a[..b]).filter(|t| !t.contains('['));
                 let base = named.as_deref().unwrap_or(&a[..b]);
-                let key = &a[b + 1..a.len() - 1];
-                let k_num = sh.arith(key).ok();
+                let key = sh.assoc_text_key(base, &a[b + 1..a.len() - 1]);
+                let key = key.as_ref();
+                let k_num = if super::arith::ArithEnv::is_assoc(sh, base) || key == "@" || key == "*" {
+                    None
+                } else {
+                    match sh.arith(key) {
+                        Ok(n) => Some(n),
+                        Err(m) => {
+                            sh.error(m);
+                            return Err(sh.soft_err());
+                        }
+                    }
+                };
                 let mut bad = false;
                 let vars = Arc::make_mut(&mut sh.vars);
                 if let Some(v) = vars.get_mut(base) {
@@ -1286,7 +1496,7 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
                 continue;
             }
         }
-        if let Err(e) = sh.unset(a) {
+        if let Err(e) = sh.unset_scoped(a) {
             sh.error(format!("unset: {e}"));
             st = 1;
         } else if !sh.vars.contains_key(a.as_str()) && sh.funcs.contains_key(a.as_str()) && !sh.is_set(a) {
@@ -1415,8 +1625,14 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             }
         }
         for k in keys {
-            if (names.is_empty() || names.contains(&k)) && (!ro || func_readonly(sh, &k)) {
-                let flags = if func_readonly(sh, &k) { "-fr" } else { "-f" };
+            let exported = sh.func_exports && sh.vars.contains_key(&format!("BASH_FUNC_{k}%%"));
+            if (names.is_empty() || names.contains(&k)) && (!ro || func_readonly(sh, &k)) && (!exp || exported) {
+                let flags = match (func_readonly(sh, &k), exported) {
+                    (false, false) => "-f",
+                    (true, false) => "-fr",
+                    (false, true) => "-fx",
+                    (true, true) => "-frx",
+                };
                 if fnames && !names.is_empty() {
                     s.push_str(&format!("{k}\n"));
                 } else if fnames {
@@ -1436,6 +1652,7 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         sh.sync_special_assoc("BASH_CMDS");
         sh.sync_special_assoc("BASH_ALIASES");
         let specials = sh.special_arrays();
+        let mut st = 0;
         let mut keys: Vec<String> = if names.is_empty() { sh.vars.keys().filter(|k| is_name(k)).cloned().collect() } else { names.clone() };
         if names.is_empty() {
             keys.extend(specials.iter().map(|(k, _)| k.to_string()));
@@ -1458,13 +1675,22 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
             } else if print && !names.is_empty() {
-                sh.error(format!("declare: {k}: not found"));
+                sh.error(format!("{}: {k}: not found", argv[0]));
+                st = 1;
             }
         }
-        return Ok(out(sh, &s));
+        out(sh, &s);
+        return Ok(st);
     }
     let mut st = 0;
     for a in names {
+        if local && a == "-" {
+            // The options are back as they are now when the function ends.
+            if !sh.local_opts.last().is_some_and(|(d, _)| *d == sh.func_depth) {
+                sh.local_opts.push((sh.func_depth, sh.opts.clone()));
+            }
+            continue;
+        }
         let (n, val) = split_decl(&a);
         let base = n.split('[').next().unwrap_or(&n).to_string();
         if !is_name(&base) {
@@ -1474,12 +1700,18 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         }
         if local {
             let old = sh.vars.get(&base).cloned();
+            // `v=x f`: a local v of f starts as x.
+            let depth = sh.locals.len();
+            let given = sh.temps.iter().rev().take_while(|t| t.depth + 1 >= depth).any(|t| t.call && t.depth + 1 == depth && t.has(&base));
             let frame = sh.locals.last_mut().unwrap();
             if !frame.iter().any(|(k, _)| *k == base) {
                 frame.push((base.clone(), old.clone()));
-                // a new local starts unset (keeps nothing from the outer scope)
-                let vars = Arc::make_mut(&mut sh.vars);
-                vars.insert(base.clone(), Var::none());
+                // Another new local starts unset (keeps nothing from the
+                // outer scope).
+                if !given {
+                    let vars = Arc::make_mut(&mut sh.vars);
+                    vars.insert(base.clone(), Var::none());
+                }
             }
         }
         if unarr && sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_)))) {
@@ -1511,7 +1743,9 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                 v.declared_only = true;
             }
             if assoc && !matches!(v.value, Some(Value::Assoc(_))) {
-                v.value = Some(Value::Assoc(Default::default()));
+                // (A string becomes the element "0".)
+                let old = v.value.as_ref().and_then(|x| x.scalar()).map(|s| ("0".to_string(), s.to_string()));
+                v.value = Some(Value::Assoc(old.into_iter().collect()));
             } else if arr && !matches!(v.value, Some(Value::Arr(_))) {
                 let cur = match &v.value {
                     Some(Value::Str(s)) => {
@@ -1575,6 +1809,22 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     None => sh.vars.get(&base).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string(),
                 };
                 let tb = held.split('[').next().unwrap_or("");
+                if held == base && !sh.locals.is_empty() {
+                    // The caller's variable of that name.
+                    sh.error(format!("{}: warning: {base}: circular name reference", argv[0]));
+                    let depth = sh.locals.len();
+                    let old = sh.locals.last().and_then(|f| f.iter().find(|(n, _)| *n == base)).and_then(|(_, v)| v.clone());
+                    let hidden = super::exec::hidden_name(depth, &base);
+                    sh.namerefs = true;
+                    let vars = Arc::make_mut(&mut sh.vars);
+                    if let Some(v) = old {
+                        vars.insert(hidden.clone(), v);
+                    }
+                    let v = vars.entry(base.clone()).or_insert(Var::none());
+                    v.nameref = true;
+                    v.value = Some(Value::Str(hidden));
+                    continue;
+                }
                 if held == base {
                     sh.error(format!("{}: {base}: nameref variable self references not allowed", argv[0]));
                     st = 1;
@@ -1613,6 +1863,11 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             }
         }
         if let Err(e) = assign_decl(sh, &n, val) {
+            if e.ends_with("\")") {
+                // Arithmetic (declare -i n=1+): the rest of the line goes.
+                sh.error(format!("{}: {e}", argv[0]));
+                return Err(sh.soft_err());
+            }
             sh.error(format!("{}: {e}", argv[0]));
             st = 1;
         }
@@ -1673,14 +1928,8 @@ fn b_shift(sh: &mut Shell, argv: &[String]) -> R {
         None => 1,
     };
     if n > sh.positional.len() {
-        if shopt_on(sh, "shift_verbose") {
+        if sh.opts.posix || shopt_on(sh, "shift_verbose") {
             sh.error(format!("shift: {n}: shift count out of range"));
-        }
-        return Ok(1);
-    }
-    if n > sh.positional.len() {
-        if !sh.interactive && sh.opts.posix {
-            sh.error("shift: shift count out of range");
         }
         return Ok(1);
     }
@@ -1819,7 +2068,10 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn shopt_ref<'a>(sh: &'a mut Shell, name: &str) -> Option<&'a mut bool> {
-    let o = &mut sh.opts;
+    shopt_field(&mut sh.opts, name)
+}
+
+fn shopt_field<'a>(o: &'a mut super::exec::Opts, name: &str) -> Option<&'a mut bool> {
     Some(match name {
         "nullglob" => &mut o.nullglob,
         "failglob" => &mut o.failglob,
@@ -1869,6 +2121,16 @@ fn shopt_get(sh: &mut Shell, name: &str) -> Option<bool> {
     })
 }
 
+/// $BASHOPTS: the shopt options that are on.
+pub fn shopts(sh: &Shell) -> String {
+    let mut opts = sh.opts.clone();
+    let mut on = |n: &str, def: bool| match shopt_field(&mut opts, n) {
+        Some(b) => *b,
+        None => sh.var(&format!("\u{1}shopt_{n}")).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map_or(def, |v| v == "1"),
+    };
+    SHOPT_ALL.iter().filter(|(n, def)| on(n, *def)).map(|(n, _)| *n).collect::<Vec<_>>().join(":")
+}
+
 /// Whether a shopt option is on (false for unknown names).
 pub fn shopt_on(sh: &mut Shell, name: &str) -> bool {
     shopt_get(sh, name).unwrap_or(false)
@@ -1880,6 +2142,9 @@ fn shopt_put(sh: &mut Shell, name: &str, on: bool) -> bool {
         return true;
     }
     if SHOPT_ALL.iter().any(|(n, _)| *n == name) {
+        if name == "globskipdots" {
+            sh.dot_names = !on;
+        }
         let _ = sh.set(&format!("\u{1}shopt_{name}"), if on { "1" } else { "0" });
         return true;
     }
@@ -2110,7 +2375,10 @@ fn b_eval(sh: &mut Shell, argv: &[String]) -> R {
     if src.trim().is_empty() {
         return Ok(0);
     }
-    sh.eval_string_as(&src, Some("eval"))
+    sh.trace_depth += 1;
+    let r = sh.eval_string_as(&src, Some("eval"));
+    sh.trace_depth -= 1;
+    r
 }
 
 fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
@@ -2122,18 +2390,32 @@ fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(0);
     }
     let mut i = 1;
+    let mut name = None;
     while i < argv.len() && argv[i].starts_with('-') {
         if argv[i] == "--" {
             i += 1;
             break;
         }
-        if argv[i] == "-a" {
-            i += 1;
+        // -a NAME (also -ca NAME, -aNAME): what the program is told it is.
+        if let Some(at) = argv[i].find('a') {
+            name = if at + 1 < argv[i].len() {
+                Some(argv[i][at + 1..].to_string())
+            } else {
+                i += 1;
+                argv.get(i).cloned()
+            };
         }
         i += 1;
     }
     if i >= argv.len() {
         return Ok(0);
+    }
+    if let (Some(name), Some(("sh" | "bash", b_sh))) = (name, argv.get(i).map(|a| (a.as_str(), b_sh as fn(&mut Shell, &[String]) -> R))) {
+        // A shell shows it as $0 and may go by it (sh, -bash).
+        let mut args = argv[i..].to_vec();
+        args[0] = name;
+        let st = b_sh(sh, &args)?;
+        return Err(Ctl::Exit(st));
     }
     let st = sh.exec_argv(&argv[i..], &[], &[])?;
     Err(Ctl::Exit(st))
@@ -2212,12 +2494,16 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     sh.source_depth += 1;
     // A sourced file's lines count from 1 (LINENO, errors, BASH_LINENO).
     sh.lineno = 1;
+    sh.trace_depth += 1;
     let mut r = sh.eval_string(&src);
+    sh.trace_depth -= 1;
     if matches!(r, Ok(_) | Err(Ctl::Return(_))) {
-        if let Some(t) = sh.traps.get("RETURN").filter(|t| !t.is_empty()).cloned() {
+        if let Some(t) = sh.traps.get("RETURN").filter(|t| !t.is_empty() && !sh.in_return_trap).cloned() {
+            sh.in_return_trap = true;
             if let Err(e) = sh.run_trap(&t) {
                 r = Err(e);
             }
+            sh.in_return_trap = false;
         }
     }
     sh.source_depth -= 1;
@@ -2235,95 +2521,113 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn sig_name(s: &str) -> Option<String> {
+    if let Ok(n) = s.parse::<u32>() {
+        return if n == 0 { Some("EXIT".into()) } else { super::exec::signal_text(n).map(|t| t.into_owned()) };
+    }
     let u = s.to_ascii_uppercase();
-    let u = u.strip_prefix("SIG").unwrap_or(&u).to_string();
-    Some(match u.as_str() {
-        "0" | "EXIT" => "EXIT".into(),
-        "1" | "HUP" => "HUP".into(),
-        "2" | "INT" => "INT".into(),
-        "3" | "QUIT" => "QUIT".into(),
-        "6" | "ABRT" => "ABRT".into(),
-        "9" | "KILL" => "KILL".into(),
-        "13" | "PIPE" => "PIPE".into(),
-        "14" | "ALRM" => "ALRM".into(),
-        "15" | "TERM" => "TERM".into(),
-        "ERR" | "DEBUG" | "RETURN" | "USR1" | "USR2" | "CHLD" | "WINCH" | "TSTP" | "TTIN" | "TTOU" | "CONT" | "STOP" => u,
-        "10" => "USR1".into(),
-        "12" => "USR2".into(),
-        "17" => "CHLD".into(),
-        _ => return None,
-    })
+    let bare = u.strip_prefix("SIG").unwrap_or(&u);
+    if matches!(u.as_str(), "EXIT" | "ERR" | "DEBUG" | "RETURN") {
+        return Some(u);
+    }
+    (1..=64).filter_map(super::exec::signal_text).find(|t| t == bare).map(|t| t.into_owned())
+}
+
+/// A trap's name as `trap` prints it: SIGINT, but EXIT.
+fn trap_name(k: &str) -> String {
+    if super::exec::signal_number(k) == 0 { k.to_string() } else { format!("SIG{k}") }
+}
+
+/// `trap -l`, `kill -l`: bash's five columns.
+fn signal_table() -> String {
+    let mut s = String::new();
+    for (i, (n, t)) in (1..=64).filter_map(|n| super::exec::signal_text(n).map(|t| (n, t))).enumerate() {
+        s.push_str(&format!("{n:2}) SIG{t}{}", if i % 5 == 4 { '\n' } else { '\t' }));
+    }
+    s.push('\n');
+    s
 }
 
 fn b_trap(sh: &mut Shell, argv: &[String]) -> R {
-    if let Err(st) = check_opts(sh, argv, "lp", "trap [-lp] [[arg] signal_spec ...]") {
+    const USAGE: &str = "trap [-lp] [[arg] signal_spec ...]";
+    if argv.iter().any(|a| a.contains("BASH_COMMAND")) {
+        crate::shell::parser::COMMAND_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Err(st) = check_opts(sh, argv, "lp", USAGE) {
         return Ok(st);
     }
-    let args: Vec<&String> = argv[1..].iter().filter(|a| a.as_str() != "--").collect();
-    if args.first().is_some_and(|a| *a == "-p") && args.len() > 1 {
+    let mut args: &[String] = &argv[1..];
+    let (mut list, mut print) = (false, false);
+    while let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1) {
+        args = &args[1..];
+        if a == "--" {
+            break;
+        }
+        list |= a.contains('l');
+        print |= a.contains('p');
+    }
+    if list {
+        return Ok(out(sh, &signal_table()));
+    }
+    if print || args.is_empty() {
         let mut st = 0;
-        let mut s = String::new();
-        for a in &args[1..] {
+        let mut keys: Vec<String> = Vec::new();
+        // A subshell lists those of the shell around it until it sets one.
+        let traps = sh.traps_above.as_ref().unwrap_or(&sh.traps);
+        if args.is_empty() {
+            keys.extend(traps.keys().cloned());
+            // By number: EXIT first, ERR and the like last.
+            keys.sort_by_key(|k| (if k == "EXIT" { 0 } else if k.len() > 2 && super::exec::signal_number(k) == 0 { 99 } else { super::exec::signal_number(k) }, k.clone()));
+        }
+        for a in args {
             match sig_name(a) {
-                Some(k) => {
-                    if let Some(t) = sh.traps.get(&k) {
-                        s.push_str(&format!("trap -- {} {}\n", shell_quote(t), k));
-                    }
-                }
+                Some(k) => keys.push(k),
                 None => {
                     sh.error(format!("trap: {a}: invalid signal specification"));
                     st = 1;
                 }
             }
         }
+        let s: String = keys.iter().filter_map(|k| traps.get(k).map(|t| format!("trap -- {} {}\n", alias_quote(t), trap_name(k)))).collect();
         out(sh, &s);
         return Ok(st);
     }
-    if args.is_empty() || args[0] == "-p" {
-        let mut s = String::new();
-        let mut keys: Vec<&String> = sh.traps.keys().collect();
-        keys.sort();
-        for k in keys {
-            s.push_str(&format!("trap -- {} {}\n", shell_quote(&sh.traps[k]), k));
-        }
-        return Ok(out(sh, &s));
+    // One word, or a number first: those signals go back to the default.
+    let reset = args.len() == 1 || args[0] == "-" || args[0].bytes().all(|b| b.is_ascii_digit()) && !args[0].is_empty() && sig_name(&args[0]).is_some();
+    if args.len() == 1 && sig_name(&args[0]).is_none() {
+        usage_line(sh, "trap", USAGE);
+        return Ok(2);
     }
-    if args[0] == "-l" {
-        return Ok(out(sh, " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 6) SIGABRT\t 9) SIGKILL\n13) SIGPIPE\t14) SIGALRM\t15) SIGTERM\n"));
-    }
-    let (action, sigs): (Option<&str>, &[&String]) = if args.len() == 1 || sig_name(args[0]).is_some() && args[0].parse::<u32>().is_ok() {
-        if args.len() == 1 { (None, &args[..]) } else { (None, &args[..]) }
-    } else {
-        (Some(args[0].as_str()), &args[1..])
-    };
-    let traps = Arc::make_mut(&mut sh.traps);
+    let action = if reset { None } else { Some(args[0].clone()) };
+    let sigs = if args[0] == "-" || !reset { &args[1..] } else { args };
+    // What the shell around this one had is no longer listed.
+    sh.traps_above = None;
     let mut st = 0;
     for s in sigs {
-        match sig_name(s) {
-            Some(n) => match action {
-                None | Some("-") => {
-                    traps.remove(&n);
-                }
-                Some(a) => {
-                    traps.insert(n, a.to_string());
-                }
-            },
+        let Some(n) = sig_name(s) else {
+            sh.error(format!("trap: {s}: invalid signal specification"));
+            st = 1;
+            continue;
+        };
+        let traps = Arc::make_mut(&mut sh.traps);
+        match &action {
             None => {
-                st = 1;
+                traps.remove(&n);
+            }
+            Some(a) => {
+                traps.insert(n, a.clone());
             }
         }
     }
     if sh.subshell == 0 {
-        let bits = sh.traps.keys().map(|k| super::exec::signal_number(k)).filter(|&n| n < 32).fold(0, |b, n| b | 1 << n);
-        sh.top_sig.trapped.store(bits, std::sync::atomic::Ordering::SeqCst);
+        let bits = |empty: bool| sh.traps.iter().filter(|(_, t)| !empty || t.is_empty()).map(|(k, _)| super::exec::signal_number(k)).filter(|&n| n < 32).fold(0, |b, n| b | 1 << n);
+        let int = if sh.int_ignored { 1 << qcore::signals::INT } else { 0 };
+        sh.top_sig.trapped.store(bits(false), std::sync::atomic::Ordering::SeqCst);
+        sh.top_sig.ignored.store(bits(true) | int, std::sync::atomic::Ordering::SeqCst);
     }
     // trap '' INT also protects what the shell runs.
     let ignored = sh.int_ignored || sh.traps.get("INT").is_some_and(|t| t.is_empty());
     if ignored != qcore::signals::ignoring_int() {
         qcore::signals::set_ignore_int(ignored);
-    }
-    if st != 0 {
-        sh.error("trap: invalid signal specification");
     }
     Ok(st)
 }
@@ -2404,83 +2708,123 @@ const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "case", "esac", 
 
 /// Describe a command: (kind, text) for `type`/`command -v`.
 fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str, String)> {
+    if !no_funcs && sh.funcs.contains_key(name) && name.contains('/') {
+        return Some(("function", name.into()));
+    }
     // A name with a slash is that file, shown as written.
     if name.contains(['/', '\\']) {
         let p = qcore::resolve(&sh.cwd, name);
         return lookup::executable_path(sh, &p).map(|_| ("file", name.to_string()));
     }
-    if !no_funcs {
+    if sh.opts.expand_aliases {
         if let Some(a) = sh.aliases.get(name) {
             return Some(("alias", a.clone()));
         }
-        if KEYWORDS.contains(&name) {
-            return Some(("keyword", name.into()));
-        }
-        if sh.funcs.contains_key(name) {
-            return Some(("function", name.into()));
-        }
+    }
+    if KEYWORDS.contains(&name) {
+        return Some(("keyword", name.into()));
+    }
+    if !no_funcs && sh.funcs.contains_key(name) {
+        return Some(("function", name.into()));
     }
     if special(name).is_some() || regular(name).is_some() {
         return Some(("builtin", name.into()));
     }
     // QPSH_NATIVE and weak applets (link) defer to the program on PATH.
-    if crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) && !matches!(lookup::resolve(sh, name), lookup::Resolved::External(_)) {
-        return Some(("applet", name.into()));
+    if crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
+        if let Some(p) = lookup::overriding(sh, name) {
+            return Some(("file", qcore::display_path(&std::path::PathBuf::from(qcore::to_slash(&p.to_string_lossy())))));
+        }
+        if !matches!(lookup::resolve(sh, name), lookup::Resolved::External(_)) {
+            return Some(("applet", name.into()));
+        }
     }
     match lookup::resolve(sh, name) {
         Resolved::External(p) => Some(("file", qcore::display_path(&p))),
         Resolved::Applet(..) => Some(("applet", name.into())),
         Resolved::Builtin(_) | Resolved::Special(_) => Some(("builtin", name.into())),
-        _ => None,
+        // (A function and nothing else, with -f.)
+        Resolved::Function(_) => lookup::find_in_path(sh, name).map(|p| ("file", qcore::display_path(&p))),
+        Resolved::NotFound => None,
     }
+}
+
+/// `type -a`: everything `name` stands for, in the order it is looked up.
+fn describe_all(sh: &mut Shell, name: &str, no_funcs: bool) -> Vec<(&'static str, String)> {
+    let mut all = Vec::new();
+    if name.contains(['/', '\\']) {
+        all.extend(describe(sh, name, no_funcs));
+        return all;
+    }
+    if let Some(a) = sh.aliases.get(name).filter(|_| sh.opts.expand_aliases) {
+        all.push(("alias", a.clone()));
+    }
+    if KEYWORDS.contains(&name) {
+        all.push(("keyword", name.into()));
+    }
+    if !no_funcs && sh.funcs.contains_key(name) {
+        all.push(("function", name.into()));
+    }
+    if special(name).is_some() || regular(name).is_some() {
+        all.push(("builtin", name.into()));
+    }
+    let mut files = lookup::find_all(sh, name);
+    if special(name).is_none() && regular(name).is_none() && crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
+        if lookup::overriding(sh, name).is_some() {
+            all.push(("file", qcore::display_path(&files.remove(0))));
+        }
+        all.push(("applet", name.into()));
+    }
+    all.extend(files.into_iter().map(|p| ("file", qcore::display_path(&p))));
+    if all.is_empty() {
+        // gcc that is clang and the like.
+        all.extend(describe(sh, name, no_funcs));
+    }
+    all
 }
 
 fn b_type(sh: &mut Shell, argv: &[String]) -> R {
     if let Err(st) = check_opts(sh, argv, "afptP", "type [-afptP] name [name ...]") {
         return Ok(st);
     }
-    let mut tflag = false;
-    let mut pflag = false;
+    let mut i = 1;
+    let mut opts = String::new();
+    while let Some(a) = argv.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        opts.push_str(&a[1..]);
+    }
+    let on = |c: char| opts.contains(c);
     let mut st = 0;
     let mut s = String::new();
-    for a in &argv[1..] {
-        match a.as_str() {
-            "-t" => {
-                tflag = true;
-                continue;
-            }
-            "-p" | "-P" => {
-                pflag = true;
-                continue;
-            }
-            "-a" | "-f" => continue,
-            _ => {}
+    for a in &argv[i..] {
+        let mut found = if on('a') { describe_all(sh, a, on('f')) } else { describe(sh, a, on('f')).into_iter().collect() };
+        if on('P') {
+            // A program, whatever else has that name.
+            found = lookup::find_all(sh, a).into_iter().map(|p| ("file", qcore::display_path(&p))).collect();
+            found.truncate(if on('a') { usize::MAX } else { 1 });
         }
-        match describe(sh, a, false) {
-            Some((kind, text)) => {
-                if tflag {
-                    // A qpsh tool is a program as far as scripts go.
-                    s.push_str(&format!("{}\n", if kind == "applet" { "file" } else { kind }));
-                } else if pflag {
-                    if kind == "file" {
-                        s.push_str(&format!("{text}\n"));
-                    }
-                } else {
-                    s.push_str(&match kind {
-                        "alias" => format!("{a} is aliased to `{text}'\n"),
-                        "keyword" => format!("{a} is a shell keyword\n"),
-                        "function" => format!("{a} is a function\n{}", sh.func_listing(a).unwrap_or_default()),
-                        "builtin" => format!("{a} is a shell builtin\n"),
-                        "applet" => format!("{a} is a qpsh builtin (native in-process applet)\n"),
-                        _ => format!("{a} is {text}\n"),
-                    });
-                }
+        if found.is_empty() {
+            if !on('t') && !on('p') && !on('P') {
+                out(sh, &std::mem::take(&mut s));
+                sh.error(format!("type: {a}: not found"));
             }
-            None => {
-                if !tflag && !pflag {
-                    sh.error(format!("type: {a}: not found"));
+            st = 1;
+        }
+        for (kind, text) in found {
+            if on('t') {
+                // A qpsh tool is a program as far as scripts go.
+                s.push_str(if kind == "applet" { "file" } else { kind });
+                s.push('\n');
+            } else if on('p') || on('P') {
+                let text = if kind == "applet" { lookup::tool_file(sh, a).map(|p| qcore::display_path(&p)) } else { Some(text) };
+                if let Some(text) = text.filter(|_| matches!(kind, "file" | "applet")) {
+                    s.push_str(&format!("{text}\n"));
                 }
-                st = 1;
+            } else {
+                s.push_str(&described(sh, a, kind, &text));
             }
         }
     }
@@ -2488,25 +2832,33 @@ fn b_type(sh: &mut Shell, argv: &[String]) -> R {
     Ok(st)
 }
 
+/// `type`'s and `command -V`'s sentence.
+fn described(sh: &Shell, a: &str, kind: &str, text: &str) -> String {
+    match kind {
+        "alias" => format!("{a} is aliased to `{text}'\n"),
+        "keyword" => format!("{a} is a shell keyword\n"),
+        "function" => format!("{a} is a function\n{}", sh.func_listing(a).unwrap_or_default()),
+        "builtin" if special(a).is_some() && sh.opts.posix => format!("{a} is a special shell builtin\n"),
+        "builtin" => format!("{a} is a shell builtin\n"),
+        "applet" => format!("{a} is a qpsh builtin (native in-process applet)\n"),
+        _ => format!("{a} is {text}\n"),
+    }
+}
+
 fn b_command(sh: &mut Shell, argv: &[String]) -> R {
     if let Err(st) = check_opts(sh, argv, "pVv", "command [-pVv] command [arg ...]") {
         return Ok(st);
     }
     let mut i = 1;
-    let mut v = false;
-    let mut vv = false;
-    while i < argv.len() && argv[i].starts_with('-') && argv[i].len() > 1 {
-        match argv[i].as_str() {
-            "-v" => v = true,
-            "-V" => vv = true,
-            "-p" => {}
-            "--" => {
-                i += 1;
-                break;
-            }
-            _ => {}
-        }
+    let (mut v, mut vv, mut standard) = (false, false, false);
+    while let Some(a) = argv.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
         i += 1;
+        if a == "--" {
+            break;
+        }
+        v |= a.contains('v');
+        vv |= a.contains('V');
+        standard |= a.contains('p');
     }
     if i >= argv.len() {
         return Ok(0);
@@ -2518,13 +2870,7 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
             match describe(sh, a, false) {
                 Some((kind, text)) => {
                     if vv {
-                        s.push_str(&match kind {
-                            "alias" => format!("{a} is aliased to `{text}'\n"),
-                            "keyword" => format!("{a} is a shell keyword\n"),
-                            "function" => format!("{a} is a function\n{}", sh.func_listing(a).unwrap_or_default()),
-                            "builtin" | "applet" => format!("{a} is a shell builtin\n"),
-                            _ => format!("{a} is {text}\n"),
-                        });
+                        s.push_str(&described(sh, a, kind, &text));
                     } else if kind == "alias" {
                         s.push_str(&format!("alias {a}={}\n", alias_quote(&text)));
                     } else {
@@ -2546,10 +2892,15 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
     let args = &argv[i..];
     let name = args[0].as_str();
     if let Some(f) = special(name).or_else(|| regular(name)) {
-        return f(sh, args);
+        // (`command` before a special one: an error doesn't end the shell.)
+        return match f(sh, args) {
+            Err(Ctl::Error(s)) => Ok(s),
+            r => r,
+        };
     }
     if let Some((f, canon)) = crate::applets::find(name) {
-        return match lookup::overriding(sh, name) {
+        // -p: the tool itself, whatever a script put before it on PATH.
+        return match lookup::overriding(sh, name).filter(|_| !standard) {
             Some(p) => Ok(sh.run_external(&p, args)),
             None => Ok(crate::host::run_applet(sh, f, canon, args)),
         };
@@ -2662,8 +3013,13 @@ fn b_getopts(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
+    const USAGE: &str = "getopts optstring name [arg ...]";
+    if let Err(st) = check_opts(sh, argv, "", USAGE) {
+        return Ok(st);
+    }
+    let argv = if argv.get(1).is_some_and(|a| a == "--") { &argv[1..] } else { argv };
     if argv.len() < 3 {
-        sh.error("getopts: usage: getopts optstring name [arg ...]");
+        usage_line(sh, "getopts", USAGE);
         return Ok(2);
     }
     let optstring = argv[1].clone();
@@ -2685,7 +3041,7 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
         Ok(1)
     };
     if optind > args.len() {
-        return finish(sh, optind);
+        return finish(sh, args.len() + 1);
     }
     let arg: Vec<char> = args[optind - 1].chars().collect();
     if sh.getopts_sub == 0 {
@@ -2711,7 +3067,7 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
             if silent {
                 let _ = sh.set("OPTARG", c.to_string());
             } else {
-                sh.error(format!("illegal option -- {c}"));
+                sh.error_no_line(&format!("illegal option -- {c}"));
                 let _ = sh.unset("OPTARG");
             }
             result_name = "?".into();
@@ -2731,7 +3087,7 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
                     let _ = sh.set("OPTARG", c.to_string());
                     result_name = ":".into();
                 } else {
-                    sh.error(format!("option requires an argument -- {c}"));
+                    sh.error_no_line(&format!("option requires an argument -- {c}"));
                     let _ = sh.unset("OPTARG");
                     result_name = "?".into();
                 }
@@ -2766,7 +3122,7 @@ fn find_job_of(sh: &Shell, spec: &str, any: bool) -> Option<usize> {
         return own.into_iter().find(|&i| jobs[i].cmd.starts_with(n));
     }
     let pid: u32 = spec.parse().ok()?;
-    jobs.iter().position(|j| j.pid == pid && (any || j.owner == sh.shell_id))
+    jobs.iter().position(|j| j.pid == pid && (any || j.owner & !super::exec::PROCSUB == sh.shell_id))
 }
 
 fn find_job(sh: &Shell, spec: &str) -> Option<usize> {
@@ -2793,6 +3149,7 @@ fn wait_pid(sh: &mut Shell, pid: u32) -> Result<Waited, Ctl> {
             let Some(i) = jobs.iter().position(|j| j.pid == pid) else { return Ok(Waited::Done(127)) };
             if let Some(s) = jobs[i].poll() {
                 jobs.remove(i);
+                sh.remember_job(pid, s);
                 return Ok(Waited::Done(s));
             }
         }
@@ -2818,58 +3175,121 @@ fn job_pid(sh: &Shell, spec: &str) -> Option<u32> {
 }
 
 fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
-    let args: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-') || a.starts_with('%')).collect();
-    let any = argv.iter().any(|a| a == "-n");
-    if args.is_empty() {
-        if any {
-            loop {
-                {
-                    // The next job of this shell to finish (or one that
-                    // finished unwaited); it leaves the table, as in bash.
-                    let owner = sh.shell_id;
-                    let mut jobs = global().jobs.lock().unwrap();
-                    if !jobs.iter().any(|j| j.owner == owner) {
-                        return Ok(127);
-                    }
-                    if let Some(i) = jobs.iter_mut().position(|j| j.owner == owner && j.poll().is_some()) {
-                        let s = jobs.remove(i).status.unwrap_or(0);
-                        return Ok(s);
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                let n = sh.take_signals()?;
-                if n != 0 {
-                    return Ok(128 + n as i32);
-                }
+    const USAGE: &str = "wait [-fn] [-p var] [id ...]";
+    if let Err(st) = check_opts(sh, argv, "fnp:", USAGE) {
+        return Ok(st);
+    }
+    let (mut i, mut any, mut var) = (1, false, None::<String>);
+    while let Some(a) = argv.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        any |= a.split('p').next().is_some_and(|o| o.contains('n'));
+        if let Some(at) = a.find('p') {
+            let v = if at + 1 < a.len() {
+                a[at + 1..].to_string()
+            } else {
+                i += 1;
+                argv.get(i - 1).cloned().unwrap_or_default()
+            };
+            if !Shell::valid_target(&v) {
+                sh.error(format!("wait: `{v}': not a valid identifier"));
+                return Ok(1);
+            }
+            let _ = sh.unset_scoped(&v);
+            var = Some(v);
+        }
+    }
+    // -p: which job it was.
+    let done = |sh: &mut Shell, pid: u32| {
+        if let Some(v) = &var {
+            let _ = sh.set_target(v, pid.to_string());
+        }
+    };
+    let owner = sh.shell_id;
+    let args = &argv[i.min(argv.len())..];
+    if any {
+        // The next job to finish, of all or of those named (or one that
+        // finished unwaited); it leaves the table, as in bash.
+        let mut of = Vec::new();
+        for a in args {
+            match job_pid(sh, a) {
+                Some(p) => of.push(p),
+                None => sh.error(format!("wait: {a}: no such job")),
             }
         }
-        let mut st = 0;
+        loop {
+            {
+                let mut jobs = global().jobs.lock().unwrap();
+                let mine = |j: &super::exec::Job| if args.is_empty() { j.owner == owner } else { of.contains(&j.pid) };
+                if !jobs.iter().any(mine) {
+                    return Ok(127);
+                }
+                if let Some(i) = jobs.iter_mut().position(|j| mine(j) && j.poll().is_some()) {
+                    let j = jobs.remove(i);
+                    drop(jobs);
+                    let st = j.status.unwrap_or(0);
+                    sh.remember_job(j.pid, st);
+                    done(sh, j.pid);
+                    return Ok(st);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let n = sh.take_signals()?;
+            if n != 0 {
+                return Ok(128 + n as i32);
+            }
+        }
+    }
+    if args.is_empty() {
         loop {
             let pid = {
                 let jobs = global().jobs.lock().unwrap();
-                jobs.iter().find(|j| j.status.is_none() && j.owner == sh.shell_id).map(|j| j.pid)
+                jobs.iter().find(|j| j.status.is_none() && j.owner == owner).map(|j| j.pid)
             };
             match pid {
                 Some(p) => match wait_pid(sh, p)? {
-                    Waited::Done(s) => st = s,
+                    Waited::Done(_) => {}
                     Waited::Signal(n) => return Ok(128 + n as i32),
                 },
                 None => break,
             }
         }
-        let owner = sh.shell_id;
         global().jobs.lock().unwrap().retain(|j| j.status.is_none() || j.owner != owner);
-        return Ok(if any { st } else { 0 });
+        // The last process substitution too (`cmd > >(tee log); wait`),
+        // unless this shell itself writes to one.
+        if let Some(p) = sh.last_bg.filter(|_| !sh.holds_procsub) {
+            if global().jobs.lock().unwrap().iter().any(|j| j.pid == p && j.owner == super::exec::PROCSUB | owner) {
+                wait_pid(sh, p)?;
+            }
+        }
+        sh.waited.clear();
+        sh.coprocs_ended();
+        return Ok(0);
     }
     let mut st = 0;
     for a in args {
         match job_pid(sh, a) {
             Some(p) => match wait_pid(sh, p)? {
-                Waited::Done(s) => st = s,
+                Waited::Done(s) => {
+                    st = s;
+                    done(sh, p);
+                }
                 Waited::Signal(n) => return Ok(128 + n as i32),
             },
             // A disowned one: nothing to wait for, but no mistake (bash).
             None if a.parse().is_ok_and(|p: u32| global().jobs.lock().unwrap().iter().any(|j| j.pid == p && j.owner == 0)) => st = 0,
+            // One that was waited for before: bash remembers how it ended.
+            None if let Some(s) = a.parse().ok().and_then(|p: u32| sh.job_ended(p)) => st = s,
+            None if a.starts_with('%') => {
+                sh.error(format!("wait: {a}: no such job"));
+                st = 127;
+            }
+            None if a.parse::<u32>().is_err() => {
+                sh.error(format!("wait: `{a}': not a pid or valid job spec"));
+                st = 1;
+            }
             None => {
                 sh.error(format!("wait: pid {a} is not a child of this shell"));
                 st = 127;
@@ -2912,7 +3332,13 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
         // Reported finished jobs leave the table; a subshell listing its
         // parent's jobs leaves them alone.
         let owner = sh.shell_id;
-        jobs.retain(|j| !(j.status.is_some() && j.reported && j.owner == owner));
+        jobs.retain(|j| match j.status {
+            Some(st) if j.reported && j.owner == owner => {
+                sh.remember_job(j.pid, st);
+                false
+            }
+            _ => true,
+        });
     }
     Ok(out(sh, &s))
 }
@@ -3074,13 +3500,32 @@ unsafe extern "system" {
 
 fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() < 2 {
-        sh.error("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
+        usage_line(sh, "kill", "kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]");
         return Ok(2);
     }
     let mut i = 1;
     let mut sig = "TERM".to_string();
     if argv[1] == "-l" || argv[1] == "-L" {
-        return Ok(out(sh, "HUP INT QUIT ABRT KILL PIPE ALRM TERM USR1 USR2\n"));
+        if argv.len() == 2 {
+            return Ok(out(sh, &signal_table()));
+        }
+        let (mut s, mut st) = (String::new(), 0);
+        for a in &argv[2..] {
+            // A number (or a status, 128+N) gives the name, a name the number.
+            let named = match a.parse::<u32>() {
+                Ok(n) => sig_name(&(if n > 128 { n - 128 } else { n }).to_string()),
+                Err(_) => sig_name(a).map(|k| super::exec::signal_number(&k).to_string()),
+            };
+            match named {
+                Some(t) => s.push_str(&format!("{t}\n")),
+                None => {
+                    sh.error(format!("kill: {a}: invalid signal specification"));
+                    st = 1;
+                }
+            }
+        }
+        out(sh, &s);
+        return Ok(st);
     }
     if argv[1] == "-s" || argv[1] == "-n" {
         let Some(s) = argv.get(2).cloned() else {
@@ -3095,7 +3540,7 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
     } else if argv[1] == "--" {
         i = 2;
     }
-    if sig_name(&sig).is_none() && !sig.chars().all(|c| c.is_ascii_digit()) {
+    if sig_name(&sig).is_none() {
         sh.error(format!("kill: {sig}: invalid signal specification"));
         return Ok(1);
     }
@@ -3135,6 +3580,16 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
                 continue;
             }
         };
+        // A script that runs as a job (`bash x &`, $! is its $$): the script
+        // gets it, not the job around it.
+        if pid != global().pid {
+            if let Some(t) = super::exec::shell_by_pid(pid).filter(|t| !Arc::ptr_eq(t, &sh.top_sig)) {
+                if !check_only {
+                    t.send(num);
+                }
+                continue;
+            }
+        }
         // Our own job table first.
         if let Some(idx) = find_job_of(sh, a, true) {
             let mut jobs = global().jobs.lock().unwrap();
@@ -3151,44 +3606,38 @@ fn b_kill(sh: &mut Shell, argv: &[String]) -> R {
         // $$ from a subshell: for the shell that owns $$ (subshells run
         // in its process): it handles it at its next command, and its
         // foreground command is stopped.
-        if pid == super::exec::global().pid && sh.subshell > 0 && sh.bashpid != 0 {
-            if super::exec::OVER.load(std::sync::atomic::Ordering::SeqCst) {
+        // Also the $$ of another shell in this process: a script this one
+        // runs, or that runs it.
+        let own = pid == sh.top_sig.pid();
+        let me = pid == sh.own_pid();
+        let other = if me { None } else if own { Some(sh.top_sig.clone()) } else { super::exec::shell_by_pid(pid) };
+        if let Some(t) = other {
+            if pid == super::exec::global().pid && super::exec::OVER.load(std::sync::atomic::Ordering::SeqCst) {
                 sh.error(format!("kill: ({pid}) - No such process"));
                 st = 1;
             } else if !check_only {
-                sh.top_sig.send(num);
+                t.send(num);
             }
             continue;
         }
         // This shell itself ($$, or a subshell's $BASHPID): its trap runs;
         // otherwise it ends with 128+N, as a forked bash would. Never
         // TerminateProcess(self).
-        if pid == super::exec::global().pid || (sh.bashpid != 0 && pid == sh.bashpid) {
+        if me {
             if check_only {
                 continue;
             }
             let name = sig_name(&sig).unwrap_or_else(|| "TERM".into());
             match sh.traps.get(&name).cloned() {
                 Some(t) if t.is_empty() => {}
-                Some(t) => sh.run_trap(&t)?,
-                None => {
-                    if matches!(name.as_str(), "CHLD" | "WINCH" | "CONT" | "URG") {
-                        continue;
-                    }
-                    let n = match name.as_str() {
-                        "HUP" => 1,
-                        "INT" => 2,
-                        "QUIT" => 3,
-                        "ABRT" => 6,
-                        "KILL" => 9,
-                        "USR1" => 10,
-                        "USR2" => 12,
-                        "PIPE" => 13,
-                        "ALRM" => 14,
-                        _ => 15,
-                    };
-                    return Err(Ctl::Exit(128 + n));
+                Some(t) => {
+                    // (The trap's own status isn't kill's.)
+                    let before = sh.status;
+                    sh.run_trap(&t)?;
+                    sh.status = before;
                 }
+                None if super::exec::signal_ignored(num) => {}
+                None => return Err(Ctl::Exit(128 + num as i32)),
             }
             continue;
         }
@@ -3592,7 +4041,24 @@ fn replace_fc_entry(cmd: &str) {
     }
 }
 
-fn b_help(sh: &mut Shell, _argv: &[String]) -> R {
+fn b_help(sh: &mut Shell, argv: &[String]) -> R {
+    let topics: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-')).collect();
+    if !topics.is_empty() {
+        let mut st = 1;
+        for t in topics {
+            let known = BUILTIN_NAMES.iter().any(|b| b.starts_with(t.as_str())) || KEYWORDS.contains(&t.as_str());
+            if known {
+                out(sh, &format!("{t}: a builtin of the shell, as in bash. Its options: `man bash`, or the usage message of `{t} --help`.\n"));
+                st = 0;
+            } else if crate::applets::find(t).is_some() {
+                out(sh, &format!("{t}: a built-in tool. See `{t} --help`.\n"));
+                st = 0;
+            } else {
+                sh.error(format!("help: no help topics match `{t}'.  Try `help' or `{t} --help'."));
+            }
+        }
+        return Ok(st);
+    }
     let mut s = format!("qpsh {} — native POSIX shell for Windows\n\nBuiltins:\n", env!("CARGO_PKG_VERSION"));
     let mut line = String::new();
     for b in BUILTIN_NAMES {
@@ -3637,7 +4103,8 @@ fn b_caller(sh: &mut Shell, argv: &[String]) -> R {
 /// `sh`/`bash` run in-process: a fresh interpreter, like a new process.
 fn b_sh(sh: &mut Shell, argv: &[String]) -> R {
     let mut child = sh.new_child();
-    child.is_bash = argv[0] == "bash";
+    // Another name than these is one that `exec -a` gave to bash.
+    child.is_bash = !matches!(argv[0].as_str(), "sh" | "qpsh" | "dash" | "ash");
     child.set_posix(super::exec::posix_name(&argv[0]));
     if child.is_bash {
         child.set_shell_vars();

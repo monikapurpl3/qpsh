@@ -1,6 +1,4 @@
-//! systime / strftime / mktime. Local time comes from the Windows time
-//! zone rules (SystemTimeToTzSpecificLocalTime); `TZ=UTC...` or a simple
-//! POSIX offset like `TZ=EST5` overrides it.
+//! systime / strftime / mktime, in the zone TZ names or Windows' own.
 
 const LIMIT: i64 = 1 << 45;
 
@@ -48,7 +46,6 @@ pub struct Tm {
     pub sec: i64,
     pub wday: i64,
     pub yday: i64,
-    pub isdst: bool,
     pub gmtoff: i64,
     pub zone: String,
 }
@@ -67,184 +64,21 @@ fn breakdown(t: i64, off: i64) -> Tm {
         sec: secs % 60,
         wday: (days + 4).rem_euclid(7),
         yday: days - days_from_civil(y, 1, 1),
-        isdst: false,
         gmtoff: off,
         zone: String::new(),
     }
 }
 
-enum Zone {
-    Utc,
-    Fixed(i64, String),
-    System,
-}
-
-fn parse_tz(tz: Option<&str>) -> Zone {
-    let Some(tz) = tz else { return Zone::System };
-    let tz = tz.trim_start_matches(':');
-    if tz.is_empty() {
-        return Zone::Utc;
-    }
-    let upper = tz.to_ascii_uppercase();
-    if matches!(upper.as_str(), "UTC" | "UTC0" | "GMT" | "GMT0" | "UCT" | "Z" | "ZULU" | "UTC+0" | "UTC-0") {
-        return Zone::Utc;
-    }
-    // NAME[+-]hh[:mm[:ss]] with no DST part
-    let b = tz.as_bytes();
-    let mut i = 0;
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        i += 1;
-    }
-    if i < 3 || i == b.len() {
-        return Zone::System;
-    }
-    let name = tz[..i].to_string();
-    let mut sign = 1;
-    if b[i] == b'+' || b[i] == b'-' {
-        if b[i] == b'-' {
-            sign = -1;
-        }
-        i += 1;
-    }
-    let rest = &tz[i..];
-    let mut parts = rest.split(':');
-    let mut secs = 0i64;
-    for (k, mult) in [3600i64, 60, 1].iter().enumerate() {
-        match parts.next() {
-            Some(p) if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) => secs += p.parse::<i64>().unwrap_or(0) * mult,
-            Some(_) => return Zone::System,
-            None => {
-                if k == 0 {
-                    return Zone::System;
-                }
-                break;
-            }
-        }
-    }
-    if parts.next().is_some() {
-        return Zone::System;
-    }
-    // POSIX offsets are west-positive
-    Zone::Fixed(-sign * secs, name)
-}
-
-#[cfg(windows)]
-mod sys {
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    pub struct SystemTime {
-        pub year: u16,
-        pub month: u16,
-        pub dow: u16,
-        pub day: u16,
-        pub hour: u16,
-        pub minute: u16,
-        pub second: u16,
-        pub ms: u16,
-    }
-    #[repr(C)]
-    pub struct TimeZoneInformation {
-        pub bias: i32,
-        pub standard_name: [u16; 32],
-        pub standard_date: SystemTime,
-        pub standard_bias: i32,
-        pub daylight_name: [u16; 32],
-        pub daylight_date: SystemTime,
-        pub daylight_bias: i32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        pub fn GetTimeZoneInformation(tzi: *mut TimeZoneInformation) -> u32;
-        pub fn SystemTimeToTzSpecificLocalTime(tz: *const TimeZoneInformation, utc: *const SystemTime, local: *mut SystemTime) -> i32;
-    }
-
-    fn wname(w: &[u16]) -> String {
-        let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-        String::from_utf16_lossy(&w[..n])
-    }
-
-    /// (offset seconds east of UTC, is_dst, zone name) at UTC time `t`.
-    pub fn local_offset(t: i64) -> Option<(i64, bool, String)> {
-        let t = t.clamp(-super::LIMIT, super::LIMIT);
-        let (y, m, d) = super::civil_from_days(t.div_euclid(86400));
-        if !(1601..=30827).contains(&y) {
-            return None;
-        }
-        let s = t.rem_euclid(86400);
-        let utc = SystemTime {
-            year: y as u16,
-            month: m as u16,
-            dow: 0,
-            day: d as u16,
-            hour: (s / 3600) as u16,
-            minute: (s / 60 % 60) as u16,
-            second: (s % 60) as u16,
-            ms: 0,
-        };
-        let mut tzi = TimeZoneInformation {
-            bias: 0,
-            standard_name: [0; 32],
-            standard_date: SystemTime::default(),
-            standard_bias: 0,
-            daylight_name: [0; 32],
-            daylight_date: SystemTime::default(),
-            daylight_bias: 0,
-        };
-        let mut local = SystemTime::default();
-        // SAFETY: valid pointers to properly laid-out structs.
-        let ok = unsafe {
-            GetTimeZoneInformation(&mut tzi);
-            SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local)
-        };
-        if ok == 0 {
-            return None;
-        }
-        let lt = super::days_from_civil(local.year as i64, local.month as i64, local.day as i64) * 86400
-            + local.hour as i64 * 3600
-            + local.minute as i64 * 60
-            + local.second as i64;
-        let off = lt - (t - t.rem_euclid(1));
-        let std_off = -(tzi.bias as i64 + tzi.standard_bias as i64) * 60;
-        let dst = off != std_off && tzi.daylight_date.month != 0;
-        let name = if dst { wname(&tzi.daylight_name) } else { wname(&tzi.standard_name) };
-        Some((off, dst, name))
-    }
-}
-
-#[cfg(not(windows))]
-mod sys {
-    pub fn local_offset(_t: i64) -> Option<(i64, bool, String)> {
-        None
-    }
-}
-
 pub fn localtime(t: i64, utc: bool, tz: Option<&str>) -> Tm {
-    let zone = if utc { Zone::Utc } else { parse_tz(tz) };
-    match zone {
-        Zone::Utc => {
-            let mut tm = breakdown(t, 0);
-            tm.zone = "UTC".into();
-            tm
-        }
-        Zone::Fixed(off, name) => {
-            let mut tm = breakdown(t, off);
-            tm.zone = name;
-            tm
-        }
-        Zone::System => match sys::local_offset(t) {
-            Some((off, dst, name)) => {
-                let mut tm = breakdown(t, off);
-                tm.isdst = dst;
-                tm.zone = name;
-                tm
-            }
-            None => {
-                let mut tm = breakdown(t, 0);
-                tm.zone = "UTC".into();
-                tm
-            }
-        },
-    }
+    use qcore::tz::{zone_info, zone_of, Zone};
+    let t = t.clamp(-LIMIT, LIMIT);
+    let zone = match tz {
+        _ if utc => Zone::Utc,
+        Some(tz) => zone_of(tz),
+        None => Zone::Local,
+    };
+    let (off, _, name) = zone_info(t, &zone);
+    Tm { zone: name, ..breakdown(t, off as i64) }
 }
 
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];

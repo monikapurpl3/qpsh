@@ -124,6 +124,8 @@ struct Inner {
     /// Every match starts with this literal.
     prefix: Option<Finder>,
     anchored_start: bool,
+    /// A match is one ASCII character out of `prog.first`: `[aeiou]`.
+    one: bool,
     pool: Mutex<Vec<Box<Cache>>>,
 }
 
@@ -202,6 +204,7 @@ impl Regex {
         let prefix = if lit.is_none() && !info.prefix.is_empty() { Some(Finder::new(&info.prefix)) } else { None };
         let anchored_start = prog::anchored_start(&node);
         let p = prog::compile(&node, ngroups, icase, backrefs, eol)?;
+        let one = p.one_ascii();
         let dfa = Dfa::new(p, &info.prefix);
         let relaxed = if backrefs {
             let r = prog::relax(&node);
@@ -220,6 +223,7 @@ impl Regex {
                 req,
                 prefix,
                 anchored_start,
+                one,
                 pool: Mutex::new(Vec::new()),
             }),
         })
@@ -291,6 +295,7 @@ impl Regex {
         self.inner.is_match(c, text)
     }
 
+    #[inline]
     pub fn find_at_with(&self, c: &mut Cache, text: &[u8], start: usize) -> Option<(usize, usize)> {
         self.inner.find_at(c, text, start)
     }
@@ -432,9 +437,14 @@ impl Inner {
         }
     }
 
+    #[inline]
     fn find_at(&self, c: &mut Cache, text: &[u8], start: usize) -> Option<(usize, usize)> {
         if start > text.len() {
             return None;
+        }
+        if self.one {
+            let first = &self.dfa.prog.first;
+            return text[start..].iter().position(|&b| first[b as usize]).map(|i| (start + i, start + i + 1));
         }
         if let Some(l) = &self.lit {
             return l.find(&text[start..]).map(|i| (start + i, start + i + l.needle().len()));

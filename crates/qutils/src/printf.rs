@@ -177,12 +177,22 @@ pub fn echo(args: &[String], ctx: &mut Ctx) -> i32 {
 struct Args<'a> {
     v: &'a [String],
     idx: usize,
-    errs: Vec<String>,
+    errs: Vec<Fault>,
+    /// How much output there was at each error.
+    marks: Vec<usize>,
+    at: usize,
     /// The environment, for %(...)T's time zone.
     env: &'a [(String, String)],
+    /// The shell's own printf.
+    bash: bool,
 }
 
 impl Args<'_> {
+    /// A conversion starts, with this much output before it.
+    fn mark(&mut self, at: usize) {
+        self.marks.resize(self.errs.len(), self.at);
+        self.at = at;
+    }
     fn next(&mut self) -> Option<&str> {
         let r = self.v.get(self.idx).map(|s| s.as_str());
         if r.is_some() {
@@ -200,6 +210,18 @@ impl Args<'_> {
             None => 0,
         }
     }
+    /// An integer of 64 bits; the nearest, and a warning, for a larger one.
+    fn int_in(&mut self, min: i128, max: i128) -> i128 {
+        let v = self.int();
+        if v < min || v > max {
+            return self.too_much(v.clamp(min, max));
+        }
+        v
+    }
+    fn too_much(&mut self, instead: i128) -> i128 {
+        self.errs.push(Fault::Range(self.v[self.idx - 1].clone()));
+        instead
+    }
     fn float(&mut self) -> f64 {
         let v = self.v;
         match v.get(self.idx) {
@@ -208,6 +230,41 @@ impl Args<'_> {
                 parse_float(s, &mut self.errs)
             }
             None => 0.0,
+        }
+    }
+}
+
+enum Fault {
+    /// Not a number at all.
+    Number(String),
+    /// A number and something after it.
+    Rest(String),
+    /// More than 64 bits: the nearest value is used and printf doesn't fail.
+    Range(String),
+    /// `%y`
+    Conversion(String),
+    /// `%5` at the end of the format
+    NoConversion(String),
+}
+
+impl Fault {
+    /// As the built-in command of bash says it, or as coreutils.
+    fn text(&self, bash: bool) -> String {
+        match self {
+            Fault::Number(s) | Fault::Rest(s) if bash => {
+                let kind = match s.strip_prefix('0') {
+                    Some(h) if h.starts_with(['x', 'X']) => "hex ",
+                    Some(o) if o.starts_with(|c: char| c.is_ascii_digit()) => "octal ",
+                    _ => "",
+                };
+                format!("{s}: invalid {kind}number")
+            }
+            Fault::Number(s) => format!("'{s}': expected a numeric value"),
+            Fault::Rest(s) => format!("'{s}': value not completely converted"),
+            Fault::Range(s) => format!("warning: {s}: Numerical result out of range"),
+            Fault::Conversion(s) if bash => format!("`{}': invalid format character", s.chars().next_back().unwrap_or('%')),
+            Fault::NoConversion(s) if bash => format!("`{s}': missing format character"),
+            Fault::Conversion(s) | Fault::NoConversion(s) => format!("{s}: invalid conversion specification"),
         }
     }
 }
@@ -224,14 +281,12 @@ struct Spec {
 }
 
 /// strtoimax-like parse with GNU diagnostics.
-fn parse_int(s: &str, errs: &mut Vec<String>) -> i128 {
+fn parse_int(s: &str, errs: &mut Vec<Fault>) -> i128 {
+    if s.starts_with(['\'', '"']) {
+        return s[1..].chars().next().map(|c| c as i128).unwrap_or(0);
+    }
     let t = s.trim_start();
     let b = t.as_bytes();
-    if let Some(&q) = b.first() {
-        if q == b'\'' || q == b'"' {
-            return t[1..].chars().next().map(|c| c as i128).unwrap_or(0);
-        }
-    }
     let (neg, body) = match b.first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -245,39 +300,35 @@ fn parse_int(s: &str, errs: &mut Vec<String>) -> i128 {
         (10, body)
     };
     let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
-    let mut v: i128 = 0;
-    let mut overflow = false;
-    for c in digits[..end].chars() {
-        let d = c.to_digit(radix).unwrap_or(0) as i128;
-        match v.checked_mul(radix as i128).and_then(|x| x.checked_add(d)) {
-            Some(n) => v = n,
-            None => overflow = true,
-        }
+    // Beyond 64 bits only "too much" counts: the caller clamps and warns.
+    const TOO_MUCH: i128 = u64::MAX as i128 + 1;
+    let v = digits[..end].chars().filter_map(|c| c.to_digit(radix)).fold(0, |v: i128, d| (v * radix as i128 + d as i128).min(TOO_MUCH));
+    if end == 0 && radix == 16 {
+        errs.push(Fault::Rest(s.to_string()));
+        return 0;
     }
     if end == 0 && radix != 8 {
-        if !t.is_empty() {
-            errs.push(format!("'{s}': expected a numeric value"));
+        // (Blanks alone are no number, an empty argument is 0.)
+        if !s.is_empty() {
+            errs.push(Fault::Number(s.to_string()));
         }
         return 0;
     }
     if end < digits.len() {
-        errs.push(format!("'{s}': value not completely converted"));
-    }
-    if overflow || v > u64::MAX as i128 {
-        errs.push(format!("'{s}': Numerical result out of range"));
-        v = if neg { i64::MAX as i128 + 1 } else { i64::MAX as i128 };
+        errs.push(Fault::Rest(s.to_string()));
     }
     if neg { -v } else { v }
 }
 
 /// strtold-like parse with GNU diagnostics.
-fn parse_float(s: &str, errs: &mut Vec<String>) -> f64 {
+fn parse_float(s: &str, errs: &mut Vec<Fault>) -> f64 {
+    if s.starts_with(['\'', '"']) {
+        return s[1..].chars().next().map(|c| c as u32 as f64).unwrap_or(0.0);
+    }
     let t = s.trim_start();
-    let b = t.as_bytes();
-    if let Some(&q) = b.first() {
-        if q == b'\'' || q == b'"' {
-            return t[1..].chars().next().map(|c| c as u32 as f64).unwrap_or(0.0);
-        }
+    if t.is_empty() && !s.is_empty() {
+        errs.push(Fault::Number(s.to_string()));
+        return 0.0;
     }
     let lower = t.to_ascii_lowercase();
     let (neg, body) = match lower.as_bytes().first() {
@@ -289,7 +340,7 @@ fn parse_float(s: &str, errs: &mut Vec<String>) -> f64 {
     for (name, val) in [("infinity", f64::INFINITY), ("inf", f64::INFINITY), ("nan", f64::NAN)] {
         if let Some(rest) = body.strip_prefix(name) {
             if !rest.is_empty() {
-                errs.push(format!("'{s}': value not completely converted"));
+                errs.push(Fault::Rest(s.to_string()));
             }
             return sign * val;
         }
@@ -315,7 +366,7 @@ fn parse_float(s: &str, errs: &mut Vec<String>) -> f64 {
         if t.is_empty() {
             return 0.0;
         }
-        errs.push(format!("'{s}': expected a numeric value"));
+        errs.push(Fault::Number(s.to_string()));
         return 0.0;
     }
     if i < bb.len() && bb[i] == b'e' {
@@ -332,7 +383,7 @@ fn parse_float(s: &str, errs: &mut Vec<String>) -> f64 {
         }
     }
     if i < bb.len() {
-        errs.push(format!("'{s}': value not completely converted"));
+        errs.push(Fault::Rest(s.to_string()));
     }
     sign * body[..i].parse::<f64>().unwrap_or(0.0)
 }
@@ -456,8 +507,8 @@ pub fn shell_quote(s: &str) -> String {
         let special = matches!(
             c,
             ' ' | '\'' | '"' | '\\' | '$' | '`' | '!' | '&' | '*' | '(' | ')' | ';' | '<' | '>' | '|' | '?' | '[' | ']'
-                | '{' | '}' | '#' | '\t'
-        ) || (c == '~' && i == 0);
+                | '{' | '}' | '^' | ','
+        ) || (matches!(c, '~' | '#') && i == 0);
         if special {
             o.push('\\');
         }
@@ -520,6 +571,12 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
     let mut i = 0;
     while i < fmt.len() {
         let c = fmt[i];
+        if a.bash && fmt[i..].starts_with(b"\\c") {
+            // bash has \c only in %b.
+            out.extend(b"\\c");
+            i += 2;
+            continue;
+        }
         if c == b'\\' {
             let (n, stop) = escape(fmt, i, EscMode::Format, out);
             if stop {
@@ -540,25 +597,24 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             i += 1;
             continue;
         }
+        a.mark(out.len());
         let mut sp = Spec::default();
         // bash's %(FORMAT)T: a time (seconds since the epoch; -1 or empty
         // now, -2 when the shell started) through strftime.
         if let Some(((flags_end, tfmt_start), close_at)) = time_conv(fmt, i) {
             let tfmt = String::from_utf8_lossy(&fmt[tfmt_start..close_at]).into_owned();
-            let arg = a.next().unwrap_or("").trim().to_string();
+            let arg = a.next().unwrap_or("-1").to_string();
             let (now, nsec) = crate::time::now();
             let secs = match arg.as_str() {
-                "" | "-1" | "-2" => now,
-                s => s.parse::<i64>().unwrap_or_else(|_| {
-                    a.errs.push(format!("{s}: invalid number"));
-                    0
-                }),
+                "-1" | "-2" => now,
+                s => parse_int(s, &mut a.errs) as i64,
             };
             let zone = crate::time::zone_from_env(a.env);
-            let tm = crate::time::to_tm(secs, if arg.is_empty() || arg == "-1" { nsec } else { 0 }, &zone);
+            let tm = crate::time::to_tm(secs, if arg == "-1" { nsec } else { 0 }, &zone);
             let text = crate::time::strftime(if tfmt.is_empty() { "%X" } else { &tfmt }, &tm);
             let spec = parse_flags(&fmt[i..flags_end]);
-            pad(&spec, text.as_bytes(), out);
+            let text = text.as_bytes();
+            pad(&spec, &text[..spec.prec.map_or(text.len(), |p| p.min(text.len()))], out);
             i = close_at + 2;
             continue;
         }
@@ -608,9 +664,8 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             i += 1;
         }
         let Some(&conv) = fmt.get(i) else {
-            a.errs.push(format!("{}: invalid conversion specification", String::from_utf8_lossy(&fmt[start..])));
-            out.extend_from_slice(&fmt[start..]);
-            return false;
+            a.errs.push(Fault::NoConversion(String::from_utf8_lossy(&fmt[start..]).into_owned()));
+            return true;
         };
         i += 1;
         match conv {
@@ -638,12 +693,12 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
                 pad(&sp, q.as_bytes(), out);
             }
             b'c' => {
-                let s = a.next().unwrap_or("");
-                let ch: String = s.chars().take(1).collect();
+                // Nothing is a NUL byte, as in C.
+                let ch = a.next().unwrap_or("").chars().next().unwrap_or('\0').to_string();
                 pad(&sp, ch.as_bytes(), out);
             }
             b'd' | b'i' => {
-                let v = a.int();
+                let v = a.int_in(i128::from(i64::MIN), i128::from(i64::MAX));
                 let mut digits = v.unsigned_abs().to_string();
                 if let Some(p) = sp.prec {
                     if p == 0 && v == 0 {
@@ -664,7 +719,12 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
                 num_out(&sp, sign, "", &digits, sp.prec.is_none(), out);
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let v = a.int();
+                // As strtoumax does: a minus sign is no error, only more
+                // than 64 bits is.
+                let v = match a.int_in(-i128::from(u64::MAX) - 1, i128::from(u64::MAX)) {
+                    v if v < -i128::from(u64::MAX) => a.too_much(i128::from(u64::MAX)),
+                    v => v,
+                };
                 let u = if v < 0 { (v as i64) as u64 } else { v as u64 };
                 let mut digits = match conv {
                     b'u' => u.to_string(),
@@ -729,7 +789,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
                 num_out(&sp, sign, "", &body, true, out);
             }
             _ => {
-                a.errs.push(format!("{}: invalid conversion specification", String::from_utf8_lossy(&fmt[start..i])));
+                a.errs.push(Fault::Conversion(String::from_utf8_lossy(&fmt[start..i]).into_owned()));
                 return true;
             }
         }
@@ -740,7 +800,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
 /// Format a single argument with a printf format (used by `seq -f`).
 pub(crate) fn format_one(fmt: &str, arg: &str) -> String {
     let v = [arg.to_string()];
-    let mut a = Args { v: &v, idx: 0, errs: Vec::new(), env: &[] };
+    let mut a = Args { v: &v, idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: &[], bash: true };
     let mut out = Vec::new();
     format_once(fmt.as_bytes(), &mut a, &mut out);
     String::from_utf8_lossy(&out).into_owned()
@@ -763,10 +823,14 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
         i = 2;
     }
     let Some(fmt) = args.get(i) else {
+        if ctx.host.builtin_of().is_some() {
+            let _ = writeln!(ctx.stderr, "printf: usage: printf [-v var] format [arguments]");
+            return 2;
+        }
         common::usage_err(ctx.stderr, prog, "missing operand");
         return 1;
     };
-    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), env: ctx.env };
+    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: ctx.env, bash: ctx.host.builtin_of().is_some() };
     let mut out = Vec::new();
     loop {
         let before = a.idx;
@@ -779,12 +843,26 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
         }
     }
     let mut status = 0;
-    if let Err(e) = ctx.stdout.write_all(&out).and_then(|_| ctx.stdout.flush()) {
-        return common::write_failed(ctx.stderr, prog, &e);
+    let mut shown = 0;
+    if !a.errs.is_empty() {
+        a.mark(0);
+        let builtin = ctx.host.builtin_of();
+        let bash = builtin.is_some();
+        let prog = builtin.map_or(prog.to_string(), |b| format!("{b}: {prog}"));
+        for (e, &at) in a.errs.iter().zip(&a.marks) {
+            // bash writes line by line, so what is complete came before.
+            if let Some(nl) = out[..at].iter().rposition(|&c| c == b'\n').filter(|&nl| bash && nl >= shown) {
+                let _ = ctx.stdout.write_all(&out[shown..=nl]).and_then(|_| ctx.stdout.flush());
+                shown = nl + 1;
+            }
+            common::err(ctx.stderr, &prog, e.text(bash));
+            if !matches!(e, Fault::Range(_)) {
+                status = 1;
+            }
+        }
     }
-    for e in &a.errs {
-        common::err(ctx.stderr, prog, e);
-        status = 1;
+    if let Err(e) = ctx.stdout.write_all(&out[shown..]).and_then(|_| ctx.stdout.flush()) {
+        return common::write_failed(ctx.stderr, prog, &e);
     }
     status
 }

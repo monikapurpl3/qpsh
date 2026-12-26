@@ -19,11 +19,17 @@ pub struct ParseError {
     pub recover: bool,
 }
 
+/// Some code has $BASH_COMMAND in it.
+pub static COMMAND_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ${x@Q} and the others.
+pub const TRANSFORMS: &str = "UuLQEPAaKk";
+
 type PResult<T> = Result<T, ParseError>;
 
 const RESERVED: &[&str] = &[
     "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "in", "function",
-    "select", "time", "{", "}", "!", "[[", "]]",
+    "select", "time", "{", "}", "!", "[[", "]]", "coproc",
 ];
 
 /// Words that end a compound list.
@@ -65,7 +71,8 @@ pub struct Parser {
     dq_depth: u32,
     /// Inside a function definition: words keep their source text.
     raw_words: u32,
-    /// Blanks up to here are part of the word (an assignment subscript).
+    /// Blanks and operators up to here are part of the word (an assignment's
+    /// subscript: a[i + 1]=, a[(x&3)*2]=).
     subscript_blanks: Option<usize>,
     /// set -o posix, as the shell has it when this command is read.
     pub posix: bool,
@@ -80,6 +87,10 @@ pub struct Parser {
     heredoc_nl: Option<usize>,
     /// Where parsing resumes after that newline (end of the last body).
     heredoc_resume: Option<usize>,
+    /// Command substitutions around this place.
+    comsubs: u32,
+    /// (line, text), for the shell to show.
+    pub warnings: Vec<(u32, String)>,
     /// Interactive: unterminated heredocs are "incomplete" errors.
     pub interactive: bool,
     depth: u32,
@@ -95,6 +106,8 @@ impl Parser {
         Parser {
             src,
             pos: 0,
+            comsubs: 0,
+            warnings: Vec::new(),
             dq_depth: 0,
             raw_words: 0,
             subscript_blanks: None,
@@ -128,7 +141,7 @@ impl Parser {
     }
 
     #[inline]
-    fn at_eof(&self) -> bool {
+    pub fn at_eof(&self) -> bool {
         self.pos >= self.src.len()
     }
 
@@ -177,7 +190,14 @@ impl Parser {
     }
 
     fn eof_err<T>(&self, what: &str) -> PResult<T> {
-        Err(ParseError { msg: format!("syntax error: unexpected end of file{what}"), line: self.line, incomplete: true, recover: false })
+        // (After the last line, whether or not a newline ends that.)
+        let line = self.line + (self.src.last() != Some(&'\n')) as u32;
+        Err(ParseError { msg: format!("syntax error: unexpected end of file{what}"), line, incomplete: true, recover: false })
+    }
+
+    /// The input ends inside quotes or an expansion that began at `line`.
+    fn eof_quote<T>(&self, end: char, line: u32) -> PResult<T> {
+        Err(ParseError { msg: format!("unexpected EOF while looking for matching `{end}'"), line, incomplete: true, recover: false })
     }
 
     fn unexpected<T>(&self) -> PResult<T> {
@@ -418,14 +438,15 @@ impl Parser {
 
     fn parse_pipeline(&mut self) -> PResult<Node> {
         self.skip_blanks();
-        let mut timed = false;
+        let mut timed = None;
         let mut bang = false;
         if self.eat_reserved("time") {
-            timed = true;
+            timed = Some(false);
             self.skip_blanks();
             if self.starts_with("-p") && self.peek_at(2).is_none_or(is_meta) {
                 self.bump();
                 self.bump();
+                timed = Some(true);
             }
             self.skip_blanks();
         }
@@ -435,7 +456,7 @@ impl Parser {
             any_bang = true;
             self.skip_blanks();
         }
-        if (timed || any_bang) && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
+        if (timed.is_some() || any_bang) && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
             // `time` alone or `!` alone
             return Ok(Node::Pipeline { cmds: vec![Node::Empty], bang, timed, stderr_pipe: vec![false] });
         }
@@ -462,7 +483,7 @@ impl Parser {
             }
         }
         stderr_pipe.push(false);
-        if cmds.len() == 1 && !bang && !timed {
+        if cmds.len() == 1 && !bang && timed.is_none() {
             Ok(cmds.pop().unwrap())
         } else {
             Ok(Node::Pipeline { cmds, bang, timed, stderr_pipe })
@@ -485,6 +506,7 @@ impl Parser {
                 Node::Group { body: Box::new(body), redirs: Vec::new() }
             }
             Some("function") => return self.parse_function_kw(),
+            Some("coproc") => return self.parse_coproc(),
             Some("[[") => self.parse_cond()?,
             Some(w) if w != "!" && w != "time" && w != "in" && w != "]]" => return self.unexpected(),
             _ => {
@@ -498,15 +520,19 @@ impl Parser {
                             }
                             let mut expr = Parser::parse_arith_word(&text, line)?;
                             if self.raw_words > 0 {
-                                expr.raw = Some(Arc::new(text.trim().to_string()));
+                                expr.raw = Some(Arc::new(text));
                             }
                             let mut n = Node::Arith { expr, redirs: Vec::new(), line };
                             self.parse_trailing_redirs(&mut n)?;
                             return Ok(n);
                         }
                     }
+                    let arith = (self.peek_at(1) == Some('(')).then_some(self.line);
                     self.bump();
-                    let body = self.parse_compound_list(false)?;
+                    let body = match (self.parse_compound_list(false), arith) {
+                        (Err(e), Some(line)) if e.incomplete && e.msg.starts_with("syntax error") => return self.eof_quote(')', line),
+                        (b, _) => b?,
+                    };
                     self.skip_ws_nl();
                     if self.peek() != Some(')') {
                         return if self.at_eof() { self.eof_err(" (expected `)')") } else { self.unexpected() };
@@ -520,6 +546,27 @@ impl Parser {
         };
         self.parse_trailing_redirs(&mut node)?;
         Ok(node)
+    }
+
+    /// `coproc [NAME] compound-command` or `coproc command args`.
+    fn parse_coproc(&mut self) -> PResult<Node> {
+        self.eat_reserved("coproc");
+        let compound = |p: &Self| p.peek() == Some('(') || matches!(p.peek_reserved(), Some("if" | "while" | "until" | "for" | "select" | "case" | "{" | "[["));
+        self.skip_blanks();
+        let mut name = Word::lit("COPROC");
+        if !compound(self) {
+            let (pos, line) = (self.pos, self.line);
+            let w = self.read_word(Mode::Normal)?;
+            self.skip_blanks();
+            match w {
+                Some(w) if compound(self) => name = w,
+                _ => (self.pos, self.line) = (pos, line),
+            }
+        }
+        if self.at_eof() || matches!(self.peek(), Some('\n' | ';' | '&' | '|' | ')')) {
+            return self.unexpected();
+        }
+        Ok(Node::Coproc { name, body: Box::new(self.parse_command()?) })
     }
 
     fn parse_trailing_redirs(&mut self, node: &mut Node) -> PResult<()> {
@@ -599,6 +646,9 @@ impl Parser {
                 break;
             }
         }
+        if s == "BASH_COMMAND" {
+            COMMAND_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Some(s)
     }
 
@@ -664,7 +714,7 @@ impl Parser {
                 self.bump();
             }
             let body = self.parse_do_body()?;
-            return Ok(Node::ArithFor { init, cond, step, body: Box::new(body), redirs: Vec::new() });
+            return Ok(Node::ArithFor { line, init, cond, step, body: Box::new(body), redirs: Vec::new() });
         }
         // An invalid name fails the loop at run time (bash).
         let var = match self.read_name() {
@@ -712,6 +762,7 @@ impl Parser {
     }
 
     fn parse_case(&mut self) -> PResult<Node> {
+        let line = self.line;
         self.eat_reserved("case");
         self.skip_blanks();
         let subject = match self.read_word(Mode::Normal)? {
@@ -766,7 +817,7 @@ impl Parser {
             };
             arms.push(CaseArm { patterns, body, term });
         }
-        Ok(Node::Case { subject, arms, redirs: Vec::new() })
+        Ok(Node::Case { line, subject, arms, redirs: Vec::new() })
     }
 
     fn parse_function_kw(&mut self) -> PResult<Node> {
@@ -859,7 +910,7 @@ impl Parser {
                 return self.unexpected();
             }
             self.bump();
-            return Ok(e);
+            return Ok(CondExpr::Group(Box::new(e)));
         }
         if self.starts_with("]]") {
             return self.unexpected();
@@ -1026,13 +1077,19 @@ impl Parser {
             };
             if words.is_empty() || decl {
                 let is_eval = words.first().and_then(|w| w.as_plain()).as_deref() == Some("eval");
-                if let Some(a) = self.split_assignment(&w)? {
+                // declare x={1,2}: braces make ordinary words of it.
+                let plain = decl && super::expand::has_braces(&w) && super::expand::brace_expand(&w).len() > 1;
+                if let Some(a) = if plain { None } else { self.split_assignment(&w)? } {
                     if is_eval {
                         // eval name=(...): eval gets the text as written. A
                         // plain eval x=\$y word stays an ordinary word.
+                        // (As one word: what is in it expands.)
                         if matches!(a.value, AssignValue::Array(_)) {
                             let t: String = self.src[wstart.min(self.pos)..self.pos].iter().collect();
-                            words.push(Word { raw: None, parts: vec![WordPart::Quoted(t)] });
+                            let mut sub = Parser::new(&t, line);
+                            sub.posix = self.posix;
+                            sub.subscript_blanks = Some(sub.src.len());
+                            words.push(sub.read_word(Mode::Embedded)?.unwrap_or_default());
                         } else {
                             words.push(w);
                         }
@@ -1048,7 +1105,7 @@ impl Parser {
             if words.is_empty() {
                 if let Some(p) = w.as_plain() {
                     // eval takes name=(...) words too (bash).
-                    decl = matches!(p.as_str(), "declare" | "typeset" | "local" | "export" | "readonly" | "eval");
+                    decl = matches!(p.as_str(), "declare" | "typeset" | "local" | "export" | "readonly" | "alias" | "eval" | "let");
                 }
             }
             // bash: an argument that looks like an assignment gets tilde
@@ -1225,7 +1282,11 @@ impl Parser {
         loop {
             self.skip_ws_nl();
             match self.peek() {
-                None => return self.eof_err(" (expected `)')"),
+                None => {
+                    let mut e = self.eof_quote::<()>(')', self.line).unwrap_err();
+                    e.recover = true;
+                    return Err(e);
+                }
                 Some(')') => {
                     self.bump();
                     break;
@@ -1270,7 +1331,15 @@ impl Parser {
                     break;
                 }
             }
-            if self.src.get(i) == Some(&'}') && matches!(self.src.get(i + 1), Some('<') | Some('>')) && is_name(&name) {
+            let named = is_name(&name);
+            // {a[1]}>&-
+            if named && self.src.get(i) == Some(&'[') {
+                if let Some(len) = self.src[i..].iter().position(|&c| c == ']') {
+                    name.extend(&self.src[i..=i + len]);
+                    i += len + 1;
+                }
+            }
+            if self.src.get(i) == Some(&'}') && matches!(self.src.get(i + 1), Some('<') | Some('>')) && named {
                 while self.pos <= i {
                     self.bump();
                 }
@@ -1347,6 +1416,7 @@ impl Parser {
         };
         let strip = op == RedirOp::HereDoc && self.eat("-");
         self.skip_blanks();
+        let from = self.pos;
         let mut target = match self.read_word(Mode::Normal)? {
             Some(w) => w,
             None => {
@@ -1359,7 +1429,10 @@ impl Parser {
         };
         let mut heredoc = None;
         if op == RedirOp::HereDoc {
-            let delim = target.unquoted_text();
+            // (With an expansion in it: that text.)
+            let plain = target.parts.iter().all(|p| matches!(p, WordPart::Lit(_) | WordPart::Quoted(_) | WordPart::DQuoted(_)));
+            let delim = if plain { target.unquoted_text() } else { self.src[from.min(self.pos)..self.pos].iter().collect() };
+            let delim = if strip { delim.trim_start_matches('\t').to_string() } else { delim };
             let quoted = target.has_quotes();
             heredoc = Some(self.read_heredoc(&delim, strip, quoted)?);
             // declare -f prints `<<-` from the delimiter's text.
@@ -1369,7 +1442,7 @@ impl Parser {
                 }
             }
         }
-        Ok(Some(Redir { fd, op, target, heredoc, fd_var }))
+        Ok(Some(Redir { fd, op, target, heredoc, fd_var, line: self.line }))
     }
 
     /// At `name[...]=` or `name[...]+=`: where the subscript's `]` is.
@@ -1507,14 +1580,28 @@ impl Parser {
             while i < self.src.len() && self.src[i] != '\n' {
                 i += 1;
             }
-            let line: String = self.src[ls..i].iter().collect();
+            let mut line: String = self.src[ls..i].iter().collect();
             let had_nl = i < self.src.len();
             if had_nl {
                 i += 1;
             }
+            // `END\` goes on in the next line: that is not the end.
+            while !quoted && line.ends_with('\\') && line.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 && i < self.src.len() {
+                line.push('\n');
+                while i < self.src.len() && self.src[i] != '\n' {
+                    line.push(self.src[i]);
+                    i += 1;
+                }
+                i += (i < self.src.len()) as usize;
+            }
             let check = if strip { line.trim_start_matches('\t') } else { line.as_str() };
-            if check == delim {
+            if check == delim || (!quoted && check.contains("\\\n") && check.replace("\\\n", "") == delim) {
                 found = true;
+                break;
+            }
+            // `$(cat <<E` that ends in `E)`.
+            if self.comsubs > 0 && check.strip_prefix(delim).is_some_and(|r| r.contains(')')) {
+                i = ls + (line.chars().count() - check.chars().count()) + delim.chars().count();
                 break;
             }
             body.push_str(check);
@@ -1523,21 +1610,37 @@ impl Parser {
         if !found && self.interactive {
             return self.eof_err(" (here-document)");
         }
+        if !found {
+            let last = self.line + self.src[self.pos..i].iter().filter(|&&c| c == '\n').count() as u32;
+            self.warnings.push((last, format!("here-document at line {} delimited by end-of-file (wanted `{delim}')", self.line)));
+        }
         self.heredoc_resume = Some(i);
         let raw = if self.raw_words > 0 { Some(Arc::new(body.clone())) } else { None };
         if quoted {
             return Ok(Word { raw, parts: vec![WordPart::Quoted(body)] });
         }
-        let mut sub = Parser::new(&body, self.line + 1);
+        let parts = self.expanded_text(&body, self.line + 1, false)?;
+        Ok(Word { raw, parts })
+    }
+
+    /// Text in which only `$`, backquotes and backslashes mean something
+    /// (`quotes`: a `"` is dropped).
+    fn expanded_text(&self, body: &str, line: u32, quotes: bool) -> PResult<Vec<WordPart>> {
+        let mut sub = Parser::new(body, line);
+        // ${x:+'$y'} is as in "...".
+        sub.dq_depth = 1;
+        sub.posix = self.posix;
         let mut b = WordBuilder::default();
         while !sub.at_eof() {
             let c = sub.peek().unwrap();
-            if !sub.read_special(&mut b, Mode::Heredoc)? {
+            if quotes && c == '"' {
+                sub.bump();
+            } else if !sub.read_special(&mut b, Mode::Heredoc)? {
                 b.quoted(c);
                 sub.bump();
             }
         }
-        let mut w = b.finish().map(|mut w| {
+        let w = b.finish().map(|mut w| {
             // In heredocs, plain text is never globbed: mark literals as quoted.
             for p in w.parts.iter_mut() {
                 if let WordPart::Lit(s) = p {
@@ -1546,8 +1649,7 @@ impl Parser {
             }
             w
         }).unwrap_or_default();
-        w.raw = raw;
-        Ok(w)
+        Ok(w.parts)
     }
 
     // ------------------------------------------------------------ words
@@ -1566,7 +1668,7 @@ impl Parser {
             if mode == Mode::Normal && matches!(c, '@' | '?' | '*' | '+' | '!') && self.peek_at(1) == Some('(') && self.read_extglob(&mut b)? {
                 continue;
             }
-            if matches!(c, ' ' | '\t') && self.subscript_blanks.is_some_and(|e| self.pos < e) {
+            if is_meta(c) && self.subscript_blanks.is_some_and(|e| self.pos < e) {
                 b.lit(c);
                 self.bump();
                 continue;
@@ -1711,13 +1813,14 @@ impl Parser {
                 Ok(true)
             }
             '\'' if mode != Mode::Heredoc => {
+                let line = self.line;
                 self.bump();
                 let mut s = String::new();
                 loop {
                     match self.bump() {
                         Some('\'') => break,
                         Some(ch) => s.push(ch),
-                        None => return self.eof_err(" (looking for matching `'')"),
+                        None => return self.eof_quote('\'', line),
                     }
                 }
                 b.quoted_str(&s);
@@ -1767,11 +1870,12 @@ impl Parser {
     }
 
     fn read_dquote_inner(&mut self) -> PResult<Vec<WordPart>> {
+        let line = self.line;
         let mut b = WordBuilder::default();
         loop {
             let c = match self.peek() {
                 Some(c) => c,
-                None => return self.eof_err(" (looking for matching `\"')"),
+                None => return self.eof_quote('"', line),
             };
             match c {
                 '"' => {
@@ -1823,11 +1927,12 @@ impl Parser {
     }
 
     fn read_ansi_c(&mut self) -> PResult<String> {
+        let line = self.line;
         let mut s = String::new();
         loop {
             let c = match self.bump() {
                 Some(c) => c,
-                None => return self.eof_err(" (looking for matching `'')"),
+                None => return self.eof_quote('\'', line),
             };
             match c {
                 '\'' => break,
@@ -1849,6 +1954,27 @@ impl Parser {
                         '\'' => s.push('\''),
                         '"' => s.push('"'),
                         '?' => s.push('?'),
+                        // \x{1F600}
+                        'x' if self.peek() == Some('{') => {
+                            self.bump();
+                            let mut v = 0u32;
+                            while let Some(d) = self.peek().and_then(|c| c.to_digit(16)) {
+                                v = v.wrapping_mul(16) + d;
+                                self.bump();
+                            }
+                            if self.peek() == Some('}') {
+                                self.bump();
+                            }
+                            match char::from_u32(v & 0xff) {
+                                Some('\0') | None => {
+                                    // (A NUL ends it.)
+                                    while self.peek().is_some_and(|c| c != '\'') {
+                                        self.bump();
+                                    }
+                                }
+                                Some(ch) => s.push(ch),
+                            }
+                        }
                         'x' => {
                             let mut v = 0u32;
                             let mut k = 0;
@@ -1879,7 +2005,14 @@ impl Parser {
                         }
                         'c' if self.peek() == Some('\'') => s.push_str("\\c"),
                         'c' => {
-                            if let Some(x) = self.bump() {
+                            // (\c? is DEL; \c\\ takes both backslashes.)
+                            if self.peek() == Some('?') {
+                                self.bump();
+                                s.push('\x7f');
+                            } else if let Some(x) = self.bump() {
+                                if x == '\\' && self.peek() == Some('\\') {
+                                    self.bump();
+                                }
                                 s.push(char::from_u32((x as u32) & 0x1f).unwrap_or(x));
                             }
                         }
@@ -1916,7 +2049,7 @@ impl Parser {
         loop {
             let c = match self.bump() {
                 Some(c) => c,
-                None => return self.eof_err(" (looking for matching ``')"),
+                None => return self.eof_quote('`', line),
             };
             match c {
                 '`' => break,
@@ -1992,12 +2125,24 @@ impl Parser {
                         return Ok(Some(WordPart::Arith(Parser::parse_arith_word(&text, line)?)));
                     }
                 }
+                let first = (self.line, self.peek_at(2) == Some('('));
                 self.bump();
                 self.bump();
-                let node = self.parse_compound_list(true)?;
+                self.comsubs += 1;
+                // (The quotes around it are not around what is in it.)
+                let quoted = std::mem::take(&mut self.dq_depth);
+                let node = self.parse_compound_list(true);
+                self.dq_depth = quoted;
+                self.comsubs -= 1;
+                let eof = if first.1 { first.0 } else { self.line + (self.src.last() != Some(&'\n')) as u32 };
+                let node = match node {
+                    // (Whatever else is open in it.)
+                    Err(e) if e.incomplete && e.msg.starts_with("syntax error") => return self.eof_quote(')', eof),
+                    n => n?,
+                };
                 self.skip_ws_nl();
                 if self.peek() != Some(')') {
-                    return if self.at_eof() { self.eof_err(" (looking for matching `)')") } else { self.unexpected() };
+                    return if self.at_eof() { self.eof_quote(')', eof) } else { self.unexpected() };
                 }
                 self.bump();
                 Ok(Some(WordPart::CmdSub(Arc::new(node))))
@@ -2027,17 +2172,21 @@ impl Parser {
                             }
                         }
                         if depth != 0 {
-                            return self.eof_err(" (looking for `}')");
+                            return self.eof_quote('}', start.1);
                         }
                         let text: String = self.src[start.0..self.pos].iter().collect();
                         Ok(Some(WordPart::BadSubst(text)))
                     }
+                    Err(e) if e.incomplete && e.msg.ends_with("`}'") => self.eof_quote('}', start.1),
                     Err(e) => Err(e),
                 }
             }
             c if is_name_start(c) => {
                 self.bump();
                 let name = self.read_name().unwrap();
+                if self.peek() == Some('{') && self.dq_depth == 0 {
+                    return Ok(Some(WordPart::Bare(name)));
+                }
                 Ok(Some(WordPart::Param(Box::new(ParamExp { name, index: None, indirect: false, op: ParamOp::Plain }))))
             }
             c if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!') => {
@@ -2054,11 +2203,16 @@ impl Parser {
         let mut indirect = false;
         if self.peek() == Some('#') {
             let n = self.peek_at(1);
+            let transform = n == Some('@') && self.peek_at(2).is_some_and(|c| TRANSFORMS.contains(c)) && self.peek_at(3) == Some('}');
+            // (${#-x}, ${##x}, ${#@Q}: operators on $#.)
             if n.is_some_and(|c| is_name_start(c) || c.is_ascii_digit() || matches!(c, '@' | '*' | '?' | '-' | '$' | '!' | '#'))
-                && !(matches!(n, Some('-') | Some('?')) && self.peek_at(2) != Some('}'))
+                && !(matches!(n, Some('-') | Some('?') | Some('#')) && self.peek_at(2) != Some('}'))
+                && !transform
             {
                 length = true;
                 self.bump();
+            } else if n.is_some_and(|c| c != '}') && matches!(n, Some(':' | '/' | '%' | '=' | '+')) && self.peek_at(2) == Some('}') {
+                return self.err("bad substitution");
             }
         } else if self.peek() == Some('!') && self.peek_at(1).is_some_and(|c| is_name_start(c) || c.is_ascii_digit() || c == '@' || c == '*' || c == '#') {
             indirect = true;
@@ -2112,7 +2266,7 @@ impl Parser {
         }
         let c = match self.peek() {
             Some(c) => c,
-            None => return self.eof_err(" (looking for `}')"),
+            None => return self.eof_quote('}', self.line),
         };
         p.op = match c {
             '}' => {
@@ -2122,6 +2276,7 @@ impl Parser {
             ':' => {
                 self.bump();
                 match self.peek() {
+                    Some('}') => return self.err("bad substitution"),
                     Some('-') => {
                         self.bump();
                         ParamOp::Default(true, self.read_value_word()?)
@@ -2227,13 +2382,18 @@ impl Parser {
             }
             '@' => {
                 self.bump();
-                let t = self.bump().unwrap_or('Q');
-                ParamOp::Transform(t)
+                match self.peek() {
+                    Some(t) if t != '}' => {
+                        self.bump();
+                        ParamOp::Transform(t)
+                    }
+                    _ => return self.err("bad substitution"),
+                }
             }
             _ => return self.err("bad substitution"),
         };
         if self.peek() != Some('}') {
-            return if self.at_eof() { self.eof_err(" (looking for `}')") } else { self.err("bad substitution") };
+            return if self.at_eof() { self.eof_quote('}', self.line) } else { self.err("bad substitution") };
         }
         self.bump();
         Ok(p)
@@ -2248,32 +2408,36 @@ impl Parser {
             return self.read_until(&['}']);
         }
         let mut b = WordBuilder::default();
+        // Between literal quotes a `}` doesn't end the word (in POSIX mode
+        // they are just characters); the rest works as outside them.
         loop {
             let c = match self.peek() {
                 Some(c) => c,
-                None => return self.eof_err(" (looking for `}')"),
+                None => return self.eof_quote('}', self.line),
             };
             // The first unquoted `}` ends the word; bare braces don't nest.
             if c == '}' {
                 break;
             }
             if c == '\'' && self.posix {
-                // POSIX mode: just a character.
-                b.quoted('\'');
                 self.bump();
+                b.quoted(c);
                 continue;
             }
             if c == '\'' {
-                // Literal quotes, but a } between them doesn't end the word.
-                b.quoted('\'');
+                let line = self.line;
                 self.bump();
-                while let Some(q) = self.peek() {
+                let Some(len) = self.src[self.pos..].iter().position(|&c| c == '\'') else { return self.eof_quote('\'', line) };
+                let text: String = self.src[self.pos..self.pos + len].iter().collect();
+                for _ in 0..=len {
                     self.bump();
-                    b.quoted(q);
-                    if q == '\'' {
-                        break;
-                    }
                 }
+                b.quoted('\'');
+                // (Half an expansion in it is just text.)
+                for p in self.expanded_text(&text, line, true).unwrap_or_else(|_| vec![WordPart::Quoted(text)]) {
+                    b.part(p);
+                }
+                b.quoted('\'');
                 continue;
             }
             if c == '\\' {
@@ -2290,15 +2454,39 @@ impl Parser {
                     _ => {
                         self.bump();
                         b.quoted('\\');
+                        // (`\'` starts no quotes.)
+                        if self.peek() == Some('\'') {
+                            self.bump();
+                            b.quoted('\'');
+                        }
                     }
                 }
                 continue;
             }
             if c == '"' {
-                // A nested "..." quotes its contents.
+                // In a nested "..." a backslash quotes any character.
+                let line = self.line;
                 self.bump();
-                for p in self.read_dquote()? {
-                    b.part(p);
+                loop {
+                    match self.peek() {
+                        None => return self.eof_quote('"', line),
+                        Some('"') => {
+                            self.bump();
+                            break;
+                        }
+                        Some('\\') => {
+                            self.bump();
+                            if let Some(c) = self.bump().filter(|&c| c != '\n') {
+                                b.quoted(c);
+                            }
+                        }
+                        Some(c) => {
+                            if c == '\'' || !self.read_special(&mut b, Mode::Embedded)? {
+                                b.quoted(c);
+                                self.bump();
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -2316,14 +2504,23 @@ impl Parser {
         // bash: the first unquoted `}` ends ${...}; bare braces in the word
         // don't nest (${x-a{b}c} is "a{b" then "c}").
         let mut brackets = 0i32;
+        // The offset of ${v:offset:length}: a `?` has its own `:`.
+        let (offset, mut choices) = (stops.contains(&':'), 0);
         loop {
             let c = match self.peek() {
                 Some(c) => c,
-                None => return self.eof_err(" (looking for `}')"),
+                None => return self.eof_quote('}', self.line),
             };
+            if c == ':' && choices > 0 {
+                choices -= 1;
+                b.lit(c);
+                self.bump();
+                continue;
+            }
             if brackets == 0 && stops.contains(&c) {
                 break;
             }
+            choices += (offset && c == '?') as i32;
             if c == '[' && stops.contains(&']') {
                 // ${a[a[0]]}: nested subscripts.
                 brackets += 1;
@@ -2402,6 +2599,8 @@ impl Parser {
     pub fn parse_arith_word(text: &str, line: u32) -> PResult<Word> {
         let mut sub = Parser::new(text, line);
         let mut b = WordBuilder::default();
+        // `name[`, each with what comes before it.
+        let mut open: Vec<(String, WordBuilder)> = Vec::new();
         while !sub.at_eof() {
             let c = sub.peek().unwrap();
             if c == '\'' {
@@ -2418,8 +2617,19 @@ impl Parser {
             if sub.read_special(&mut b, Mode::Arith)? {
                 continue;
             }
-            b.lit(c);
             sub.bump();
+            if c == '[' {
+                open.push((b.last_name().to_string(), std::mem::take(&mut b)));
+            } else if let (']', Some((name, before))) = (c, if c == ']' { open.pop() } else { None }) {
+                let inside = std::mem::replace(&mut b, before);
+                b.index(name, inside, true);
+            } else {
+                b.lit(c);
+            }
+        }
+        while let Some((_, before)) = open.pop() {
+            let inside = std::mem::replace(&mut b, before);
+            b.index(String::new(), inside, false);
         }
         Ok(b.finish().unwrap_or_default())
     }
@@ -2526,17 +2736,8 @@ fn assign_to_word(a: Assign) -> Word {
     }
     match a.value {
         AssignValue::Scalar(w) => {
-            // Mark the value as a single field: wrap in DQuoted unless it is
-            // a pure literal (keeps globs inert like bash does for declare).
-            let mut quoted = Vec::new();
-            for p in w.parts {
-                match p {
-                    WordPart::Lit(s) => quoted.push(WordPart::Quoted(s)),
-                    other => quoted.push(other),
-                }
-            }
-            if !quoted.is_empty() {
-                parts.push(WordPart::DQuoted(quoted));
+            if !w.parts.is_empty() {
+                parts.push(WordPart::Value(w));
             }
         }
         AssignValue::Array(elems) => parts.push(WordPart::ArrayLit(elems)),
@@ -2589,6 +2790,30 @@ impl WordBuilder {
         self.flush_quoted();
         self.parts.push(p);
         self.any = true;
+    }
+    /// The variable name that the literal text ends with.
+    fn last_name(&self) -> &str {
+        let at = self.lit.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |i| i + 1);
+        let name = &self.lit[at..];
+        if name.starts_with(|c: char| c.is_ascii_digit()) { "" } else { name }
+    }
+    /// `[inside]` after `name` in arithmetic. Without anything to expand, or
+    /// a name, it is text like the rest.
+    fn index(&mut self, name: String, inside: WordBuilder, closed: bool) {
+        if closed && !name.is_empty() && !(inside.parts.is_empty() && inside.quoted.is_empty()) {
+            self.part(WordPart::ArithIndex(name, inside.finish().unwrap_or_default()));
+            return;
+        }
+        self.lit('[');
+        for p in inside.finish().unwrap_or_default().parts {
+            match p {
+                WordPart::Lit(s) => s.chars().for_each(|c| self.lit(c)),
+                p => self.part(p),
+            }
+        }
+        if closed {
+            self.lit(']');
+        }
     }
     fn is_empty(&self) -> bool {
         !self.any

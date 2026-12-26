@@ -1,14 +1,16 @@
 # Conformance
 
-How closely qpsh's shell follows bash, measured four ways: the Oils
-project's spec tests, bash's own test suite, bats-core's test suite (a
-large real bash program), and release configure scripts. These scripts run the suites; the results below were measured on
-2026-12-21 against bash 5.2.
+How closely qpsh's shell follows bash, measured five ways: the Oils
+project's spec tests, bash's own test suite, random scripts, bats-core's test
+suite (a large real bash program), and release configure scripts. The scripts
+here run the suites. The first three were measured on 2026-12-26, the others on
+2026-12-21, all against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 83.8% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 99.7% (66 scripts pass) | 77.3% (15 scripts pass) |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.7% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 87.6% (25 scripts pass) |
+| random scripts, `bench/fuzz.py shell` (8,000 of them) | same output and status as bash | — | 99.7% |
 | [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 468 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |
 
@@ -21,7 +23,7 @@ scratch copy: its absolute-path checks also accept `C:/` (`[[ $p == /* ]]`
 in five places). The remaining failures are those path checks in other
 forms, and one test that says it doesn't support Windows. Ctrl-C has tests
 of its own: `cargo test -p qpsh --test interrupt` sends real Ctrl-C events
-to 40 scripts and compares with what bash did on SIGINT.
+to its scripts and compares with what bash did on SIGINT.
 
 ### Configure scripts
 
@@ -43,26 +45,33 @@ Both set the build triple to `x86_64-w64-mingw32` through a `config.site`
 
 ## What still differs
 
-Of the 393 Oils cases that differ from bash:
+Of the 322 Oils cases that differ from bash:
 
-* 90 are interactive features: history expansion, `fc`, `bind`,
-  completion, prompt escapes, startup files.
-* 39 are traps and signals: signal numbers and `kill -l`, jobs killed by
-  signals, `trap -p` formatting.
-* 35 are `cd`, `pwd` and `dirs` showing `C:/...` where bash has
-  `/tmp/...`.
-* 12 are process limits and `exec -a` (`ulimit` has no Windows
-  counterpart).
-* 5 are invalid UTF-8 inside strings: qpsh's strings are UTF-8 text, so
-  `$'\377'` and byte-wise `LC_ALL=C` lengths differ.
-* Others come from Windows too: file names can't end in a dot (`<>|*?":`
-  are stored as private-use characters, as Cygwin does), there are no
-  fifos or setuid bits, and there is no `/etc/passwd`.
-* Background jobs that run inside qpsh (builtins, functions, subshells)
-  end when the shell exits; external programs keep running.
+* 101 are interactive features: prompt escapes, completion, `fc`, history,
+  `bind`, startup files.
+* 28 are `cd` and `dirs` showing `C:/...` where bash has `/tmp/...`.
+* 16 are `type` and `command -v`: where a command is, or that it is built in.
+* 11 are for Oils' own shell (YSH) only.
+* The rest come one to nine from a file. Many are Windows: no `ulimit`, fifos
+  or setuid bits, no `/etc/passwd`, no byte strings (`$'\377'`, lengths with
+  `LC_ALL=C`).
 
-The bash test suite also has interactive and job-control tests that
-can't pass without a terminal.
+Of bash's own test suite, what is missing is mostly in a few scripts:
+
+| script | lines that differ | why |
+|---|---|---|
+| `intl` | 906 | locales such as `zh_HK.big5hkscs`, and strings that are no UTF-8 |
+| `nameref` | 750 | about half are warnings about references to themselves; references as loop variables and to array elements that don't exist |
+| `history`, `histexpand` | 530 | `set -o history` in scripts |
+| `varenv` | 390 | `set -k`, and the list of all variables, which is another on Windows |
+| `globstar` | 240 | which of the folders that `**` finds end in `/` |
+| `builtins`, `dirstack`, `type` | 350 | paths such as `/usr`, `/bin/sh` |
+| `complete`, `jobs`, `shopt` | 170 | interactive features and job control |
+
+Of the random scripts, those that still differ are on purpose or about Windows:
+`\` separates folders in `*/\\`, no file is without permission to run, qpsh goes
+on after some errors where bash's `set -e` ends with status 0, and
+`[[ a =~ { ]]` says that the pattern is wrong.
 
 ## Speed
 
@@ -105,6 +114,12 @@ python -I conformance/benchcmp.py LOG base main # best-of comparison of logged r
 
 The harness is Python 3 (standard library only). Run anything it reads
 from a download with `python -I`.
+
+### Random scripts
+
+`python -I bench/fuzz.py shell --ref ssh:USER@HOST` writes scripts that work on a
+few variables, arrays and files, and runs each in bash there and in qpsh here.
+`--show` prints the ones that differ. The same seed gives the same script.
 
 ### Oils spec tests
 

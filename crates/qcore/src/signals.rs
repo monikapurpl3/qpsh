@@ -54,8 +54,9 @@ pub struct View {
     /// The background job this belongs to.
     job: Option<Arc<Signal>>,
     job_seen: u64,
-    /// Set when the shell this thread runs should stop its command.
-    wake: Option<Arc<AtomicBool>>,
+    /// Set when a shell this thread runs should stop its command: one flag
+    /// for each, the innermost last.
+    wake: Vec<Arc<AtomicBool>>,
 }
 
 /// The plain part of a thread's view, looked at before every command.
@@ -75,7 +76,7 @@ const UNSET: u64 = u64::MAX;
 thread_local! {
     static NOW: Now = const { Now { seen: Cell::new(UNSET), killable: Cell::new(false), ignore: Cell::new(false), off: Cell::new(false), job_seen: Cell::new(0) } };
     static JOB: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
-    static WAKE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static WAKE: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Now {
@@ -129,7 +130,13 @@ pub fn interrupted() -> bool {
 
 /// The signal `kill` sent this thread's job (or shell), if one is waiting.
 pub fn pending_kill() -> Option<u32> {
-    NOW.with(|n| n.job_signal()).or_else(|| WAKE.with(|w| w.borrow().as_ref().is_some_and(|w| w.load(Ordering::Relaxed))).then_some(TERM))
+    NOW.with(|n| n.job_signal()).or_else(|| woken(None).then_some(TERM))
+}
+
+/// Whether the shell on this thread, or one around it, was sent a signal,
+/// `but` for this one.
+pub fn woken(but: Option<&Arc<AtomicBool>>) -> bool {
+    WAKE.with(|w| w.borrow().iter().any(|w| w.load(Ordering::Relaxed) && but.is_none_or(|b| !Arc::ptr_eq(b, w))))
 }
 
 /// Whether `kill` could reach this thread (waits then have to poll).
@@ -138,7 +145,7 @@ pub fn can_be_killed() -> bool {
 }
 
 fn set_killable() {
-    let on = JOB.with(|j| j.borrow().is_some()) || WAKE.with(|w| w.borrow().is_some());
+    let on = JOB.with(|j| j.borrow().is_some()) || WAKE.with(|w| !w.borrow().is_empty());
     NOW.with(|n| n.killable.set(on));
 }
 
@@ -184,8 +191,10 @@ pub fn ignoring_int() -> bool {
     NOW.with(|n| n.ignore.get())
 }
 
-pub fn set_wake(w: Option<Arc<AtomicBool>>) {
-    WAKE.with(|c| *c.borrow_mut() = w);
+/// The flag of the shell that starts on this thread. ([`set_view`] takes it
+/// away.)
+pub fn add_wake(w: Arc<AtomicBool>) {
+    WAKE.with(|c| c.borrow_mut().push(w));
     set_killable();
 }
 
@@ -209,7 +218,8 @@ pub fn set_view(v: View) {
         n.job_seen.set(v.job_seen);
     });
     JOB.with(|j| *j.borrow_mut() = v.job);
-    set_wake(v.wake);
+    WAKE.with(|w| *w.borrow_mut() = v.wake);
+    set_killable();
 }
 
 impl View {
@@ -217,7 +227,16 @@ impl View {
     /// control it is a process group of its own, which Ctrl-C at the
     /// console doesn't reach; without, it ignores SIGINT (bash).
     pub fn background(self, job: Arc<Signal>, job_control: bool) -> View {
-        View { ignore_int: self.ignore_int || !job_control, console_off: self.console_off || job_control, job: Some(job), job_seen: 0, wake: None, ..self }
+        View { ignore_int: self.ignore_int || !job_control, console_off: self.console_off || job_control, job: Some(job), job_seen: 0, wake: Vec::new(), ..self }
+    }
+    /// The view of a process substitution: Ctrl-C reaches it, and `kill $!`
+    /// (in a background job, what stops that).
+    pub fn beside(self, job: Arc<Signal>) -> View {
+        let (job, job_seen) = match self.job {
+            Some(j) => (j, self.job_seen),
+            None => (job, 0),
+        };
+        View { job: Some(job), job_seen, wake: Vec::new(), ..self }
     }
     /// The view of a command with a time limit, which `job` stops. In a
     /// background job SIGINT reaches it that way only (as with timeout,
@@ -295,7 +314,7 @@ struct Waiting {
     thread: usize,
     /// Addresses of the [`Signal`] and the wake flag that can reach it.
     job: usize,
-    wake: usize,
+    wake: Vec<usize>,
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
@@ -310,7 +329,7 @@ fn end_waits(by: usize) {
     for turn in 0..50 {
         let list = waiting_list();
         let mut any = false;
-        for w in list.iter().filter(|w| w.job == by || w.wake == by) {
+        for w in list.iter().filter(|w| w.job == by || w.wake.contains(&by)) {
             // SAFETY: the thread removes itself before it closes the handle.
             unsafe { CancelSynchronousIo(w.thread as *mut c_void) };
             any = true;
@@ -325,7 +344,7 @@ fn end_waits(by: usize) {
     }
 }
 
-/// Set the flag of [`set_wake`], also for a thread that waits.
+/// Set the flag of [`add_wake`], also for a thread that waits.
 pub fn wake(w: &Arc<AtomicBool>) {
     w.store(true, Ordering::SeqCst);
     end_waits(Arc::as_ptr(w) as usize);
@@ -343,7 +362,7 @@ pub fn waiting<T>(ready: impl Fn() -> bool, mut call: impl FnMut() -> io::Result
         return call().map(Some);
     }
     let job = JOB.with(|j| j.borrow().as_ref().map_or(0, |j| Arc::as_ptr(j) as usize));
-    let wake = WAKE.with(|w| w.borrow().as_ref().map_or(0, |w| Arc::as_ptr(w) as usize));
+    let wake = WAKE.with(|w| w.borrow().iter().map(|w| Arc::as_ptr(w) as usize).collect());
     waiting_list().push(Waiting { thread, job, wake });
     let r = loop {
         if pending_kill().is_some() && !ready() {

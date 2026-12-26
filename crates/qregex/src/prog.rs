@@ -58,6 +58,20 @@ pub(crate) struct Prog {
     pub eol: u8,
 }
 
+impl Prog {
+    /// Is a match one ASCII character, any of those in `first`?
+    pub fn one_ascii(&self) -> bool {
+        let skip = |mut pc: u32| {
+            while let Inst::Save(_, n) = self.insts[pc as usize] {
+                pc = n;
+            }
+            &self.insts[pc as usize]
+        };
+        let (Inst::Range(_, _, next) | Inst::Set(_, next)) = skip(self.start) else { return false };
+        matches!(skip(*next), Inst::Match) && !self.first[0x80..].contains(&true)
+    }
+}
+
 #[inline]
 pub(crate) fn set_has(s: &[u64; 4], b: u8) -> bool {
     s[(b >> 6) as usize] & (1u64 << (b & 63)) != 0

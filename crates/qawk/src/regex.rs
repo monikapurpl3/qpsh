@@ -259,6 +259,7 @@ impl Re {
     }
 
     /// Leftmost-longest match at or after `start`.
+    #[inline]
     pub fn find_at(&self, s: &[u8], start: usize) -> Option<(usize, usize)> {
         if start > s.len() {
             return None;

@@ -153,6 +153,10 @@ impl AppletHost<'_> {
 }
 
 impl qcore::Host for AppletHost<'_> {
+    fn builtin_of(&self) -> Option<String> {
+        self.base.as_builtin.then(|| self.base.error_prefix())
+    }
+
     fn locate(&self, name: &str) -> Option<PathBuf> {
         match crate::shell::lookup::resolve(&mut self.sub(), name) {
             crate::shell::lookup::Resolved::External(p) => Some(p),

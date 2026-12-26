@@ -21,8 +21,7 @@ mod sys;
 mod zigcc;
 
 use shell::exec::{Ctl, Shell};
-use shell::io::{FdReader, FdWriter};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -520,16 +519,10 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         sh.arg0 = argv[0].clone();
         return interactive::run(sh, toplevel, norc, rcfile);
     }
-    // Non-interactive stdin: read all, then run.
-    let mut src = Vec::new();
-    let mut r = FdReader::new(sh.fds.get(0));
-    if let Err(e) = r.read_to_end(&mut src) {
-        let _ = writeln!(FdWriter::new(sh.fds.get(2)), "qpsh: stdin: {}", qcore::strerror(&e));
-        return 1;
-    }
-    sh.arg0 = argv[0].clone();
-    let src = String::from_utf8_lossy(&src).into_owned();
-    sh.run_script(&src)
+    let base = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]);
+    sh.arg0 = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base).to_string();
+    sh.script_name = sh.arg0.clone();
+    sh.run_stdin()
 }
 
 /// Locate a script argument: as given (relative to cwd), else on PATH like

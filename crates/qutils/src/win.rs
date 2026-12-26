@@ -33,19 +33,6 @@ impl FILETIME {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
-pub struct SYSTEMTIME {
-    pub wYear: u16,
-    pub wMonth: u16,
-    pub wDayOfWeek: u16,
-    pub wDay: u16,
-    pub wHour: u16,
-    pub wMinute: u16,
-    pub wSecond: u16,
-    pub wMilliseconds: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
 pub struct BY_HANDLE_FILE_INFORMATION {
     pub dwFileAttributes: u32,
     pub ftCreationTime: FILETIME,
@@ -67,18 +54,6 @@ pub struct FILE_BASIC_INFO {
     pub LastWriteTime: i64,
     pub ChangeTime: i64,
     pub FileAttributes: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TIME_ZONE_INFORMATION {
-    pub Bias: i32,
-    pub StandardName: [u16; 32],
-    pub StandardDate: SYSTEMTIME,
-    pub StandardBias: i32,
-    pub DaylightName: [u16; 32],
-    pub DaylightDate: SYSTEMTIME,
-    pub DaylightBias: i32,
 }
 
 #[repr(C)]
@@ -151,17 +126,6 @@ unsafe extern "system" {
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
-    pub fn GetTimeZoneInformation(tz: *mut TIME_ZONE_INFORMATION) -> u32;
-    pub fn SystemTimeToTzSpecificLocalTime(
-        tz: *const TIME_ZONE_INFORMATION,
-        utc: *const SYSTEMTIME,
-        local: *mut SYSTEMTIME,
-    ) -> BOOL;
-    pub fn TzSpecificLocalTimeToSystemTime(
-        tz: *const TIME_ZONE_INFORMATION,
-        local: *const SYSTEMTIME,
-        utc: *mut SYSTEMTIME,
-    ) -> BOOL;
     pub fn GetComputerNameExW(format: i32, buf: *mut u16, size: *mut u32) -> BOOL;
     pub fn CreateSymbolicLinkW(link: *const u16, target: *const u16, flags: u32) -> u8;
     pub fn DeviceIoControl(
@@ -453,15 +417,6 @@ pub fn volume_fs(root: &str) -> Option<String> {
         )
     };
     if ok != 0 { Some(from_wide(&fs)) } else { None }
-}
-
-/// Current time zone information (and whether DST is in effect now:
-/// return code 2 = TIME_ZONE_ID_DAYLIGHT).
-pub fn time_zone() -> (TIME_ZONE_INFORMATION, u32) {
-    let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: valid out struct.
-    let r = unsafe { GetTimeZoneInformation(&mut tz) };
-    (tz, r)
 }
 
 #[repr(C)]

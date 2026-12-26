@@ -32,6 +32,20 @@ pub fn function(name: &str, body: &Node) -> String {
 
 /// One command as text, the way $BASH_COMMAND shows it.
 pub fn command_line(n: &Node) -> String {
+    // The head of a loop or case (bash's DEBUG trap runs for it alone).
+    let mut head = Printer::default();
+    match n {
+        Node::For { var, list, .. } => {
+            head.for_head("for", var, list.as_deref());
+            return head.out.trim_end().trim_end_matches(';').to_string();
+        }
+        Node::Select { var, list, .. } => {
+            head.for_head("select", var, list.as_deref());
+            return head.out.trim_end().trim_end_matches(';').to_string();
+        }
+        Node::Case { subject, .. } => return format!("case {} in ", word(subject)),
+        _ => {}
+    }
     let mut p = Printer::default();
     p.skip = 1;
     p.command(n);
@@ -133,8 +147,8 @@ impl Printer {
                 }
             }
             Node::Pipeline { cmds, bang, timed, stderr_pipe } => {
-                if *timed {
-                    self.push("time ");
+                if let Some(posix) = timed {
+                    self.push(if *posix { "time -p " } else { "time " });
                 }
                 if *bang {
                     self.push("! ");
@@ -258,13 +272,27 @@ impl Printer {
                 self.loop_body(body);
                 self.trailing_redirs(redirs);
             }
+            Node::Coproc { name, body } => {
+                self.push("coproc ");
+                if !matches!(**body, Node::Simple { .. }) {
+                    self.push(&format!("{} ", word(name)));
+                }
+                self.skip += 1;
+                self.command(body);
+            }
             Node::Select { var, list, body, redirs } => {
                 self.for_head("select", var, list.as_deref());
                 self.loop_body(body);
                 self.trailing_redirs(redirs);
             }
-            Node::ArithFor { init, cond, step, body, redirs } => {
-                self.push(&format!("for (({}; {}; {}))", arith_text(init), arith_text(cond), arith_text(step)));
+            Node::ArithFor { init, cond, step, body, redirs, .. } => {
+                // (As bash: a missing one is 1, blanks at the end stay.)
+                let text = |w: &Word| {
+                    let t = w.raw.as_ref().map_or_else(|| word(w), |r| r.to_string());
+                    let t = t.trim_start().to_string();
+                    if t.is_empty() { "1".into() } else { t }
+                };
+                self.push(&format!("for (({}; {}; {}))", text(init), text(cond), text(step)));
                 self.newline("do\n");
                 self.indent += 4;
                 self.command(body);
@@ -274,7 +302,7 @@ impl Printer {
                 self.newline("done");
                 self.trailing_redirs(redirs);
             }
-            Node::Case { subject, arms, redirs } => {
+            Node::Case { subject, arms, redirs, .. } => {
                 self.push(&format!("case {} in ", word(subject)));
                 self.indent += 4;
                 for arm in arms {
@@ -315,7 +343,10 @@ impl Printer {
                 }
             }
             Node::Arith { expr, redirs, .. } => {
-                self.push(&format!("(( {} ))", arith_text(expr)));
+                let t = expr.raw.as_ref().map_or_else(|| word(expr), |r| r.to_string());
+                let inner = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                let blank = |b: bool| if b { " " } else { "" };
+                self.push(&format!("(({}{inner}{}))", blank(t.starts_with(char::is_whitespace)), blank(t.ends_with(char::is_whitespace))));
                 self.trailing_redirs(redirs);
             }
             Node::Cond { expr, redirs, .. } => {
@@ -471,7 +502,7 @@ fn redirection(r: &Redir) -> String {
     }
 }
 
-fn assign(a: &Assign) -> String {
+pub fn assign(a: &Assign) -> String {
     if let Some(r) = &a.raw {
         return normalize_ansi(r);
     }
@@ -490,7 +521,7 @@ fn elem(e: &ArrayElem) -> String {
     }
 }
 
-fn arith_text(w: &Word) -> String {
+pub fn arith_text(w: &Word) -> String {
     match &w.raw {
         Some(r) => r.trim().to_string(),
         None => word(w).trim().to_string(),
@@ -504,6 +535,7 @@ fn cond(e: &CondExpr, prec: u8) -> String {
         CondExpr::Unary(op, w) => format!("{op} {}", word(w)),
         CondExpr::Binary(op, a, b) => format!("{} {op} {}", word(a), word(b)),
         CondExpr::Not(x) => format!("! {}", cond(x, 2)),
+        CondExpr::Group(x) => format!("( {} )", cond(x, 0)),
         CondExpr::And(a, b) => {
             let s = format!("{} && {}", cond(a, 1), cond(b, 1));
             if prec > 1 { format!("( {s} )") } else { s }
@@ -537,7 +569,15 @@ fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
             WordPart::Lit(t) => s.push_str(t),
             WordPart::Quoted(t) => {
                 if in_dq {
-                    s.push_str(t);
+                    for (i, c) in t.char_indices() {
+                        // (A backslash before other characters is itself.)
+                        if matches!(c, '$' | '`' | '"') || (c == '\\' && t[i + 1..].starts_with(['$', '`', '"', '\\'])) {
+                            s.push('\\');
+                        }
+                        s.push(c);
+                    }
+                } else if t == "'" {
+                    s.push_str("\\'");
                 } else {
                     s.push('\'');
                     s.push_str(&t.replace('\'', "'\\''"));
@@ -554,7 +594,7 @@ fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
                 s.push_str(&pe.name);
             }
             WordPart::Param(pe) => {
-                s.push_str("${");
+                s.push_str(if matches!(pe.op, ParamOp::Length) { "${#" } else { "${" });
                 if pe.indirect {
                     s.push('!');
                 }
@@ -564,9 +604,22 @@ fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
                     s.push_str(&word(i));
                     s.push(']');
                 }
+                operator(&pe.op, s, in_dq);
                 s.push('}');
             }
-            WordPart::CmdSub(_) => s.push_str("$(...)"),
+            WordPart::CmdSub(n) => {
+                let t = command_line(n);
+                s.push_str("$(");
+                s.push_str(if t.contains('\n') { "..." } else { &t });
+                s.push(')');
+            }
+            WordPart::Bare(n) => s.push_str(&format!("${n}")),
+            WordPart::Value(w) => s.push_str(&word(w)),
+            WordPart::ArithIndex(_, w) => {
+                s.push('[');
+                s.push_str(&arith_text(w));
+                s.push(']');
+            }
             WordPart::Arith(w) => {
                 s.push_str("$((");
                 s.push_str(&arith_text(w));
@@ -584,6 +637,39 @@ fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {
             }
             WordPart::BadSubst(t) => s.push_str(t),
         }
+    }
+}
+
+/// What comes after the name in `${name...}`.
+fn operator(op: &ParamOp, s: &mut String, in_dq: bool) {
+    let mut put = |sign: String, w: &Word| {
+        s.push_str(&sign);
+        parts(&w.parts, s, in_dq);
+    };
+    let colon = |on: &bool, sign: char| if *on { format!(":{sign}") } else { sign.to_string() };
+    let twice = |on: &bool, sign: char| if *on { format!("{sign}{sign}") } else { sign.to_string() };
+    match op {
+        ParamOp::Plain | ParamOp::Length => {}
+        ParamOp::Default(c, w) => put(colon(c, '-'), w),
+        ParamOp::Assign(c, w) => put(colon(c, '='), w),
+        ParamOp::Error(c, w) => put(colon(c, '?'), w),
+        ParamOp::Alt(c, w) => put(colon(c, '+'), w),
+        ParamOp::TrimPrefix(long, w) => put(twice(long, '#'), w),
+        ParamOp::TrimSuffix(long, w) => put(twice(long, '%'), w),
+        ParamOp::Replace(all, anchor, pat, rep) => {
+            put(if *all { "//" } else { ["/", "/#", "/%"][(*anchor as usize).min(2)] }.into(), pat);
+            if let Some(r) = rep {
+                put("/".into(), r);
+            }
+        }
+        ParamOp::Substr(at, len) => {
+            put(":".into(), at);
+            if let Some(l) = len {
+                put(":".into(), l);
+            }
+        }
+        ParamOp::Case(c, all, w) => put(twice(all, *c), w),
+        ParamOp::Transform(c) => s.push_str(&format!("@{c}")),
     }
 }
 
@@ -621,6 +707,11 @@ fn normalize_ansi(raw: &str) -> String {
                 }
                 let inner: String = c[i + 2..j.min(c.len())].iter().collect();
                 let v = super::parser::decode_ansi_c(&inner);
+                if v == "'" {
+                    out.push_str("\\'");
+                    i = j + 1;
+                    continue;
+                }
                 out.push('\'');
                 out.push_str(&v.replace('\'', "'\\''"));
                 out.push('\'');

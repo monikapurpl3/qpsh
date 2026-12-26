@@ -2,17 +2,42 @@
 
 /// Variable access needed by the evaluator.
 pub trait ArithEnv {
-    fn get_var(&mut self, name: &str, index: Option<i64>) -> Option<String>;
-    fn set_var(&mut self, name: &str, index: Option<i64>, value: i64) -> Result<(), String>;
+    fn get_var(&mut self, name: &str, index: Option<&Index>) -> Option<String>;
+    fn set_var(&mut self, name: &str, index: Option<&Index>, value: i64) -> Result<(), String>;
     fn depth(&mut self) -> &mut u32;
+    /// `name[...]` has a string for a key, not a number.
+    fn is_assoc(&self, name: &str) -> bool;
+    /// Expand the `$name` that is still in a subscript (`let 'n[$k]++'`).
+    fn expand_index(&mut self, text: &str) -> Result<String, String>;
     /// set -u: an unset variable is an error.
     fn nounset(&self) -> bool {
         false
     }
 }
 
+/// Where a variable's element is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Index {
+    Num(i64),
+    Key(String),
+}
+
+/// Around the key of an associative array that the expansion of the
+/// expression already found: whatever it holds (quotes, `]`, `$`) is the key.
+pub const KEY: char = '\u{2}';
+pub const KEY_END: char = '\u{3}';
+
+/// An expression in a message, without those marks.
+fn shown(s: &str) -> String {
+    s.replace([KEY, KEY_END], "")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
+    /// `[...]` after the name of an associative array: its key.
+    Key(String),
+    /// `[...]` that has a `$` in it still.
+    Raw(String),
     Num(i64),
     Ident(String),
     Op(&'static str),
@@ -23,6 +48,8 @@ enum Tok {
     Question,
     Colon,
     Comma,
+    /// Something that is no token: the message for whoever gets here.
+    Bad(String),
 }
 
 const OPS: &[&str] = &[
@@ -30,48 +57,59 @@ const OPS: &[&str] = &[
     "|=", "++", "--", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "=",
 ];
 
-fn parse_number(s: &str) -> Result<i64, String> {
-    let bad = || format!("{s}: value too great for base (error token is \"{s}\")");
-    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u64::from_str_radix(h, 16).map(|v| v as i64).map_err(|_| bad());
+/// A plain decimal number, as most values and subscripts are: no parsing
+/// needed. Not 010 (that is 8), and not 08 (an error).
+pub fn decimal(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.len() > 1 && digits.starts_with('0') || !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
     }
-    if let Some(i) = s.find('#') {
-        let base: u32 = s[..i].parse().map_err(|_| bad())?;
-        if !(2..=64).contains(&base) {
-            return Err(format!("{s}: invalid arithmetic base"));
-        }
-        let mut v: i64 = 0;
-        for c in s[i + 1..].chars() {
-            let d = match c {
-                '0'..='9' => c as u32 - '0' as u32,
-                'a'..='z' => c as u32 - 'a' as u32 + 10,
-                'A'..='Z' => {
-                    if base <= 36 {
-                        c as u32 - 'A' as u32 + 10
-                    } else {
-                        c as u32 - 'A' as u32 + 36
-                    }
+    s.parse().ok()
+}
+
+/// 12, 0x1f, 017, 2#101. Too large a number wraps, as in bash.
+fn parse_number(s: &str) -> Result<i64, &'static str> {
+    let (mut base, digits, mut given) = match s.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &s[2..], true),
+        [b'0', _, ..] => (8, &s[1..], true),
+        _ => (10, s, false),
+    };
+    let mut v: i64 = 0;
+    for (i, c) in digits.bytes().enumerate() {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'z' => c - b'a' + 10,
+            b'A'..=b'Z' if base <= 36 => c - b'A' + 10,
+            b'A'..=b'Z' => c - b'A' + 36,
+            b'@' => 62,
+            b'_' => 63,
+            _ => {
+                if given {
+                    return Err("invalid number");
                 }
-                '@' => 62,
-                '_' => 63,
-                _ => return Err(bad()),
-            };
-            if d >= base {
-                return Err(bad());
+                if !(2..=64).contains(&v) {
+                    return Err("invalid arithmetic base");
+                }
+                if i + 1 == digits.len() {
+                    return Err("invalid integer constant");
+                }
+                (base, v, given) = (v, 0, true);
+                continue;
             }
-            v = v.wrapping_mul(base as i64).wrapping_add(d as i64);
+        };
+        if i64::from(d) >= base {
+            return Err("value too great for base");
         }
-        return Ok(v);
+        v = v.wrapping_mul(base).wrapping_add(i64::from(d));
     }
-    if s.len() > 1 && s.starts_with('0') {
-        return i64::from_str_radix(&s[1..], 8).map_err(|_| bad());
-    }
-    s.parse::<i64>().or_else(|_| s.parse::<u64>().map(|v| v as i64)).map_err(|_| bad())
+    Ok(v)
 }
 
 /// Tokens, and the byte offset where each starts. Works on the bytes: an
 /// expression is evaluated for every `(( ))` and `$(( ))`, so no copies.
-fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
+/// It stops at the first thing that is no token: that is only an error for
+/// what comes after everything before it was evaluated.
+fn lex<E: ArithEnv>(env: &E, s: &str) -> (Vec<Tok>, Vec<usize>) {
     let b = s.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -88,7 +126,13 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'#' || b[i] == b'_' || b[i] == b'@') {
                 i += 1;
             }
-            out.push(Tok::Num(parse_number(&s[st..i])?));
+            match parse_number(&s[st..i]) {
+                Ok(n) => out.push(Tok::Num(n)),
+                Err(e) => {
+                    out.push(Tok::Bad(format!("{}: {e} (error token is \"{}\")", shown(s[..i].trim_start()), &s[st..i])));
+                    break;
+                }
+            }
             continue;
         }
         if c.is_ascii_alphabetic() || c == b'_' {
@@ -97,6 +141,37 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 i += 1;
             }
             out.push(Tok::Ident(s[st..i].to_string()));
+            if i < b.len() && b[i] == b'[' {
+                let name = &s[st..i];
+                if let Some(rest) = s[i + 1..].strip_prefix(KEY) {
+                    if let Some(end) = rest.find(KEY_END).filter(|&e| rest.as_bytes().get(e + 1) == Some(&b']')) {
+                        starts.push(i);
+                        out.push(Tok::Key(rest[..end].to_string()));
+                        i += 1 + KEY.len_utf8() + end + KEY_END.len_utf8() + 1;
+                        continue;
+                    }
+                }
+                let Some(end) = closing(b, i) else {
+                    starts.pop();
+                    out.pop();
+                    starts.push(st);
+                    out.push(Tok::Bad(format!("{}: bad array subscript (error token is \"{}\")", shown(s.trim_start()), shown(&s[st..]))));
+                    break;
+                };
+                if end == i + 1 {
+                    starts.push(i);
+                    out.push(Tok::Key(String::new()));
+                    i = end + 1;
+                } else {
+                    let text = &s[i + 1..end];
+                    let raw = text.contains(['$', '\'', '"', '\\']);
+                    if raw || env.is_assoc(name) {
+                        starts.push(i);
+                        out.push(if raw { Tok::Raw(text.to_string()) } else { Tok::Key(text.to_string()) });
+                        i = end + 1;
+                    }
+                }
+            }
             continue;
         }
         let single = match c {
@@ -115,18 +190,48 @@ fn lex(s: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
             continue;
         }
         match OPS.iter().find(|op| b[i..].starts_with(op.as_bytes())) {
+            // Without a variable on either side: two signs.
+            Some(&op @ ("++" | "--"))
+                if !matches!(out.last(), Some(Tok::Ident(_) | Tok::Key(_) | Tok::Raw(_) | Tok::RBrack))
+                    && !b[i + 2..].iter().find(|c| !c.is_ascii_whitespace()).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') =>
+            {
+                out.push(Tok::Op(&op[1..]));
+                i += 1;
+            }
             Some(op) => {
                 out.push(Tok::Op(op));
                 i += op.len();
             }
             None => {
                 // i is at an ASCII byte or a character's first byte.
-                let tail = &s[i..];
-                return Err(format!("syntax error: invalid arithmetic operator (error token is \"{tail}\")"));
+                let what = match out.last() {
+                    Some(Tok::Num(_) | Tok::Ident(_) | Tok::Key(_) | Tok::Raw(_)) => "invalid arithmetic operator",
+                    _ => "operand expected",
+                };
+                out.push(Tok::Bad(format!("{}: syntax error: {what} (error token is \"{}\")", shown(s.trim_start()), shown(&s[i..]))));
+                break;
             }
         }
     }
-    Ok((out, starts))
+    (out, starts)
+}
+
+/// The `]` for the `[` at `at`.
+fn closing(b: &[u8], at: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in b.iter().enumerate().skip(at) {
+        match c {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 struct P<'a, E: ArithEnv> {
@@ -140,7 +245,7 @@ struct P<'a, E: ArithEnv> {
 /// An lvalue or rvalue.
 #[derive(Clone)]
 enum V {
-    Var(String, Option<i64>),
+    Var(String, Option<Index>),
 }
 
 impl<'a, E: ArithEnv> P<'a, E> {
@@ -148,12 +253,62 @@ impl<'a, E: ArithEnv> P<'a, E> {
         self.toks.get(self.pos)
     }
     fn err<T>(&self, msg: &str) -> Result<T, String> {
-        Err(format!("{}: {msg}", self.src.trim()))
+        if let Some(Tok::Bad(m)) = self.peek() {
+            return Err(m.clone());
+        }
+        Err(format!("{}: {msg}", shown(self.src.trim_start())))
+    }
+    /// The error token: the next one, or the last (a name with its subscript
+    /// is one).
+    fn current(&self) -> usize {
+        let mut at = self.pos.min(self.toks.len().saturating_sub(1));
+        if at < self.pos {
+            let mut depth = 0;
+            while at > 0 {
+                match self.toks[at] {
+                    Tok::RBrack => depth += 1,
+                    Tok::LBrack => depth -= 1,
+                    Tok::Key(_) | Tok::Raw(_) if depth == 0 => {
+                        at -= 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                at -= 1;
+            }
+            if at > 0 && matches!(self.toks[at], Tok::LBrack) {
+                at -= 1;
+            }
+        }
+        at
+    }
+    fn token<T>(&self, msg: &str) -> Result<T, String> {
+        self.err(&format!("{msg} (error token is \"{}\")", self.rest(self.current())))
+    }
+    /// A token where none fits. It has been read, and a variable's value
+    /// (which may be the first error) with it.
+    fn stray<T>(&mut self, msg: &str) -> Result<T, String> {
+        let at = self.pos;
+        if matches!(self.peek(), Some(Tok::Ident(_))) {
+            let v = self.primary_lvalue(true)?;
+            if !matches!(self.peek(), Some(Tok::Op("="))) {
+                self.val(&v, true)?;
+            }
+            self.pos = at;
+        }
+        self.token(msg)
+    }
+    fn failed(&self, e: &str, rhs: usize) -> String {
+        let at = if e.starts_with("division") { rhs } else { self.current() };
+        format!("{}: {e} (error token is \"{}\")", shown(self.src.trim_start()), self.rest(at))
     }
     /// The expression from token `i` on: bash's "error token".
     fn rest(&self, i: usize) -> String {
         match self.starts.get(i) {
-            Some(&st) => self.src[st..].to_string(),
+            Some(&st) => shown(&self.src[st..]),
             None => String::new(),
         }
     }
@@ -163,7 +318,15 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 if !live {
                     return Ok(0);
                 }
-                let Some(s) = self.env.get_var(name, *idx) else {
+                // (The next token was read already; what is assigned to
+                // isn't looked at.)
+                if matches!(self.peek(), Some(Tok::Op("="))) {
+                    return Ok(0);
+                }
+                if let Some(Tok::Bad(m)) = self.peek() {
+                    return Err(m.clone());
+                }
+                let Some(s) = self.env.get_var(name, idx.as_ref()) else {
                     if self.env.nounset() {
                         return Err(format!("{name}: unbound variable"));
                     }
@@ -173,15 +336,16 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 if t.is_empty() {
                     return Ok(0);
                 }
-                if let Ok(n) = t.parse::<i64>() {
+                let whole = s.trim_start();
+                if let Some(n) = decimal(t) {
                     return Ok(n);
                 }
                 let d = self.env.depth();
-                if *d > 64 {
-                    return Err(format!("{name}: expression recursion level exceeded"));
+                if *d >= 1023 || qcore::stack_low() {
+                    return Err(format!("{whole}: expression recursion level exceeded (error token is \"{whole}\")"));
                 }
                 *d += 1;
-                let r = eval(self.env, t);
+                let r = eval(self.env, whole);
                 *self.env.depth() -= 1;
                 r
             }
@@ -191,7 +355,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
         match v {
             V::Var(name, idx) => {
                 if live {
-                    self.env.set_var(name, *idx, n)?;
+                    self.env.set_var(name, idx.as_ref(), n)?;
                 }
                 Ok(n)
             }
@@ -208,38 +372,57 @@ impl<'a, E: ArithEnv> P<'a, E> {
     }
 
     fn assign_expr(&mut self, live: bool) -> Result<i64, String> {
-        let start = self.pos;
         // Try lvalue followed by assignment op.
         if let Some(Tok::Ident(_)) = self.peek() {
-            let lv = self.primary_lvalue(live)?;
+            let start = self.pos;
+            // (Its subscript must count only once: a[i++].)
+            let plain = !matches!(self.toks.get(start + 1), Some(Tok::LBrack | Tok::Raw(_)));
+            let mut lv = self.primary_lvalue(live && plain)?;
             if let Some(Tok::Op(op)) = self.peek().cloned() {
-                if matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^=" | "|=" | "**=") {
+                if is_assign(op) {
+                    if live && !plain {
+                        self.pos = start;
+                        lv = self.primary_lvalue(live)?;
+                    }
                     self.pos += 1;
+                    // (i -= i-- has the i from before.)
+                    let cur = if op == "=" { 0 } else { self.val(&lv, live)? };
                     let rhs = self.assign_expr(live)?;
                     let n = if op == "=" {
                         rhs
+                    } else if live {
+                        binop(&op[..op.len() - 1], cur, rhs).map_err(|e| self.failed(&e, self.current()))?
                     } else {
-                        let cur = self.val(&lv, live)?;
-                        binop(&op[..op.len() - 1], cur, rhs).map_err(|e| format!("{}: {e}", self.src.trim()))?
+                        0
                     };
                     return self.assign(&lv, n, live);
                 }
             }
             self.pos = start;
         }
-        self.ternary(live)
+        let v = self.ternary(live)?;
+        if matches!(self.peek(), Some(Tok::Op(o)) if is_assign(o)) {
+            return self.token("attempted assignment to non-variable");
+        }
+        Ok(v)
     }
 
     fn ternary(&mut self, live: bool) -> Result<i64, String> {
         let c = self.binary(0, live)?;
         if matches!(self.peek(), Some(Tok::Question)) {
             self.pos += 1;
-            let a = self.assign_expr(live && c != 0)?;
+            if matches!(self.peek(), None | Some(Tok::Colon)) {
+                return self.token("expression expected");
+            }
+            let a = self.comma(live && c != 0)?;
             if !matches!(self.peek(), Some(Tok::Colon)) {
-                return self.err("syntax error: `:' expected for conditional expression");
+                return self.stray("`:' expected for conditional expression");
             }
             self.pos += 1;
-            let b = self.assign_expr(live && c == 0)?;
+            if self.peek().is_none() {
+                return self.token("expression expected");
+            }
+            let b = self.ternary(live && c == 0)?;
             return Ok(if c != 0 { a } else { b });
         }
         Ok(c)
@@ -271,8 +454,9 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 continue;
             }
             let next = if op == "**" { prec } else { prec + 1 };
+            let at = self.pos;
             let rhs = self.binary(next, live)?;
-            lhs = if live { binop(op, lhs, rhs).map_err(|e| format!("{}: {e}", self.src.trim()))? } else { 0 };
+            lhs = if live { binop(op, lhs, rhs).map_err(|e| self.failed(&e, at))? } else { 0 };
         }
         Ok(lhs)
     }
@@ -327,14 +511,26 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 self.pos += 1;
                 if matches!(self.peek(), Some(Tok::LBrack)) {
                     self.pos += 1;
-                    let idx = self.comma(live)?;
+                    // (Nothing but blanks is 0.)
+                    let idx = if matches!(self.peek(), Some(Tok::RBrack)) { 0 } else { self.comma(live)? };
                     if !matches!(self.peek(), Some(Tok::RBrack)) {
                         return self.err("syntax error: `]' expected");
                     }
                     self.pos += 1;
-                    return Ok(V::Var(name, Some(idx)));
+                    return Ok(V::Var(name, Some(Index::Num(idx))));
                 }
-                Ok(V::Var(name, None))
+                let index = match self.peek() {
+                    Some(Tok::Key(k)) => Index::Key(k.clone()),
+                    Some(Tok::Raw(_)) if !live => Index::Num(0),
+                    Some(Tok::Raw(t)) => {
+                        let t = t.clone();
+                        let text = self.env.expand_index(&t)?;
+                        if self.env.is_assoc(&name) { Index::Key(text) } else { Index::Num(eval(self.env, &text)?) }
+                    }
+                    _ => return Ok(V::Var(name, None)),
+                };
+                self.pos += 1;
+                Ok(V::Var(name, Some(index)))
             }
             _ => self.err("syntax error: operand expected"),
         }
@@ -350,7 +546,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 self.pos += 1;
                 let v = self.comma(live)?;
                 if !matches!(self.peek(), Some(Tok::RParen)) {
-                    return self.err("syntax error: `)' expected");
+                    return self.stray("missing `)'");
                 }
                 self.pos += 1;
                 Ok(v)
@@ -359,10 +555,13 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 let lv = self.primary_lvalue(live)?;
                 self.val(&lv, live)
             }
-            None => self.err("syntax error: operand expected (error token is \"\")"),
-            Some(_) => self.err(&format!("syntax error: operand expected (error token is \"{}\")", self.rest(self.pos))),
+            _ => self.token("syntax error: operand expected"),
         }
     }
+}
+
+fn is_assign(op: &str) -> bool {
+    matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^=" | "|=" | "**=")
 }
 
 fn prec(op: &str) -> Option<u8> {
@@ -389,13 +588,13 @@ fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
         "*" => a.wrapping_mul(b),
         "/" => {
             if b == 0 {
-                return Err("division by 0 (error token is \"0\")".into());
+                return Err("division by 0".into());
             }
             a.wrapping_div(b)
         }
         "%" => {
             if b == 0 {
-                return Err("division by 0 (error token is \"0\")".into());
+                return Err("division by 0".into());
             }
             a.wrapping_rem(b)
         }
@@ -422,15 +621,14 @@ fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
 
 /// Evaluate an (already parameter-expanded) arithmetic expression.
 pub fn eval<E: ArithEnv>(env: &mut E, src: &str) -> Result<i64, String> {
-    let (toks, starts) = lex(src)?;
+    let (toks, starts) = lex(env, src);
     if toks.is_empty() {
         return Ok(0);
     }
     let mut p = P { toks, starts, pos: 0, env, src };
     let v = p.comma(true)?;
     if p.pos < p.toks.len() {
-        let t = p.rest(p.pos);
-        return p.err(&format!("syntax error in expression (error token is \"{t}\")"));
+        return p.stray("syntax error in expression");
     }
     Ok(v)
 }
@@ -442,10 +640,16 @@ mod tests {
 
     struct E(HashMap<String, String>, u32);
     impl ArithEnv for E {
-        fn get_var(&mut self, n: &str, _i: Option<i64>) -> Option<String> {
+        fn get_var(&mut self, n: &str, _i: Option<&Index>) -> Option<String> {
             self.0.get(n).cloned()
         }
-        fn set_var(&mut self, n: &str, _i: Option<i64>, v: i64) -> Result<(), String> {
+        fn is_assoc(&self, _n: &str) -> bool {
+            false
+        }
+        fn expand_index(&mut self, t: &str) -> Result<String, String> {
+            Ok(t.into())
+        }
+        fn set_var(&mut self, n: &str, _i: Option<&Index>, v: i64) -> Result<(), String> {
             self.0.insert(n.into(), v.to_string());
             Ok(())
         }

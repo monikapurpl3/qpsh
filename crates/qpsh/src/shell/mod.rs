@@ -7,6 +7,7 @@ pub mod complete;
 pub mod exec;
 pub mod expand;
 pub mod histexp;
+pub mod input;
 pub mod io;
 pub mod gnuld;
 pub mod lookup;

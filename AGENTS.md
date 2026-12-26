@@ -73,7 +73,7 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   only the tool's own speed counts. Small calls mostly measure MSYS2's process
   start: don't quote them as a tool's speed.
 * `python -I bench/fuzz.py --help` gives `sort`, `sed`, `grep` or `awk` random input
-  and options and compares it with the reference, MSYS2's or a Linux PC's over
+  and options, or the shell random scripts, and compares it with the reference, MSYS2's or a Linux PC's over
   ssh. `python -I bench/fuzzfiles.py` checks `tar` and the compressors against
   Python's, damaged and hostile archives included. Speed tests don't find wrong
   output: run these after changing how a tool works.

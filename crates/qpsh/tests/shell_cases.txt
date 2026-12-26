@@ -2822,3 +2822,1301 @@ kill 143: 0
 bye
 trap 124: 0
 [exit 0]
+
+=== pid-own
+--- script
+# Every script has its own $$, also those that run inside qpsh.
+bash -c 'echo $$ > a'; sh -c 'echo $$ > b'; echo $$ > c; cat a b c | sort -u | wc -l | tr -d ' '
+printf 'all: 1 2 3 4\n1 2 3 4: ; @echo $$$$\n' > m.mk
+make -s -j4 -f m.mk | sort -u | wc -l | tr -d ' '
+bash -c 'echo $PPID' > p; [ $(cat p) = $$ ] && echo parent
+(echo $$ > s); [ $(cat s) = $$ ] && echo same
+bash -c 'echo $$ > j' & wait $!; [ $(cat j) = $! ] && echo job
+--- expect
+3
+4
+parent
+same
+job
+[exit 0]
+
+=== path-relative
+--- script
+mkdir -p bin sub/bin; printf '#!/bin/sh\necho one\n' > bin/mine; printf '#!/bin/sh\necho two\n' > sub/bin/mine; chmod +x bin/mine sub/bin/mine
+PATH=bin:$PATH; mine; type -t mine; cd sub; hash -r; mine; cd bin; hash -r; mine 2>/dev/null; echo $?
+cd ../..; PATH=.:$PATH; cp bin/mine here; here; cd sub; here 2>/dev/null; echo $?
+--- expect
+one
+file
+two
+127
+one
+127
+[exit 0]
+
+=== cd-more
+--- script
+mkdir -p a/b cdp/zz; d=$PWD; s() { echo "${PWD#$d}"; }
+cd nope/..; echo $?; cd a b; echo $?; cd -x; echo $?
+cd a/b; cd -P ../..; s; cd ''; echo $?; cd -- a; s; cd ..; cd -L -P a; s; cd "$d"
+CDPATH=cdp; cd zz >out; [ -s out ] || [ -s "$d/out" ] && echo printed; s; cd "$d"; CDPATH=cdp:; cd zz >/dev/null; s; cd "$d"
+unset CDPATH OLDPWD; cd -; echo $?; (unset HOME; cd); echo $?
+--- expect
+case.sh: line 2: cd: nope/..: No such file or directory
+1
+case.sh: line 2: cd: too many arguments
+1
+case.sh: line 2: cd: -x: invalid option
+cd: usage: cd [-L|[-P [-e]] [-@]] [dir]
+2
+
+0
+/a
+/a
+printed
+/cdp/zz
+/cdp/zz
+case.sh: line 5: cd: OLDPWD not set
+1
+case.sh: line 5: cd: HOME not set
+1
+[exit 0]
+
+=== pushd-popd
+--- script
+d=$PWD; export HOME=$d; mkdir 1 2 3 4
+pushd 1; pushd ../2; pushd ../3; pushd ../4; pushd +1; pushd +3; pushd -0; pushd -1
+pushd +5; echo $?; pushd -9; echo $?; pushd; popd +1; popd -0; popd +7; echo $?; popd -n; dirs
+pushd -n ../4 >/dev/null; popd +0; popd; popd; popd; echo $?; pushd; echo $?; pushd nope; echo $?; pushd a b; echo $?
+cd "$d"; pushd 1 >/dev/null; dirs -v; dirs -p; dirs +1; dirs -0; dirs +4; echo $?; dirs a; echo $?; dirs -c; dirs; popd +1; echo $?
+--- expect
+~/1 ~
+~/2 ~/1 ~
+~/3 ~/2 ~/1 ~
+~/4 ~/3 ~/2 ~/1 ~
+~/3 ~/2 ~/1 ~ ~/4
+~ ~/4 ~/3 ~/2 ~/1
+~/1 ~ ~/4 ~/3 ~/2
+~/3 ~/2 ~/1 ~ ~/4
+case.sh: line 3: pushd: +5: directory stack index out of range
+1
+case.sh: line 3: pushd: -9: directory stack index out of range
+1
+~/2 ~/3 ~/1 ~ ~/4
+~/2 ~/1 ~ ~/4
+~/2 ~/1 ~
+case.sh: line 3: popd: +7: directory stack index out of range
+1
+~/2 ~
+~/2 ~
+~/4 ~
+~
+case.sh: line 4: popd: directory stack empty
+case.sh: line 4: popd: directory stack empty
+1
+case.sh: line 4: pushd: no other directory
+1
+case.sh: line 4: pushd: nope: No such file or directory
+1
+case.sh: line 4: pushd: too many arguments
+1
+ 0  ~/1
+ 1  ~
+~/1
+~
+~
+~
+case.sh: line 5: dirs: 4: directory stack index out of range
+1
+case.sh: line 5: dirs: a: invalid option
+dirs: usage: dirs [-clpv] [+N] [-N]
+2
+~/1
+case.sh: line 5: popd: directory stack empty
+1
+[exit 0]
+
+=== trap-kill-more
+--- script
+trap 'echo t' TERM INT EXIT HUP ERR; trap; trap -p INT; (trap -p TERM); (trap 'x' USR1; trap); trap - ERR HUP TERM INT EXIT
+kill -l 9 TERM SIGINT 134 0 EXIT; echo $?; kill -l 128; echo $?; kill -l foo; echo $?; kill -l 35 63 64 50 49
+kill -9999 $$; echo $?; kill -foo $$; echo $?
+trap 'echo got' USR1; kill -USR1 $$; echo "after $?"; bash -c 'trap "echo in" USR1; kill -USR1 $$; echo x$?'; bash -c 'kill -USR1 '$$; echo "after $?"
+bash -c 'kill -CHLD $$; echo yes'; echo "st $?"; trap - USR1
+trap 'x' FOO; echo $?; trap x; echo $?; trap '' 2; trap; trap 2; trap
+--- expect
+trap -- 'echo t' EXIT
+trap -- 'echo t' SIGHUP
+trap -- 'echo t' SIGINT
+trap -- 'echo t' SIGTERM
+trap -- 'echo t' ERR
+trap -- 'echo t' SIGINT
+trap -- 'echo t' SIGTERM
+trap -- 'x' SIGUSR1
+KILL
+15
+2
+ABRT
+EXIT
+0
+0
+case.sh: line 2: kill: 128: invalid signal specification
+1
+case.sh: line 2: kill: foo: invalid signal specification
+1
+RTMIN+1
+RTMAX-1
+RTMAX
+RTMAX-14
+RTMIN+15
+case.sh: line 3: kill: 9999: invalid signal specification
+1
+case.sh: line 3: kill: foo: invalid signal specification
+1
+got
+after 0
+in
+x0
+got
+after 0
+yes
+st 0
+case.sh: line 6: trap: FOO: invalid signal specification
+1
+trap: usage: trap [-lp] [[arg] signal_spec ...]
+2
+trap -- '' SIGINT
+[exit 0]
+
+=== kill-script
+--- script
+# kill reaches the script that $! names, not only the job around it, and at once.
+T() { local a=$t0 b=${EPOCHREALTIME/./}; if ((b - a > 1300000)); then echo slow; else echo fast; fi; t0=${EPOCHREALTIME/./}; }; t0=${EPOCHREALTIME/./}
+exec 2>/dev/null
+bash -c 'trap "echo no" INT; sleep 1.5; echo yes' & p=$!; sleep 0.2; kill -INT $p; wait $p; echo "int $?"; T
+bash -c 'sleep 1.5; echo no' & p=$!; sleep 0.2; kill $p; wait $p; echo "term $?"; T
+bash -c 'trap "" TERM; sleep 1.5; echo yes' & p=$!; sleep 0.2; kill $p; wait $p; echo "ignored $?"; T
+echo 'echo $$ > pid; sleep 1.5; echo no' > x.sh; (sleep 0.3; kill $(cat pid)) & bash x.sh; echo "script $?"; T
+bash -c 'while :; do :; done' & p=$!; sleep 0.2; kill $p; wait $p; echo "loop $?"; T
+bash -c 'sleep 1.5 | cat; echo no' & p=$!; sleep 0.2; kill $p; wait $p; echo "pipe $?"; T
+bash -c 'trap "echo bye" EXIT; sleep 1.5; echo no' & p=$!; sleep 0.2; kill $p; wait $p; echo "exit $?"; T
+bash -c '(sleep 0.2; kill $$) & while :; do sleep 0.1; done'; echo "self $?"; T
+bash -c 'trap "echo T" TERM; (sleep 0.2; kill $$) & sleep 0.4; echo go; (echo on)'; echo "trap $?"
+printf 'trap "echo usr" USR1; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo end\n' > s.sh; bash s.sh & p=$!; sleep 0.15; kill -USR1 $p; wait $p; echo "usr $?"
+printf 'trap "echo usr; exit 3" USR1; while :; do sleep 0.05; done\n' > s2.sh; bash s2.sh & p=$!; sleep 0.15; kill -USR1 $p; wait $p; echo "usr $?"
+--- expect
+yes
+int 0
+slow
+term 143
+fast
+yes
+ignored 0
+slow
+script 143
+fast
+loop 143
+fast
+pipe 143
+fast
+bye
+exit 143
+fast
+self 143
+fast
+T
+go
+on
+trap 0
+usr
+end
+usr 0
+usr
+usr 3
+[exit 0]
+
+=== wait-n
+--- script
+(sleep 0.05; exit 4) & a=$!; (sleep 0.4; exit 5) & b=$!; wait -n $b $a; echo $?; wait -n $b; echo $?
+(sleep 0.1; exit 3) & wait -n -p v; echo "$? $([ $v = $! ] && echo same)"; wait -n -p v; echo "$? [${v-unset}]"
+(exit 6) & p=$!; wait $p; echo $?; wait $p; echo $?; (exit 7) & p=$!; wait -n; echo $?; wait $p; echo $?
+(exit 5) & p=$!; sleep 0.2; jobs >/dev/null; wait $p; echo $?
+(exit 8) & p=$!; (wait $p 2>/dev/null; echo in $?); wait $p; echo $?
+wait -n zz; echo $?; wait %9; echo $?; wait zzz; echo $?; wait -p 1x; echo $?
+exec -a FOO bash -c 'echo $0'
+--- expect
+4
+5
+3 same
+127 [unset]
+6
+6
+7
+7
+5
+in 127
+8
+case.sh: line 6: wait: zz: no such job
+127
+case.sh: line 6: wait: %9: no such job
+127
+case.sh: line 6: wait: `zzz': not a pid or valid job spec
+1
+case.sh: line 6: wait: `1x': not a valid identifier
+1
+FOO
+[exit 0]
+
+=== type-more
+--- script
+f() { :; }; type f cd if nosuch; echo $?; type -t f cd if nosuch; echo $?; type -p cd; echo $?; type -f f; echo $?; type -at f
+f2() { echo hi; }; command -v f2; command -V f2; type -tz x; echo $?; type; echo $?
+hash nosuch; echo $?; hash -t nosuch; echo $?; declare -p nosuch; echo $?
+--- expect
+f is a function
+f () 
+{ 
+    :
+}
+cd is a shell builtin
+if is a shell keyword
+case.sh: line 1: type: nosuch: not found
+1
+function
+builtin
+keyword
+1
+0
+case.sh: line 1: type: f: not found
+1
+function
+f2
+f2 is a function
+f2 () 
+{ 
+    echo hi
+}
+case.sh: line 2: type: -z: invalid option
+type: usage: type [-afptP] name [name ...]
+2
+0
+case.sh: line 3: hash: nosuch: not found
+1
+case.sh: line 3: hash: nosuch: not found
+1
+case.sh: line 3: declare: nosuch: not found
+1
+[exit 0]
+
+=== unset-scopes
+--- script
+v=g; f() { local v=l; g; echo "f=$v"; }; g() { unset v; echo "g=${v-unset}"; }; f; echo "$v"
+h() { unset v; echo "h=${v-unset}"; }; v=x h; echo "$v"
+k() { local v; echo "k=${v-unset}"; v=2; echo $v; }; v=t k; echo $v
+k2() { local v; unset v; echo "k2=${v-unset}"; unset v; echo "k2=${v-unset}"; }; k2; echo $v
+k3() { v=changed; }; v=tmp k3; echo $v; v=tmp eval 'unset v; echo ${v-unset}'; echo $v
+r() { local a=$1; if [ $1 -gt 0 ]; then r $(($1-1)); fi; echo "r$1=$a"; unset a; echo "${a-un}"; }; r 2
+w() { local a=1; w2; echo "w=${a-un}"; }; w2() { unset a; unset a; echo "w2=${a-un}"; }; a=0; w; echo "${a-un}"
+--- expect
+g=g
+f=g
+g
+h=g
+g
+k=t
+2
+g
+k2=unset
+k2=unset
+g
+g
+g
+g
+r0=0
+un
+r1=1
+un
+r2=2
+un
+w2=un
+w=un
+un
+[exit 0]
+
+=== subscripts-once
+--- script
+a=(); a[5&3]=x; a[1|4]=y; a[(1+2)*3]=z; declare -p a
+i=0; b=([100+i++]=a [100+i++]=b); declare -p b; echo $i; b[i++]=c; echo $i
+n0=1; for ((j=1;j<200;j++)); do eval "n$j=n$((j-1))"; done; echo $((n199)); a=(1 2 3); a[1 + 1]=5; echo ${a[@]}
+--- expect
+declare -a a=([1]="x" [5]="y" [9]="z")
+declare -a b=([100]="a" [101]="b")
+2
+3
+1
+1 2 5
+[exit 0]
+
+=== params-more
+--- script
+set -- a b c; echo ${##} ${###} ${####} ${##2} ${#%3} ${#-x}; set -- 1 2 3 4 5 6 7 8 9 10 11 12; echo ${##} ${###1} ${##1} ${#%2}
+a/b() { echo slash $1; }; a/b 1
+for e in '${v/x/y}' '${v:1:2}' '${v@Q}' '${v#a}' '${v^}' '${#v}' '${v:-d}'; do bash -uc "echo $e"; echo $?; done
+bash -uc 'v=(); echo "${v[@]/x/y}" "${v[*]:1}" "${@:1}" "${*#a}"'; echo $?
+ref='e[@]'; e=("" ""); echo "[${!ref:-set}]" "[${!ref-set}]" "[${!ref:+set}]"
+IFS=x; set -- "" a "" b ""; printf '<%s>' $@; echo; printf '<%s>' $*; echo; unset IFS; printf '<%s>' $*; echo
+declare -ir ro=5; declare -a ar=(1 2); echo ${ro@A} "${ro@a}"; echo ${ar[@]@A}; echo ${ar[@]@K}; echo ${ar[@]@k}; echo "${ar[@]@Q}"
+touch a1 a2 b1; GLOBIGNORE='a[[:digit:]]:zz'; echo ?1 ?2
+--- expect
+1 3 3 3 3
+2 2 2 1
+slash 1
+bash: line 1: v: unbound variable
+127
+bash: line 1: v: unbound variable
+127
+bash: line 1: v: unbound variable
+127
+bash: line 1: v: unbound variable
+127
+bash: line 1: v: unbound variable
+127
+bash: line 1: v: unbound variable
+127
+d
+0
+ 
+0
+[ ] [ ] [set]
+<><a><><b>
+<><a><><b>
+<a><b>
+declare -ir ro='5' ir
+declare -a ar=([0]="1" [1]="2")
+0 "1" 1 "2"
+0 1 1 2
+'1' '2'
+b1 ?2
+[exit 0]
+
+=== debug-trap
+--- script
+trap 'echo "D:$BASH_COMMAND"' DEBUG
+for i in 1 2; do echo $i; done; case x in x) echo c;; esac; ((1+1)); [[ a = a ]]; f() { echo in; }; f; while false; do :; done; x=1; { echo grp; }; trap - DEBUG
+trap 'echo "D:$LINENO"' DEBUG
+case x in
+  x)
+    echo two
+    ;;
+esac
+for ((i = 0; i < 1; i++)); do
+  echo $i
+done
+trap - DEBUG
+trap 'echo "E:$LINENO:$?"' ERR; false; false | true
+true |
+  false
+{ :; } > /nonexistent/x
+echo > /nonexistent/x
+f() { false; }; f; x=$(false); ((0))
+--- expect
+D:for i in 1 2
+D:echo $i
+1
+D:for i in 1 2
+D:echo $i
+2
+D:case x in 
+D:echo c
+c
+D:((1+1))
+D:[[ a = a ]]
+D:f
+in
+D:false
+D:x=1
+D:echo grp
+grp
+D:trap - DEBUG
+D:4
+D:6
+two
+D:9
+D:9
+D:10
+0
+D:9
+D:9
+D:12
+E:13:1
+E:15:1
+case.sh: line 16: /nonexistent/x: No such file or directory
+E:15:1
+case.sh: line 17: /nonexistent/x: No such file or directory
+E:17:1
+E:18:1
+E:18:1
+E:18:1
+[exit 1]
+
+=== tz-names
+--- script
+for z in UTC Japan EST5EDT Asia/Kolkata America/New_York Europe/Zagreb Etc/GMT+5 :America/Sao_Paulo No/Such; do TZ=$z printf '%(%F %H:%M %Z %z)T\n' 1720000000; TZ=$z date -d @1700000000 '+%F %H:%M %Z %z'; done
+TZ=America/New_York awk 'BEGIN { print strftime("%F %H:%M %Z", 1720000000) }'
+TZ=Australia/Sydney date -d '2024-01-15 12:00' '+%s %Z'; TZ=UTC date -d 'TZ="America/Los_Angeles" 2024-07-01 09:00' '+%F %T'
+TZ=Europe/London date -d @0 '+%H:%M'
+--- expect
+2024-07-03 09:46 UTC +0000
+2023-11-14 22:13 UTC +0000
+2024-07-03 18:46 JST +0900
+2023-11-15 07:13 JST +0900
+2024-07-03 05:46 EDT -0400
+2023-11-14 17:13 EST -0500
+2024-07-03 15:16 IST +0530
+2023-11-15 03:43 IST +0530
+2024-07-03 05:46 EDT -0400
+2023-11-14 17:13 EST -0500
+2024-07-03 11:46 CEST +0200
+2023-11-14 23:13 CET +0100
+2024-07-03 04:46 -05 -0500
+2023-11-14 17:13 -05 -0500
+2024-07-03 06:46 -03 -0300
+2023-11-14 19:13 -03 -0300
+2024-07-03 09:46  +0000
+2023-11-14 22:13  +0000
+2024-07-03 05:46 EDT
+1705280400 AEDT
+2024-07-01 16:00:00
+01:00
+[exit 0]
+
+=== links-test
+--- script
+ln -s nosuch dang; echo x > real; ln -s real good; : > empty; ln -s empty le
+for o in -e -f -d -L -h -r -s; do for f in dang good le; do test $o $f; printf '%s %s %s, ' $o $f $?; done; done; echo; [[ -e dang ]]; echo $?; [[ -s good ]]; echo $?; cat dang; echo $?
+--- expect
+-e dang 1, -e good 0, -e le 0, -f dang 1, -f good 0, -f le 0, -d dang 1, -d good 1, -d le 1, -L dang 0, -L good 0, -L le 0, -h dang 0, -h good 0, -h le 0, -r dang 1, -r good 0, -r le 0, -s dang 1, -s good 0, -s le 1, 
+1
+0
+cat: dang: No such file or directory
+1
+[exit 0]
+
+=== printf-numbers
+--- script
+printf '%d\n' 18446744073709551615 -18446744073709551616 0x1ffffffffffffffffffff 2>&1 | sort; printf '%u\n' 18446744073709551615 18446744073709551616 -18446744073709551615 -1 2>/dev/null; echo $?
+printf '%x\n' 99999999999999999999 -1 2>/dev/null; printf '%o\n' -5; printf 'a%zb' 42; echo "[$?]"; printf '%ld %lld %hd %jd %zd %td\n' 1 2 3 4 5 6
+printf 'a%yb%s\n' 42 2>/dev/null; echo "[$?]"; printf 'a%5' 2>/dev/null; echo "[$?]"
+printf '%yb' 42; printf '%5'; printf '%d' 12abc >/dev/null; printf '%d' 08 >/dev/null; printf '%d' 0xg >/dev/null; printf '%f' x >/dev/null
+printf '%c%c' abc | od -An -c | tr -s ' '; printf -v; echo $?; printf -x a; echo $?; printf -- '-%s\n' a; printf '%10.5(%Y-%m-%d)T|\n' 0
+--- expect
+-9223372036854775808
+9223372036854775807
+9223372036854775807
+case.sh: line 1: printf: warning: -18446744073709551616: Numerical result out of range
+case.sh: line 1: printf: warning: 0x1ffffffffffffffffffff: Numerical result out of range
+case.sh: line 1: printf: warning: 18446744073709551615: Numerical result out of range
+18446744073709551615
+18446744073709551615
+1
+18446744073709551615
+0
+ffffffffffffffff
+ffffffffffffffff
+1777777777777777777773
+a42[0]
+1 2 3 4 5 6
+a[1]
+a[1]
+case.sh: line 4: printf: `y': invalid format character
+case.sh: line 4: printf: `%5': missing format character
+case.sh: line 4: printf: 12abc: invalid number
+case.sh: line 4: printf: 08: invalid octal number
+case.sh: line 4: printf: 0xg: invalid hex number
+case.sh: line 4: printf: x: invalid number
+ a \0
+case.sh: line 5: printf: -v: option requires an argument
+printf: usage: printf [-v var] format [arguments]
+2
+case.sh: line 5: printf: -x: invalid option
+printf: usage: printf [-v var] format [arguments]
+2
+-a
+     1970-|
+[exit 0]
+
+=== test-messages
+--- script
+[ a = b c ]; echo $?; [ a b ]; echo $?; [ a b c ]; echo $?; [ a -eq 1 ]; echo $?; [ 1 -eq '' ]; echo $?; [ a = b; echo $?
+test a b c d; echo $?; test 1 -eq 1 -a; echo $?; test '(' a = a; echo $?; test -y foo; echo $?; test a = a b = b; echo $?
+x=; [ $x = a ]; echo $?; x='a b'; [ $x = a ]; echo $?
+[ -a -a -a -a ]; echo $?; [ -a -a -a -a -a ]; echo $?; [ -a -a -a -a -a -a -a ]; echo $?; touch f; [ -n x -a -a f ]; echo $?; [ -a = -a ]; echo $?
+--- expect
+case.sh: line 1: [: too many arguments
+2
+case.sh: line 1: [: a: unary operator expected
+2
+case.sh: line 1: [: b: binary operator expected
+2
+case.sh: line 1: [: a: integer expression expected
+2
+case.sh: line 1: [: : integer expression expected
+2
+case.sh: line 1: [: missing `]'
+2
+case.sh: line 2: test: too many arguments
+2
+case.sh: line 2: test: argument expected
+2
+case.sh: line 2: test: `)' expected
+2
+case.sh: line 2: test: -y: unary operator expected
+2
+case.sh: line 2: test: too many arguments
+2
+case.sh: line 3: [: =: unary operator expected
+2
+case.sh: line 3: [: too many arguments
+2
+1
+1
+1
+0
+0
+[exit 0]
+
+=== bash-arith-errors
+--- script
+e() { ( eval "echo \$(( $1 ))" ); echo "= $?"; ( let "$1" ); echo "= $?"; ( (( $1 )) ); echo "= $?"; }
+e '1 / 0 + 2'; e '5 % (1-1)'; e '2 ** -1 + 3'; e '1 +'; e '1 2'; e '1 ? 2'; e '1 ? : 3'; e '09 + 1'; e '2#'; e '0#4'; e '65#1 + 1'; e '3 = 4'; e '1 + x = 4'; e '1 $ 2'; e '1.5'; e 'x.y'; e '*3'; e '3 *'; e '++'; e '7++'; e '--x=3'; e '1,'; e '!'
+x=010; y=' 5 '; echo $((x)) $((y)) $((010)); a=(1 2 3 4 5 6 7 8 9); echo ${a[010]} ${a[x]}
+i=5; echo $((i -= i--)) $i; i=5; echo $((i += i++)) $i; echo $((7++3)) $((7--3)) $((i++ +3)) $((i+++3)) $((- -3)) $((--3)); i=1; echo $((i ? 10 , 2 : 3)); echo $((1 ? 2 : i |= 5)); echo after
+v='a  b'; b='~'; echo $((v)); echo after; n=3; arr=(1 0); echo $((n /= arr[1])); echo after
+--- expect
+case.sh: line 1: 1 / 0 + 2 : division by 0 (error token is "0 + 2 ")
+= 1
+case.sh: line 1: let: 1 / 0 + 2: division by 0 (error token is "0 + 2")
+= 1
+case.sh: line 1: ((: 1 / 0 + 2 : division by 0 (error token is "0 + 2 ")
+= 1
+case.sh: line 1: 5 % (1-1) : division by 0 (error token is "(1-1) ")
+= 1
+case.sh: line 1: let: 5 % (1-1): division by 0 (error token is "(1-1)")
+= 1
+case.sh: line 1: ((: 5 % (1-1) : division by 0 (error token is "(1-1) ")
+= 1
+case.sh: line 1: 2 ** -1 + 3 : exponent less than 0 (error token is "+ 3 ")
+= 1
+case.sh: line 1: let: 2 ** -1 + 3: exponent less than 0 (error token is "+ 3")
+= 1
+case.sh: line 1: ((: 2 ** -1 + 3 : exponent less than 0 (error token is "+ 3 ")
+= 1
+case.sh: line 1: 1 + : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: let: 1 +: syntax error: operand expected (error token is "+")
+= 1
+case.sh: line 1: ((: 1 + : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: 1 2 : syntax error in expression (error token is "2 ")
+= 1
+case.sh: line 1: let: 1 2: syntax error in expression (error token is "2")
+= 1
+case.sh: line 1: ((: 1 2 : syntax error in expression (error token is "2 ")
+= 1
+case.sh: line 1: 1 ? 2 : `:' expected for conditional expression (error token is "2 ")
+= 1
+case.sh: line 1: let: 1 ? 2: `:' expected for conditional expression (error token is "2")
+= 1
+case.sh: line 1: ((: 1 ? 2 : `:' expected for conditional expression (error token is "2 ")
+= 1
+case.sh: line 1: 1 ? : 3 : expression expected (error token is ": 3 ")
+= 1
+case.sh: line 1: let: 1 ? : 3: expression expected (error token is ": 3")
+= 1
+case.sh: line 1: ((: 1 ? : 3 : expression expected (error token is ": 3 ")
+= 1
+case.sh: line 1: 09: value too great for base (error token is "09")
+= 1
+case.sh: line 1: let: 09: value too great for base (error token is "09")
+= 1
+case.sh: line 1: ((: 09: value too great for base (error token is "09")
+= 1
+case.sh: line 1: 2#: invalid integer constant (error token is "2#")
+= 1
+case.sh: line 1: let: 2#: invalid integer constant (error token is "2#")
+= 1
+case.sh: line 1: ((: 2#: invalid integer constant (error token is "2#")
+= 1
+case.sh: line 1: 0#4: invalid number (error token is "0#4")
+= 1
+case.sh: line 1: let: 0#4: invalid number (error token is "0#4")
+= 1
+case.sh: line 1: ((: 0#4: invalid number (error token is "0#4")
+= 1
+case.sh: line 1: 65#1: invalid arithmetic base (error token is "65#1")
+= 1
+case.sh: line 1: let: 65#1: invalid arithmetic base (error token is "65#1")
+= 1
+case.sh: line 1: ((: 65#1: invalid arithmetic base (error token is "65#1")
+= 1
+case.sh: line 1: 3 = 4 : attempted assignment to non-variable (error token is "= 4 ")
+= 1
+case.sh: line 1: let: 3 = 4: attempted assignment to non-variable (error token is "= 4")
+= 1
+case.sh: line 1: ((: 3 = 4 : attempted assignment to non-variable (error token is "= 4 ")
+= 1
+case.sh: line 1: 1 + x = 4 : attempted assignment to non-variable (error token is "= 4 ")
+= 1
+case.sh: line 1: let: 1 + x = 4: attempted assignment to non-variable (error token is "= 4")
+= 1
+case.sh: line 1: ((: 1 + x = 4 : attempted assignment to non-variable (error token is "= 4 ")
+= 1
+case.sh: line 1: 1 $ 2 : syntax error: invalid arithmetic operator (error token is "$ 2 ")
+= 1
+case.sh: line 1: let: 1 $ 2: syntax error: invalid arithmetic operator (error token is "$ 2")
+= 1
+case.sh: line 1: ((: 1 $ 2 : syntax error: invalid arithmetic operator (error token is "$ 2 ")
+= 1
+case.sh: line 1: 1.5 : syntax error: invalid arithmetic operator (error token is ".5 ")
+= 1
+case.sh: line 1: let: 1.5: syntax error: invalid arithmetic operator (error token is ".5")
+= 1
+case.sh: line 1: ((: 1.5 : syntax error: invalid arithmetic operator (error token is ".5 ")
+= 1
+case.sh: line 1: x.y : syntax error: invalid arithmetic operator (error token is ".y ")
+= 1
+case.sh: line 1: let: x.y: syntax error: invalid arithmetic operator (error token is ".y")
+= 1
+case.sh: line 1: ((: x.y : syntax error: invalid arithmetic operator (error token is ".y ")
+= 1
+case.sh: line 1: *3 : syntax error: operand expected (error token is "*3 ")
+= 1
+case.sh: line 1: let: *3: syntax error: operand expected (error token is "*3")
+= 1
+case.sh: line 1: ((: *3 : syntax error: operand expected (error token is "*3 ")
+= 1
+case.sh: line 1: 3 * : syntax error: operand expected (error token is "* ")
+= 1
+case.sh: line 1: let: 3 *: syntax error: operand expected (error token is "*")
+= 1
+case.sh: line 1: ((: 3 * : syntax error: operand expected (error token is "* ")
+= 1
+case.sh: line 1: ++ : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: let: ++: syntax error: operand expected (error token is "+")
+= 1
+case.sh: line 1: ((: ++ : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: 7++ : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: let: 7++: syntax error: operand expected (error token is "+")
+= 1
+case.sh: line 1: ((: 7++ : syntax error: operand expected (error token is "+ ")
+= 1
+case.sh: line 1: --x=3 : attempted assignment to non-variable (error token is "=3 ")
+= 1
+case.sh: line 1: let: --x=3: attempted assignment to non-variable (error token is "=3")
+= 1
+case.sh: line 1: ((: --x=3 : attempted assignment to non-variable (error token is "=3 ")
+= 1
+case.sh: line 1: 1, : syntax error: operand expected (error token is ", ")
+= 1
+case.sh: line 1: let: 1,: syntax error: operand expected (error token is ",")
+= 1
+case.sh: line 1: ((: 1, : syntax error: operand expected (error token is ", ")
+= 1
+case.sh: line 1: ! : syntax error: operand expected (error token is "! ")
+= 1
+case.sh: line 1: let: !: syntax error: operand expected (error token is "!")
+= 1
+case.sh: line 1: ((: ! : syntax error: operand expected (error token is "! ")
+= 1
+8 5 8
+9 9
+0 0
+10 10
+10 10 13 14 3 3
+2
+case.sh: line 4: 1 ? 2 : i |= 5: attempted assignment to non-variable (error token is "|= 5")
+case.sh: line 5: ~: syntax error: operand expected (error token is "~")
+[exit 1]
+
+=== bash-subscript-errors
+--- script
+declare -A m=([k]=1); b=
+echo "${m[$b]}" a; echo "$?"
+echo "x${#m[$b]}"; echo no
+echo "${m[$b]-dflt}"; echo "${m[$b]:-dflt}"; echo ${m[$b]+set}
+m[$b]=1; echo "after $?"
+m[""]=1; echo "after $?"
+echo "${m['']}"; echo "$?"
+unset "m[$b]"; echo $?
+[[ -v m[$b] ]]; echo $?
+arr=(1 2); echo "${arr[$b]}"; echo "$?"
+echo "x${#arr[$b]}"; echo "${arr[$b]-d}"
+arr[$b]=3; echo $?; declare -p arr
+arr[""]=3; echo $?
+echo "${arr[-5]}"; echo $?
+arr[-5]=1; echo $?
+echo ${#arr[-5]}; echo $?
+echo "${arr[-5]-dflt}" "${arr[-5]:+x}"; echo $?
+unset 'arr[-5]'; echo $?; unset 'arr[]'; echo $?
+echo "${arr[1 2]}"; echo $?
+echo "${arr[x y]-d}"; echo $?
+arr[1 2]=3; echo $?
+--- expect
+case.sh: line 2: m: bad array subscript
+ a
+0
+case.sh: line 3: $b]: bad array subscript
+case.sh: line 4: m: bad array subscript
+dflt
+case.sh: line 4: m: bad array subscript
+dflt
+case.sh: line 4: m: bad array subscript
+
+case.sh: line 5: m[$b]: bad array subscript
+case.sh: line 6: m[""]: bad array subscript
+case.sh: line 7: m: bad array subscript
+
+0
+0
+1
+1
+0
+x1
+1
+0
+declare -a arr=([0]="3" [1]="2")
+0
+case.sh: line 14: arr: bad array subscript
+
+0
+case.sh: line 15: arr[-5]: bad array subscript
+case.sh: line 16: -5]: bad array subscript
+case.sh: line 17: arr: bad array subscript
+case.sh: line 17: arr: bad array subscript
+dflt 
+0
+case.sh: line 18: unset: [-5]: bad array subscript
+1
+0
+case.sh: line 19: 1 2: syntax error in expression (error token is "2")
+case.sh: line 20: x y: syntax error in expression (error token is "y")
+case.sh: line 21: 1 2: syntax error in expression (error token is "2")
+[exit 1]
+
+=== bash-line-discarded
+--- script
+declare -A m=([k]=1 [@]=at ['*']=st); x=@; y='*'
+echo "${m[$x]}" "${m[$y]}" "${m["@"]}" "${m['*']}" "${#m[$x]}" "${m[$x]:-no}" "${m[$y]+set}"
+arr=(1 2 3); echo "${arr[$x]}"; echo "a$?"
+a[]=3; echo "b$?"
+a[ ]=3; echo "c$?"
+echo $((a[ ]))
+x=1; x+=$((1/0)); echo "d$?"
+echo "$(echo $((1/0)))"; echo "e$?"
+cat <<< $((1/0)); echo "f$?"
+/bin/cat <<< $((1/0)); echo "f$?"
+read x <<< $((1/0)); echo "g$?"
+{ :; } <<< $((1/0)); echo "h$?"
+: > $((1/0)); echo "i$?"
+for i in $((1/0)); do :; done; echo "j$?"
+case $((1/0)) in *) ;; esac; echo "k$?"
+[[ $((1/0)) == 1 ]]; echo "l$?"
+[[ 1/0 -eq 1 ]]; echo "m$?"
+[[ ! 1/0 -eq 1 ]]; echo "n$?"
+[[ 1/0 -eq 1 || 1 -eq 1 ]]; echo "o$?"
+if [[ $((1/0)) == 1 ]]; then echo t; else echo e; fi; echo "p$?"
+f() { echo in; echo $((1/0)); echo "q$?"; }; f; echo "r$?"
+f; echo "s$?"
+(echo $((1/0)); echo "t$?"); echo "u$?"
+echo $((1/0)) | cat; echo "v$?"
+x=$(echo $((1/0)); echo "w$?"); echo "x$? $x"
+eval 'echo $((1/0)); echo y'; echo "z$?"
+while true; do echo $((1/0)); break; done; echo "A$?"
+let 1/0; echo "B$?"; ((1/0)); echo "C$?"
+for ((i=1/0;;)); do :; done; echo "D$?"
+echo ${x:1/0}; echo "E$?"
+echo ${arr[1/0]}; echo "F$?"
+arr[1/0]=1; echo "G$?"
+unset "arr[1/0]"; echo "H$?"
+echo {1..3}$((1/0)) || echo I; echo "J$?"
+$((1/0)) || echo K; echo "L$?"
+! echo $((1/0)); echo "M$?"
+trap 'echo ERR' ERR; echo $((1/0)); echo "N$?"
+trap - ERR
+x=$(echo a; echo ${x@Z}; echo b); echo "O$? $x"; (echo ${#+}); echo "P$?"; (echo ${1abc}); echo "Q$?"; eval "echo \${1abc}; echo z"; echo $?
+echo after
+--- expect
+at st at st 2 at set
+case.sh: line 3: @: syntax error: operand expected (error token is "@")
+case.sh: line 4: a[]: bad array subscript
+c0
+3
+case.sh: line 7: 1/0: division by 0 (error token is "0")
+case.sh: line 8: 1/0: division by 0 (error token is "0")
+
+e0
+case.sh: line 9: 1/0: division by 0 (error token is "0")
+f1
+case.sh: line 10: 1/0: division by 0 (error token is "0")
+f1
+case.sh: line 11: 1/0: division by 0 (error token is "0")
+case.sh: line 12: 1/0: division by 0 (error token is "0")
+case.sh: line 13: 1/0: division by 0 (error token is "0")
+case.sh: line 14: 1/0: division by 0 (error token is "0")
+case.sh: line 15: 1/0: division by 0 (error token is "0")
+case.sh: line 16: 1/0: division by 0 (error token is "0")
+case.sh: line 17: [[: 1/0: division by 0 (error token is "0")
+m1
+case.sh: line 18: [[: 1/0: division by 0 (error token is "0")
+n0
+case.sh: line 19: [[: 1/0: division by 0 (error token is "0")
+o0
+case.sh: line 20: 1/0: division by 0 (error token is "0")
+in
+case.sh: line 21: 1/0: division by 0 (error token is "0")
+in
+case.sh: line 21: 1/0: division by 0 (error token is "0")
+case.sh: line 23: 1/0: division by 0 (error token is "0")
+u1
+case.sh: line 24: 1/0: division by 0 (error token is "0")
+v0
+case.sh: line 25: 1/0: division by 0 (error token is "0")
+x1 
+case.sh: line 26: 1/0: division by 0 (error token is "0")
+z1
+case.sh: line 27: 1/0: division by 0 (error token is "0")
+case.sh: line 28: let: 1/0: division by 0 (error token is "0")
+B1
+case.sh: line 28: ((: 1/0: division by 0 (error token is "0")
+C1
+case.sh: line 29: ((: i=1/0: division by 0 (error token is "0")
+D1
+case.sh: line 30: x: 1/0: division by 0 (error token is "0")
+case.sh: line 31: 1/0: division by 0 (error token is "0")
+case.sh: line 32: 1/0: division by 0 (error token is "0")
+case.sh: line 33: 1/0: division by 0 (error token is "0")
+case.sh: line 34: 1/0: division by 0 (error token is "0")
+case.sh: line 35: 1/0: division by 0 (error token is "0")
+case.sh: line 36: 1/0: division by 0 (error token is "0")
+case.sh: line 37: 1/0: division by 0 (error token is "0")
+case.sh: line 39: ${x@Z}: bad substitution
+O1 a
+case.sh: line 39: ${#+}: bad substitution
+P1
+case.sh: line 39: ${1abc}: bad substitution
+Q1
+case.sh: line 39: ${1abc}: bad substitution
+1
+after
+[exit 0]
+
+=== bash-declared-words
+--- script
+set -- a "b c"; echo "${@@A}" "${*@A}" "${1@A}." "${1@a}." "${@@a}." ${#@Q}; for i in "${@@A}"; do echo "<$i>"; done; for i in ${@@A}; do echo "<$i>"; done
+local() { echo f; }; declare v=$*; echo "$v"; w=$*; declare -x v2=$@ v3="$@"; echo "$v2|$v3"; export v4=$*; echo "$v4" ; g() { unset -f local; local z=$* y="$@"; echo "$z|$y"; }; unset -f local; g 1 '2  3'
+readonly r1=$*; echo "$r1"; alias q=$*; alias q; declare k={1,2}; echo $k; declare "k2"=$*; echo "$k2"; c=declare; $c k3=$*; echo "$k3"; command declare k4=$*; echo "$k4"; builtin declare k5=$*; echo "$k5"; eval k6=$*; echo "$k6"; declare k7[1]=$*; echo "${k7[1]}"; declare -a k8=($*); echo "${#k8[@]}"
+printf '%q ' 'a,b' 'a{b' 'a}' 'a=b' '~a' 'a~' '#a' 'a#' '' 'a:b' '%' '@' '+' 'é' $'\001' $'a\nb'; echo; printf '%q\n' 'a b,c'; echo "${v@Q}"
+--- expect
+set -- 'a' 'b c' set -- 'a' 'b c' . .  . '2'
+<set>
+<-->
+<'a'>
+<'b c'>
+<set>
+<-->
+<'a'>
+<'b>
+<c'>
+a b c
+a b c|a b c
+a b c
+1 2  3|1 2  3
+a b c
+alias q='a b c'
+2
+a
+a
+a
+a
+case.sh: line 3: b: command not found
+
+a b c
+3
+a\,b a\{b a\} a=b \~a a~ \#a a# '' a:b % @ + é $'\001' $'a\nb' 
+a\ b\,c
+'a b c'
+[exit 0]
+
+=== bash-redirects-before-assignments
+--- script
+{ echo a
+echo b; } > /nonexist/x
+
+(echo) > /nonexist/x
+if true; then :; fi <<< $((1/0))
+if true
+then :
+fi > /nonexist/z
+for i in 1; do :; done >&$nope
+f() { :; } > /nonexist/q
+f
+--- expect
+case.sh: line 2: /nonexist/x: No such file or directory
+case.sh: line 4: /nonexist/x: No such file or directory
+case.sh: line 5: 1/0: division by 0 (error token is "0")
+case.sh: line 8: /nonexist/z: No such file or directory
+case.sh: line 9: $nope: ambiguous redirect
+case.sh: line 10: /nonexist/q: No such file or directory
+[exit 1]
+
+=== bash-replacement-ampersand
+--- script
+x=abc; echo ${x/b/[&]} ${x/b/[\&]} ${x/b/"[&]"} "${x/b/[&]}" "${x/b/[\&]}" "${x//[ac]/<&&>}" ${x/#a/&&} ${x/%c/&&} "${x/#/&-}" "${x/%/-&}"; r='[&]'; echo ${x/b/$r} "${x/b/"$r"}" ${x/b/\\&}; shopt -u patsub_replacement; echo ${x/b/[&]} ${x/b/\&}; shopt -s patsub_replacement; echo ${x//?/&.} ${x/z/&} ${x/b/'&'}
+--- expect
+a[b]c a[&]c a[&]c a[b]c a[&]c <aa>b<cc> aabc abcc -abc abc-
+a[b]c a[&]c a\bc
+a[&]c a&c
+a.b.c. abc a&c
+[exit 0]
+
+=== bash-quotes-in-values
+--- script
+x=1; echo "${x:+"\p"}" "${x:+\p}" "${x:+"\'a"}" "${x:+"a b"  c}" "${x:+"\$x \\ \" \a"}" "${x:+a"\*"b}" "${x:+\'}" "${x:+\}}" "${x:+"\}"}"
+echo "${x:+\"a\"}" "${x:+"$x '$x' "'$x'}" "${x:+'"$x"'}" "${x#"\1"}" "${x/"1"/"\p"}"
+y='a*b'; echo "${y//\\*/}" "${y//\*/}" "${y//"*"/\\}" "${y//'*'/'x'}"; y=a/b; echo "${y//\\//}" "${y//\//}" "${y//"/"/|}"
+x="a'b"; echo "${x:-'}"; echo "${x#'a'}" "${x+it's}"; echo 'k'
+unset x; echo "${x:-a 'b $((1+1)) "c" }' d}"
+set -o posix
+echo "foo ${IFS+'bar} baz" "${IFS+'}'z}"
+--- expect
+p \p 'a a b  c $x \ " a a*b \' } }
+"a" 1 '1' '1' '1' 1 \p
+a*b ab a\b axb
+a/b ab a|b
+a'b
+k
+a 'b 2 c }' d
+foo 'bar baz ''z}
+[exit 0]
+
+=== bash-references
+--- script
+g() { typeset -n v=$1; v=inside; }; v=global; g v 2>/dev/null; echo "$v"; typeset -n r=v; typeset -n r=w; w=W; echo $r; typeset -n r; declare -n; typeset +n r=other; declare -p r w v
+bar=one; typeset -n foo=bar; foo=two printf "%s " $foo; foo=two eval 'echo $foo'; echo $bar; declare -n q; q=bar; echo $q; q=5; echo $bar; for q in bar w; do echo "$q"; done; unset -n q; declare -n q=arr; q[2]=x; declare -p arr; unset q; declare -p arr; declare -n q=arr[1]; q=7; echo ${arr[1]} $q; h() { local -n a=$1; a+=(new); echo ${#a[@]} ${!a}; }; h arr
+FUNCNAME=7; echo "[$FUNCNAME]"; k() { FUNCNAME=8; echo $FUNCNAME; }; k; declare -xF; export -f k; declare -xF; declare -Fx; export -nf k
+--- expect
+inside
+W
+declare -n r="w"
+declare -- r="w"
+declare -- w="other"
+declare -- v="inside"
+one two
+one
+one
+5
+5
+other
+declare -a arr=([2]="x")
+case.sh: line 2: declare: arr: not found
+7 7
+2 arr
+[]
+k
+declare -fx k
+declare -fx k
+[exit 0]
+
+=== bash-array-text
+--- script
+arr=(1 2 "a b"); printf '<%s>' "${arr[@]@A}"; echo; printf '<%s>' "${arr[*]@A}"; echo; printf '<%s>' ${arr[@]@A}; echo; declare -Ar m=([k]="v w"); printf '<%s>' "${m[@]@A}"; echo;  printf '<%s>' "${m[@]@K}"; echo; printf '<%s>' "${m[@]@k}"; echo; printf '<%s>' "${arr[@]@K}" "${arr[@]@k}"; echo; declare -i n=5; printf '<%s>' "${n@A}" "${m[k]@A}" "${arr[1]@A}" "${m@A}" "${arr@A}" "${m[k]@K}"; echo; declare -x E=1; echo "${E@A}" "${E@a}" "${arr[@]@a}" "${m[@]@a}"
+export q=1 "r=a b"; readonly s=2; set -x; export q=1 "r=a b"; readonly t="x y"; declare u=1 v="a b"; declare -r w=5; f() { local z=1; local -a zz=(1 2); }; f; q=5 true; export P+=x; typeset -i k=3; for i in $(echo 1) "$q${x:-a b}" ${y#a} "${y/b/c}"; do :; done; case "$(echo a)${#y}" in "${y%c}"*) ;; esac; [[ $(echo b) == "b" ]]; set +x
+a=(1 2 3); eval b=(1 "2 3" \"x y\"); echo ${#b[@]}; map=x; declare -A map; declare -p map; declare -A m2=(); declare -p m2; echo "${a[@]:5:-1}."; set -- ' ' ''; e=; n() { echo $#; }; n "$e$@"; set --; n "$e$@" ; n ""$@; n "$e""$@"
+--- expect
+<declare><-a><arr=([0]="1" [1]="2" [2]="a b")>
+<declare -a arr=([0]="1" [1]="2" [2]="a b")>
+<declare><-a><arr=([0]="1"><[1]="2"><[2]="a><b")>
+<declare><-Ar><m=([k]="v w" )>
+<k "v w" >
+<k><v w>
+<0 "1" 1 "2" 2 "a b"><0><1><1><2><2><a b>
+<declare -i n='5'><declare -Ar m='v w'><declare -a arr='2'><declare -Ar m><declare -a arr='1'><'v w'>
+declare -x E='1' x a a a Ar
++ export q=1 'r=a b'
++ q=1
++ r='a b'
++ readonly 't=x y'
++ t='x y'
++ declare u=1 'v=a b'
++ declare -r w=5
++ f
++ local z=1
++ zz=('1' '2')
++ local -a zz
++ q=5
++ true
++ export P+=x
++ P+=x
++ typeset -i k=3
+++ echo 1
++ for i in $(echo 1) "$q${x:-a b}" ${y#a} "${y/b/c}"
++ :
++ for i in $(echo 1) "$q${x:-a b}" ${y#a} "${y/b/c}"
++ :
++ for i in $(echo 1) "$q${x:-a b}" ${y#a} "${y/b/c}"
++ :
++ case "$(echo a)${#y}" in
+++ echo a
+++ echo b
++ [[ b == \b ]]
++ set +x
+4
+declare -A map=([0]="x" )
+declare -A m2=()
+.
+2
+0
+1
+1
+[exit 0]
+
+=== bash-trace-values
+--- script
+a=$'\ttab' b='(x)' c='*' n=0 i=1 ref=c arr=("it's" '*' %s); declare -A map=([k]=1)
+--- expect
+[exit 0]
+
+=== bash-printf-order
+--- script
+printf '%s\n%d\n%s' a b c; printf 'a\nb%dc' x; printf 'a%dc\n%d\n' x y
+printf '%d|%x|%f\n' ' ' '' ' 5'; printf '%d\n' '5 ' $'\n' 09 0x "'" "' "; printf '%(%Y)T|' '' A; printf '%q ' 'a,b' 'a{b' '#a' 'a#' 'a^b'; echo; printf; echo $?
+--- expect
+a
+case.sh: line 1: printf: b: invalid number
+0
+ca
+case.sh: line 1: printf: x: invalid number
+b0ccase.sh: line 1: printf: x: invalid number
+a0c
+case.sh: line 1: printf: y: invalid number
+0
+case.sh: line 2: printf:  : invalid number
+0|0|5.000000
+case.sh: line 2: printf: 5 : invalid number
+5
+case.sh: line 2: printf: 
+: invalid number
+0
+case.sh: line 2: printf: 09: invalid octal number
+0
+case.sh: line 2: printf: 0x: invalid hex number
+0
+0
+32
+case.sh: line 2: printf: A: invalid number
+1970|1970|a\,b a\{b \#a a# a\^b 
+printf: usage: printf [-v var] format [arguments]
+2
+[exit 0]
+
+=== bash-bracket-names
+--- script
+shopt -s nullglob; [ -n x ] && echo t; echo [ x[; shopt -u nullglob; [ '' -nt x ]; echo $?; [ -e ' ' ]; echo $?; [ -d 'nope.' ]; echo $?
+shopt -s extglob
+case - in [[.hyphen.]]) echo 1;; esac; case b in [[=b=]]) echo 2;; esac; case a in [[.a.]-c]) echo 3;; esac; case x in [[:nope:]]) echo no;; *) echo 4;; esac; touch .foo bar .a; echo !(bar).foo; echo .*; shopt -u globskipdots; echo .*; echo x!([*)y
+[[ '\' =~ ["."] ]]; echo $?; [[ ']' =~ [']'] ]]; echo $?; var=1 varx=vx vary=vy; echo $var{x,y} ${var}{x,y}
+--- expect
+t
+[ x[
+1
+1
+1
+1
+2
+3
+4
+!(bar).foo
+.a .foo
+. .. .a .foo
+x!([*)y
+1
+0
+vx vy 1x 1y
+[exit 0]
+
+=== bash-read-fields
+--- script
+r() { printf '%s\n' "$1" | { IFS=': ' read -r x y; echo "($x)($y)"; }; }
+r ':a b:'; r ' a :b c : '; r 'a:b:'; r 'a:b::'; r 'a:'; r 'a'; r 'a b :c:'; IFS=: read a b <<< "x:y:z:"; echo "$b"
+read -n 3 x <<< '"5é6'; echo "$x"; read -N 2 x <<< 'éa'; echo "$x"; printf 'é€' | { read -n1 a; read -n1 b; echo "$a|$b"; }; read -N 2 -a a <<< 'x y'; echo "${#a[@]}"; read -n -1; echo $?
+cb() { echo "cb $1 ${#m[@]} $2"; }; mapfile -t -C cb -c 2 m <<< $'a\nb c\nd\ne'; echo ${#m[@]}
+--- expect
+()(a b:)
+(a)(b c :)
+(a)(b)
+(a)(b::)
+(a)()
+(a)()
+(a)(b :c:)
+y:z:
+"5é
+éa
+é|€
+1
+case.sh: line 3: read: -1: invalid number
+1
+cb 1 1 b c
+cb 3 3 e
+4
+[exit 0]
+
+=== bash-document-ends
+--- script
+cat <<EOF
+hi
+EO\
+F
+cat <<E`true`F
+a
+E`true`F
+cat << EO\
+F
+x
+EOF
+set -u; echo $! ; echo after; (echo ${!-ok}); (echo $9); (echo ${a[7]}); (echo ${10}); echo ${@:1} ok
+cat <<-"	END"
+	x
+	END
+cat <<END
+a
+END\
+END
+END
+echo $(cat <<E
+in
+E)
+--- expect
+hi
+a
+x
+case.sh: line 12: $!: unbound variable
+[exit 1]
+
+=== bash-closed-pipe
+--- script
+while :; do echo x; done | head -1; echo ${PIPESTATUS[@]}; while :; do printf '%s\n' y; done | head -1; echo ${PIPESTATUS[@]}
+(trap 'echo bye >&2' EXIT; while :; do echo x; done) | head -1; (trap '' PIPE; while echo x; do :; done; echo $? >&2) | head -1; (trap 'echo got >&2' PIPE; while echo x; do :; done; echo $? >&2) | head -1
+--- expect
+x
+141 0
+y
+141 0
+x
+bye
+x
+0
+x
+got
+0
+[exit 0]
+
+=== bash-script-from-stdin
+--- script
+printf 'read x\nhello\necho "got $x"\nread a b; echo "$a|$b"\n1 2 3\nif true; then\nread z\nfi\nzz\necho $z $LINENO\ncat\nrest 1\nrest 2\n' | bash
+printf 'cat <<E\nab\\\n c\nE\necho a \\\n b; f() {\n echo $1\n}\nf 2\nset -v\necho x\n' > s; bash < s; bash -s 1 2 <<'E'
+echo $# $1
+read q
+line
+echo $q
+E
+(echo 'echo a'; sleep 0.3; echo 'echo b') | bash | while read -r l; do echo "$l $((SECONDS < 5))"; done
+--- expect
+got hello
+1|2 3
+zz 7
+rest 1
+rest 2
+ab c
+a b
+2
+echo x
+x
+2 1
+line
+a 1
+b 1
+[exit 0]
+
+=== bash-procsub-status
+--- script
+cat <(exit 123) > /dev/null; wait $!; echo $?; { echo a; echo b; } > >(sleep 0.2; tr a-z A-Z); wait; echo end
+TIMEFORMAT='%%|%0R'; time true; TIMEFORMAT=; time true; BASH_ARGV0=me; echo $0; echo "$BASH_COMMAND"; trap 'echo "in $BASH_COMMAND"' EXIT
+trap 'echo r; fn' RETURN; set -o functrace; fn() { return; }; fn; echo ok; trap - RETURN; a=1 b=$a env | grep ^b=; set -x; a=3 b=$a true
+--- expect
+123
+A
+B
+end
+%|0
+me
+echo "$BASH_COMMAND"
+r
+ok
+b=1
++ a=3
++ b=3
++ true
++ echo 'in a=3 b=$a true'
+in a=3 b=$a true
+[exit 0]
+
+=== bash-quote-messages
+--- script
+for t in 'echo "abc' 'echo $(ls' 'echo ${x' 'x=(1 2' '`ls' "'a" '((1+' 'echo $((1+' 'echo a &&'; do bash -c "$t" 2>&1; echo $?; done
+eval ' \\'; eval 'echo a\\'; eval 'echo "abc'; echo $?; [ '(' x ')' = 1 2 3 ]; echo $?; [ '(' x = 1 2 3 ]; echo $?; [ a -a b -n ]; echo $?; echo ${1abc}; echo ${#@Q} "${#@A}" ${#+x}; set -- a 'b c'; echo "${@@A}" "${1@A}."
+if false; then :; else echo $?; fi; if [[ ! x =~ x ]]; then :; else echo $?; fi; declare -f f; f() { [[ ( a == b ) && ! -z x ]]; for ((i=0; i<3; i++)); do time -p :; done; echo $'\'' $'a'; }; declare -f f
+--- expect
+bash: -c: line 1: unexpected EOF while looking for matching `"'
+2
+bash: -c: line 2: unexpected EOF while looking for matching `)'
+2
+bash: -c: line 1: unexpected EOF while looking for matching `}'
+2
+bash: -c: line 1: unexpected EOF while looking for matching `)'
+1
+bash: -c: line 1: unexpected EOF while looking for matching ``'
+2
+bash: -c: line 1: unexpected EOF while looking for matching `''
+2
+bash: -c: line 1: unexpected EOF while looking for matching `)'
+2
+bash: -c: line 1: unexpected EOF while looking for matching `)'
+2
+bash: -c: line 2: syntax error: unexpected end of file
+2
+case.sh: line 2: \: command not found
+a\
+case.sh: eval: line 2: unexpected EOF while looking for matching `"'
+2
+case.sh: line 2: [: too many arguments
+2
+case.sh: line 2: [: `)' expected, found 2
+2
+case.sh: line 2: [: syntax error: `-n' unexpected
+2
+case.sh: line 2: ${1abc}: bad substitution
+1
+1
+f () 
+{ 
+    [[ ( a == b ) && ! -z x ]];
+    for ((i=0; i<3; i++))
+    do
+        time -p :;
+    done;
+    echo \' 'a'
+}
+[exit 0]

@@ -528,3 +528,20 @@ fn start_only_at_the_start() {
         assert_eq!(re(p, E).is_match(t.as_bytes()), want, "{p} {t}");
     }
 }
+
+#[test]
+fn one_character() {
+    // These take a shorter way than the others; the same matches come out.
+    for p in ["[aeiou]", "[[:digit:]]", "[0-9]", "([x-z])", "[a]"] {
+        let (short, long) = (re(p, E), re(&format!("({p}|{p})"), E));
+        assert!(short.inner.one && !long.inner.one, "{p}");
+        let t = "héllo wörld 12\nxyz €a".as_bytes();
+        for at in 0..=t.len() + 1 {
+            assert_eq!(short.find_at(t, at), long.find_at(t, at), "{p} {at}");
+        }
+        assert_eq!(short.captures_at(t, 0).map(|c| c[0]), long.captures_at(t, 0).map(|c| c[0]));
+    }
+    for p in ["[^a]", "[[:space:]]", ".", "[aé]", "a?", "^[ab]", "[ab]$", "[ab]c", "\\<[ab]"] {
+        assert!(!re(p, E).inner.one, "{p}");
+    }
+}

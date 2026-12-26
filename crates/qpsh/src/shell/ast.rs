@@ -13,6 +13,14 @@ pub enum WordPart {
     Param(Box<ParamExp>),
     CmdSub(Arc<Node>),
     Arith(Word),
+    /// In arithmetic, the `[...]` with something to expand in it that
+    /// follows this name. Only at run time is it known whether that is a
+    /// number or the key of an associative array.
+    ArithIndex(String, Word),
+    /// `$name` before a `{`, whose braces may add to the name.
+    Bare(String),
+    /// The value in `declare name=value`: one field, whatever it holds.
+    Value(Word),
     /// `~` or `~user` at the start of a word (or after : / = in assignments).
     Tilde(String),
     /// `<(cmd)` (false) or `>(cmd)` (true).
@@ -69,6 +77,8 @@ impl Word {
                 match p {
                     WordPart::Lit(t) | WordPart::Quoted(t) => out.push_str(t),
                     WordPart::DQuoted(inner) => go(inner, out),
+                    WordPart::Bare(n) => out.push_str(&format!("${n}")),
+                    WordPart::Value(w) => go(&w.parts, out),
                     WordPart::Tilde(u) => {
                         out.push('~');
                         out.push_str(u);
@@ -147,6 +157,7 @@ pub struct Redir {
     /// `{name}>file`: the shell picks the fd (10 and up) and stores its
     /// number in `name`; `{name}>&-` closes the fd `name` holds.
     pub fd_var: Option<String>,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +197,8 @@ pub enum CondExpr {
     Binary(String, Word, Word),
     Word(Word),
     Not(Box<CondExpr>),
+    /// ( ... ), kept for `declare -f`.
+    Group(Box<CondExpr>),
     And(Box<CondExpr>, Box<CondExpr>),
     Or(Box<CondExpr>, Box<CondExpr>),
 }
@@ -201,7 +214,8 @@ pub enum Node {
     Pipeline {
         cmds: Vec<Node>,
         bang: bool,
-        timed: bool,
+        /// `time`, `time -p`.
+        timed: Option<bool>,
         /// `|&` after stage i means stderr also goes into the pipe.
         stderr_pipe: Vec<bool>,
     },
@@ -212,6 +226,11 @@ pub enum Node {
     },
     /// Sequence of commands; bool = run asynchronously (`&`).
     List(Vec<(Node, bool)>),
+    /// `coproc NAME command`
+    Coproc {
+        name: Word,
+        body: Box<Node>,
+    },
     Subshell {
         body: Box<Node>,
         redirs: Vec<Redir>,
@@ -239,6 +258,7 @@ pub enum Node {
         line: u32,
     },
     ArithFor {
+        line: u32,
         init: Word,
         cond: Word,
         step: Word,
@@ -252,6 +272,7 @@ pub enum Node {
         redirs: Vec<Redir>,
     },
     Case {
+        line: u32,
         subject: Word,
         arms: Vec<CaseArm>,
         redirs: Vec<Redir>,

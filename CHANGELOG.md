@@ -58,6 +58,22 @@
   refused; awk prints `+inf` and `-nan`, reads only those as such, and `sub` on a missing
   field sets `NF`.
 * `[[ $x =~ RE ]]` with an invalid RE has status 2.
+* The shell, compared with bash on thousands of random scripts (`bench/fuzz.py shell`):
+  * `while …; do echo x; done | head -1` ends. A built-in command that writes to a
+    closed pipe gets SIGPIPE, as in bash.
+  * Commands that are piped into `qpsh` run as they come, not once all are there, so a
+    program can keep a shell open and talk to it. What such a command reads from
+    standard input is the lines after it.
+  * `$((x))` with `x=010` is 8, not 10; `i -= i--`, `cond ? a : b |= c`; the messages
+    of arithmetic errors.
+  * `[ -n x ]` with `shopt -s nullglob`; `*` and `@` in a variable as the key of an
+    associative array; `IFS=: read -r a b <<< $*`; `read` keeps the `:` at the end of `y:z:`.
+  * An error in an expansion ends the line as in bash, in `[[ ]]` and redirections too.
+  * `coproc`, `wait $!` after `<(…)` and `>(…)`, `mapfile -C`, `TIMEFORMAT`, `time -p`,
+    `&` in `${x/a/[&]}`, `[[=a=]]` and `[[.hyphen.]]`, `declare -n x=x` in a function,
+    `BASH_COMMAND` without a trap, and `set -x` with bash's text.
+  * `$$` doesn't repeat for scripts that one qpsh runs.
+* Names that end in a blank or a dot work: `echo x > "a "` made `a`.
 * `--install` works whatever the file is called (`qpsh-new.exe --install`).
 * make: `$(1:$(p))` where `p` holds the `a=b`, and variables in `VPATH`.
 * A program that reads a here-string or here-document leaves the rest for the
@@ -67,6 +83,8 @@
   on `PATH`.
 * A Windows perl that `exec`s is waited for: OpenSSL's build depends on it.
 * `sed` is up to four times faster: `s/fox/cat/` on 20 MB takes 22 ms instead of 90.
+* awk's `gsub(/[aeiou]/, "")`, `sed 's/[0-9]//g'` and others that look for one character
+  out of several are faster.
 * `find -delete` removes links to folders; `mapfile` reads pipes ten times faster.
 
 ## 0.2.0 (2026-12-25)

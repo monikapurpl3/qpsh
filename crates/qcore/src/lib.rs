@@ -19,6 +19,7 @@ pub mod hash;
 pub mod lxmeta;
 pub mod stream;
 pub mod term;
+pub mod tz;
 pub mod width;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 
@@ -268,6 +269,12 @@ pub struct RunOpts {
 /// output order will be wrong. Implementations are thread-safe, so an
 /// applet may call `run` from several threads at once (e.g. `xargs -P`).
 pub trait Host: Sync {
+    /// What bash puts before the message of a built-in command, "FILE: line
+    /// 12", when this tool runs as one (`[`, `test`, `printf`): then its
+    /// messages are bash's and not those of coreutils.
+    fn builtin_of(&self) -> Option<String> {
+        None
+    }
     /// Run `cmd` through the shell (like C `system`). Returns exit status.
     fn system(&self, cmd: &str) -> i32;
     /// Run an argv directly (no shell parsing). Builtins/applets are
@@ -464,10 +471,22 @@ pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
 /// Characters Windows doesn't allow in file names. As Cygwin and MSYS2
 /// do, they are stored as U+F000 plus the character (`a:b` is `a\u{F03A}b`
 /// on disk), so scripts can still make and use such files, and files
-/// made by Git Bash/MSYS2 read back the same.
-const FS_SPECIAL: &[char] = &['"', '*', ':', '<', '>', '?', '|'];
+/// made by Git Bash/MSYS2 read back the same. So is a blank or a dot at the
+/// end of a name, which Windows drops: `a.txt ` would be `a.txt`, and ` ` the
+/// folder it is in.
+fn fs_special(b: &[u8], i: usize) -> bool {
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    let starts = |i: usize| i == 0 || sep(b[i - 1]);
+    match b[i] {
+        b'"' | b'*' | b':' | b'<' | b'>' | b'?' | b'|' => true,
+        b' ' => b.get(i + 1).is_none_or(|&c| sep(c)),
+        // (Not `.` and `..`.)
+        b'.' => b.get(i + 1).is_none_or(|&c| sep(c)) && !starts(i) && !(b[i - 1] == b'.' && starts(i - 1)),
+        _ => false,
+    }
+}
 
-/// Map FS_SPECIAL in the components after the root (drive, UNC share).
+/// Map those in the components after the root (drive, UNC share).
 pub fn to_fs_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     let b = s.as_bytes();
@@ -494,13 +513,14 @@ pub fn to_fs_path(p: PathBuf) -> PathBuf {
     } else {
         0
     };
-    if !s[root..].contains(FS_SPECIAL) {
+    let b = &b[root..];
+    if !(0..b.len()).any(|i| fs_special(b, i)) {
         return p;
     }
     let mut out = String::with_capacity(s.len() + 8);
     out.push_str(&s[..root]);
-    for c in s[root..].chars() {
-        if FS_SPECIAL.contains(&c) {
+    for (i, c) in s[root..].char_indices() {
+        if fs_special(b, i) {
             out.push(char::from_u32(0xF000 + c as u32).unwrap_or(c));
         } else {
             out.push(c);
@@ -540,13 +560,13 @@ pub fn link_text(target: &str) -> String {
 /// A file name as read from disk, with the private-use stand-ins (see
 /// [`to_fs_path`]) turned back into `:`, `*`, ...
 pub fn from_fs_name(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.chars().any(|c| matches!(c as u32, 0xF022 | 0xF02A | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C)) {
+    if !s.chars().any(|c| matches!(c as u32, 0xF020 | 0xF022 | 0xF02A | 0xF02E | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C)) {
         return std::borrow::Cow::Borrowed(s);
     }
     std::borrow::Cow::Owned(
         s.chars()
             .map(|c| match c as u32 {
-                v @ (0xF022 | 0xF02A | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C) => char::from_u32(v - 0xF000).unwrap_or(c),
+                v @ (0xF020 | 0xF022 | 0xF02A | 0xF02E | 0xF03A | 0xF03C | 0xF03E | 0xF03F | 0xF07C) => char::from_u32(v - 0xF000).unwrap_or(c),
                 _ => c,
             })
             .collect(),
