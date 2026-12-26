@@ -532,7 +532,7 @@ fn start_only_at_the_start() {
 #[test]
 fn one_character() {
     // These take a shorter way than the others; the same matches come out.
-    for p in ["[aeiou]", "[[:digit:]]", "[0-9]", "([x-z])", "[a]"] {
+    for p in ["[aeiou]", "[[:digit:]]", "[0-9]", "([x-z])"] {
         let (short, long) = (re(p, E), re(&format!("({p}|{p})"), E));
         assert!(short.inner.one && !long.inner.one, "{p}");
         let t = "héllo wörld 12\nxyz €a".as_bytes();

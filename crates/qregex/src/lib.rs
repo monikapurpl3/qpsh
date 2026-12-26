@@ -204,7 +204,7 @@ impl Regex {
         let prefix = if lit.is_none() && !info.prefix.is_empty() { Some(Finder::new(&info.prefix)) } else { None };
         let anchored_start = prog::anchored_start(&node);
         let p = prog::compile(&node, ngroups, icase, backrefs, eol)?;
-        let one = p.one_ascii();
+        let one = lit.is_none() && p.one_ascii();
         let dfa = Dfa::new(p, &info.prefix);
         let relaxed = if backrefs {
             let r = prog::relax(&node);
