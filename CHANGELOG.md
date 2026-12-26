@@ -17,6 +17,9 @@
   rules write, and for C++11 options where Microsoft's headers need C++14.
 * `configure` scripts made by autoconf no longer decide that clang and `cl` have no
   C99 or C11.
+* CMake and Meson use the gcc on `PATH`, w64devkit's for example, when no compiler is
+  named and the project has no libraries for another one. With Visual Studio
+  installed, qpsh made them use `cl`.
 * `which` finds what qpsh loads when it is needed (`cl`, `nmake`, `msbuild`).
 * `tests/projects/build.sh` builds 15 projects from their release archives with
   gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...

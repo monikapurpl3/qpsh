@@ -3794,6 +3794,10 @@ impl Shell {
 
     /// Run an external file (native program or script) and wait.
     pub fn run_external(&mut self, path: &Path, argv: &[String]) -> i32 {
+        if crate::envimport::keeps_gcc(self, argv) {
+            let set = |name: &str, value: &str| Assign { raw: None, name: name.into(), index: None, append: false, value: AssignValue::Scalar(Word::lit(value)) };
+            return self.with_temp_assigns(&[set("CC", "gcc"), set("CXX", "g++")], |sh| Ok(sh.run_external(path, argv))).unwrap_or(1);
+        }
         let mut imported = crate::envimport::auto_import(self, &argv[0], Some(path));
         // Compiler wrappers (`ccache cl`, `sccache cl`, FFmpeg's `mscl cl.exe`)
         // start the toolchain themselves: give them its environment too.

@@ -387,6 +387,37 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     false
 }
 
+/// Does this start CMake or Meson to configure a new build? They look for a
+/// compiler then, and stay with it later.
+fn configures(argv: &[String]) -> bool {
+    let name = |a: &String| a.rsplit(['/', '\\']).next().unwrap_or(a).trim_end_matches(".exe").split(['@', '=', '>', '<', '~']).next().unwrap_or("").to_ascii_lowercase();
+    let runner = argv.first().is_some_and(|a| matches!(name(a).as_str(), "uv" | "uvx" | "pipx"));
+    let Some(at) = argv.iter().position(|a| matches!(name(a).as_str(), "cmake" | "meson")).filter(|&i| i == 0 || runner) else { return false };
+    let args = &argv[at + 1..];
+    if name(&argv[at]) == "meson" {
+        return args.first().is_some_and(|a| a == "setup");
+    }
+    !args.is_empty() && !args.iter().any(|a| matches!(a.as_str(), "--build" | "--install" | "--open" | "--workflow" | "-E" | "-P" | "-N" | "--version" | "--help"))
+}
+
+/// CMake and Meson take the gcc on PATH when no compiler is named, and here
+/// too: Microsoft's environment would make them take cl. Not when the
+/// project has libraries of organic's (for cl unless its organic.toml says
+/// something else), nor in a build folder that is there already.
+pub fn keeps_gcc(sh: &mut Shell, argv: &[String]) -> bool {
+    if !configures(argv) || ["CC", "CXX", "FC", "VCToolsInstallDir", "CMAKE_TOOLCHAIN_FILE", organic::toolchain::VAR].iter().any(|k| sh.get(k).is_some_and(|v| !v.is_empty())) {
+        return false;
+    }
+    let made = |d: &str| {
+        let d = qcore::resolve(&sh.cwd, d);
+        qcore::is_file(&d.join("CMakeCache.txt")) || d.join("meson-info").is_dir()
+    };
+    if organic::prefix::project_root(&sh.cwd).is_some() || made(".") || argv[1..].iter().any(|a| made(a.strip_prefix("-B").unwrap_or(a))) {
+        return false;
+    }
+    ["gcc", "g++"].iter().all(|c| crate::shell::lookup::find_in_path(sh, c).is_some())
+}
+
 struct Opts {
     quiet: bool,
     refresh: bool,
@@ -631,5 +662,21 @@ pub fn organic_refresh(sh: &mut Shell) {
             format!("organic: using {}", labels.join(", "))
         };
         let _ = writeln!(sh.stderr(), "\x1b[2m{msg}\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_build_folder() {
+        let c = |s: &str| configures(&s.split(' ').map(str::to_string).collect::<Vec<_>>());
+        for s in ["cmake -G Ninja -B b", "C:/x/cmake.exe ..", "meson setup b", "uvx meson setup b", "uvx meson@1.9 setup b --prefix=/x"] {
+            assert!(c(s), "{s}");
+        }
+        for s in ["cmake --build b", "cmake -E copy a b", "cmake -P x.cmake", "cmake", "meson compile -C b", "uvx ruff cmake", "ninja", "echo cmake .."] {
+            assert!(!c(s), "{s}");
+        }
     }
 }

@@ -290,8 +290,9 @@ pkg-config --cflags --libs libpng zlib
 * CMake works with `-G "Unix Makefiles"`, which uses qpsh's make, or with
   `-G Ninja`. Running `cmake`, `meson` or `ninja` loads the environment of
   the compiler in `CC`: MSVC's, Intel's, or none for gcc. With neither `CC`
-  nor `CXX` set, CMake gets `cl` when the project's libraries are for MSVC,
-  even if a gcc is on `PATH`; for another compiler set `CC` and `CXX`.
+  nor `CXX` set, a new build folder is for the gcc on `PATH`, as without qpsh, or
+  for `cl` when there is no gcc or the project has libraries from organic, which
+  are for MSVC. To be sure, set `CC` and `CXX`.
   `cargo` and `rustc` get MSVC's too in a folder with organic libraries.
 * Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
   `MINGW64_NT-…` (as Git Bash does), and the build triple is

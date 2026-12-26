@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn dlls_of_gcc() {
-        let t = std::env::temp_dir().join(format!("qpsh-dlls-{}", std::process::id()));
+        let t = std::env::temp_dir().join(format!("qpsh-dllhint-{}", std::process::id()));
         for f in ["m/bin/zlib1.dll", "m/bin/gcc.exe", "m/x86_64-w64-mingw32/bin/ld.exe", "ff/zlib1.dll", "organic/zlib1.dll", "no/x.dll"] {
             let f = t.join(f);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
