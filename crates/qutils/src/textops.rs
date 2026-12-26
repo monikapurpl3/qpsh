@@ -1622,16 +1622,32 @@ fn map_runs(map: &[u8; 256]) -> Vec<Run> {
     v
 }
 
-/// Those moves for few runs. The compiler does 32 characters at a time, as
-/// long as the number of runs is known to it.
-fn shift<const N: usize>(b: &mut [u8], runs: &[Run; N]) {
-    for c in b {
-        let mut by = 0;
-        for &(from, n, d) in runs {
-            by |= if c.wrapping_sub(from) <= n { d } else { 0 };
+/// Those moves for few runs, 32 characters at a time; how many were done.
+/// (By hand: a build with a profile makes the compiler save space here.)
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn shift(b: &mut [u8], runs: &[Run]) -> usize {
+    use std::arch::x86_64::*;
+    let blocks = b.as_chunks_mut::<32>().0;
+    // SAFETY: AVX2 is there, and each block is 32 bytes.
+    unsafe {
+        let all = |c: u8| _mm256_set1_epi8(c as i8);
+        for b in blocks.iter_mut() {
+            let v = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
+            let mut by = _mm256_setzero_si256();
+            for &(from, n, d) in runs {
+                let at = _mm256_sub_epi8(v, all(from));
+                let inside = _mm256_cmpeq_epi8(_mm256_min_epu8(at, all(n)), at);
+                by = _mm256_or_si256(by, _mm256_and_si256(inside, all(d)));
+            }
+            _mm256_storeu_si256(b.as_mut_ptr() as *mut __m256i, _mm256_add_epi8(v, by));
         }
-        *c = c.wrapping_add(by);
     }
+    blocks.len() * 32
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn shift(_: &mut [u8], _: &[Run]) -> usize {
+    0
 }
 
 pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
@@ -1794,13 +1810,8 @@ pub fn tr(args: &[String], ctx: &mut Ctx) -> i32 {
             };
             let chunk = &mut buf[..n];
             if !any_delete && !any_squeeze {
-                match runs[..] {
-                    [a] => shift(chunk, &[a]),
-                    [a, b] => shift(chunk, &[a, b]),
-                    [a, b, c] => shift(chunk, &[a, b, c]),
-                    [a, b, c, d] => shift(chunk, &[a, b, c, d]),
-                    _ => chunk.iter_mut().for_each(|c| *c = map[*c as usize]),
-                }
+                let done = if runs.len() <= 6 { shift(chunk, &runs) } else { 0 };
+                chunk[done..].iter_mut().for_each(|c| *c = map[*c as usize]);
                 out.write_all(chunk)?;
                 continue;
             }
