@@ -36,7 +36,7 @@
 
 **Speed**
 
-* Shell code runs 2 to 4 times faster: loops, arithmetic, `[ ]`, `${x##*/}`, `case`. Two thirds
+* Shell code runs 2 to 6 times faster: loops, arithmetic, `[ ]`, `${x##*/}`, `case`. Two thirds
   of the time went to Windows' memory allocator; small blocks come from one of qpsh's own now,
   in make and the tools as well. Expressions in a loop are read once, and simple words and
   patterns take shorter ways.
