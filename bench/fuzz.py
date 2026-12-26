@@ -400,7 +400,9 @@ a = a.parse_args()
 
 with tempfile.TemporaryDirectory(prefix='fuzz') as d:
     calls = {}
-    scripts = {who: ('export LANG=en_US.UTF-8 LC_COLLATE=C HOME=/home/x' if a.tool == 'shell' else 'export LC_ALL=en_US.UTF-8') + '\n' for who in ('ref', 'qpsh')}
+    # (qpsh sorts by bytes, whatever the language.)
+    env = {'shell': 'LANG=en_US.UTF-8 LC_COLLATE=C HOME=/home/x', 'sort': 'LC_ALL=C'}.get(a.tool, 'LC_ALL=en_US.UTF-8')
+    scripts = {who: f'export {env}\n' for who in ('ref', 'qpsh')}
     for seed in range(a.seed, a.seed + a.count):
         data, opts, ours = TOOLS[a.tool](random.Random(seed))
         tool = 'bash' if a.tool == 'shell' else a.tool

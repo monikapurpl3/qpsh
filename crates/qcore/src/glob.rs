@@ -196,8 +196,68 @@ fn class_match(name: &str, c: char) -> bool {
     }
 }
 
+/// Is a `*` the only special thing in `pat`? The rest is compared byte by
+/// byte then: UTF-8 text is found in other UTF-8 text at whole characters
+/// only.
+fn only_stars(pat: &str, flags: FnmatchFlags) -> bool {
+    !flags.casefold && !flags.pathname && !flags.period && !pat.bytes().any(|c| matches!(c, b'?' | b'[' | b'\\' | b'('))
+}
+
+/// [`fnmatch`] for such a pattern.
+fn stars_match(pat: &str, text: &str) -> bool {
+    let Some((first, rest)) = pat.split_once('*') else { return pat == text };
+    let Some(mut t) = text.strip_prefix(first) else { return false };
+    let (middle, last) = rest.rsplit_once('*').unwrap_or(("", rest));
+    match t.strip_suffix(last) {
+        Some(r) => t = r,
+        None => return false,
+    }
+    middle.split('*').filter(|p| !p.is_empty()).all(|p| match t.find(p) {
+        Some(i) => {
+            t = &t[i + p.len()..];
+            true
+        }
+        None => false,
+    })
+}
+
+/// `pat` when it is only text, for `flags`.
+pub fn plain_text(pat: &str, flags: FnmatchFlags) -> Option<&str> {
+    (only_stars(pat, flags) && !pat.contains('*')).then_some(pat)
+}
+
+/// What is left of `v` without the shortest or longest prefix or suffix that
+/// matches, for `text`, `*text` and `text*`; None for other patterns.
+pub fn quick_trim<'a>(v: &'a str, pat: &str, prefix: bool, long: bool, flags: FnmatchFlags) -> Option<&'a str> {
+    if !only_stars(pat, flags) {
+        return None;
+    }
+    let find = |t: &str, last: bool| if last { v.rfind(t) } else { v.find(t) };
+    let (star, text) = match pat.as_bytes() {
+        [b'*', ..] => (b'<', &pat[1..]),
+        [.., b'*'] => (b'>', &pat[..pat.len() - 1]),
+        _ => (b' ', pat),
+    };
+    if text.contains('*') {
+        return None;
+    }
+    Some(match (star, prefix) {
+        (b' ', true) => v.strip_prefix(text).unwrap_or(v),
+        (b' ', _) => v.strip_suffix(text).unwrap_or(v),
+        // The end of the first or last `text`.
+        (b'<', true) => find(text, long).map_or(v, |i| &v[i + text.len()..]),
+        (b'>', false) => find(text, !long).map_or(v, |i| &v[..i]),
+        // `text*` at the start and `*text` at the end: just the text, or all.
+        (_, true) => v.strip_prefix(text).map_or(v, |r| if long { "" } else { r }),
+        _ => v.strip_suffix(text).map_or(v, |r| if long { "" } else { r }),
+    })
+}
+
 /// Match `text` against shell pattern `pat`.
 pub fn fnmatch(pat: &str, text: &str, flags: FnmatchFlags) -> bool {
+    if only_stars(pat, flags) {
+        return stars_match(pat, text);
+    }
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
     if flags.extglob && has_extglob_chars(&p) {
@@ -841,6 +901,27 @@ mod tests {
         assert_eq!(windows_root("a/b/*", false), None);
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The quick ways do what the matcher does.
+    #[test]
+    fn quick_is_the_same() {
+        let slow = |p: &str, t: &str| fnmatch_chars(&p.chars().collect::<Vec<_>>(), &t.chars().collect::<Vec<_>>(), FnmatchFlags::default());
+        let texts = ["", "a", "ab", "aa", "aab", "aba", "abab", "bab", "\u{10d}a\u{10d}", "a\u{10d}b", "b\na"];
+        let pats = ["", "*", "**", "a", "a*", "*a", "*a*", "a*b", "a*a", "*ab*b", "a**b*", "\u{10d}*", "*\u{10d}", "ab", "*ab", "ab*", "aa*a", "*a*b*a*"];
+        for p in pats {
+            for t in texts {
+                assert_eq!(fnmatch(p, t, FnmatchFlags::default()), slow(p, t), "{p} {t}");
+                let cuts: Vec<usize> = t.char_indices().map(|(i, _)| i).chain([t.len()]).collect();
+                for (prefix, long) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let Some(got) = quick_trim(t, p, prefix, long, FnmatchFlags::default()) else { continue };
+                    let hit = |&&i: &&usize| slow(p, if prefix { &t[..i] } else { &t[i..] });
+                    let at = if prefix == long { cuts.iter().rev().find(hit) } else { cuts.iter().find(hit) };
+                    let want = at.map_or(t, |&i| if prefix { &t[i..] } else { &t[..i] });
+                    assert_eq!(got, want, "{p} {t} {prefix} {long}");
+                }
+            }
+        }
     }
 
     #[test]

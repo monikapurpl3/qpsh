@@ -34,6 +34,19 @@
 * `tests/projects/build.sh` builds 15 projects from their release archives with
   gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...
 
+**Speed**
+
+* Shell code runs 2 to 4 times faster: loops, arithmetic, `[ ]`, `${x##*/}`, `case`. Two thirds
+  of the time went to Windows' memory allocator; small blocks come from one of qpsh's own now,
+  in make and the tools as well. Expressions in a loop are read once, and simple words and
+  patterns take shorter ways.
+* `echo "$x" | command` needs no thread and no pipe, and other pipelines use their threads
+  again. `echo "$x" | cat` takes 2 µs instead of 75.
+
+**Shell**
+
+* `[ -p /dev/stdin ]` tells whether something is piped into the script.
+
 **Tools**
 
 * `dd`, compared with GNU's on about 110 cases.

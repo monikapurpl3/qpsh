@@ -11,6 +11,7 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub mod alloc;
 pub mod clipboard;
 pub mod deflate;
 pub mod glob;
@@ -288,6 +289,10 @@ pub trait Host: Sync {
     /// Is the shell's descriptor `fd` (2 and up: the first two are in
     /// `Ctx`) a console?
     fn is_tty(&self, _fd: usize) -> bool {
+        false
+    }
+    /// Is the shell's descriptor `fd` a pipe?
+    fn is_pipe(&self, _fd: usize) -> bool {
         false
     }
     /// Where the shell would find a program that isn't on PATH, such as a

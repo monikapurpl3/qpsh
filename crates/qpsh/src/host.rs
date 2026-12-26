@@ -284,6 +284,15 @@ impl qcore::Host for AppletHost<'_> {
         self.base.fds.get(fd).is_some_and(|f| f.is_console())
     }
 
+    fn is_pipe(&self, fd: usize) -> bool {
+        match self.base.fds.get(fd) {
+            // What another command wrote, `<<< text`; into $(...).
+            Some(Fd::Data(_) | Fd::Buffer(_)) => true,
+            Some(Fd::Handle(h)) => !h.console && sys::is_pipe(h.raw()),
+            _ => false,
+        }
+    }
+
     fn term_width(&self) -> Option<usize> {
         match self.base.fds.get(1) {
             Some(Fd::Handle(h)) if h.console => sys::console_width(h.raw()),

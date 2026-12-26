@@ -4,6 +4,9 @@
 //! `make` it is GNU-compatible make; as `ls`, `grep`, `sed`, `awk`... it
 //! is that tool (the installer hardlinks these names to the binary).
 
+#[global_allocator]
+static ALLOC: qcore::alloc::Small = qcore::alloc::Small;
+
 mod applets;
 mod autoconf;
 mod cpu;
@@ -15,6 +18,7 @@ mod interactive;
 mod lineedit;
 mod makeworker;
 mod osc;
+mod pool;
 mod shell;
 mod status;
 mod sys;

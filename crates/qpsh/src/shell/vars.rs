@@ -99,4 +99,30 @@ impl Var {
     }
 }
 
-pub type VarMap = HashMap<String, Var>;
+/// A quick hash for names. (Not for what comes from outside, such as the keys
+/// of an array: somebody could choose those to be slow.)
+#[derive(Default, Clone, Copy)]
+pub struct NameHash(u64);
+
+impl std::hash::Hasher for NameHash {
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        let mut add = |w: u64| self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (words, rest) = b.as_chunks::<8>();
+        words.iter().for_each(|w| add(u64::from_le_bytes(*w)));
+        if !rest.is_empty() {
+            add(rest.iter().fold(rest.len() as u64, |v, &c| v << 8 | u64::from(c)));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, _: u8) {
+        // (The end of a string.)
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+pub type Names<T> = HashMap<String, T, std::hash::BuildHasherDefault<NameHash>>;
+pub type VarMap = Names<Var>;

@@ -1,9 +1,20 @@
 //! Shell arithmetic: C-like 64-bit integer expressions with assignment.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 /// Variable access needed by the evaluator.
 pub trait ArithEnv {
     fn get_var(&mut self, name: &str, index: Option<&Index>) -> Option<String>;
     fn set_var(&mut self, name: &str, index: Option<&Index>, value: i64) -> Result<(), String>;
+    /// The value when it is a plain number, else `get_var` has it.
+    fn get_number(&mut self, _name: &str) -> Option<i64> {
+        None
+    }
+    /// Give a plain variable a number. False: `set_var` has to.
+    fn set_number(&mut self, _name: &str, _value: i64) -> bool {
+        false
+    }
     fn depth(&mut self) -> &mut u32;
     /// `name[...]` has a string for a key, not a number.
     fn is_assoc(&self, name: &str) -> bool;
@@ -40,7 +51,7 @@ enum Tok {
     Raw(String),
     Num(i64),
     Ident(String),
-    Op(&'static str),
+    Op(Op),
     LParen,
     RParen,
     LBrack,
@@ -52,10 +63,74 @@ enum Tok {
     Bad(String),
 }
 
-const OPS: &[&str] = &[
-    "<<=", ">>=", "**=", "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "^=",
-    "|=", "++", "--", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "=",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Set,
+    /// `+=` and its like.
+    SetTo(Bin),
+    Bin(Bin),
+    And,
+    Or,
+    Inc,
+    Dec,
+    Not,
+    Inv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Shl,
+    Shr,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+    Xor,
+}
+
+/// The operator at the start of `b`, the longest there is, and its length.
+fn operator(b: &[u8]) -> Option<(Op, usize)> {
+    use Bin::*;
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let set = |op: Bin, n: usize| if at(n) == b'=' { (Op::SetTo(op), n + 1) } else { (Op::Bin(op), n) };
+    Some(match (at(0), at(1)) {
+        (b'<', b'<') => set(Shl, 2),
+        (b'>', b'>') => set(Shr, 2),
+        (b'*', b'*') => set(Pow, 2),
+        (b'<', b'=') => (Op::Bin(Le), 2),
+        (b'>', b'=') => (Op::Bin(Ge), 2),
+        (b'=', b'=') => (Op::Bin(Eq), 2),
+        (b'!', b'=') => (Op::Bin(Ne), 2),
+        (b'&', b'&') => (Op::And, 2),
+        (b'|', b'|') => (Op::Or, 2),
+        (b'+', b'+') => (Op::Inc, 2),
+        (b'-', b'-') => (Op::Dec, 2),
+        (b'<', _) => (Op::Bin(Lt), 1),
+        (b'>', _) => (Op::Bin(Gt), 1),
+        (b'+', _) => set(Add, 1),
+        (b'-', _) => set(Sub, 1),
+        (b'*', _) => set(Mul, 1),
+        (b'/', _) => set(Div, 1),
+        (b'%', _) => set(Rem, 1),
+        (b'&', _) => set(And, 1),
+        (b'^', _) => set(Xor, 1),
+        (b'|', _) => set(Or, 1),
+        (b'!', _) => (Op::Not, 1),
+        (b'~', _) => (Op::Inv, 1),
+        (b'=', _) => (Op::Set, 1),
+        _ => return None,
+    })
+}
 
 /// A plain decimal number, as most values and subscripts are: no parsing
 /// needed. Not 010 (that is 8), and not 08 (an error).
@@ -189,18 +264,18 @@ fn lex<E: ArithEnv>(env: &E, s: &str) -> (Vec<Tok>, Vec<usize>) {
             i += 1;
             continue;
         }
-        match OPS.iter().find(|op| b[i..].starts_with(op.as_bytes())) {
+        match operator(&b[i..]) {
             // Without a variable on either side: two signs.
-            Some(&op @ ("++" | "--"))
+            Some((op @ (Op::Inc | Op::Dec), _))
                 if !matches!(out.last(), Some(Tok::Ident(_) | Tok::Key(_) | Tok::Raw(_) | Tok::RBrack))
                     && !b[i + 2..].iter().find(|c| !c.is_ascii_whitespace()).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') =>
             {
-                out.push(Tok::Op(&op[1..]));
+                out.push(Tok::Op(Op::Bin(if op == Op::Inc { Bin::Add } else { Bin::Sub })));
                 i += 1;
             }
-            Some(op) => {
+            Some((op, n)) => {
                 out.push(Tok::Op(op));
-                i += op.len();
+                i += n;
             }
             None => {
                 // i is at an ASCII byte or a character's first byte.
@@ -234,22 +309,55 @@ fn closing(b: &[u8], at: usize) -> Option<usize> {
     None
 }
 
-struct P<'a, E: ArithEnv> {
+/// An expression taken apart.
+struct Lexed {
+    src: String,
     toks: Vec<Tok>,
     starts: Vec<usize>,
+}
+
+/// [`lex`], once for an expression that a loop evaluates again and again.
+/// Not with a subscript, which depends on the kind of array, and not without
+/// a name: `$i < 5` is another text each time.
+fn lexed<E: ArithEnv>(env: &E, src: &str) -> Rc<Lexed> {
+    const SLOTS: usize = 64;
+    thread_local!(static SEEN: RefCell<[Option<Rc<Lexed>>; SLOTS]> = const { RefCell::new([const { None }; SLOTS]) });
+    let new = || {
+        let (toks, starts) = lex(env, src);
+        Rc::new(Lexed { src: src.to_string(), toks, starts })
+    };
+    let b = src.as_bytes();
+    if b.len() > 200 || b.contains(&b'[') || !b.iter().any(|c| c.is_ascii_alphabetic()) {
+        return new();
+    }
+    let h = b.iter().fold(b.len() as u32, |h, &c| h.wrapping_mul(16777619) ^ u32::from(c));
+    let slot = (h ^ h >> 15) as usize % SLOTS;
+    SEEN.with(|s| {
+        if let Some(l) = s.borrow()[slot].as_ref().filter(|l| l.src == src) {
+            return l.clone();
+        }
+        let l = new();
+        s.borrow_mut()[slot] = Some(l.clone());
+        l
+    })
+}
+
+struct P<'a, E: ArithEnv> {
+    toks: &'a [Tok],
+    starts: &'a [usize],
     pos: usize,
     env: &'a mut E,
     src: &'a str,
 }
 
 /// An lvalue or rvalue.
-#[derive(Clone)]
-enum V {
-    Var(String, Option<Index>),
+enum V<'a> {
+    Var(&'a str, Option<Index>),
 }
 
 impl<'a, E: ArithEnv> P<'a, E> {
-    fn peek(&self) -> Option<&Tok> {
+    #[inline]
+    fn peek(&self) -> Option<&'a Tok> {
         self.toks.get(self.pos)
     }
     fn err<T>(&self, msg: &str) -> Result<T, String> {
@@ -294,7 +402,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
         let at = self.pos;
         if matches!(self.peek(), Some(Tok::Ident(_))) {
             let v = self.primary_lvalue(true)?;
-            if !matches!(self.peek(), Some(Tok::Op("="))) {
+            if !matches!(self.peek(), Some(Tok::Op(Op::Set))) {
                 self.val(&v, true)?;
             }
             self.pos = at;
@@ -312,7 +420,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
             None => String::new(),
         }
     }
-    fn val(&mut self, v: &V, live: bool) -> Result<i64, String> {
+    fn val(&mut self, v: &V<'a>, live: bool) -> Result<i64, String> {
         match v {
             V::Var(name, idx) => {
                 if !live {
@@ -320,11 +428,16 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 }
                 // (The next token was read already; what is assigned to
                 // isn't looked at.)
-                if matches!(self.peek(), Some(Tok::Op("="))) {
+                if matches!(self.peek(), Some(Tok::Op(Op::Set))) {
                     return Ok(0);
                 }
                 if let Some(Tok::Bad(m)) = self.peek() {
                     return Err(m.clone());
+                }
+                if idx.is_none() {
+                    if let Some(n) = self.env.get_number(name) {
+                        return Ok(n);
+                    }
                 }
                 let Some(s) = self.env.get_var(name, idx.as_ref()) else {
                     if self.env.nounset() {
@@ -351,10 +464,10 @@ impl<'a, E: ArithEnv> P<'a, E> {
             }
         }
     }
-    fn assign(&mut self, v: &V, n: i64, live: bool) -> Result<i64, String> {
+    fn assign(&mut self, v: &V<'a>, n: i64, live: bool) -> Result<i64, String> {
         match v {
             V::Var(name, idx) => {
-                if live {
+                if live && !(idx.is_none() && self.env.set_number(name, n)) {
                     self.env.set_var(name, idx.as_ref(), n)?;
                 }
                 Ok(n)
@@ -378,22 +491,20 @@ impl<'a, E: ArithEnv> P<'a, E> {
             // (Its subscript must count only once: a[i++].)
             let plain = !matches!(self.toks.get(start + 1), Some(Tok::LBrack | Tok::Raw(_)));
             let mut lv = self.primary_lvalue(live && plain)?;
-            if let Some(Tok::Op(op)) = self.peek().cloned() {
-                if is_assign(op) {
+            if let Some(Tok::Op(op @ (Op::Set | Op::SetTo(_)))) = self.peek() {
+                {
                     if live && !plain {
                         self.pos = start;
                         lv = self.primary_lvalue(live)?;
                     }
                     self.pos += 1;
                     // (i -= i-- has the i from before.)
-                    let cur = if op == "=" { 0 } else { self.val(&lv, live)? };
+                    let cur = if *op == Op::Set { 0 } else { self.val(&lv, live)? };
                     let rhs = self.assign_expr(live)?;
-                    let n = if op == "=" {
-                        rhs
-                    } else if live {
-                        binop(&op[..op.len() - 1], cur, rhs).map_err(|e| self.failed(&e, self.current()))?
-                    } else {
-                        0
+                    let n = match op {
+                        Op::SetTo(op) if live => binop(*op, cur, rhs).map_err(|e| self.failed(e, self.current()))?,
+                        Op::SetTo(_) => 0,
+                        _ => rhs,
                     };
                     return self.assign(&lv, n, live);
                 }
@@ -401,7 +512,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
             self.pos = start;
         }
         let v = self.ternary(live)?;
-        if matches!(self.peek(), Some(Tok::Op(o)) if is_assign(o)) {
+        if matches!(self.peek(), Some(Tok::Op(Op::Set | Op::SetTo(_)))) {
             return self.token("attempted assignment to non-variable");
         }
         Ok(v)
@@ -431,59 +542,61 @@ impl<'a, E: ArithEnv> P<'a, E> {
     fn binary(&mut self, min_prec: u8, live: bool) -> Result<i64, String> {
         let mut lhs = self.unary(live)?;
         loop {
-            let op = match self.peek() {
-                Some(Tok::Op(o)) => *o,
+            let Some(&Tok::Op(op)) = self.peek() else { break };
+            let prec = match op {
+                Op::Or => 1,
+                Op::And => 2,
+                Op::Bin(b) => prec(b),
                 _ => break,
-            };
-            let prec = match prec(op) {
-                Some(p) => p,
-                None => break,
             };
             if prec < min_prec {
                 break;
             }
             self.pos += 1;
-            if op == "&&" {
-                let rhs = self.binary(prec + 1, live && lhs != 0)?;
-                lhs = (lhs != 0 && rhs != 0) as i64;
-                continue;
-            }
-            if op == "||" {
-                let rhs = self.binary(prec + 1, live && lhs == 0)?;
-                lhs = (lhs != 0 || rhs != 0) as i64;
-                continue;
-            }
-            let next = if op == "**" { prec } else { prec + 1 };
+            let op = match op {
+                Op::Bin(b) => b,
+                Op::And => {
+                    let rhs = self.binary(prec + 1, live && lhs != 0)?;
+                    lhs = (lhs != 0 && rhs != 0) as i64;
+                    continue;
+                }
+                _ => {
+                    let rhs = self.binary(prec + 1, live && lhs == 0)?;
+                    lhs = (lhs != 0 || rhs != 0) as i64;
+                    continue;
+                }
+            };
+            let next = if op == Bin::Pow { prec } else { prec + 1 };
             let at = self.pos;
             let rhs = self.binary(next, live)?;
-            lhs = if live { binop(op, lhs, rhs).map_err(|e| self.failed(&e, at))? } else { 0 };
+            lhs = if live { binop(op, lhs, rhs).map_err(|e| self.failed(e, at))? } else { 0 };
         }
         Ok(lhs)
     }
 
     fn unary(&mut self, live: bool) -> Result<i64, String> {
-        match self.peek().cloned() {
-            Some(Tok::Op("!")) => {
+        match self.peek() {
+            Some(Tok::Op(Op::Not)) => {
                 self.pos += 1;
                 Ok((self.unary(live)? == 0) as i64)
             }
-            Some(Tok::Op("~")) => {
+            Some(Tok::Op(Op::Inv)) => {
                 self.pos += 1;
                 Ok(!self.unary(live)?)
             }
-            Some(Tok::Op("-")) => {
+            Some(Tok::Op(Op::Bin(Bin::Sub))) => {
                 self.pos += 1;
                 Ok(self.unary(live)?.wrapping_neg())
             }
-            Some(Tok::Op("+")) => {
+            Some(Tok::Op(Op::Bin(Bin::Add))) => {
                 self.pos += 1;
                 self.unary(live)
             }
-            Some(Tok::Op(op @ ("++" | "--"))) => {
+            Some(Tok::Op(op @ (Op::Inc | Op::Dec))) => {
                 self.pos += 1;
                 let lv = self.primary_lvalue(live)?;
                 let cur = self.val(&lv, live)?;
-                let n = if op == "++" { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
+                let n = if *op == Op::Inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
                 self.assign(&lv, n, live)
             }
             _ => self.postfix(live),
@@ -493,10 +606,10 @@ impl<'a, E: ArithEnv> P<'a, E> {
     fn postfix(&mut self, live: bool) -> Result<i64, String> {
         if let Some(Tok::Ident(_)) = self.peek() {
             let lv = self.primary_lvalue(live)?;
-            if let Some(Tok::Op(op @ ("++" | "--"))) = self.peek().cloned() {
+            if let Some(Tok::Op(op @ (Op::Inc | Op::Dec))) = self.peek() {
                 self.pos += 1;
                 let cur = self.val(&lv, live)?;
-                let n = if op == "++" { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
+                let n = if *op == Op::Inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
                 self.assign(&lv, n, live)?;
                 return Ok(cur);
             }
@@ -505,8 +618,8 @@ impl<'a, E: ArithEnv> P<'a, E> {
         self.primary(live)
     }
 
-    fn primary_lvalue(&mut self, live: bool) -> Result<V, String> {
-        match self.peek().cloned() {
+    fn primary_lvalue(&mut self, live: bool) -> Result<V<'a>, String> {
+        match self.peek() {
             Some(Tok::Ident(name)) => {
                 self.pos += 1;
                 if matches!(self.peek(), Some(Tok::LBrack)) {
@@ -523,9 +636,8 @@ impl<'a, E: ArithEnv> P<'a, E> {
                     Some(Tok::Key(k)) => Index::Key(k.clone()),
                     Some(Tok::Raw(_)) if !live => Index::Num(0),
                     Some(Tok::Raw(t)) => {
-                        let t = t.clone();
-                        let text = self.env.expand_index(&t)?;
-                        if self.env.is_assoc(&name) { Index::Key(text) } else { Index::Num(eval(self.env, &text)?) }
+                        let text = self.env.expand_index(t)?;
+                        if self.env.is_assoc(name) { Index::Key(text) } else { Index::Num(eval(self.env, &text)?) }
                     }
                     _ => return Ok(V::Var(name, None)),
                 };
@@ -537,10 +649,10 @@ impl<'a, E: ArithEnv> P<'a, E> {
     }
 
     fn primary(&mut self, live: bool) -> Result<i64, String> {
-        match self.peek().cloned() {
+        match self.peek() {
             Some(Tok::Num(n)) => {
                 self.pos += 1;
-                Ok(n)
+                Ok(*n)
             }
             Some(Tok::LParen) => {
                 self.pos += 1;
@@ -560,72 +672,51 @@ impl<'a, E: ArithEnv> P<'a, E> {
     }
 }
 
-fn is_assign(op: &str) -> bool {
-    matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^=" | "|=" | "**=")
+fn prec(op: Bin) -> u8 {
+    match op {
+        Bin::Or => 3,
+        Bin::Xor => 4,
+        Bin::And => 5,
+        Bin::Eq | Bin::Ne => 6,
+        Bin::Lt | Bin::Gt | Bin::Le | Bin::Ge => 7,
+        Bin::Shl | Bin::Shr => 8,
+        Bin::Add | Bin::Sub => 9,
+        Bin::Mul | Bin::Div | Bin::Rem => 10,
+        Bin::Pow => 11,
+    }
 }
 
-fn prec(op: &str) -> Option<u8> {
-    Some(match op {
-        "||" => 1,
-        "&&" => 2,
-        "|" => 3,
-        "^" => 4,
-        "&" => 5,
-        "==" | "!=" => 6,
-        "<" | ">" | "<=" | ">=" => 7,
-        "<<" | ">>" => 8,
-        "+" | "-" => 9,
-        "*" | "/" | "%" => 10,
-        "**" => 11,
-        _ => return None,
-    })
-}
-
-fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
+fn binop(op: Bin, a: i64, b: i64) -> Result<i64, &'static str> {
     Ok(match op {
-        "+" => a.wrapping_add(b),
-        "-" => a.wrapping_sub(b),
-        "*" => a.wrapping_mul(b),
-        "/" => {
-            if b == 0 {
-                return Err("division by 0".into());
-            }
-            a.wrapping_div(b)
-        }
-        "%" => {
-            if b == 0 {
-                return Err("division by 0".into());
-            }
-            a.wrapping_rem(b)
-        }
-        "**" => {
-            if b < 0 {
-                return Err("exponent less than 0".into());
-            }
-            a.wrapping_pow(b.min(u32::MAX as i64) as u32)
-        }
-        "<<" => a.wrapping_shl(b as u32),
-        ">>" => a.wrapping_shr(b as u32),
-        "<" => (a < b) as i64,
-        ">" => (a > b) as i64,
-        "<=" => (a <= b) as i64,
-        ">=" => (a >= b) as i64,
-        "==" => (a == b) as i64,
-        "!=" => (a != b) as i64,
-        "&" => a & b,
-        "|" => a | b,
-        "^" => a ^ b,
-        _ => return Err(format!("unknown operator {op}")),
+        Bin::Add => a.wrapping_add(b),
+        Bin::Sub => a.wrapping_sub(b),
+        Bin::Mul => a.wrapping_mul(b),
+        Bin::Div | Bin::Rem if b == 0 => return Err("division by 0"),
+        Bin::Div => a.wrapping_div(b),
+        Bin::Rem => a.wrapping_rem(b),
+        Bin::Pow if b < 0 => return Err("exponent less than 0"),
+        Bin::Pow => a.wrapping_pow(b.min(u32::MAX as i64) as u32),
+        Bin::Shl => a.wrapping_shl(b as u32),
+        Bin::Shr => a.wrapping_shr(b as u32),
+        Bin::Lt => (a < b) as i64,
+        Bin::Gt => (a > b) as i64,
+        Bin::Le => (a <= b) as i64,
+        Bin::Ge => (a >= b) as i64,
+        Bin::Eq => (a == b) as i64,
+        Bin::Ne => (a != b) as i64,
+        Bin::And => a & b,
+        Bin::Or => a | b,
+        Bin::Xor => a ^ b,
     })
 }
 
 /// Evaluate an (already parameter-expanded) arithmetic expression.
 pub fn eval<E: ArithEnv>(env: &mut E, src: &str) -> Result<i64, String> {
-    let (toks, starts) = lex(env, src);
-    if toks.is_empty() {
+    let l = lexed(env, src);
+    if l.toks.is_empty() {
         return Ok(0);
     }
-    let mut p = P { toks, starts, pos: 0, env, src };
+    let mut p = P { toks: &l.toks, starts: &l.starts, pos: 0, env, src };
     let v = p.comma(true)?;
     if p.pos < p.toks.len() {
         return p.stray("syntax error in expression");

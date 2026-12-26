@@ -268,6 +268,17 @@ impl<'a> Tester<'a, '_, '_> {
             return Ok(false);
         }
         if let Some(d) = qcore::special_dev(arg) {
+            let fd = match d {
+                qcore::Dev::Stdin => Some(0),
+                qcore::Dev::Stdout => Some(1),
+                qcore::Dev::Stderr => Some(2),
+                qcore::Dev::Fd(n) => Some(n as usize),
+                _ => None,
+            };
+            // Does somebody pipe something into this script?
+            if matches!(op, "-p" | "-c") && fd.is_some_and(|n| self.ctx.host.is_pipe(n)) {
+                return Ok(op == "-p");
+            }
             return Ok(match op {
                 "-e" | "-a" | "-c" | "-r" | "-w" => true,
                 "-x" | "-f" | "-d" | "-h" | "-L" | "-s" | "-b" | "-p" | "-S" => false,

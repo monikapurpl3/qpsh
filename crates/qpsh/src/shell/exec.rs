@@ -666,10 +666,18 @@ pub type BuiltinFn = fn(&mut Shell, &[String]) -> R;
 
 // ------------------------------------------------------------------ shell
 
+/// The exported variables as of an `env_gen`, for built-in tools, and as the
+/// block that Windows takes, once a program is started.
+pub struct EnvCache {
+    at: u64,
+    pairs: Arc<Vec<(String, String)>>,
+    block: std::sync::OnceLock<Arc<Vec<u16>>>,
+}
+
 #[derive(Clone)]
 pub struct Shell {
     pub vars: Arc<VarMap>,
-    pub funcs: Arc<HashMap<String, Arc<Node>>>,
+    pub funcs: Arc<Names<Arc<Node>>>,
     pub aliases: Arc<HashMap<String, String>>,
     pub positional: Vec<String>,
     pub arg0: String,
@@ -700,7 +708,7 @@ pub struct Shell {
     pub lineno: u32,
     pub suppress_errexit: u32,
     pub env_gen: u64,
-    env_cache: Option<(u64, Arc<Vec<(String, String)>>, Arc<Vec<u16>>)>,
+    env_cache: Option<Arc<EnvCache>>,
     pub pipestatus: Vec<i32>,
     pub dirstack: Vec<PathBuf>,
     /// organic: fingerprint of the applied prefixes, and what was added
@@ -814,8 +822,8 @@ impl Shell {
         fds.set(1, Some(sys::std_handle(sys::STD_OUTPUT_HANDLE).map(Fd::from_handle).unwrap_or(Fd::Null)));
         fds.set(2, Some(sys::std_handle(sys::STD_ERROR_HANDLE).map(Fd::from_handle).unwrap_or(Fd::Null)));
         Shell {
-            vars: Arc::new(HashMap::new()),
-            funcs: Arc::new(HashMap::new()),
+            vars: Arc::new(VarMap::default()),
+            funcs: Arc::new(Names::default()),
             aliases: Arc::new(HashMap::new()),
             positional: Vec::new(),
             arg0: "qpsh".into(),
@@ -898,7 +906,7 @@ impl Shell {
     /// A fresh shell for running a script: inherits only exported
     /// variables, cwd and fds (like a new process would).
     pub fn new_child(&self) -> Shell {
-        let mut vars: VarMap = HashMap::with_capacity(self.vars.len());
+        let mut vars = VarMap::with_capacity_and_hasher(self.vars.len(), Default::default());
         for (k, v) in self.vars.iter() {
             // (Arrays aren't in an environment.)
             if v.exported && matches!(v.value, Some(Value::Str(_))) {
@@ -922,8 +930,8 @@ impl Shell {
 
     fn new_bare() -> Shell {
         Shell {
-            vars: Arc::new(HashMap::new()),
-            funcs: Arc::new(HashMap::new()),
+            vars: Arc::new(VarMap::default()),
+            funcs: Arc::new(Names::default()),
             aliases: Arc::new(HashMap::new()),
             positional: Vec::new(),
             arg0: "qpsh".into(),
@@ -1581,8 +1589,7 @@ impl Shell {
 
     /// Exported variables as (key, value), cached by generation.
     pub fn env_pairs(&mut self) -> Arc<Vec<(String, String)>> {
-        self.ensure_env_cache();
-        self.env_cache.as_ref().unwrap().1.clone()
+        self.env_now().pairs.clone()
     }
 
     /// The same with PATH as native programs take it.
@@ -1595,14 +1602,30 @@ impl Shell {
     }
 
     pub fn env_block(&mut self) -> Arc<Vec<u16>> {
-        self.ensure_env_cache();
-        self.env_cache.as_ref().unwrap().2.clone()
+        let e = self.env_now();
+        e.block.get_or_init(|| Arc::new(Self::native_block(&e.pairs))).clone()
     }
 
-    fn ensure_env_cache(&mut self) {
-        if matches!(&self.env_cache, Some((g, _, _)) if *g == self.env_gen) {
-            return;
+    fn env_now(&mut self) -> Arc<EnvCache> {
+        // The last ones of all shells: a subshell's would be gone with it,
+        // and the next one has the same variables.
+        static LAST: Mutex<[Option<Arc<EnvCache>>; 4]> = Mutex::new([const { None }; 4]);
+        if let Some(e) = self.env_cache.as_ref().filter(|e| e.at == self.env_gen) {
+            return e.clone();
         }
+        let known = LAST.lock().unwrap().iter().flatten().find(|e| e.at == self.env_gen).cloned();
+        let e = known.unwrap_or_else(|| {
+            let e = Arc::new(EnvCache { at: self.env_gen, pairs: Arc::new(self.exported_pairs()), block: Default::default() });
+            let mut last = LAST.lock().unwrap();
+            last.rotate_right(1);
+            last[0] = Some(e.clone());
+            e
+        });
+        self.env_cache = Some(e.clone());
+        e
+    }
+
+    fn exported_pairs(&self) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = Vec::with_capacity(self.vars.len());
         for (k, v) in self.vars.iter() {
             if !v.exported {
@@ -1613,8 +1636,7 @@ impl Shell {
             }
         }
         pairs.sort();
-        let block = Self::native_block(&pairs);
-        self.env_cache = Some((self.env_gen, Arc::new(pairs), Arc::new(block)));
+        pairs
     }
 
     /// The environment block a native program gets for these variables.
@@ -2811,6 +2833,27 @@ impl Shell {
         Ok(st)
     }
 
+    /// A command that reads nothing, waits for nothing and ends by itself:
+    /// `echo` and the like, with text and plain variables only.
+    fn only_writes(&self, cmd: &Node) -> bool {
+        fn plain(parts: &[WordPart]) -> bool {
+            parts.iter().all(|p| match p {
+                WordPart::Lit(_) | WordPart::Quoted(_) => true,
+                WordPart::DQuoted(p) => plain(p),
+                WordPart::Param(pe) => matches!(pe.op, ParamOp::Plain) && pe.index.as_ref().is_none_or(|i| i.as_plain().is_some()),
+                _ => false,
+            })
+        }
+        let Node::Simple { assigns, words, redirs, .. } = cmd else { return false };
+        let [Word { parts: name, .. }, args @ ..] = words.as_slice() else { return false };
+        let [WordPart::Lit(name)] = name.as_slice() else { return false };
+        matches!(name.as_str(), "echo" | "printf" | ":" | "true" | "false" | "pwd")
+            && assigns.is_empty()
+            && redirs.is_empty()
+            && !self.funcs.contains_key(name.as_str())
+            && args.iter().all(|w| plain(&w.parts))
+    }
+
     fn run_pipeline_multi(&mut self, cmds: &[Node], stderr_pipe: &[bool]) -> R {
         let n = cmds.len();
         // The parts run in subshells, which have no DEBUG trap: it runs here.
@@ -2821,9 +2864,27 @@ impl Shell {
                 }
             }
         }
-        let mut threads: Vec<std::thread::JoinHandle<i32>> = Vec::with_capacity(n - 1);
+        let mut threads: Vec<crate::pool::Handle<i32>> = Vec::with_capacity(n - 1);
         let mut prev_read: Option<Fd> = None;
-        for (i, cmd) in cmds.iter().enumerate().take(n - 1) {
+        let mut at_once = None;
+        if self.only_writes(&cmds[0]) {
+            // `echo "$x" | ...`: done before a thread for it would run.
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut sub = self.subshell();
+            sub.fds.set(1, Some(Fd::Buffer(buf.clone())));
+            if stderr_pipe.first().copied().unwrap_or(false) {
+                sub.fds.set(2, Some(Fd::Buffer(buf.clone())));
+            }
+            sub.suppress_errexit = 0;
+            let ((st, _), _) = qcore::signals::nested(|| {
+                let r = sub.run(&cmds[0]);
+                sub.finish(r)
+            });
+            drop(sub);
+            at_once = Some(st);
+            prev_read = Some(Fd::data(std::mem::take(&mut *buf.lock().unwrap())));
+        }
+        for (i, cmd) in cmds.iter().enumerate().take(n - 1).skip(at_once.is_some() as usize) {
             let (r, w) = match sys::pipe(65536) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2843,17 +2904,16 @@ impl Shell {
             sub.suppress_errexit = 0;
             let cmd = cmd.clone();
             let view = qcore::signals::view();
-            let h = std::thread::Builder::new()
-                .stack_size(64 << 20)
-                .spawn(move || {
-                    qcore::signals::set_view(view);
-                    let r = sub.run(&cmd);
-                    let (st, _) = sub.finish(r);
-                    drop(sub);
-                    flush_pending_io();
-                    st
-                })
-                .expect("thread spawn");
+            let h = crate::pool::spawn(move || {
+                qcore::signals::set_view(view);
+                super::io::broken_pipe();
+                let r = sub.run(&cmd);
+                let (st, _) = sub.finish(r);
+                drop(sub);
+                flush_pending_io();
+                st
+            })
+            .expect("thread spawn");
             threads.push(h);
             prev_read = Some(Fd::from_handle(r));
         }
@@ -2877,7 +2937,7 @@ impl Shell {
         };
         self.fds.set(0, saved0);
         // A stage that panicked (a qpsh bug, already reported): status 70.
-        let mut statuses: Vec<i32> = threads.into_iter().map(|h| h.join().unwrap_or(70)).collect();
+        let mut statuses: Vec<i32> = at_once.into_iter().chain(threads.into_iter().map(|h| h.join().unwrap_or(70))).collect();
         let last_st = match last {
             Ok(s) => s,
             Err(Ctl::Interrupt) => return Err(Ctl::Interrupt),
@@ -4367,6 +4427,27 @@ impl super::arith::ArithEnv for Shell {
             (Value::Assoc(m), Index::Num(i)) => m.get(&i.to_string()).cloned(),
             (Value::Str(s), Index::Num(0)) => Some(s.clone()),
             _ => None,
+        }
+    }
+    fn get_number(&mut self, name: &str) -> Option<i64> {
+        match self.vars.get(name)? {
+            Var { value: Some(Value::Str(s)), nameref: false, .. } => super::arith::decimal(s),
+            _ => None,
+        }
+    }
+    fn set_number(&mut self, name: &str, n: i64) -> bool {
+        // (Only names that nobody has to hear of. `set` does the others.)
+        if self.opts.allexport || !name.bytes().any(|c| c.is_ascii_lowercase()) && !matches!(name.as_bytes(), [b'A'..=b'Z']) {
+            return false;
+        }
+        match Arc::make_mut(&mut self.vars).get_mut(name) {
+            Some(Var { value: Some(Value::Str(s)), nameref: false, readonly: false, exported: false, case: None, .. }) => {
+                use std::fmt::Write;
+                s.clear();
+                let _ = write!(s, "{n}");
+                true
+            }
+            _ => false,
         }
     }
     fn set_var(&mut self, name: &str, index: Option<&Index>, value: i64) -> Result<(), String> {

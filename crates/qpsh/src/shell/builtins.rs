@@ -316,7 +316,44 @@ fn b_test_panic(_sh: &mut Shell, argv: &[String]) -> R {
     panic!("test panic ({})", argv.get(1).map(|s| s.as_str()).unwrap_or("no reason"));
 }
 
+/// `[ -n "$x" ]`, `[ "$a" = b ]`, `[ $i -lt 5 ]`: most tests there are.
+/// None: something else, or a number that isn't plain.
+fn quick_test(argv: &[String]) -> Option<bool> {
+    let args = match argv[1..].split_last() {
+        Some((end, a)) if argv[0] == "[" => {
+            if end != "]" {
+                return None;
+            }
+            a
+        }
+        _ => &argv[1..],
+    };
+    let number = super::arith::decimal;
+    match args {
+        [op, a] => match op.as_str() {
+            "-n" => Some(!a.is_empty()),
+            "-z" => Some(a.is_empty()),
+            _ => None,
+        },
+        [l, op, r] => Some(match op.as_str() {
+            "=" | "==" => l == r,
+            "!=" => l != r,
+            "-eq" => number(l)? == number(r)?,
+            "-ne" => number(l)? != number(r)?,
+            "-lt" => number(l)? < number(r)?,
+            "-le" => number(l)? <= number(r)?,
+            "-gt" => number(l)? > number(r)?,
+            "-ge" => number(l)? >= number(r)?,
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
 fn b_test(sh: &mut Shell, argv: &[String]) -> R {
+    if let Some(v) = quick_test(argv) {
+        return Ok(!v as i32);
+    }
     // -v needs the shell's variables (arrays too): evaluate it here and
     // give test an operand with the same truth.
     let mut args = argv.to_vec();

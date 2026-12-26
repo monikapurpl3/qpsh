@@ -219,7 +219,15 @@ pub fn spaceless_tools(mut list: String) -> String {
 pub fn overriding(sh: &mut Shell, name: &str) -> Option<PathBuf> {
     let at = PATH_GEN.load(Ordering::Relaxed);
     if sh.path_front.at != at {
-        let list = split_path_list(&sh.get("PATH").unwrap_or_default());
+        // A subshell that is new finds what the last one found out.
+        static LAST: Mutex<Option<(String, Front)>> = Mutex::new(None);
+        let path = sh.get("PATH").unwrap_or_default();
+        let known = LAST.lock().unwrap().as_ref().filter(|(p, f)| f.at == at && *p == path).map(|(_, f)| f.clone());
+        if let Some(f) = known {
+            sh.path_front = f;
+            return overriding(sh, name);
+        }
+        let list = split_path_list(&path);
         let quiet = quiet_dirs().lock().unwrap_or_else(|e| e.into_inner());
         let dirs: Vec<PathBuf> = list
             .iter()
@@ -231,6 +239,9 @@ pub fn overriding(sh: &mut Shell, name: &str) -> Option<PathBuf> {
         drop(quiet);
         let relative = dirs.iter().any(|d| relative_dir(&d.to_string_lossy()));
         sh.path_front = Front { at, dirs: Arc::new(dirs), relative };
+        if !relative {
+            *LAST.lock().unwrap() = Some((path, sh.path_front.clone()));
+        }
     }
     if sh.path_front.dirs.is_empty() || super::builtins::is_bash_builtin(name) {
         return None;

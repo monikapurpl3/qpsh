@@ -174,9 +174,41 @@ impl Shell {
                     }
                 }
             }
-            let ws = if has_braces(w) { brace_expand(w) } else { vec![w.clone()] };
+            // One value that stays one word.
+            if let [part] = w.parts.as_slice() {
+                match part {
+                    WordPart::Quoted(s) => {
+                        out.push(s.clone());
+                        continue;
+                    }
+                    WordPart::DQuoted(inner) => {
+                        let mut s = String::new();
+                        if self.join_plain(inner, &mut s) {
+                            out.push(s);
+                            continue;
+                        }
+                    }
+                    WordPart::Param(pe) => {
+                        if let Some(v) = self.plain_value(pe) {
+                            let ifs = match self.vars.get("IFS") {
+                                None => Some(" \t\n"),
+                                Some(Var { value: Some(Value::Str(i)), .. }) if i.is_ascii() => Some(i.as_str()),
+                                _ => None,
+                            };
+                            let odd = |c: u8, ifs: &str| matches!(c, b'*' | b'?' | b'[' | b'(' | b'\\') || ifs.as_bytes().contains(&c);
+                            if ifs.is_some_and(|i| !v.is_empty() && !v.bytes().any(|c| odd(c, i))) {
+                                out.push(v.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let expanded = has_braces(w).then(|| brace_expand(w));
+            let ws = expanded.as_deref().unwrap_or(std::slice::from_ref(w));
             let braced = ws.len() > 1;
-            for w in &ws {
+            for w in ws {
                 // Brace expansion comes before tilde expansion: {a,~}/x.
                 if braced {
                     if let Some(WordPart::Lit(s)) = w.parts.first() {
@@ -221,6 +253,25 @@ impl Shell {
             self.expand_one_ifs(w, true, ifs.clone(), &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Text and plain variables in double quotes, one after the other. False
+    /// if there is anything else.
+    fn join_plain(&self, parts: &[WordPart], out: &mut String) -> bool {
+        parts.iter().all(|p| match p {
+            WordPart::Lit(s) | WordPart::Quoted(s) => {
+                out.push_str(s);
+                true
+            }
+            WordPart::Param(pe) => match self.plain_value(pe) {
+                Some(v) => {
+                    out.push_str(v);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        })
     }
 
     fn expand_one(&mut self, w: &Word, split: bool, out: &mut Vec<String>) -> Result<(), Ctl> {
@@ -285,6 +336,11 @@ impl Shell {
                 _ => {}
             }
         }
+        let mut s = String::new();
+        let quoted = if let [WordPart::DQuoted(inner)] = w.parts.as_slice() { inner } else { &w.parts };
+        if self.join_plain(quoted, &mut s) {
+            return Ok(s);
+        }
         let mut e = Exp::new(false);
         self.expand_parts(&w.parts, &mut e, false, "")?;
         if e.fields.is_empty() {
@@ -340,6 +396,9 @@ impl Shell {
 
     /// Expand to a glob pattern (quoted characters escaped).
     pub fn expand_pattern(&mut self, w: &Word) -> Result<String, Ctl> {
+        if let ([WordPart::Lit(s)], false) = (w.parts.as_slice(), self.trace_pattern) {
+            return Ok(s.clone());
+        }
         let mut e = Exp::new(false);
         e.cur.escape = self.trace_pattern;
         self.expand_parts(&w.parts, &mut e, false, "")?;
@@ -489,8 +548,17 @@ impl Shell {
     /// The value of `$x` where x is an ordinary variable with one value:
     /// most expansions, and nothing is copied. None: param_values knows.
     fn plain_value(&self, pe: &ParamExp) -> Option<&str> {
-        if !matches!(pe.op, ParamOp::Plain) || pe.indirect || pe.index.is_some() || pe.name == "_" {
+        if matches!(pe.op, ParamOp::Plain) { self.one_value(pe) } else { None }
+    }
+
+    /// The same for `${x#...}` and the others: what they start from.
+    fn one_value(&self, pe: &ParamExp) -> Option<&str> {
+        if pe.indirect || pe.index.is_some() || pe.name == "_" {
             return None;
+        }
+        // $1 to $9
+        if let [n @ b'1'..=b'9'] = pe.name.as_bytes() {
+            return self.positional.get((n - b'1') as usize).map(|s| s.as_str());
         }
         match self.vars.get(pe.name.as_str()) {
             Some(Var { value: Some(Value::Str(s)), nameref: false, .. }) => Some(s),
@@ -816,9 +884,12 @@ impl Shell {
             }
             _ => {}
         }
-        let ifs_var = ifs_of_var(self);
+        let one = self.one_value(pe).map(|v| v.to_string());
+        let ifs_var = if one.is_some() { None } else { ifs_of_var(self) };
         // (A subscript counts once: ${a[i++]-x}.)
-        let (set, (vals, is_list)) = if pe.indirect || pe.index.is_some() {
+        let (set, (vals, is_list)) = if let Some(v) = one {
+            (true, (vec![v], false))
+        } else if pe.indirect || pe.index.is_some() {
             let v = self.param_values(pe)?;
             (!v.0.is_empty(), v)
         } else {
@@ -840,7 +911,7 @@ impl Shell {
             self.error(format!("{what}: unbound variable"));
             return Err(self.unbound_err());
         }
-        let joined = vals.join(&star_sep(&ifs_var));
+        let joined = if matches!(pe.op, ParamOp::TrimPrefix(..) | ParamOp::TrimSuffix(..) | ParamOp::Replace(..) | ParamOp::Case(..) | ParamOp::Substr(..)) { String::new() } else { vals.join(&star_sep(&ifs_var)) };
         // For $@ / a[@], "null" means joined with spaces ("" "" isn't null);
         // for $* / a[*], joined with IFS.
         let null = if multi {
@@ -1481,6 +1552,9 @@ pub fn trim_match(v: &str, pat: &str, prefix: bool, long: bool) -> String {
 
 pub fn trim_match_ext(v: &str, pat: &str, prefix: bool, long: bool, extglob: bool) -> String {
     let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
+    if let Some(s) = qcore::glob::quick_trim(v, pat, prefix, long, fl) {
+        return s.to_string();
+    }
     let m = qcore::glob::Compiled::new(pat, fl);
     let chars: Vec<char> = v.chars().collect();
     let n = chars.len();
@@ -1531,6 +1605,31 @@ pub fn replace_match(v: &str, pat: &str, rep: &str, all: bool, anchor: u8) -> St
 
 pub fn replace_match_ext(v: &str, pat: &str, rep: &Rep, all: bool, anchor: u8, extglob: bool) -> String {
     let fl = qcore::FnmatchFlags { extglob, ..Default::default() };
+    if let Some(t) = qcore::glob::plain_text(pat, fl).filter(|t| !t.is_empty()) {
+        let mut out = String::with_capacity(v.len() + 16);
+        let mut at = 0;
+        match anchor {
+            1 if v.starts_with(t) => {
+                rep.put(&mut out, t);
+                at = t.len();
+            }
+            2 if v.ends_with(t) => {
+                out.push_str(&v[..v.len() - t.len()]);
+                rep.put(&mut out, t);
+                at = v.len();
+            }
+            0 => {
+                for (i, _) in v.match_indices(t).take(if all { usize::MAX } else { 1 }) {
+                    out.push_str(&v[at..i]);
+                    rep.put(&mut out, t);
+                    at = i + t.len();
+                }
+            }
+            _ => {}
+        }
+        out.push_str(&v[at..]);
+        return out;
+    }
     if anchor == 0 && !pat.is_empty() {
         return replace_all_compiled(v, pat, rep, all, fl);
     }
