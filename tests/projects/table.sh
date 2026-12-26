@@ -11,6 +11,7 @@ no patches. Each is downloaded as a release, built, and what came out is run.
 
 END
 awk '
+    { sub(/\r$/, "") }   # (PowerShell wrote them)
     # name, version, build system (one or two words), compiler, result, time
     $(NF - 2) ~ /^(gcc|clang|cl)$/ {
         if (!($1 in version)) order[++n] = $1
