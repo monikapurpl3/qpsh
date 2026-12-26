@@ -280,7 +280,7 @@ fn import_env(sh: &mut Shell, prog: &str) {
     if !present && !bin.is_empty() {
         p = if p.is_empty() { bin.replace('/', "\\") } else { format!("{};{}", bin.replace('/', "\\"), p) };
     }
-    let _ = sh.set_exported("PATH", shell::lookup::shell_path_list(&p));
+    let _ = sh.set_exported("PATH", shell::lookup::spaceless_tools(shell::lookup::shell_path_list(&p)));
     let get = |sh: &Shell, k: &str| sh.get(k).filter(|v| !v.is_empty());
     if get(sh, "HOME").is_none() {
         if let Some(up) = get(sh, "USERPROFILE") {

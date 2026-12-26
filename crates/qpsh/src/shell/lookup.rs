@@ -189,6 +189,29 @@ pub fn add_quiet_dirs<'a>(dirs: impl IntoIterator<Item = &'a str>) {
     path_changed();
 }
 
+/// `list` with the folders of Git's or MSYS2's Unix tools by their short
+/// names, where there is a space in them: scripts look for tools in $PATH
+/// themselves and then write `$AWK`, not `"$AWK"`, which `C:/Program
+/// Files/Git/usr/bin/gawk` doesn't survive.
+pub fn spaceless_tools(mut list: String) -> String {
+    if !list.contains(' ') {
+        return list;
+    }
+    for d in split_path_list(&list) {
+        let l = d.to_ascii_lowercase();
+        let root = l.trim_end_matches('/').strip_suffix("/bin").map(|r| ["/usr/local", "/usr", "/mingw64", "/ucrt64", "/clang64", "/clangarm64", "/mingw32"].iter().find_map(|s| r.strip_suffix(s)).unwrap_or(r).len());
+        let Some(root) = root.filter(|_| d.contains(' ')) else { continue };
+        if !qcore::is_file(Path::new(&format!("{}/usr/bin/msys-2.0.dll", &d[..root]))) {
+            continue;
+        }
+        if let Some(s) = qcore::spaceless_path(&d) {
+            quiet_dirs().lock().unwrap_or_else(|e| e.into_inner()).insert(dir_key(&s), true);
+            list = list.replace(&d, &s);
+        }
+    }
+    list
+}
+
 /// A command a script has put before the built-in tool of that name:
 /// `PATH=$PWD/stubs:$PATH; date` runs stubs/date, as in bash. Only in the
 /// directories the script put in front ([`Front`]), so that Windows' own
@@ -994,6 +1017,22 @@ mod tests {
         for v in ["", "/c", "C:/a", "C:/a:/c/b", "//srv/x", "//c", "/usr/bin", "/usr/bin:/bin", "http://x/c/y", "a /c/foo", "a/b;c/d", "- /x"] {
             assert_eq!(convert_env(v), None, "{v}");
         }
+    }
+
+    #[test]
+    fn git_folders_without_spaces() {
+        let root = std::env::temp_dir().join(format!("qpsh git {}", std::process::id()));
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("cmd")).unwrap();
+        std::fs::write(root.join("usr/bin/msys-2.0.dll"), "").unwrap();
+        let r = qcore::display_path(&root);
+        let list = spaceless_tools(format!("C:/x y/bin;{r}/usr/bin;{r}/cmd;C:/Windows"));
+        // (A drive can be without short names.)
+        if let Some(s) = qcore::spaceless_path(&format!("{r}/usr/bin")) {
+            assert_eq!(list, format!("C:/x y/bin;{s};{r}/cmd;C:/Windows"));
+            assert!(!s.contains(' '));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

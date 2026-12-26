@@ -332,8 +332,9 @@ const AUTOTOOLS: [(&str, &str, &str); 3] = [
 fn autotools(b: &mut Build, configure_ac: &str, why: &str) -> Result<String, String> {
     let perl = tool(b.ctx, "perl", "perl")?;
     let root = crate::conda::cache_root().join("tools").join("autotools");
-    // libtoolize looks for a file named m4, which qpsh has only when installed.
-    let mut setup = format!("export M4='/usr/bin/env m4' PATH={}\";$PATH\"\n", sq(&format!("{};{}", show(&root.join("bin")), show(&perl))));
+    // libtoolize looks for a file named m4, which qpsh has only when installed,
+    // and automake for a shell for its own tests.
+    let mut setup = format!("export M4='/usr/bin/env m4' AM_TEST_RUNNER_SHELL=/bin/sh PATH={}\";$PATH\"\n", sq(&format!("{};{}", show(&root.join("bin")), show(&perl))));
     if !root.join("bin").join("libtoolize.exe").is_file() {
         b.say(&format!("{why}; building GNU's autoconf, automake and libtool once, into {}", show(&root)));
         let _ = std::fs::remove_dir_all(&root);

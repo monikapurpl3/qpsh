@@ -362,6 +362,29 @@ pub fn set_event(h: HANDLE) {
 }
 
 
+/// The file of `h`, which can only append, for writing from its end on.
+pub fn writable_at_end(h: HANDLE) -> io::Result<OwnedHandle> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(h: HANDLE, access: u32, share: u32, flags: u32) -> HANDLE;
+        fn SetFilePointerEx(h: HANDLE, dist: i64, at: *mut i64, method: u32) -> i32;
+    }
+    const FILE_GENERIC_WRITE: u32 = 0x120116;
+    const FILE_END: u32 = 2;
+    // SAFETY: `h` is an open file; the new handle is checked and then owned.
+    unsafe {
+        let n = ReOpenFile(h, FILE_GENERIC_WRITE, 7, 0);
+        if n as isize == -1 || n.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let n = OwnedHandle::from_raw_handle(n as _);
+        if SetFilePointerEx(raw(&n), 0, std::ptr::null_mut(), FILE_END) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n)
+    }
+}
+
 /// Anonymous pipe (read end, write end), both non-inheritable.
 pub fn pipe(size: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut r: HANDLE = std::ptr::null_mut();

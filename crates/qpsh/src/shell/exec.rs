@@ -1190,11 +1190,9 @@ impl Shell {
                 ((*r >> 16) % 32768).to_string()
             }
             "SRANDOM" => {
-                let mut r = g.rand.lock().unwrap();
-                *r ^= *r << 13;
-                *r ^= *r >> 7;
-                *r ^= *r << 17;
-                ((*r >> 8) as u32).to_string()
+                let mut b = [0u8; 4];
+                qcore::hash::random(&mut b);
+                u32::from_le_bytes(b).to_string()
             }
             "SECONDS" => g.start.elapsed().as_secs().to_string(),
             "SHELLOPTS" => super::builtins::SET_O_ALL.iter().copied().filter(|o| self.option_on(o)).collect::<Vec<_>>().join(":"),
@@ -2580,21 +2578,8 @@ impl Shell {
             }
             Some(qcore::Dev::Zero) | Some(qcore::Dev::Random) => {
                 if read {
-                    let n = 1 << 20;
-                    let data = if matches!(qcore::special_dev(target), Some(qcore::Dev::Zero)) {
-                        vec![0u8; n]
-                    } else {
-                        let mut v = vec![0u8; n];
-                        let mut r = global().rand.lock().unwrap();
-                        for b in v.iter_mut() {
-                            *r ^= *r << 13;
-                            *r ^= *r >> 7;
-                            *r ^= *r << 17;
-                            *b = (*r >> 24) as u8;
-                        }
-                        v
-                    };
-                    return Ok(Fd::data(data));
+                    let random = qcore::special_dev(target) == Some(qcore::Dev::Random);
+                    return Fd::endless(random).map_err(|e| format!("{target}: {}", qcore::strerror(&e)));
                 }
                 return Ok(Fd::Null);
             }
@@ -2629,7 +2614,7 @@ impl Shell {
                 if new_file {
                     let _ = qcore::lxmeta::set_mode(&path, Some(0o100000 | mode));
                 }
-                Ok(Fd::from_file(f))
+                Ok(if append { Fd::appending(f) } else { Fd::from_file(f) })
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir() {
@@ -4075,7 +4060,9 @@ impl Shell {
         for a in &argv[1..] {
             line.push(' ');
             if conv {
-                if let Some(t) = lookup::convert_arg(a) {
+                // (MSYS2's programs would take NUL for a file's name.)
+                let theirs = a.ends_with("/dev/null") && crate::dlls::is_cygwin(path);
+                if let Some(t) = lookup::convert_arg(a).filter(|_| !theirs) {
                     sys::quote_arg(&mut line, &t, false);
                     continue;
                 }
@@ -4164,7 +4151,22 @@ impl Shell {
     }
 
     fn spawn_env(&mut self, app: &Path, cmdline: &str, env: Arc<Vec<u16>>) -> std::io::Result<sys::Child> {
-        let ChildStd { handles, keep, threads } = self.child_std()?;
+        let ChildStd { mut handles, mut keep, threads } = self.child_std()?;
+        // Cygwin's and MSYS2's programs take a handle that can only append for
+        // one they can't write to: theirs can write, from the end on.
+        let appends = |i: usize| matches!(self.fds.get(i), Some(Fd::Handle(h)) if h.append);
+        if (appends(1) || appends(2)) && crate::dlls::is_cygwin(app) {
+            let both = handles[1] == handles[2];
+            for i in [1, 2] {
+                if i == 2 && both {
+                    handles[2] = handles[1];
+                } else if let Some(h) = handles[i].filter(|_| appends(i)) {
+                    let w = sys::writable_at_end(h)?;
+                    handles[i] = Some(sys::raw(&w));
+                    keep.push(w);
+                }
+            }
+        }
         let req = sys::SpawnReq {
             app,
             cmdline,

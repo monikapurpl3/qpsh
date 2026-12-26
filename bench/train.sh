@@ -236,6 +236,8 @@ rest_work() {
   csplit -s -f part small.txt 1000 2000; split -l 1000 small.txt piece; cat piece* | wc -c
   iconv -f UTF-8 -t UTF-16LE words.txt | iconv -f UTF-16LE -t UTF-8 | wc -c
   unix2dos -q -n small.txt dos.txt; dos2unix -q dos.txt; tee copy.txt < words.txt | wc -l; truncate -s 100 copy.txt
+  dd if=words.txt of=copy.txt status=none; dd if=words.txt bs=64k conv=ucase,swab status=none | dd bs=1 count=20000 of=/dev/null status=none
+  dd if=small.txt cbs=80 conv=block status=none | dd cbs=80 conv=unblock status=none | wc -l; head -c 100000 < /dev/zero | wc -c
   gzip -c words.txt > w.gz; gunzip -c w.gz | wc -l; zcat w.gz | wc -c; bzip2 -c small.txt | bunzip2 -c | wc -l
   lzma -c small.txt | lzcat | wc -l; xz -c small.txt | xzcat | wc -l; zstd -qc small.txt | zstdcat | wc -l
   for h in 1 2 3 4 5; do

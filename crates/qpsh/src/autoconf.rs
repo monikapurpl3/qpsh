@@ -35,6 +35,7 @@ esac
 # The tools that are part of qpsh. configure looks for files in $PATH and would
 # take Git's or w64devkit's, which start a program each time, and a folder with
 # a space in its name ("C:/Program Files/Git/usr/bin/sed") breaks it.
+# /usr/bin/NAME is always the command NAME.
 test -z "$SED" && : "${ac_cv_path_SED=/usr/bin/sed}" "${lt_cv_path_SED=/usr/bin/sed}"
 test -z "$GREP" && : "${ac_cv_path_GREP=/usr/bin/grep}"
 test -z "$EGREP" && : "${ac_cv_path_EGREP=/usr/bin/grep -E}"

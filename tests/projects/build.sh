@@ -83,8 +83,7 @@ b_lua() { make -j"$jobs" mingw CC="$CC -std=gnu99" && ./src/lua -e 'print(1+1)' 
 b_lua_clang() { cd src && clang -O2 -o lua.exe $(ls ./*.c | grep -v luac.c) && ./lua -e 'print(1+1)' | grep 2; }
 b_lua_cl() { cd src && cl -nologo -O2 -MD -Felua.exe $(ls ./*.c | grep -v luac.c) && ./lua -e 'print(1+1)' | grep 2; }
 b_openssl() { need perl nasm && ./Configure mingw64 --prefix="$inst" no-tests no-docs && make -j"$jobs" && make install_sw && "$inst/bin/openssl" version; }
-# (jom is nmake with several jobs: 2 minutes instead of 12 on 32 threads.)
-b_openssl_cl() { need perl nasm jom && perl Configure VC-WIN64A --prefix="$inst" no-tests no-docs /FS && jom -j"$jobs" && jom -j"$jobs" install_sw && "$inst/bin/openssl" version; }
+b_openssl_cl() { need perl nasm && perl Configure VC-WIN64A --prefix="$inst" no-tests no-docs && nmake && nmake install_sw && "$inst/bin/openssl" version; }
 b_opus() { autotools_build --disable-shared --disable-doc && make -j"$jobs" check TESTS=tests/test_opus_padding.exe; }
 b_opus_cl() { cmake_build -DOPUS_BUILD_TESTING=ON && ./b/test_opus_padding; }
 b_pcre2() { autotools_build --enable-jit && t_pcre2; }

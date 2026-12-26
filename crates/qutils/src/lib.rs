@@ -12,6 +12,7 @@ pub mod win;
 pub mod cat;
 pub mod date;
 pub mod diff;
+pub mod dd;
 pub mod dump;
 pub mod hash;
 pub mod sort;
@@ -37,6 +38,7 @@ pub const TABLES: &[&[(&str, Applet)]] = &[
     cat::APPLETS,
     date::APPLETS,
     diff::APPLETS,
+    dd::APPLETS,
     dump::APPLETS,
     hash::APPLETS,
     sort::APPLETS,

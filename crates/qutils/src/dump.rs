@@ -587,7 +587,7 @@ fn parse_types(s: &str) -> Result<Vec<Spec>, String> {
 }
 
 /// C `%.{prec}g` formatting.
-fn fmt_g(x: f64, prec: usize) -> String {
+pub(crate) fn fmt_g(x: f64, prec: usize) -> String {
     if x.is_nan() {
         return if x.is_sign_negative() { "-nan".into() } else { "nan".into() };
     }

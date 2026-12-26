@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// What a program or DLL needs from which DLLs, and has for others.
 struct Image {
@@ -69,6 +70,18 @@ fn image(file: &[u8]) -> Option<Image> {
         it.needs.push((text(name)?, functions));
         at += 20;
     }
+}
+
+/// Is this one of Cygwin's or MSYS2's own programs?
+pub fn is_cygwin(program: &Path) -> bool {
+    static KNOWN: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+    if let Some(&k) = KNOWN.lock().unwrap().get_or_insert_default().get(program) {
+        return k;
+    }
+    let runtime = |n: &(String, Vec<String>)| ["msys-2.0.dll", "cygwin1.dll"].iter().any(|d| n.0.eq_ignore_ascii_case(d));
+    let is = std::fs::read(program).ok().and_then(|f| image(&f)).is_some_and(|i| i.needs.iter().any(runtime));
+    KNOWN.lock().unwrap().get_or_insert_default().insert(program.to_path_buf(), is);
+    is
 }
 
 /// What keeps `program` from starting with these folders on PATH: a DLL

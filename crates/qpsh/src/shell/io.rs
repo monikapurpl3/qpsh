@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub struct HandleFd {
     pub h: OwnedHandle,
     pub console: bool,
+    /// Opened for `>>`: each write goes to the end, whoever else writes.
+    pub append: bool,
     /// Incomplete UTF-8 sequence carried between console writes.
     carry: Mutex<Vec<u8>>,
     /// UTF-8 bytes read from the console but not yet consumed.
@@ -21,7 +23,7 @@ pub struct HandleFd {
 impl HandleFd {
     pub fn new(h: OwnedHandle) -> HandleFd {
         let console = sys::is_console(sys::raw(&h));
-        HandleFd { h, console, carry: Mutex::new(Vec::new()), rcarry: Mutex::new(Vec::new()), first: Default::default() }
+        HandleFd { h, console, append: false, carry: Mutex::new(Vec::new()), rcarry: Mutex::new(Vec::new()), first: Default::default() }
     }
     pub fn raw(&self) -> sys::HANDLE {
         sys::raw(&self.h)
@@ -110,8 +112,31 @@ impl Fd {
     pub fn from_file(f: std::fs::File) -> Fd {
         Fd::from_handle(OwnedHandle::from(f))
     }
+    /// A file opened to be written at its end only.
+    pub fn appending(f: std::fs::File) -> Fd {
+        Fd::Handle(Arc::new(HandleFd { append: true, ..HandleFd::new(OwnedHandle::from(f)) }))
+    }
     pub fn data(d: Vec<u8>) -> Fd {
         Fd::Data(Arc::new(DataFd { data: d, pos: Mutex::new(0), pipe: Default::default() }))
+    }
+    /// /dev/zero or /dev/urandom: a pipe that is filled until nobody reads it.
+    pub fn endless(random: bool) -> io::Result<Fd> {
+        let (r, w) = sys::pipe(65536)?;
+        std::thread::Builder::new().spawn(move || {
+            let mut w = std::fs::File::from(w);
+            // Little at first: most want a few bytes for a key or a name.
+            let mut buf = vec![0u8; 4096];
+            loop {
+                if random {
+                    qcore::hash::random(&mut buf);
+                }
+                if w.write_all(&buf).is_err() {
+                    break;
+                }
+                buf.resize(65536, 0);
+            }
+        })?;
+        Ok(Fd::from_handle(r))
     }
     pub fn is_console(&self) -> bool {
         matches!(self, Fd::Handle(h) if h.console)

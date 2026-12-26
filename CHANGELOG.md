@@ -23,7 +23,9 @@
 * `configure` uses qpsh's own `sed`, `grep`, `install`, `mkdir` and `pkg-config`, not
   those of Git or w64devkit that come earlier on `PATH`. With Git's, in
   `C:\Program Files`, builds stopped with "no acceptable ld found" or "Something went
-  wrong bootstrapping makefile fragments".
+  wrong bootstrapping makefile fragments". For scripts that look for a tool themselves,
+  Git's Unix folders on `PATH` have their short names (`C:/PROGRA~1/Git/usr/bin`).
+* Programs of Git, MSYS2 and Cygwin can write to `>> file` ("Bad file descriptor").
 * Meson with clang links with LLVM's linker. Some versions of clang start
   Microsoft's, which can't read the archives Meson makes.
 * `jom`, an `nmake` with several jobs (`organic add jom`), gets Visual Studio's
@@ -31,6 +33,14 @@
 * `which` finds what qpsh loads when it is needed (`cl`, `nmake`, `msbuild`).
 * `tests/projects/build.sh` builds 15 projects from their release archives with
   gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...
+
+**Tools**
+
+* `dd`, compared with GNU's on about 110 cases.
+* `/dev/urandom` and `$SRANDOM` come from Windows' generator for keys. They came from a
+  simple one that started from the time: don't use keys or passwords made with
+  `/dev/urandom` in an earlier version of qpsh.
+* `< /dev/zero` and `< /dev/urandom` don't end after 1 MB.
 
 **organic**
 

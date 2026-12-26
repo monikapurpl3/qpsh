@@ -144,6 +144,12 @@ pub fn msvc_args(path: &Path, argv: &[String], cwd: &Path, list: impl Fn(&str) -
         }
     }
     flush(&mut run, &mut out, &mut whole);
+    // Microsoft's linker, which some versions of clang start, doesn't write
+    // the .def file (liblzma's makefile waits for it).
+    let only_lld = |a: &String| a.starts_with("-output-def:") || a == "-export-all-symbols";
+    if out.iter().any(only_lld) && !out.iter().any(|a| a.starts_with("-fuse-ld")) && qcore::is_file(&path.with_file_name("lld-link.exe")) {
+        out.insert(1, "-fuse-ld=lld".to_string());
+    }
     (out != argv).then_some(out)
 }
 
@@ -536,6 +542,11 @@ mod tests {
         let d = qcore::display_path(&dir.join("lib"));
         let argv: Vec<String> = "clang x.o -L lib -la -lb -lnone -lm -Wl,--whole-archive -la".split(' ').map(|s| s.to_string()).collect();
         let v = msvc_args(Path::new("C:/x/clang.exe"), &argv, &dir, |_| None).unwrap();
+        // An option that only LLVM's linker has.
+        std::fs::write(dir.join("lld-link.exe"), "").unwrap();
+        let def = |more: &str| run(&qcore::display_path(&dir.join("clang.exe")), &format!("a.o -Wl,--output-def,a.def{more}"));
+        assert_eq!(def(""), "-fuse-ld=lld a.o -Xlinker -output-def:a.def");
+        assert_eq!(def(" -fuse-ld=link"), "a.o -Xlinker -output-def:a.def -fuse-ld=link");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(v.join(" "), format!("clang x.o -L lib -la {d}/libb.a -lnone {d}/libm.a -Xlinker -wholearchive:{d}/a.lib"));
     }

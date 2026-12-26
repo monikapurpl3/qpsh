@@ -39,6 +39,17 @@ cmd /d /c dir /b uni | sort
     assert_eq!(code, 0);
 }
 
+/// Programs of Git's (or MSYS2's) Unix environment append with `>>`, together
+/// with others, and get /dev/null by its name.
+#[test]
+fn msys_programs() {
+    let Some(bin) = ["C:/Program Files/Git/usr/bin", "C:/msys64/usr/bin"].into_iter().find(|d| Path::new(d).join("cat.exe").is_file()) else { return };
+    let d = tmp("msys");
+    let (out, code) = qpsh(&format!("B='{bin}'; echo one | \"$B/cat.exe\" >> f; {{ echo two; echo three | \"$B/cat.exe\"; echo four; }} >> f; echo err | \"$B/cat.exe\" /dev/null - none >> f 2>&1; cat f"), &d);
+    assert!(out.starts_with("one\ntwo\nthree\nfour\nerr\n") && out.contains("none: No such file"), "{out}");
+    assert_eq!((code, out.lines().count()), (0, 6), "{out}");
+}
+
 /// `exec` in a Windows perl starts the program and ends perl at once; the
 /// command is over when that program is, with its status.
 #[test]

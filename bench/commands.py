@@ -165,7 +165,7 @@ for c in ['cat ../fx/small.txt', 'head -1 ../fx/small.txt', 'tail -1 ../fx/small
           'cksum ../fx/small.txt', 'tac ../fx/small.txt', 'rev ../fx/small.txt', 'nl ../fx/small.txt', 'fold ../fx/small.txt',
           'paste ../fx/small.txt ../fx/small.txt', 'comm ../fx/small.txt ../fx/small.txt', 'join ../fx/small.txt ../fx/small.txt',
           'getconf PAGESIZE', 'logname', 'groups', 'tty', 'arch', 'cal 1 2026', 'factor 1234567', 'numfmt --to=iec 123456',
-          'shuf -n1 ../fx/small.txt', 'tsort ../fx/small.txt', 'column ../fx/small.txt', 'truncate -s 0 tr', 'unlink lnk2',
+          'shuf -n1 ../fx/small.txt', 'tsort ../fx/small.txt', 'column ../fx/small.txt', 'truncate -s 0 tr', 'dd if=../fx/small.txt of=o3 status=none', 'unlink lnk2',
           'dos2unix -q -n ../fx/small.txt o2', 'tree ../fx/tree/d1', 'm4 ../fx/small.txt', 'make -v', 'patch -v', 'ps']:
     pre = 'ln -s ../fx/small.txt lnk2' if c.startswith('unlink') else ''
     call(c.split()[0] if c.split()[0] not in [w['name'] for w in W if w['kind'] == 'call'] else c, c, pre=pre)

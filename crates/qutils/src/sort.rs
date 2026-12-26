@@ -1483,7 +1483,7 @@ fn read_inputs(stdin: &mut (dyn Read + Send), cwd: &Path, files: &[String], deli
             Fail::Io(format!("{what}: {f}"), e)
         };
         let mut src = common::open_input(&mut *stdin, cwd, f).map_err(failed)?;
-        if matches!(src, common::Input::Zero | common::Input::Random(_)) {
+        if matches!(src, common::Input::Zero | common::Input::Random) {
             return Err(failed(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "memory exhausted")));
         }
         if let Some(n) = src.len_hint() {

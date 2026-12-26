@@ -4120,3 +4120,19 @@ f ()
     echo \' 'a'
 }
 [exit 0]
+
+=== endless-devices
+--- script
+head -c 3000000 < /dev/zero | wc -c
+tr -dc a-z < /dev/urandom | head -c 40 | wc -c
+exec 3< /dev/urandom; [ "$(head -c 16 <&3 | od -An -tx1)" != "$(head -c 16 <&3 | od -An -tx1)" ] && echo differ
+[ $SRANDOM != $SRANDOM ] && echo differ
+{ dd bs=1 count=3 status=none; echo; cat; } <<< abcdef
+--- expect
+3000000
+40
+differ
+differ
+abc
+def
+[exit 0]

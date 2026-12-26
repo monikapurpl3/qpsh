@@ -322,7 +322,7 @@ pub enum Input<'b> {
     File(File),
     Null,
     Zero,
-    Random(u64),
+    Random,
 }
 
 impl Read for Input<'_> {
@@ -335,11 +335,8 @@ impl Read for Input<'_> {
                 buf.fill(0);
                 Ok(buf.len())
             }
-            Input::Random(s) => {
-                for chunk in buf.chunks_mut(8) {
-                    let v = splitmix(s).to_le_bytes();
-                    chunk.copy_from_slice(&v[..chunk.len()]);
-                }
+            Input::Random => {
+                qcore::hash::random(buf);
                 Ok(buf.len())
             }
         }
@@ -369,16 +366,11 @@ pub fn splitmix(s: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A random seed from time, thread id and stack address.
+/// A random seed.
 pub fn random_seed() -> u64 {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let local = 0u8;
-    let addr = &local as *const u8 as u64;
-    let mut s = t ^ addr.rotate_left(32) ^ (std::process::id() as u64).rotate_left(17);
-    splitmix(&mut s)
+    let mut b = [0u8; 8];
+    qcore::hash::random(&mut b);
+    u64::from_le_bytes(b)
 }
 
 fn is_dir_err() -> io::Error {
@@ -398,7 +390,7 @@ pub fn open_input<'b>(stdin: &'b mut (dyn Read + Send), cwd: &Path, name: &str) 
             Dev::Stdin | Dev::Fd(0) => return Ok(Input::Stdin(stdin)),
             Dev::Null => return Ok(Input::Null),
             Dev::Zero => return Ok(Input::Zero),
-            Dev::Random => return Ok(Input::Random(random_seed())),
+            Dev::Random => return Ok(Input::Random),
             Dev::Clipboard => return qcore::clipboard::reader().map(Input::File),
             _ => {}
         }
@@ -417,7 +409,7 @@ pub fn open_input<'b>(stdin: &'b mut (dyn Read + Send), cwd: &Path, name: &str) 
 pub fn read_input(stdin: &mut (dyn Read + Send), cwd: &Path, name: &str) -> io::Result<Vec<u8>> {
     let mut src = open_input(stdin, cwd, name)?;
     match &mut src {
-        Input::Zero | Input::Random(_) => Err(io::Error::new(io::ErrorKind::OutOfMemory, "memory exhausted")),
+        Input::Zero | Input::Random => Err(io::Error::new(io::ErrorKind::OutOfMemory, "memory exhausted")),
         _ => {
             let mut v = Vec::with_capacity(src.len_hint().map(|n| n as usize + 1).unwrap_or(BUF));
             src.read_to_end(&mut v)?;
