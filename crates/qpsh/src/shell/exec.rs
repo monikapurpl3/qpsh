@@ -2864,7 +2864,7 @@ impl Shell {
                 }
             }
         }
-        let mut threads: Vec<crate::pool::Handle<i32>> = Vec::with_capacity(n - 1);
+        let mut threads: Vec<qcore::pool::Handle<i32>> = Vec::with_capacity(n - 1);
         let mut prev_read: Option<Fd> = None;
         let mut at_once = None;
         if self.only_writes(&cmds[0]) {
@@ -2904,7 +2904,7 @@ impl Shell {
             sub.suppress_errexit = 0;
             let cmd = cmd.clone();
             let view = qcore::signals::view();
-            let h = crate::pool::spawn(move || {
+            let h = qcore::pool::spawn(move || {
                 qcore::signals::set_view(view);
                 super::io::broken_pipe();
                 let r = sub.run(&cmd);

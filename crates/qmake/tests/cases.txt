@@ -2564,3 +2564,40 @@ all: ;
 [] [] [<a.c> <b.cc> <d/c.asm> <x.h>] [a% b.cc d/c.asm x.h]
 make: 'all' is up to date.
 [exit 0]
+
+
+
+=== a-recipe-that-is-only-a-colon
+cmd: { make; make -n; make -k f g; make -j3 q; }
+--- Makefile
+all: a b c d e f
+a: ; @:
+b: ; :
+c: ; @: ; echo c
+d: ; -@:
+e:
+> @:
+> @echo e
+f: ; @: ; false
+g: g.x ; @:
+g.x: ; @false
+q: a b d e ; @:
+.PHONY: a b
+--- expect
+:
+c
+e
+make: *** [Makefile:9: f] Error 1
+:
+:
+: ; echo c
+:
+:
+echo e
+: ; false
+make: *** [Makefile:9: f] Error 1
+make: *** [Makefile:11: g.x] Error 1
+make: Target 'g' not remade because of errors.
+:
+e
+[exit 0]

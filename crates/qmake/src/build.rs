@@ -158,6 +158,15 @@ enum Ev {
     Token,
 }
 
+impl Job {
+    /// `@:`, which says that there is nothing to do: GNU make doesn't run it
+    /// either.
+    fn nothing(&self, line: &str) -> bool {
+        let shell = self.shell.rsplit(['/', '\\']).next().unwrap_or(&self.shell).to_ascii_lowercase();
+        line.trim() == ":" && matches!(shell.strip_suffix(".exe").unwrap_or(&shell), "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "qpsh")
+    }
+}
+
 /// run_job, with a panic in it (a bug in the shell running the recipe)
 /// turned into a failed recipe: other jobs go on, as when a recipe's
 /// process crashes under GNU make.
@@ -202,7 +211,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
         if job.dry && !force {
             continue;
         }
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || job.nothing(&text) {
             continue;
         }
         let mut cap = Vec::new();
@@ -1474,9 +1483,13 @@ impl Make {
                 busy.push(id);
                 max_par = max_par.max(running);
                 let host = self.host.clone();
+                if job.lines.iter().all(|l| job.nothing(&l.text)) {
+                    let _ = tx.send(Ev::Done(id, run_job_contained(&*host, job)));
+                    continue;
+                }
                 let tx2 = tx.clone();
                 let view = qcore::signals::view();
-                let spawn = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+                let spawn = qcore::pool::spawn(move || {
                     qcore::signals::set_view(view);
                     let r = run_job_contained(&*host, job);
                     let _ = tx2.send(Ev::Done(id, r));

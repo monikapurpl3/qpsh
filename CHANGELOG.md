@@ -43,6 +43,7 @@
 * `echo "$x" | command` needs no thread and no pipe, and other pipelines use their threads
   again. `echo "$x" | cat` takes 2 µs instead of 75.
 * `wc`, `tr` and `base64` work on 32 bytes at a time.
+* make keeps its threads for the next recipes, and doesn't run `@:`, as GNU's doesn't.
 
 **Shell**
 
@@ -51,6 +52,8 @@
 **Tools**
 
 * `dd`, compared with GNU's on about 110 cases.
+* `zstd -d` ended with "premature end" and status 1, after writing everything, when the
+  size was a multiple of 256 KB.
 * `/dev/urandom` and `$SRANDOM` come from Windows' generator for keys. They came from a
   simple one that started from the time: don't use keys or passwords made with
   `/dev/urandom` in an earlier version of qpsh.

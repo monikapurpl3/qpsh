@@ -30,12 +30,13 @@ $ ./configure && make -j32
 * **Fast.** MSYS2 imitates Unix's `fork()` for every little command; qpsh
   runs them inside one process.
 
-| the same compiler on the same PC (32 threads) | qpsh | MSYS2 |
+| the same compiler on the same PC, from `configure` to `make install` | qpsh | MSYS2 |
 |---|---:|---:|
-| FFmpeg 9.1 (MSVC): `configure` | 30 s | 107 s |
-| FFmpeg: `make -j32` | 78 s | 121 s |
-| FFmpeg: `make`, nothing to do | 0.8 s | 2.9 s |
-| xz 5.8 (gcc): `configure` | 17 s | 122 s |
+| curl (gcc) | 67 s | 449 s |
+| xz (gcc) | 29 s | 158 s |
+| OpenSSL (gcc) | 153 s | 347 s |
+| SQLite (gcc) | 42 s | 85 s |
+| FFmpeg (Visual Studio) | 111 s | 230 s |
 
 [More numbers](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks): big files, small
 commands, and where MSYS2 is faster.
@@ -71,8 +72,10 @@ rest, such as Windows Terminal and a build that is 5 to 6% faster still.
   [benchmarks](https://github.com/monikapurpl3/qpsh/wiki/Benchmarks),
   [compatibility](https://github.com/monikapurpl3/qpsh/wiki/Compatibility) and
   [security](https://github.com/monikapurpl3/qpsh/wiki/Security).
-* [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh) builds FFmpeg with
-  about 20 libraries, from nothing, in a few minutes.
+* **[Why qpsh](https://github.com/monikapurpl3/qpsh/wiki/Why-qpsh)**, and not w64devkit or
+  busybox-w32? Or together with them?
+* A large example: [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh) builds FFmpeg with
+  about 20 libraries, from nothing.
 * AI coding agents: [docs/agents.md](docs/agents.md), also printed by
   `qpsh --agent-guide`.
 

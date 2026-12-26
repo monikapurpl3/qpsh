@@ -297,8 +297,9 @@ pkg-config --cflags --libs libpng zlib
 * Autotools-style `./configure` scripts run in qpsh. `uname -s` reports
   `MINGW64_NT-…` (as Git Bash does), and the build triple is
   `x86_64-w64-mingw32`, as in MSYS2. qpsh sets it through `CONFIG_SITE`,
-  unless you have a `CONFIG_SITE` of your own. FFmpeg's configure and build both
-  work; see `examples/build-ffmpeg.sh` in the qpsh repository.
+  unless you have a `CONFIG_SITE` of your own. curl, OpenSSL, SQLite and a dozen
+  others are built this way after every change to qpsh: `tests/projects/build.sh` in
+  the repository shows each one's commands. Larger: `examples/build-ffmpeg.sh`.
 
 ## Differences from bash on Linux
 

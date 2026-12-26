@@ -1,6 +1,6 @@
-//! Threads for the parts of pipelines. Making one takes Windows about 40 µs,
-//! more than most of them have to do, so they are kept for the next pipeline
-//! for a while.
+//! Threads for the parts of pipelines and for make's recipes. Making one takes
+//! Windows about 40 µs, more than most of them have to do, so they are kept for
+//! the next one for a while.
 
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -17,7 +17,7 @@ struct Slot {
 }
 
 static IDLE: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
-const KEEP: usize = 16;
+const KEEP: usize = 64;
 const WAIT: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -62,11 +62,11 @@ pub fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::R
     }
     std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let slot = Arc::new(Slot::default());
-        let view = qcore::signals::view();
+        let view = crate::signals::view();
         loop {
             job(&slot);
             // (What the job's signals were is nothing to the next one.)
-            qcore::signals::set_view(view.clone());
+            crate::signals::set_view(view.clone());
             let mut next = lock(&slot.job);
             loop {
                 if let Some(j) = next.take() {

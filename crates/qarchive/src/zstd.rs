@@ -152,7 +152,9 @@ pub fn decompress_stream(src: &mut dyn BufRead, dst: &mut dyn Write) -> Result<(
                     return Err(Error::Data(error_name(r)));
                 }
                 last = r;
-                if input.pos == input.size && ob.pos < ob.size {
+                // (0: the frame is complete, even if the last of it has just
+                // filled the buffer. Another call would begin a new one.)
+                if input.pos == input.size && (r == 0 || ob.pos < ob.size) {
                     break;
                 }
             }
@@ -172,4 +174,23 @@ pub fn decompress_stream(src: &mut dyn BufRead, dst: &mut dyn Write) -> Result<(
 pub fn decompress(src: &[u8]) -> R<Vec<u8>> {
     let (out, r) = in_memory(src, decompress_stream);
     r.map(|_| out).map_err(|e| format!("zstd: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The end of the data fills the buffer: that isn't the start of another
+    /// frame.
+    #[test]
+    fn round_sizes() {
+        for n in [PIECE - 1, PIECE, PIECE + 1, 2 * PIECE, 4 * PIECE] {
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ (i >> 12) as u8).collect();
+            let packed = compress(&data, 3).unwrap();
+            assert!(decompress(&packed).unwrap() == data, "{n}");
+            let twice = [&packed[..], &packed].concat();
+            assert!(decompress(&twice).unwrap().len() == 2 * n, "{n}");
+            assert!(decompress(&packed[..packed.len() - 1]).is_err(), "{n}");
+        }
+    }
 }

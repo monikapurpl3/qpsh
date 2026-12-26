@@ -24,6 +24,7 @@ pub mod tz;
 pub mod width;
 pub use glob::{fnmatch, glob, has_glob_meta, FnmatchFlags};
 
+pub mod pool;
 pub mod signals;
 
 #[link(name = "kernel32")]

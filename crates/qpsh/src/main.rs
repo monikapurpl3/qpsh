@@ -18,7 +18,6 @@ mod interactive;
 mod lineedit;
 mod makeworker;
 mod osc;
-mod pool;
 mod shell;
 mod status;
 mod sys;

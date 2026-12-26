@@ -23,7 +23,8 @@ STAND_INS = {ord(c): 0xF000 + ord(c) for c in ':?*"<>|'}  # not allowed in Windo
 
 
 def content(r):
-    size = r.choice([0, 1, 5, 511, 512, 513, 1000, 10240, r.randrange(70000), r.randrange(70000), r.randrange(400000)])
+    size = r.choice([0, 1, 5, 511, 512, 513, 1000, 10240, r.randrange(70000), r.randrange(70000), r.randrange(400000),
+                     r.choice([64, 128, 256, 512, 1024]) * 1024])  # (where a buffer is full just at the end)
     kind = r.random()
     if kind < .25:
         return r.randbytes(size)
