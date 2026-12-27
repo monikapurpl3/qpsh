@@ -87,8 +87,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   Python's, damaged and hostile archives included. Speed tests don't find wrong
   output: run these after changing how a tool works.
 * `python -I bench/profile.py --help` shows with VTune where the time goes in each part, in
-  qpsh and in MSYS2.
-* After changing make, run GNU make's own test suite as well, `conformance/make.sh`: 1,330 checks
+  qpsh and in MSYS2. `python -I bench/kernel.py --help` does the same with Windows Performance
+  Recorder for what is below: the kernel, DLLs, and what Defender's file filter holds up.
+* After changing make, run GNU make's own test suite as well, `conformance/make.sh`: 1,379 of 1,392 checks
   pass with GNU make 4.4.1 on Windows and with ours.
 * Run test suites of others, and all that could get out of hand, with
   `python -I bench/guard.py COMMAND ...`: it caps memory, processes and time.

@@ -2,6 +2,13 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
+## After 0.2.1
+
+* qpsh starts in a fifth less time (5.8 ms instead of 7.4): the DLLs for downloads, checksums and
+  accounts are loaded when something needs them. Always from Windows' own folder, as before.
+* `bench/kernel.py` shows with Windows Performance Recorder what Windows' kernel and Defender do for
+  qpsh and MSYS2, which VTune doesn't.
+
 ## 0.2.1 (2026-12-27)
 
 **Security**
@@ -92,15 +99,16 @@ to be had as source, have all of them: please update.
 * make has more colour on a terminal: the program and the file it makes in each command, the `CC`
   of lines like `CC x.o`, errors, warnings, and the summary at the end. The text is what it was,
   and into a file or a pipe nothing changes. `NO_COLOR` or `QMAKE_COLOR=0` turns it off.
-* make passes GNU make's own test suite as far as GNU make 4.4.1 does on Windows: 1,330 checks
+* make passes GNU make's own test suite as far as GNU make 4.4.1 does on Windows: 1,379 of 1,392 checks
   (`conformance/make.sh`). For that, lines are read by GNU's rules, from left to right: a rule, its
   colon and its recipe can come from a variable, `#`, `;` and `:` inside `$(...)` are text, and
   `ifeq (a, b )` counts the blank. Messages about mistakes are the same, too.
 * `.SECONDEXPANSION` for pattern rules, such as `obj/%.o: %.c | $$(@D)/.dir`. Only explicit and
   static pattern rules had it.
 * Options that a makefile gives itself: `MAKEFLAGS += -j8 --no-builtin-rules`. They were ignored.
-* `-I DIR` for included makefiles, `-L`, short forms of options (`--no-print`), `.WAIT`, prerequisites such as `-lz`, `.EXTRA_PREREQS`,
-  `private` variables, `.NOTINTERMEDIATE`, `.POSIX`, `$(.VARIABLES)` and `$(.DEFAULT_GOAL)`.
+* `-I DIR` for included makefiles, `-L`, short forms of options (`--no-print`), `.WAIT`,
+  prerequisites such as `-lz`, `.EXTRA_PREREQS`, `private` variables, `.NOTINTERMEDIATE`, `.POSIX`,
+  `$(.VARIABLES)` and `$(.DEFAULT_GOAL)`.
 * `$(MAKEFLAGS)` begins with a space when there are no one-letter options, as in GNU make: with
   `--no-print-directory`, makefiles that look for `n` in it took that for a dry run.
 * A pattern rule for a folder (`obj/%.o`) goes before a general one (`%.o`).

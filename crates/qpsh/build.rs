@@ -18,6 +18,12 @@ fn main() {
         println!("cargo:rerun-if-env-changed=QPSH_ASAN");
         if std::env::var_os("QPSH_ASAN").is_none() {
             println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+            // Most runs need none of these, and each costs a start 0.2 ms or more
+            // (bench/kernel.py), with the DLLs that they need in turn.
+            for dll in ["winhttp", "advapi32", "bcrypt"] {
+                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+            }
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
         }
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", dir.join("qpsh.manifest").display());
         let res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("version.res");

@@ -1,7 +1,7 @@
 # Conformance
 
 How closely qpsh follows the originals. Its `make` passes GNU make's own test suite as far as
-GNU make 4.4.1 does on Windows: 1,330 checks (`make.sh`, 2026-12-27). The five of its files
+GNU make 4.4.1 does on Windows: 1,379 of 1,392 checks (`make.sh`, 2026-12-27). The five of its files
 with failures are the same for both.
 
 The shell follows bash, measured five ways: the Oils

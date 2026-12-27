@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What bench/kernel.py records with WPR: processes, DLLs, CPU samples and what the file
+     system's filters (virus scanners) take. No stacks, so a trace stays small. -->
+<WindowsPerformanceRecorder Version="1.0" Author="qpsh" Comments="Used by bench/kernel.py">
+  <Profiles>
+    <SystemCollector Id="System" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="128"/>
+    </SystemCollector>
+    <SystemProvider Id="Kernel">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="SampledProfile"/>
+        <Keyword Value="FilterIO"/>
+        <Keyword Value="FilterIOFastIO"/>
+        <Keyword Value="FilterIOInit"/>
+      </Keywords>
+    </SystemProvider>
+    <Profile Id="Qpsh.Verbose.File" Name="Qpsh" DetailLevel="Verbose" LoggingMode="File" Description="Processes, CPU and file filters">
+      <Collectors>
+        <SystemCollectorId Value="System">
+          <SystemProviderId Value="Kernel"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
