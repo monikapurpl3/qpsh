@@ -48,7 +48,8 @@ impl Terminal {
         vars.push(("HISTFILE".into(), dir.join("history").display().to_string()));
         vars.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let block: Vec<u16> = vars.iter().flat_map(|(k, v)| wide(&format!("{k}={v}"))).chain([0]).collect();
-        let mut cmd = wide(&format!("\"{}\" --norc", env!("CARGO_BIN_EXE_qpsh")));
+        let exe = std::env::var("QPSH_EXE").unwrap_or(env!("CARGO_BIN_EXE_qpsh").into());
+        let mut cmd = wide(&format!("\"{exe}\" --norc"));
         // SAFETY: the structures outlive the calls that use them.
         unsafe {
             let mut pc = std::ptr::null_mut();
@@ -354,6 +355,76 @@ fn progress() {
     assert!(s.contains("\nCC a.o\r\nCC b.o\r\nlinked") && !s.contains("/3]"), "{s:?}");
     t.send("exit\r", "\n");
     t.wait();
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The command line in colours: only what gets another colour is drawn again.
+#[test]
+fn highlighting() {
+    if redrawn() {
+        return;
+    }
+    let d = temp("colors");
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0"), ("QPSH_HIGHLIGHT", "string=95"), ("NO_COLOR", "")]);
+    t.send("", "$ ");
+    // `echo` is a command with its last letter, and the word is drawn anew.
+    assert_eq!(t.send("ech", "h"), "ech");
+    assert_eq!(t.send("o", "\x1b[m"), "\r<ESC>[2C<ESC>[32mecho<ESC>[m");
+    assert_eq!(t.send(" ", " "), " ");
+    assert_eq!(t.send("'", "\x1b[m"), "<ESC>[95m'<ESC>[m");
+    assert_eq!(t.send("a", "\x1b[m"), "<ESC>[95ma<ESC>[m");
+    assert_eq!(t.send("\x15", "\x1b[J"), "\r<ESC>[2C<ESC>[J");
+    // Without colours when the user doesn't want any.
+    t.send("QPSH_HIGHLIGHT=0\r", "$ ");
+    let s = t.send("echo a\r", "a\r\n\r\x1b[J$ ");
+    assert!(!s.contains("[32m"), "{s}");
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// From a key to what it changes on the screen, and how long a pasted line takes:
+/// `QPSH_EXE=... cargo test --release -p qpsh --test terminal typing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn typing_speed() {
+    let d = temp("speed");
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0")]);
+    t.send("", "$ ");
+    std::thread::sleep(Duration::from_millis(500));
+    let line = "for f in *.c; do gcc -O2 -c \"$f\" -o \"${f%.c}.o\" && echo \"$(date) done: $f\" >> build.log; done | grep -v 'x y'";
+    let empty = |t: &Terminal| {
+        std::thread::sleep(Duration::from_millis(30));
+        t.screen.lock().unwrap().clear();
+    };
+    let mut keys: Vec<f64> = Vec::new();
+    for _ in 0..3 {
+        for c in line.chars() {
+            empty(&t);
+            let t0 = Instant::now();
+            t.input.write_all(c.to_string().as_bytes()).unwrap();
+            while t.screen.lock().unwrap().is_empty() {
+                std::hint::spin_loop();
+            }
+            keys.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        t.input.write_all(b"\x15").unwrap();
+    }
+    keys.sort_by(|a, b| a.total_cmp(b));
+    let mut pastes: Vec<f64> = Vec::new();
+    for _ in 0..9 {
+        empty(&t);
+        let text = format!("{}\u{25a0}", &line.repeat(20)[..2000]);
+        let t0 = Instant::now();
+        t.input.write_all(text.as_bytes()).unwrap();
+        while !t.screen.lock().unwrap().windows(3).any(|w| w == "\u{25a0}".as_bytes()) {
+            std::hint::spin_loop();
+        }
+        pastes.push(t0.elapsed().as_secs_f64() * 1e3);
+        t.input.write_all(b"\x15").unwrap();
+    }
+    pastes.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("a key: {:.0} us (9 of 10 within {:.0} us); 2000 characters pasted: {:.1} ms", keys[keys.len() / 2], keys[keys.len() * 9 / 10], pastes[pastes.len() / 2]);
     drop(t);
     std::fs::remove_dir_all(&d).unwrap();
 }

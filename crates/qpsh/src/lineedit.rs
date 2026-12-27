@@ -2,7 +2,9 @@
 //! `ReadConsoleInputW`, rendering with VT sequences. Emacs keys, history
 //! with prefix search, Ctrl-R incremental search, Tab completion.
 
+use crate::highlight::{self, Class, Colors};
 use crate::sys;
+use std::cell::{Cell, RefCell};
 use std::io;
 
 pub enum ReadResult {
@@ -21,7 +23,14 @@ pub trait Completer {
     fn no_space(&self) -> bool {
         false
     }
+    /// Is there a command of this name? None if that can't be said at once.
+    /// Asked for each key, so it mustn't look at a disk.
+    fn known(&self, _name: &str) -> Option<bool> {
+        None
+    }
 }
+
+use std::time::{Duration, Instant};
 
 const ENABLE_PROCESSED_INPUT: u32 = 0x1;
 const ENABLE_LINE_INPUT: u32 = 0x2;
@@ -123,9 +132,24 @@ pub struct Editor {
     pub history: Vec<String>,
     /// Goes to the terminal with the next prompt, or `flush`.
     pub before: String,
+    /// The colours of the text, and what the lines before this one have left
+    /// open. None: plain.
+    pub colors: Option<(Colors, highlight::State)>,
     kill: String,
     hin: sys::HANDLE,
     hout: sys::HANDLE,
+    ahead: RefCell<Ahead>,
+    /// The terminal's, asked for once a line and when it changes: each question
+    /// to the console goes to another process.
+    columns: Cell<usize>,
+}
+
+/// Events that were looked at, but are still in the console's queue: after
+/// Enter the rest is for the command that runs then.
+#[derive(Default)]
+struct Ahead {
+    events: Vec<sys::INPUT_RECORD>,
+    used: usize,
 }
 
 unsafe impl Send for Editor {}
@@ -142,8 +166,25 @@ struct State {
     /// The prompt is on the screen. It isn't drawn again for every key: its
     /// marks for the terminal belong to the first time.
     drawn: bool,
-    /// The text as it is on the screen, when `drawn`.
+    /// The text as it is on the screen, when `drawn`, and its colours.
     shown: Vec<char>,
+    painted: Vec<Class>,
+    classes: Vec<Class>,
+}
+
+impl Ahead {
+    fn next(&mut self) -> Option<sys::INPUT_RECORD> {
+        let r = self.events.get(self.used).copied()?;
+        self.used += 1;
+        Some(r)
+    }
+}
+
+enum Event {
+    Key(sys::KeyEvent),
+    Resized,
+    /// A key that went up, a click...
+    Nothing,
 }
 
 impl Editor {
@@ -153,7 +194,7 @@ impl Editor {
         if !sys::is_console(hin) || !sys::is_console(hout) {
             return None;
         }
-        Some(Editor { history: Vec::new(), before: String::new(), kill: String::new(), hin, hout })
+        Some(Editor { history: Vec::new(), before: String::new(), colors: None, kill: String::new(), hin, hout, ahead: RefCell::default(), columns: Cell::new(80) })
     }
 
     fn write(&self, s: &str) {
@@ -170,7 +211,11 @@ impl Editor {
     }
 
     fn width(&self) -> usize {
-        sys::console_width(self.hout).unwrap_or(80).max(10)
+        self.columns.get()
+    }
+
+    fn ask_width(&self) {
+        self.columns.set(sys::console_width(self.hout).unwrap_or(80).max(10));
     }
 
     /// Enable VT output once; children benefit too. False if the console
@@ -187,18 +232,29 @@ impl Editor {
     }
 
     /// Bring the screen up to date: the prompt if it isn't there, and the
-    /// text from the first character that changed.
-    fn render(&self, st: &mut State) {
+    /// text from the first character that changed, or has another colour now.
+    fn render(&self, st: &mut State, comp: &dyn Completer) {
         let width = self.width();
+        match &self.colors {
+            Some((_, begin)) => highlight::scan(&mut begin.clone(), &st.buf, Some(st.pos), &mut |w| comp.known(w), &mut st.classes),
+            None => {
+                st.classes.clear();
+                st.classes.resize(st.buf.len(), Class::Text);
+            }
+        }
         let columns = |t: &[char]| t.iter().map(|&c| char_width(c)).sum::<usize>();
         let mut out = String::with_capacity(st.prompt.len() + st.buf.len() + 32);
-        let same = if st.drawn { st.shown.iter().zip(&st.buf).take_while(|(a, b)| a == b).count() } else { 0 };
+        let text = if st.drawn { st.shown.iter().zip(&st.buf).take_while(|(a, b)| a == b).count() } else { 0 };
+        let same = st.painted.iter().zip(&st.classes).take(text).take_while(|(a, b)| a == b).count();
+        // Only other colours: up to the last of them.
+        let recolored = st.drawn && text == st.buf.len() && text == st.shown.len();
+        let end = if recolored { st.painted.iter().zip(&st.classes).rposition(|(a, b)| a != b).map_or(same, |i| i + 1) } else { st.buf.len() };
         let start = if st.drawn { st.pw + columns(&st.buf[..same]) } else { 0 };
-        let total = st.pw + columns(&st.buf);
+        let total = st.pw + columns(&st.buf[..end]);
         let before = st.pw + columns(&st.buf[..st.pos]);
         let mut at = (st.cur_row, st.cur_col);
-        let erase = !st.drawn || st.shown.len() > same;
-        if erase || st.buf.len() > same {
+        let erase = !st.drawn || st.shown.len() > text;
+        if erase || end > same {
             move_to(&mut out, at, (start / width, start % width));
             if erase {
                 out.push_str("\x1b[J");
@@ -206,8 +262,26 @@ impl Editor {
             if !st.drawn {
                 out.push_str(&visible(&st.prompt));
             }
-            out.extend(&st.buf[same..]);
-            if total > 0 && total % width == 0 && (!st.drawn || st.buf.len() > same) {
+            let mut now = Class::Text;
+            for (c, class) in st.buf[same..end].iter().zip(&st.classes[same..end]) {
+                if *class != now {
+                    let color = |c| self.colors.as_ref().map_or("", |(all, _)| all.of(c));
+                    if !color(now).is_empty() {
+                        out.push_str("\x1b[m");
+                    }
+                    if !color(*class).is_empty() {
+                        out.push_str("\x1b[");
+                        out.push_str(color(*class));
+                        out.push('m');
+                    }
+                    now = *class;
+                }
+                out.push(*c);
+            }
+            if now != Class::Text && self.colors.as_ref().is_some_and(|(all, _)| !all.of(now).is_empty()) {
+                out.push_str("\x1b[m");
+            }
+            if total > 0 && total % width == 0 && (!st.drawn || end > same) {
                 // Cursor sits in the deferred-wrap state; force the new row.
                 out.push_str("\r\n");
             }
@@ -216,6 +290,7 @@ impl Editor {
         (st.cur_row, st.cur_col) = (before / width, before % width);
         move_to(&mut out, at, (st.cur_row, st.cur_col));
         st.shown.clone_from(&st.buf);
+        std::mem::swap(&mut st.painted, &mut st.classes);
         st.drawn = true;
         if !out.is_empty() {
             self.write(&out);
@@ -237,24 +312,64 @@ impl Editor {
         st.drawn = false;
     }
 
-    fn read_key(&self) -> io::Result<Option<sys::KeyEvent>> {
-        let mut recs: [sys::INPUT_RECORD; 1] = unsafe { std::mem::zeroed() };
-        loop {
-            let n = sys::read_console_input(self.hin, &mut recs)?;
-            if n == 0 {
-                continue;
-            }
-            if let Some(k) = recs[0].key() {
-                if k.down || (k.vk == 0x12 && k.ch != 0) {
-                    // Alt+numpad composition delivers the char on key-up.
-                    return Ok(Some(k));
+    /// The next event. `draw` brings the screen up to date: when nothing waits
+    /// to be read, so that a pasted text is drawn in a few pieces and not once
+    /// for each character.
+    fn next_event(&self, last: &mut Instant, draw: &mut dyn FnMut()) -> io::Result<Event> {
+        let waiting = self.ahead.borrow_mut().next();
+        let rec = match waiting {
+            Some(r) => r,
+            None => {
+                self.take_used()?;
+                // Typed by hand: at once. Asking what waits takes as long as drawing.
+                let typed = last.elapsed() > Duration::from_millis(20);
+                if typed {
+                    draw();
+                    *last = Instant::now();
+                }
+                let mut recs: [sys::INPUT_RECORD; 128] = unsafe { std::mem::zeroed() };
+                let n = sys::peek_console_input(self.hin, &mut recs);
+                if n == 0 && !typed {
+                    draw();
+                    *last = Instant::now();
+                }
+                if n == 0 {
+                    if sys::read_console_input(self.hin, &mut recs[..1])? == 0 {
+                        return Ok(Event::Nothing);
+                    }
+                    recs[0]
+                } else {
+                    let mut a = self.ahead.borrow_mut();
+                    a.events.extend_from_slice(&recs[1..n]);
+                    // (The first is used at once.)
+                    a.events.insert(0, recs[0]);
+                    a.used = 1;
+                    recs[0]
                 }
             }
-            // Window size or focus events: re-render is done by the caller.
-            if recs[0].is_resize() {
-                return Ok(None);
+        };
+        if let Some(k) = rec.key() {
+            if k.down || (k.vk == 0x12 && k.ch != 0) {
+                // Alt+numpad composition delivers the char on key-up.
+                return Ok(Event::Key(k));
             }
         }
+        // Window size events: the caller draws all of it again.
+        if rec.is_resize() {
+            self.ask_width();
+            return Ok(Event::Resized);
+        }
+        Ok(Event::Nothing)
+    }
+
+    /// Take the events that were used out of the console's queue.
+    fn take_used(&self) -> io::Result<()> {
+        let mut a = std::mem::take(&mut *self.ahead.borrow_mut());
+        while a.used > 0 {
+            let n = sys::read_console_input(self.hin, &mut a.events[..a.used])?;
+            a.used -= n.min(a.used);
+        }
+        Ok(())
     }
 
     /// Read one line with `prompt`. `prompt_last` is the prompt's last line.
@@ -263,7 +378,8 @@ impl Editor {
         let raw = (saved_in & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT)) | ENABLE_WINDOW_INPUT;
         sys::set_console_mode(self.hin, raw);
         self.enable_vt();
-        let r = self.edit(prompt, comp);
+        self.ask_width();
+        let r = self.edit(prompt, comp).and_then(|r| self.take_used().map(|_| r));
         sys::set_console_mode(self.hin, saved_in);
         r
     }
@@ -276,25 +392,41 @@ impl Editor {
         };
         self.before.push_str(head);
         self.flush();
-        let mut st = State { buf: Vec::new(), pos: 0, prompt: last.to_string(), pw: prompt_width(last), cur_row: 0, cur_col: 0, drawn: false, shown: Vec::new() };
-        self.render(&mut st);
+        let mut st = State { buf: Vec::new(), pos: 0, prompt: last.to_string(), pw: prompt_width(last), cur_row: 0, cur_col: 0, drawn: false, shown: Vec::new(), painted: Vec::new(), classes: Vec::new() };
+        self.render(&mut st, comp);
+        let (mut dirty, mut drawn_at) = (false, Instant::now());
         let mut hist_idx = self.history.len();
         let mut hist_prefix: Option<String> = None;
         let mut saved_line: Vec<char> = Vec::new();
         let mut last_tab = false;
         let mut pending_surrogate: Option<u16> = None;
         loop {
-            let k = match self.read_key()? {
-                Some(k) => k,
-                None => {
+            let event = self.next_event(&mut drawn_at, &mut || {
+                if std::mem::take(&mut dirty) {
+                    self.render(&mut st, comp);
+                }
+            })?;
+            let k = match event {
+                Event::Key(k) => k,
+                Event::Nothing => continue,
+                Event::Resized => {
+                    if dirty {
+                        self.render(&mut st, comp);
+                    }
                     // The terminal has wrapped the lines anew.
                     let before = st.pw + st.buf[..st.pos].iter().map(|&c| char_width(c)).sum::<usize>();
                     st.cur_row = before / self.width();
                     st.drawn = false;
-                    self.render(&mut st);
+                    self.render(&mut st, comp);
+                    dirty = false;
                     continue;
                 }
             };
+            // These print something themselves, or end the line.
+            let draws = k.vk == VK_TAB || k.vk == VK_RETURN || k.ch < 0x20 && k.ch != 0;
+            if draws && std::mem::take(&mut dirty) {
+                self.render(&mut st, comp);
+            }
             let ctrl = k.ctrl_state & (LEFT_CTRL | RIGHT_CTRL) != 0;
             let alt = k.ctrl_state & (LEFT_ALT | RIGHT_ALT) != 0;
             // AltGr = Ctrl+Alt producing a character: treat as plain text.
@@ -311,7 +443,7 @@ impl Editor {
                 (VK_RETURN, _, _) => {
                     // Shift+Enter or Alt+Enter inserts a newline? Keep simple: accept.
                     st.pos = st.buf.len();
-                    self.render(&mut st);
+                    self.render(&mut st, comp);
                     self.finish(&mut st);
                     return Ok(ReadResult::Line(st.buf.iter().collect()));
                 }
@@ -441,7 +573,7 @@ impl Editor {
                             0x03 => {
                                 // ^C
                                 st.pos = st.buf.len();
-                                self.render(&mut st);
+                                self.render(&mut st, comp);
                                 self.write("^C");
                                 self.finish(&mut st);
                                 return Ok(ReadResult::Interrupted);
@@ -457,11 +589,11 @@ impl Editor {
                             }
                             0x12 => {
                                 // ^R
-                                if let Some((line, run)) = self.isearch(&mut st)? {
+                                if let Some((line, run)) = self.isearch(&mut st, comp)? {
                                     st.buf = line.chars().collect();
                                     st.pos = st.buf.len();
                                     if run {
-                                        self.render(&mut st);
+                                        self.render(&mut st, comp);
                                         self.finish(&mut st);
                                         return Ok(ReadResult::Line(line));
                                     }
@@ -526,13 +658,13 @@ impl Editor {
                 }
             }
             let _ = SHIFT;
-            self.render(&mut st);
+            dirty = true;
         }
     }
 
     /// Ctrl-R reverse incremental search. Returns the chosen line, and
     /// whether to run it at once (Enter) or go on editing it.
-    fn isearch(&mut self, st: &mut State) -> io::Result<Option<(String, bool)>> {
+    fn isearch(&mut self, st: &mut State, comp: &dyn Completer) -> io::Result<Option<(String, bool)>> {
         let mut q = String::new();
         let mut idx = self.history.len();
         let mut found: Option<usize> = None;
@@ -547,9 +679,9 @@ impl Editor {
             s.pos = hit.and_then(|h| h.find(q)).map(|b| h_char_index(hit.unwrap(), b)).unwrap_or(0);
         };
         show(st, &q, None, false);
-        self.render(st);
+        self.render(st, comp);
         loop {
-            let Some(k) = self.read_key()? else { continue };
+            let Event::Key(k) = self.next_event(&mut Instant::now(), &mut || {})? else { continue };
             let ctrl = k.ctrl_state & (LEFT_CTRL | RIGHT_CTRL) != 0;
             let mut failed = false;
             if ctrl && k.ch == 0x12 {
@@ -588,7 +720,7 @@ impl Editor {
             }
             let hit = found.map(|i| self.history[i].clone());
             show(st, &q, hit.as_deref(), failed);
-            self.render(st);
+            self.render(st, comp);
         }
     }
 

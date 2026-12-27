@@ -512,6 +512,12 @@ pub fn read_console_input(h: HANDLE, recs: &mut [INPUT_RECORD]) -> io::Result<us
     Ok(n as usize)
 }
 
+/// What waits to be read, without taking it.
+pub fn peek_console_input(h: HANDLE, recs: &mut [INPUT_RECORD]) -> usize {
+    let mut n = 0u32;
+    if unsafe { PeekConsoleInputW(h, recs.as_mut_ptr(), recs.len() as u32, &mut n) } == 0 { 0 } else { n as usize }
+}
+
 pub fn pending_console_input(h: HANDLE) -> u32 {
     let mut n = 0u32;
     unsafe { GetNumberOfConsoleInputEvents(h, &mut n) };

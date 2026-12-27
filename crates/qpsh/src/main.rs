@@ -13,6 +13,7 @@ mod cpu;
 mod dlls;
 mod doas;
 mod envimport;
+mod highlight;
 mod host;
 mod interactive;
 mod lineedit;

@@ -1,6 +1,7 @@
 //! The interactive read-eval loop: prompt, line editing, history, job
 //! notifications, completion.
 
+use crate::highlight;
 use crate::lineedit::{Completer, Editor, ReadResult};
 use crate::osc::Osc;
 use crate::shell::exec::{global, Ctl, Shell};
@@ -70,10 +71,20 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
         qcore::signals::clear_console();
         let mut src = String::new();
         let mut first = true;
+        let colors = if sh.get("NO_COLOR").is_some_and(|v| !v.is_empty()) || sh.get("TERM").as_deref() == Some("dumb") { None } else { highlight::Colors::new(&sh.get("QPSH_HIGHLIGHT").unwrap_or_default()) };
+        let programs = colors.as_ref().map(|_| highlight::Programs::of(&sh.get("PATH").unwrap_or_default()));
         let complete = loop {
             let p = if first { prompt.clone() } else { expand_prompt(sh, &sh.get("PS2").unwrap_or_else(|| "> ".into())) };
+            ed.colors = colors.clone().map(|c| {
+                let mut open = highlight::State::default();
+                if !first {
+                    let before: Vec<char> = src.chars().chain(['\n']).collect();
+                    highlight::scan(&mut open, &before, None, &mut |_| None, &mut Vec::new());
+                }
+                (c, open)
+            });
             let r = {
-                let mut comp = ShellCompleter { sh, nospace: false };
+                let mut comp = ShellCompleter { sh, nospace: false, programs: programs.as_ref() };
                 ed.read_line(&p, &mut comp)
             };
             match r {
@@ -491,6 +502,7 @@ fn local_time() -> (u16, usize, u16, u16, u16, u16, usize) {
 struct ShellCompleter<'a> {
     sh: &'a mut Shell,
     nospace: bool,
+    programs: Option<&'a highlight::Programs>,
 }
 
 impl ShellCompleter<'_> {
@@ -603,6 +615,19 @@ fn starts_ci(s: &str, prefix: &str) -> bool {
 impl Completer for ShellCompleter<'_> {
     fn no_space(&self) -> bool {
         self.nospace
+    }
+
+    fn known(&self, name: &str) -> Option<bool> {
+        use crate::shell::builtins;
+        let sh = &*self.sh;
+        if builtins::special(name).is_some() || builtins::regular(name).is_some() || crate::applets::find(name).is_some() || sh.aliases.contains_key(name) || sh.funcs.contains_key(name) {
+            return Some(true);
+        }
+        match self.programs?.has(name) {
+            // cl, clang and others that qpsh finds when they're needed.
+            Some(false) if crate::envimport::may_find(name) => None,
+            known => known,
+        }
     }
 
     fn complete(&mut self, line: &str, word_start: usize, word: &str, first: bool) -> Vec<String> {
@@ -726,7 +751,7 @@ mod tests {
         sh.eval_string("_svc() { COMPREPLY=( $(compgen -W 'start stop status' -- \"$2\") ); [ \"$3\" = svc ] || COMPREPLY=(); }; complete -F _svc svc").unwrap();
         sh.eval_string("_t() { compopt -o nospace; COMPREPLY=(--prefix= --enable-x); }; complete -F _t tool").unwrap();
         sh.eval_string("complete -W 'debug release' -o nospace build").unwrap();
-        let mut c = ShellCompleter { sh: &mut sh, nospace: false };
+        let mut c = ShellCompleter { sh: &mut sh, nospace: false, programs: None };
         assert_eq!(c.complete("svc st", 4, "st", false), ["start", "status", "stop"]);
         assert!(!c.no_space());
         assert_eq!(c.complete("FOO=1 svc sta", 10, "sta", false), ["start", "status"]);

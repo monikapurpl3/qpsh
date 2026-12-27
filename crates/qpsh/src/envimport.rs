@@ -372,6 +372,16 @@ pub fn family_env(sh: &Shell) -> Vec<(String, String)> {
     organic::toolchain::COMPILERS.iter().chain(&["PATH", organic::toolchain::VAR]).filter_map(|&k| Some((k.to_string(), sh.get(k)?))).collect()
 }
 
+/// Is this a command that isn't on PATH but may be found when it's run
+/// ([`auto_import`])? Only by its name.
+pub fn may_find(name: &str) -> bool {
+    let n = name.strip_suffix(".exe").unwrap_or(name);
+    !crate::shell::lookup::fallbacks(n).is_empty()
+        || n.starts_with("llvm-")
+        || PROVIDED_TOOLS.iter().any(|(c, _)| *c == n)
+        || matches!(n, "cl" | "link" | "lib" | "nmake" | "rc" | "mt" | "ml" | "ml64" | "dumpbin" | "editbin" | "midl" | "cvtres" | "undname" | "msbuild" | "clang" | "clang++" | "clang-cl" | "clang-cpp" | "lld-link" | "ld.lld" | "clang-format" | "clang-tidy" | "icx" | "icpx" | "ifx" | "ifort" | "icx-cl" | "dpcpp")
+}
+
 /// Load a toolchain environment on demand. `path` is where the command
 /// was found (None = not found). Returns true if the environment changed,
 /// in which case the caller should resolve the command again.
