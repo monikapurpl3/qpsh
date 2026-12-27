@@ -159,9 +159,11 @@ IFS=:; for p in $l; do printf '<%s>' "$p"; done; echo
 read -ra a <<< "$l"; printf '[%s]' "${a[@]}"; echo
 IFS=: read -r one two rest <<< 'E:/w:x:F:/v:tail'; echo "$one|$two|$rest"
 x='a:b'; for f in $x; do printf '{%s}' "$f"; done; echo
+# curl's configure looks through "$PATH:/usr/bin:/usr/local/bin".
+IFS=';'; for l in 'C:/a b;D:/gcc/bin:/usr/bin:/usr/local/bin;E:/z' 'x:/y;http://h:/z;C:/u' 'C:/q'; do for p in $l; do printf '<%s>' "$p"; done; echo; done
 "#;
     let (out, code) = qpsh(script, &d);
-    let want = "<C:/a b><D:\\x></usr/lib><c><rel>\n[C:/a b][D:\\x][/usr/lib][c][rel]\nE:/w|x|F:/v:tail\n{a}{b}\n";
+    let want = "<C:/a b><D:\\x></usr/lib><c><rel>\n[C:/a b][D:\\x][/usr/lib][c][rel]\nE:/w|x|F:/v:tail\n{a}{b}\n<C:/a b><D:/gcc/bin></usr/bin></usr/local/bin><E:/z>\n<x:/y><http://h:/z><C:/u>\n<C:/q>\n";
     assert_eq!(out, want);
     assert_eq!(code, 0);
 }

@@ -74,10 +74,14 @@ impl Exp {
             return;
         }
         let none = if ifs == " \t\n" { !qcore::glob::has_any(text, b" \t\n") } else { ifs.is_ascii() && !text.bytes().any(|c| ifs.as_bytes().contains(&c)) };
+        // `$PATH:/usr/bin`, as configure scripts write it, joined a Unix list to one of
+        // Windows with `;`. A second `:/` can't be part of a path with a drive.
+        let windows_list = ifs == ";" && text.contains(":/");
         if none {
             self.cur.push_unquoted(text);
             return;
         }
+        let mut joined = false;
         let is_ws = |c: char| (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
         let is_other = |c: char| ifs.contains(c) && !(c == ' ' || c == '\t' || c == '\n');
         let chars: Vec<char> = text.chars().collect();
@@ -101,7 +105,9 @@ impl Exp {
                 i += 1;
                 continue;
             }
-            if is_other(c) {
+            let p = piece.as_bytes();
+            joined = c != ';' && (joined || windows_list && c == ':' && chars.get(i + 1) == Some(&'/') && self.cur.s.is_empty() && p.len() > 2 && p[0].is_ascii_alphabetic() && p[1] == b':');
+            if is_other(c) || joined && c == ':' && chars.get(i + 1) == Some(&'/') {
                 self.cur.push_unquoted(&piece);
                 piece.clear();
                 self.cur.keep = true;

@@ -6,6 +6,8 @@
 
 * qpsh starts in a fifth less time (5.8 ms instead of 7.4): the DLLs for downloads, checksums and
   accounts are loaded when something needs them. Always from Windows' own folder, as before.
+* curl's `configure` finds `ar` when gcc's folder is the last in `PATH`: it looks through
+  `$PATH:/usr/bin`, with a `:` after a Windows list, which `IFS=";"` splits there now.
 * `bench/kernel.py` shows with Windows Performance Recorder what Windows' kernel and Defender do for
   qpsh and MSYS2, which VTune doesn't.
 

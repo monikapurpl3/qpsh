@@ -43,24 +43,22 @@ commands, and where MSYS2 is faster.
 
 ## Install
 
-There are no ready-made binaries yet, but building your own is easy. It needs a
-processor with AVX2 (Intel since 2013, AMD since 2015). With Git,
-[Rust](https://rustup.rs) and Visual Studio's C++ tools installed:
+Get the zip from [the latest
+release](https://github.com/monikapurpl3/qpsh/releases/latest), unpack it, and open a
+terminal in its folder:
 
 ```powershell
-git clone https://github.com/monikapurpl3/qpsh
-cd qpsh
-cargo build --release -p qpsh
-.\target\release\qpsh.exe --install # And then follow the instructions
+.\qpsh.exe --install # And then follow the instructions
 qpsh
 
 doas make me a sandwich   # this may not actually work on your machine
 ```
 
 `--install` puts the commands into `%USERPROFILE%\.qpsh\bin` and prints how to
-add that folder to your `PATH`.
-[Installing](https://github.com/monikapurpl3/qpsh/wiki/Installing) has the
-rest, such as Windows Terminal and a build that is 5 to 6% faster still.
+add that folder to your `PATH`. It needs 64-bit Windows and a processor with AVX2 (Intel
+since 2013, AMD since 2015). The program isn't signed yet, so Windows may warn about it.
+[Installing](https://github.com/monikapurpl3/qpsh/wiki/Installing) has the rest: checking
+the download, Windows Terminal, removing qpsh, and building it yourself.
 
 ## Learn more
 
