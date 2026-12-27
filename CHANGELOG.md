@@ -59,6 +59,8 @@
 **Tools**
 
 * `dd`, compared with GNU's on about 110 cases.
+* `getopt`, with which many scripts take their options apart. 4,000 random calls give the
+  same as util-linux's.
 * `zstd -d` ended with "premature end" and status 1, after writing everything, when the
   size was a multiple of 256 KB.
 * `/dev/urandom` and `$SRANDOM` come from Windows' generator for keys. They came from a
@@ -74,7 +76,8 @@
   changed without a `y`. In a script it needs `--yes`.
 * If a script needs `perl` and there is none, qpsh asks before it gets one from conda-forge, and
   without a terminal it only says how. It used to get it by itself, which
-  `QPSH_AUTO_PERL=1` still does.
+  `QPSH_AUTO_PERL=1` still does. `qpsh --install` no longer makes a `perl.exe` that stood in
+  for one, and removes it: `configure` scripts believed that there is a perl.
 * A library that is neither on conda-forge nor in vcpkg is looked for in more
   places: the project's own build files (CMake's FetchContent, Meson's wraps),
   ConanCenter, and its own source, which xmake's repository, Homebrew's index or

@@ -23,13 +23,14 @@ fn install(name: &str, link: impl Fn(&Path)) -> PathBuf {
 }
 
 /// link.exe hides MSVC's linker: one from an early qpsh goes, another
-/// program's stays.
+/// program's stays. So does the perl.exe that stood in for one.
 #[test]
 fn no_link_exe() {
     let d = install("ours", |p| {
         std::fs::copy(env!("CARGO_BIN_EXE_qpsh"), p).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_qpsh"), p.with_file_name("perl.exe")).unwrap();
     });
-    assert!(!d.join("link.exe").exists());
+    assert!(!d.join("link.exe").exists() && !d.join("perl.exe").exists());
     let _ = std::fs::remove_dir_all(&d);
     let d = install("foreign", |p| std::fs::write(p, "not qpsh").unwrap());
     assert_eq!(std::fs::read(d.join("link.exe")).unwrap(), b"not qpsh");

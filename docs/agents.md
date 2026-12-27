@@ -152,8 +152,8 @@ node, cargo. `.bat`, `.cmd` and `.ps1` files run directly.
 it from conda-forge into organic's global environment. Without a terminal, as for
 you, it says that `organic add -g perl` does that, and the script fails: run
 that if the user agrees. (`QPSH_AUTO_PERL=1` gets it without asking, `0` never
-asks.) `qpsh --install` links a `perl.exe`
-stand-in, so configure scripts that look for perl find it. Perl's
+asks.) A `configure` that looks for perl asks when it begins, and can go on
+without one. Perl's
 `system()`, backticks and pipes run in qpsh when the command has a
 redirection or a pipe (`PERL5SHELL`), and so do scripts; without one, Windows
 perl splits the command at spaces itself. When perl `exec`s a program, qpsh

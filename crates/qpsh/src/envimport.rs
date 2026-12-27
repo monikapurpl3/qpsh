@@ -244,8 +244,7 @@ pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh:
 }
 
 /// Programs organic gets from conda-forge when nothing provides them
-/// (command, conda package). `qpsh --install` links a stand-in for each,
-/// so configure scripts that look for them on PATH find one.
+/// (command, conda package), if the user agrees.
 pub const PROVIDED_TOOLS: &[(&str, &str)] = &[("perl", "perl")];
 
 /// Packages already fetched (or tried) by this process.

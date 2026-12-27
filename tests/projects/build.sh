@@ -55,7 +55,7 @@ autotools_build() { ./configure --prefix="$inst" "$@" && make -j"$jobs" && make 
 # b_NAME_cl is for projects that have another way for Microsoft's compiler.
 b_bzip2() { make -j"$jobs" CC="$CC" bzip2 && echo hello | ./bzip2 | ./bzip2 -d | grep hello; }
 b_bzip2_cl() { nmake -f makefile.msc bzip2 && echo hello | ./bzip2 | ./bzip2 -d | grep hello; }
-b_curl() { autotools_build --with-schannel --without-libpsl --disable-shared && t_curl; }
+b_curl() { need perl && autotools_build --with-schannel --without-libpsl --disable-shared && t_curl; }
 b_curl_cl() { cmake_build -DCURL_USE_SCHANNEL=ON -DCURL_USE_LIBPSL=OFF -DBUILD_SHARED_LIBS=OFF && t_curl; }
 t_curl() { "$inst/bin/curl" -sSI https://curl.se | grep -i '^HTTP.* 200'; }
 b_dav1d() { need uv ninja nasm && uvx meson setup b --prefix="$inst" --buildtype release && ninja -C b && ninja -C b install && "$inst/bin/dav1d" --version; }

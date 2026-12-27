@@ -148,7 +148,6 @@ fn real_main(mut args: Vec<String>) -> i32 {
             shell::exec::flush_pending_io();
             st
         }
-        n if envimport::PROVIDED_TOOLS.iter().any(|(c, _)| *c == n) => provided_tool(&mut sh, n, &args),
         "make" | "gmake" | "mingw32-make" => {
             let mut a = args.clone();
             a[0] = "make".into();
@@ -206,53 +205,6 @@ fn own_option(args: &[String]) -> Option<i32> {
 fn script_beside() -> Option<PathBuf> {
     let script = shell::exec::global().exe.with_extension("");
     matches!(shell::lookup::classify_file(&script), shell::lookup::FileKind::Script(Some(_))).then_some(script)
-}
-
-/// qpsh linked as a tool organic can supply (`perl.exe`, made by
-/// `qpsh --install`): run that tool from PATH, other than this stand-in,
-/// getting it from conda-forge first if there is none.
-fn provided_tool(sh: &mut Shell, name: &str, args: &[String]) -> i32 {
-    let g = shell::exec::global();
-    let own_len = std::fs::metadata(&g.exe).map(|m| m.len()).ok();
-    let is_qpsh = |p: &Path| -> bool {
-        // A link or copy of qpsh (another install): same size and start.
-        let Ok(m) = std::fs::metadata(p) else { return false };
-        if Some(m.len()) != own_len {
-            return false;
-        }
-        let head = |p: &Path| std::fs::File::open(p).ok().map(|f| std::io::Read::bytes(f).take(8192).flatten().collect::<Vec<u8>>());
-        head(p) == head(&g.exe)
-    };
-    let find = |sh: &Shell| -> Option<PathBuf> {
-        let path = sh.get("PATH").unwrap_or_default();
-        shell::lookup::split_path_list(&path).into_iter().find_map(|d| {
-            let dir = PathBuf::from(qcore::posix_to_windows(&d).unwrap_or(d));
-            let c = dir.join(format!("{name}.exe"));
-            (c.is_file() && !is_qpsh(&c)).then_some(c)
-        })
-    };
-    let exe = match find(sh) {
-        Some(p) => p,
-        None => {
-            if !envimport::provision(sh, name) {
-                let _ = writeln!(sh.stderr(), "qpsh: {name}: command not found");
-                return 127;
-            }
-            match find(sh) {
-                Some(p) => p,
-                None => {
-                    let _ = writeln!(sh.stderr(), "qpsh: {name}: command not found");
-                    return 127;
-                }
-            }
-        }
-    };
-    // Windows has no exec: run it and pass its status on.
-    let mut argv = args.to_vec();
-    argv[0] = qcore::display_path(&exe);
-    let st = sh.run_external(&exe, &argv);
-    shell::exec::flush_pending_io();
-    st
 }
 
 /// Import the process environment into the shell and fill in the POSIX
@@ -604,8 +556,9 @@ fn install(args: &[String]) -> i32 {
     names.extend(envimport::PROVIDED_TOOLS.iter().map(|(c, _)| *c));
     let (mut linked, mut skipped) = (0, Vec::new());
     for n in names {
-        // link.exe would shadow MSVC's linker for CMake, meson, ...
-        if shell::lookup::WEAK_APPLETS.contains(&n) {
+        // link.exe would shadow MSVC's linker for CMake, meson, ... And a
+        // perl.exe that only gets one makes others believe that there is one.
+        if shell::lookup::WEAK_APPLETS.contains(&n) || envimport::PROVIDED_TOOLS.iter().any(|(c, _)| *c == n) {
             // Early versions did install it.
             let old = dir.join(format!("{n}.exe"));
             if std::fs::read(&old).is_ok_and(|b| b.windows(14).any(|w| w == b"QPSH_NOARGCONV")) {

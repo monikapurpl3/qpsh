@@ -55,6 +55,12 @@ for qpsh_tool in LD:ld NM:nm AR:ar RANLIB:ranlib STRIP:strip OBJDUMP:objdump DLL
   esac
 done
 
+# One that looks for perl: this asks the user whether to get one if there is none,
+# now, while configure can still do without.
+if test -z "$PERL" && grep '^set dummy perl;' "$0" > /dev/null 2>&1; then
+  command -v perl > /dev/null || :
+fi
+
 # GNU Autoconf itself: Perl on Windows starts a program without a shell where
 # it can, and m4 would get its file names with the quotes around them.
 if test "x$PACKAGE_NAME" = "xGNU Autoconf" && test -z "$M4"; then
