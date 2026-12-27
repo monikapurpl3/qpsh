@@ -339,8 +339,20 @@ pub fn write_console(h: &HandleFd, buf: &[u8]) -> io::Result<()> {
     // Text that isn't UTF-8 comes from a program writing in the ANSI code
     // page: show it as that rather than as U+FFFD.
     let mut w: Vec<u16> = Vec::with_capacity(done.len());
+    let mut done = done;
     if !done.is_empty() {
-        w.extend(std::mem::take(&mut *h.first.lock().unwrap()).encode_utf16());
+        let first = std::mem::take(&mut *h.first.lock().unwrap());
+        w.extend(first.encode_utf16());
+        // make's counter, in colour: `CC x.o` gets some too.
+        if first.contains('\x1b') {
+            let blank = done.iter().take_while(|b| **b == b' ').count();
+            let tag = done[blank..].iter().take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_+-.".contains(b)).count();
+            if (2..=14).contains(&tag) && done[blank].is_ascii_uppercase() && matches!(done.get(blank + tag), Some(b' ' | b'\t')) {
+                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                w.extend(format!("{}\x1b[36m{}\x1b[0m", text(&done[..blank]), text(&done[blank..blank + tag])).encode_utf16());
+                done = &done[blank + tag..];
+            }
+        }
     }
     for chunk in done.utf8_chunks() {
         w.extend(chunk.valid().encode_utf16());

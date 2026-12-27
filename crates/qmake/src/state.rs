@@ -144,6 +144,8 @@ pub struct Make {
     pub opts: Opts,
     pub level: u32,
     pub progname: String,
+    /// Colours on stdout, which is a terminal.
+    pub colors: bool,
     pub makefiles: Vec<String>,
     pub missing_includes: Vec<(String, Arc<str>, usize)>,
     pub phony: HashSet<String>,
@@ -192,8 +194,8 @@ impl Make {
     }
 
     pub fn msg(&self, s: &str) {
-        let line = format!("{}: {s}\n", self.prefix());
-        self.host.write_out(line.as_bytes());
+        let line = format!("{}: {s}", self.prefix());
+        self.host.write_out(format!("{}\n", if self.colors { crate::paint::dim(&line) } else { line }).as_bytes());
     }
 
     pub fn err(&self, s: &str) {

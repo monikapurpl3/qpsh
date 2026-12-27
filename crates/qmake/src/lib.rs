@@ -11,6 +11,7 @@ mod ar;
 mod build;
 mod expand;
 mod jobserver;
+mod paint;
 mod parse;
 mod state;
 
@@ -50,6 +51,28 @@ pub trait MakeHost: Send + Sync {
     /// Running with administrator rights?
     fn is_admin(&self) -> bool {
         false
+    }
+}
+
+/// The same with make's own messages in colour.
+struct Painted(Arc<dyn MakeHost>);
+
+impl MakeHost for Painted {
+    fn run(&self, req: RunRequest<'_>) -> i32 {
+        self.0.run(req)
+    }
+    fn capture(&self, cmd: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str) -> (Vec<u8>, i32) {
+        self.0.capture(cmd, cwd, env, shell, shellflags)
+    }
+    fn write_out(&self, data: &[u8]) {
+        self.0.write_out(data);
+    }
+    fn write_err(&self, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        self.0.write_err(text.split_inclusive('\n').map(paint::message).collect::<String>().as_bytes());
+    }
+    fn is_admin(&self) -> bool {
+        self.0.is_admin()
     }
 }
 
@@ -238,6 +261,7 @@ Options:\n\
   --no-print-directory        Turn off -w.\n\
   -W FILE, --what-if=FILE     Consider FILE to be infinitely new.\n\
   --warn-undefined-variables  Warn when an undefined variable is referenced.\n\
+  (NO_COLOR or QMAKE_COLOR=0: without colours)\n\
   --progress / --no-progress  [n/total] counters and summary (default: on a terminal;\n\
                               QMAKE_PROGRESS=0/1 in the environment also works).\n\
 \n\
@@ -468,6 +492,7 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         opts,
         level,
         progname: progname.to_string(),
+        colors: false,
         makefiles: Vec::new(),
         missing_includes: Vec::new(),
         phony: Default::default(),
@@ -535,6 +560,8 @@ struct Env<'a> {
     prog: &'a str,
     make_cmd: &'a str,
     progress: bool,
+    /// Its stdout is a terminal, for which there may be colours.
+    colors: bool,
 }
 
 /// Entry point: `args[0]` is the program name.
@@ -669,11 +696,18 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     let print_dir = opts.print_dir.unwrap_or(!opts.silent && (level > 0 || !cli.dirs.is_empty()));
     let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
 
-    let dir_msg = |what: &str| host.write_out(format!("{pfx}: {what} directory '{}'\n", qcore::display_path(&cwd)).as_bytes());
+    let colors = !getenv("NO_COLOR").is_some_and(|v| !v.is_empty()) && !getenv("QMAKE_COLOR").is_some_and(|v| v == "0");
+    let host: Arc<dyn MakeHost> = if colors && ctx.host.is_tty(2) { Arc::new(Painted(host)) } else { host };
+    let colors = colors && ctx.stdout_tty;
+
+    let dir_msg = |what: &str| {
+        let m = format!("{pfx}: {what} directory '{}'", qcore::display_path(&cwd));
+        host.write_out(format!("{}\n", if colors { paint::dim(&m) } else { m }).as_bytes());
+    };
     if print_dir {
         dir_msg("Entering");
     }
-    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: host.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress };
+    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: host.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress, colors };
     let st = run(&e);
     if print_dir {
         dir_msg("Leaving");
@@ -722,6 +756,7 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
     if let Some(j) = &e.js {
         simple(&mut m, "\u{1}jobserver", j.name.clone(), Origin::Automatic);
     }
+    m.colors = e.colors;
     simple(&mut m, "\u{1}progress", if e.progress { "1".into() } else { "0".into() }, Origin::Automatic);
     for a in e.mf.assigns.iter().chain(e.cli.assigns.iter()) {
         if let Some((name, op, value)) = parse::find_assign(a) {

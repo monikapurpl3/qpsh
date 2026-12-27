@@ -347,9 +347,29 @@ fn progress() {
     let s = t.send("QPSH_PROGRESS=0 ./configure > log; cat log\r", "again\r\n");
     assert!(!s.contains("line 5 of"), "{s:?}");
     let s = t.send("make\r", "linked\r\n");
-    assert!(s.contains("CC a.o") && s.contains("[1/3]") && s.contains("[2/3]") && !s.contains("[3/3]"), "{s:?}");
+    assert!(s.contains("<ESC>[1;34m[1/3]<ESC>[0m <ESC>[36mCC<ESC>[0m a.o") && s.contains("[1/3]") && s.contains("[2/3]") && !s.contains("[3/3]"), "{s:?}");
     let s = t.send("make help; echo end\r", "\nend\r\n");
     assert!(s.contains("targets: all") && !s.contains("/1]"), "{s:?}");
+    // Commands, warnings, errors and the end in colour, unless NO_COLOR is set.
+    std::fs::write(d.join("c.mk"), "$(warning careful)\nall: x.o\n\t-false\n\tfalse\nx.o:\n\tcat < /dev/null -o x.o; true\n").unwrap();
+    let s = t.send("make -f c.mk; echo end\r", "\nend\r\n");
+    for part in [
+        "c.mk:1: careful\r\n",
+        "<ESC>[1;34m[1/2]<ESC>[0m <ESC>[36mcat<ESC>[0m < /dev/null -o <ESC>[1mx.o<ESC>[0m; <ESC>[36mtrue<ESC>[0m\r\n",
+        "<ESC>[1;34m[2/2]<ESC>[0m <ESC>[36mfalse<ESC>[0m\r\n",
+        "make: <ESC>[33m[c.mk:3: all] Error 1 (ignored)<ESC>[0m\r\n",
+        "make: <ESC>[1;31m*** [c.mk:4: all] Error 1<ESC>[0m\r\n",
+        "<ESC>[1;31mmake: target failed: all<ESC>[0m <ESC>[2m(2 recipes run in ",
+    ] {
+        assert!(s.contains(part), "{part:?} isn't in {s:?}");
+    }
+    let s = t.send("make -f c.mk x.o; echo end\r", "\nend\r\n");
+    assert!(s.contains("<ESC>[32mmake: 1 recipe run<ESC>[0m <ESC>[2min "), "{s:?}");
+    let s = t.send("NO_COLOR=1 make -f c.mk 2>&1; echo end\r", "\nend\r\n");
+    assert!(s.contains("[1/2] cat < /dev/null -o x.o; true\r\n") && s.contains("make: *** [c.mk:4: all] Error 1\r\n") && !s.contains("m["), "{s:?}");
+    // Errors in a file have none.
+    let s = t.send("make -f c.mk 2> log; grep -c '\\*\\*\\* .c.mk:4: all. Error 1$' log; echo end\r", "\nend\r\n");
+    assert!(s.contains("\r\n1\r\nend"), "{s:?}");
     // Piped, make's output is as it always was.
     let s = t.send("rm *.o; make | cat; echo end\r", "\nend\r\n");
     assert!(s.contains("\nCC a.o\r\nCC b.o\r\nlinked") && !s.contains("/3]"), "{s:?}");

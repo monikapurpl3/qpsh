@@ -421,7 +421,7 @@ TOOLS = {'sort': sort, 'sed': sed, 'grep': grep, 'awk': awk, 'shell': shell, 'ge
 
 a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 a.add_argument('tool', choices=TOOLS)
-a.add_argument('--ref', required=True, help='bash.exe, or ssh:USER@HOST')
+a.add_argument('--ref', required=True, help='bash.exe, or ssh:USER@HOST; none: only see whether qpsh survives (a build of bench/asan.sh stops at the first wrong access to memory)')
 a.add_argument('--qpsh', default='target/release/qpsh.exe')
 a.add_argument('--count', type=int, default=1500)
 a.add_argument('--seed', type=int, default=1)
@@ -444,7 +444,7 @@ with tempfile.TemporaryDirectory(prefix='fuzz') as d:
         with open(f'{d}/{seed}', 'wb') as f:
             f.write(data)
         for who, extra in (('ref', []), ('qpsh', ours)):
-            call = shlex.join(['timeout', '3', tool] + extra + opts + [str(seed)])
+            call = shlex.join(['timeout', '3' if a.ref != 'none' else '30', tool] + extra + opts + [str(seed)])
             shown = 'head -c 3000 | base64 -w0' if a.show else 'cksum'
             if a.tool in ('grep', 'awk'):
                 scripts[who] += f'{call} > out 2>/dev/null; echo "{seed} $? $({shown} < out)"\n'
@@ -453,6 +453,17 @@ with tempfile.TemporaryDirectory(prefix='fuzz') as d:
     for who, text in scripts.items():
         with open(f'{d}/{who}.sh', 'w', newline='\n') as f:
             f.write(text)
+    if a.ref == 'none':
+        with open(f'{d}/stderr', 'wb') as err:
+            p = subprocess.run([os.path.abspath(a.qpsh), 'qpsh.sh'], cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+        done = len(p.stdout.splitlines())
+        said = open(f'{d}/stderr', 'rb').read()
+        if done == len(calls) and p.returncode == 0:
+            print(f'{done} calls, qpsh is alive')
+        else:
+            print(f'qpsh ended with {p.returncode} at seed {a.seed + done}: {calls.get(str(a.seed + done))}')
+            print(said[max(0, said.find(b'==ERROR')):][:3000].decode(errors='replace'))
+        raise SystemExit(p.returncode != 0)
     ours = subprocess.Popen([os.path.abspath(a.qpsh), 'qpsh.sh'], cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if a.ref.startswith('ssh:'):
         packed = io.BytesIO()

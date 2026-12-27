@@ -144,6 +144,7 @@ struct Job {
     /// The recipe shows no commands: `progress` goes before what it says.
     quiet: bool,
     prefix: String,
+    colors: bool,
 }
 
 struct JobResult {
@@ -204,7 +205,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
         if !silent || job.dry {
             let mut s = String::with_capacity(text.len() + job.progress.len() + 1);
             s.push_str(&job.progress);
-            s.push_str(&text);
+            s.push_str(&if job.colors { crate::paint::command(&text) } else { text.clone() });
             s.push('\n');
             emit(host, &mut out, s.as_bytes(), job.sync);
         }
@@ -231,6 +232,7 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
         if st != 0 {
             if ignore {
                 let m = format!("{}: [{}: {}] Error {} (ignored)\n", job.prefix, loc(&job.file, lineno), job.target, st);
+                let m = if job.colors { crate::paint::message(&m) } else { m };
                 emit(host, &mut out, m.as_bytes(), job.sync);
                 continue;
             }
@@ -1191,7 +1193,7 @@ impl Make {
         };
         let env_global = Arc::new(self.recipe_env());
         let prefix = self.prefix();
-        let color = progress;
+        let color = progress && self.colors;
         let mut taskbar_last = u32::MAX;
         // Started recipes that make several files: each file (and each `&:`
         // rule) -> the node running it, and the nodes waiting for that one.
@@ -1463,6 +1465,7 @@ impl Make {
                     progress: prog,
                     quiet,
                     prefix: prefix.clone(),
+                    colors: self.colors,
                 };
                 g.nodes[id].ran = true;
                 if let Some((archive, _)) = ar::split(&g.nodes[id].file) {
@@ -1635,14 +1638,15 @@ impl Make {
         }
         if progress && started > 0 && self.level == 0 {
             let secs = t0.elapsed().as_secs_f64();
+            let paint = |s: &str, sgr: &str| if color { format!("\x1b[{sgr}m{s}\x1b[0m") } else { s.to_string() };
             let jobs = if max_par > 1 { format!(", up to {max_par} parallel jobs") } else { String::new() };
             let msg = if failed_targets.is_empty() {
-                format!("\x1b[2m{prefix}: {started} recipe{} run in {secs:.2}s{jobs}\x1b[0m\n", if started == 1 { "" } else { "s" })
+                format!("{} {}\n", paint(&format!("{prefix}: {started} recipe{} run", if started == 1 { "" } else { "s" }), "32"), paint(&format!("in {secs:.2}s{jobs}"), "2"))
             } else {
                 let mut f = failed_targets.clone();
                 let more = if f.len() > 5 { format!(" (+{} more)", f.len() - 5) } else { String::new() };
                 f.truncate(5);
-                format!("\x1b[1;31m{prefix}: {} failed: {}{more}\x1b[0m \x1b[2m({started} recipes run in {secs:.2}s)\x1b[0m\n", if failed_targets.len() == 1 { "target" } else { "targets" }, f.join(", "))
+                format!("{} {}\n", paint(&format!("{prefix}: {} failed: {}{more}", if failed_targets.len() == 1 { "target" } else { "targets" }, f.join(", ")), "1;31"), paint(&format!("({started} recipes run in {secs:.2}s)"), "2"))
             };
             self.host.write_err(msg.as_bytes());
         }

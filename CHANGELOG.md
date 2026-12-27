@@ -86,6 +86,12 @@ to be had as source, have all of them: please update.
 * Pasted text appears 30 times faster: 2,000 characters in 4 ms instead of 108.
 * `[ -p /dev/stdin ]` tells whether something is piped into the script.
 
+**Make**
+
+* make has more colour on a terminal: the program and the file it makes in each command, the `CC`
+  of lines like `CC x.o`, errors, warnings, and the summary at the end. The text is what it was,
+  and into a file or a pipe nothing changes. `NO_COLOR` or `QMAKE_COLOR=0` turns it off.
+
 **Tools**
 
 * `dd`, compared with GNU's on about 110 cases.
