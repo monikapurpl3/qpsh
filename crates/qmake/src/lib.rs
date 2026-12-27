@@ -315,6 +315,25 @@ qmake: GNU Make {VERSION} compatible, native Windows build (qpsh).\n"
     )
 }
 
+const LONG_OPTIONS: &[&str] = &[
+    "always-make", "assume-new", "assume-old", "check-symlink-times", "debug", "directory", "dry-run", "environment-overrides", "eval", "file", "help",
+    "ignore-errors", "include-dir", "jobs", "jobserver-auth", "jobserver-fds", "just-print", "keep-going", "load-average", "makefile", "max-load", "new-file",
+    "no-builtin-rules", "no-builtin-variables", "no-keep-going", "no-print-directory", "no-progress", "no-shuffle", "no-silent", "old-file", "output-sync",
+    "print-data-base", "print-directory", "progress", "question", "quiet", "recon", "shuffle", "silent", "stop", "touch", "trace", "version",
+    "warn-undefined-variables", "what-if",
+];
+
+/// The option that `name` is short for, as `--no-print` is.
+fn full_option(name: &str) -> Result<&str, String> {
+    let mut found = LONG_OPTIONS.iter().filter(|o| o.starts_with(name));
+    match (found.next(), found.next()) {
+        _ if LONG_OPTIONS.contains(&name) => Ok(name),
+        (Some(o), None) => Ok(o),
+        (Some(_), Some(_)) => Err(format!("option '--{name}' is ambiguous")),
+        _ => Ok(name),
+    }
+}
+
 fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<Cli, String> {
     let mut cli = Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false };
     let mut i = 0;
@@ -343,6 +362,10 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
             let (name, val) = match long.split_once('=') {
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (long, None),
+            };
+            let name = match full_option(name) {
+                Err(_) if from_makeflags => name,
+                r => r?,
             };
             let take = |i: &mut usize| -> Result<String, String> {
                 match &val {
@@ -552,6 +575,7 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         all_kept: false,
         any_private: false,
         any_extra: false,
+        call_args: 0,
         not_parallel: false,
         oneshell: false,
         export_all: false,
@@ -878,7 +902,6 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
     for a in e.mf.assigns.iter().chain(e.cli.assigns.iter()) {
         if let Some((name, op, value)) = parse::find_assign(a) {
             let name = name.trim().to_string();
-            m.vars.remove(&name);
             m.assign(&name, op, value, Origin::CommandLine);
         }
     }

@@ -1,6 +1,7 @@
 //! Makefile reader.
 
 use crate::ar;
+use crate::expand::find_close;
 use crate::state::*;
 use std::sync::Arc;
 
@@ -19,9 +20,28 @@ enum Ctx {
 }
 
 struct Cond {
-    active: bool,
-    taken: bool,
-    outer: bool,
+    /// 0: this part is read. 1: none was yet. 2: one was, or an outer one isn't.
+    skip: u8,
+    /// An `else` without another condition was there.
+    last: bool,
+}
+
+/// What a line that sets a variable does.
+enum Setting<'a> {
+    /// name, operator, value
+    Is(&'a str, &'static str, &'a str),
+    Define(&'a str),
+    Undefine(&'a str),
+}
+
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// The first word and what comes after it.
+fn first_word(s: &str) -> (&str, &str) {
+    match s.find(BLANK) {
+        Some(p) => (&s[..p], s[p..].trim_start_matches(BLANK)),
+        None => (s, ""),
+    }
 }
 
 fn odd_backslashes(s: &str) -> bool {
@@ -42,71 +62,119 @@ fn logical_line(lines: &[&str], i: &mut usize) -> String {
     line
 }
 
-/// Strip a `#` comment (not escaped with `\`). `\#` becomes `#`.
-fn strip_comment(s: &str) -> String {
-    if !s.contains('#') {
-        return s.to_string();
-    }
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'#' {
-            out.push('#');
-            i += 2;
+/// The first of `stops` at or after `from` that no backslash quotes; with `refs`, not one
+/// inside `$(...)` either. The backslashes before one are for it: half of them go.
+fn find_unquoted(s: &mut String, from: usize, stops: &[u8], refs: bool) -> Option<usize> {
+    let mut i = from;
+    loop {
+        let b = s.as_bytes();
+        let p = i + b[i..].iter().position(|c| stops.contains(c) || refs && *c == b'$')?;
+        if b[p] == b'$' {
+            i = after_ref(b, p)?;
             continue;
         }
-        if b[i] == b'#' {
-            break;
+        if b[p] == b':' && is_drive_colon(b, p) {
+            i = p + 1;
+            continue;
         }
-        let c = s[i..].chars().next().unwrap();
-        out.push(c);
-        i += c.len_utf8();
+        let n = b[from..p].iter().rev().take_while(|c| **c == b'\\').count();
+        if n == 0 {
+            return Some(p);
+        }
+        let gone = n - n / 2;
+        s.replace_range(p - gone..p, "");
+        if n % 2 == 0 {
+            return Some(p - gone);
+        }
+        i = p - gone + 1;
     }
-    out
 }
 
-/// Find an assignment operator at top level before any rule colon.
-/// Returns (name, op, value).
+/// Where the reference that starts with the `$` at `p` ends. None: it is the last byte.
+fn after_ref(b: &[u8], p: usize) -> Option<usize> {
+    Some(match *b.get(p + 1)? {
+        b'(' => find_close(b, p + 2, b'(', b')').map_or(b.len(), |e| e + 1),
+        b'{' => find_close(b, p + 2, b'{', b'}').map_or(b.len(), |e| e + 1),
+        _ => p + 2,
+    })
+}
+
+/// Strip a `#` comment (not escaped with `\`, nor in a reference). `\#` becomes `#`.
+fn strip_comment(s: &str) -> String {
+    let mut s = s.to_string();
+    if s.contains('#') {
+        if let Some(p) = find_unquoted(&mut s, 0, b"#", true) {
+            s.truncate(p);
+        }
+    }
+    s
+}
+
+/// `NAME OP VALUE`: a name is one word, in which references may have any characters.
 pub fn find_assign(line: &str) -> Option<(&str, &'static str, &str)> {
     let b = line.as_bytes();
     // (Lines of a dependency file have none and can be long.)
     if !b.contains(&b'=') {
         return None;
     }
-    let mut depth = 0i32;
-    let mut i = 0;
+    let blank = |c: u8| c == b' ' || c == b'\t';
+    let start = b.iter().position(|c| !blank(*c))?;
+    let mut i = start;
+    // Where the name ended, once a blank came.
+    let mut end = None;
     while i < b.len() {
-        match b[i] {
-            b'(' | b'{' => depth += 1,
-            b')' | b'}' => depth -= 1,
-            _ if depth > 0 => {}
-            b'=' => return Some((line[..i].trim_end(), "=", &line[i + 1..])),
-            b':' => {
-                // Drive letter in a path (C:/x) is not a rule colon.
-                if is_drive_colon(b, i) {
-                    i += 1;
-                    continue;
-                }
-                for op in [":::=", "::=", ":="] {
-                    if line[i..].starts_with(op) {
-                        return Some((line[..i].trim_end(), op, &line[i + op.len()..]));
-                    }
-                }
+        let c = b[i];
+        if blank(c) {
+            if end.is_some() {
                 return None;
             }
-            b'+' | b'?' | b'!' if b.get(i + 1) == Some(&b'=') => {
-                let op = match b[i] {
-                    b'+' => "+=",
-                    b'?' => "?=",
-                    _ => "!=",
-                };
-                return Some((line[..i].trim_end(), op, &line[i + 2..]));
+            end = Some(i);
+            while b.get(i).is_some_and(|c| blank(*c)) {
+                i += 1;
             }
-            b';' => return None,
-            _ => {}
+            continue;
         }
-        i += 1;
+        let op = match c {
+            b'#' => return None,
+            b'=' => Some("="),
+            b':' => Some([":::=", "::=", ":="].into_iter().find(|op| line[i..].starts_with(op))?),
+            b'+' | b'?' | b'!' if b.get(i + 1) == Some(&b'=') => Some(match c {
+                b'+' => "+=",
+                b'?' => "?=",
+                _ => "!=",
+            }),
+            _ => None,
+        };
+        if let Some(op) = op {
+            return Some((&line[start..end.unwrap_or(i)], op, &line[i + op.len()..]));
+        }
+        if end.is_some() {
+            return None;
+        }
+        i = if c == b'$' { after_ref(b, i)? } else { i + 1 };
+    }
+    None
+}
+
+/// A line that sets a variable, with its modifiers. `target`: after `NAME:`.
+fn setting(line: &str, target: bool) -> Option<(Vec<&'static str>, Setting<'_>)> {
+    let mut mods = Vec::new();
+    let mut p = line.trim_start_matches(BLANK);
+    while !p.is_empty() {
+        if let Some((name, op, value)) = find_assign(p) {
+            return Some((mods, Setting::Is(name, op, value)));
+        }
+        let (word, rest) = first_word(p);
+        mods.push(match word {
+            "export" => "export",
+            "unexport" => "unexport",
+            "override" => "override",
+            "private" => "private",
+            "define" if !target => return Some((mods, Setting::Define(rest))),
+            "undefine" if !target => return Some((mods, Setting::Undefine(rest))),
+            _ => return None,
+        });
+        p = rest;
     }
     None
 }
@@ -114,43 +182,8 @@ pub fn find_assign(line: &str) -> Option<(&str, &'static str, &str)> {
 pub fn is_drive_colon(b: &[u8], i: usize) -> bool {
     i >= 1
         && b[i - 1].is_ascii_alphabetic()
-        && (i == 1 || matches!(b[i - 2], b' ' | b'\t' | b'(' | b','))
+        && (i == 1 || matches!(b[i - 2], b' ' | b'\t' | b'(' | b',' | b':'))
         && matches!(b.get(i + 1), Some(b'/') | Some(b'\\'))
-}
-
-/// Index of the first top-level rule colon.
-fn find_colon(line: &str) -> Option<usize> {
-    let b = line.as_bytes();
-    if !b.contains(&b'(') && !b.contains(&b'{') {
-        return line.match_indices(':').map(|(i, _)| i).find(|&i| !is_drive_colon(b, i));
-    }
-    let mut depth = 0i32;
-    for i in 0..b.len() {
-        match b[i] {
-            b'(' | b'{' => depth += 1,
-            b')' | b'}' => depth -= 1,
-            b':' if depth == 0 && !is_drive_colon(b, i) => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_top(line: &str, ch: u8) -> Option<usize> {
-    let b = line.as_bytes();
-    if !b.contains(&ch) {
-        return None;
-    }
-    let mut depth = 0i32;
-    for i in 0..b.len() {
-        match b[i] {
-            b'(' | b'{' => depth += 1,
-            b')' | b'}' => depth -= 1,
-            c if c == ch && depth == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
 }
 
 impl Make {
@@ -271,7 +304,7 @@ impl Make {
             if let Some(f) = self.fatal.take() {
                 return Err(MakeError(f));
             }
-            let active = conds.iter().all(|c| c.active);
+            let active = conds.iter().all(|c| c.skip == 0);
             let prefix = self.recipe_prefix();
             if raw.starts_with(prefix) && !matches!(ctx, Ctx::None) {
                 let mut text = raw[prefix.len_utf8()..].to_string();
@@ -288,131 +321,111 @@ impl Make {
             }
             // Logical line.
             i -= 1;
+            let first = i;
             let line = strip_comment(&logical_line(&lines, &mut i));
-            let t = line.trim();
+            // (The value keeps trailing blanks, as in GNU make.)
+            let t = line.trim_start();
+            // A variable first: its name may be `ifeq` or `export`.
+            if let Some((mods, what)) = setting(t, false) {
+                if !active {
+                    // Skip define bodies in inactive regions too.
+                    if let Setting::Define(_) = what {
+                        let mut depth = 1;
+                        while i < lines.len() && depth > 0 {
+                            depth += define_level(&logical_line(&lines, &mut i), prefix).0;
+                        }
+                    }
+                    continue;
+                }
+                ctx = Ctx::None;
+                let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+                let name = match what {
+                    Setting::Undefine(n) => {
+                        let n = self.expand(n).trim().to_string();
+                        if self.can_set(&n, origin) {
+                            self.vars.remove(&n);
+                        }
+                        continue;
+                    }
+                    Setting::Is(name, op, value) => {
+                        let name = self.variable_name(name)?;
+                        self.assign(&name, op, value, origin);
+                        name
+                    }
+                    Setting::Define(spec) => {
+                        let (name, op) = match find_assign(spec) {
+                            Some((name, op, value)) => {
+                                if !value.trim().is_empty() {
+                                    self.extra_text("define");
+                                }
+                                (name, op)
+                            }
+                            None => (spec, "="),
+                        };
+                        let name = self.variable_name(name)?;
+                        let mut body: Vec<String> = Vec::new();
+                        let mut depth = 1;
+                        loop {
+                            if i >= lines.len() {
+                                return Err(MakeError(format!("{}:{lineno}: *** missing 'endef', unterminated 'define'.  Stop.", file)));
+                            }
+                            self.pos.1 = line0 + i;
+                            let l = logical_line(&lines, &mut i);
+                            let (level, more) = define_level(&l, prefix);
+                            if more {
+                                self.extra_text("endef");
+                            }
+                            depth += level;
+                            if depth == 0 {
+                                break;
+                            }
+                            body.push(l);
+                        }
+                        self.pos.1 = lineno;
+                        let value = body.join("\n");
+                        if op == "=" {
+                            if self.can_set(&name, origin) {
+                                self.vars.insert(name.clone(), VarDef::new(value, true, origin));
+                            }
+                        } else {
+                            self.assign(&name, op, &value, origin);
+                        }
+                        name
+                    }
+                };
+                if let Some(v) = self.vars.get_mut(&name) {
+                    v.private |= mods.contains(&"private");
+                    if mods.contains(&"export") {
+                        v.export = Some(true);
+                    }
+                    if mods.contains(&"unexport") {
+                        v.export = Some(false);
+                    }
+                }
+                continue;
+            }
+            let t = t.trim_end();
             if t.is_empty() {
                 continue;
             }
             // Conditionals are processed even in inactive regions.
-            let (kw, rest) = match t.find([' ', '\t', '(']) {
-                Some(p) => (&t[..p], t[p..].trim_start()),
-                None => (t, ""),
-            };
-            let not_assign = !rest.starts_with('=') && !rest.starts_with(":=") && !rest.starts_with("+=") && !rest.starts_with("?=");
-            match kw {
-                "ifeq" | "ifneq" | "ifdef" | "ifndef" if not_assign => {
-                    let outer = active;
-                    let val = if outer { self.eval_cond(kw, rest)? } else { false };
-                    conds.push(Cond { active: outer && val, taken: val, outer });
-                    continue;
-                }
-                "else" if not_assign => {
-                    let Some(c) = conds.last_mut() else {
-                        return Err(MakeError(format!("{}:{lineno}: *** extraneous 'else'.  Stop.", file)));
-                    };
-                    let outer = c.outer;
-                    let taken = c.taken;
-                    if rest.is_empty() {
-                        let c = conds.last_mut().unwrap();
-                        c.active = outer && !taken;
-                        c.taken = true;
-                    } else {
-                        let (k2, r2) = match rest.find([' ', '\t', '(']) {
-                            Some(p) => (&rest[..p], rest[p..].trim_start()),
-                            None => (rest, ""),
-                        };
-                        let val = if outer && !taken { self.eval_cond(k2, r2)? } else { false };
-                        let c = conds.last_mut().unwrap();
-                        c.active = outer && !taken && val;
-                        c.taken = taken || val;
-                    }
-                    continue;
-                }
-                "endif" if not_assign => {
-                    if conds.pop().is_none() {
-                        return Err(MakeError(format!("{}:{lineno}: *** extraneous 'endif'.  Stop.", file)));
-                    }
-                    continue;
-                }
-                _ => {}
+            let (kw, rest) = cond_word(t);
+            if self.conditional(&mut conds, kw, rest)? {
+                continue;
             }
             if !active {
-                // Skip define bodies in inactive regions too.
-                if kw == "define" || (matches!(kw, "override" | "export") && rest.starts_with("define")) {
-                    let mut depth = 1;
-                    while i < lines.len() && depth > 0 {
-                        let l = logical_line(&lines, &mut i);
-                        let l = l.trim();
-                        if l == "endef" || l.starts_with("endef ") {
-                            depth -= 1;
-                        } else if l.starts_with("define ") || l == "define" {
-                            depth += 1;
-                        }
-                    }
-                }
                 continue;
             }
             ctx = Ctx::None;
-            // define
-            let (mods, after_mods) = take_modifiers(t);
-            let (kw2, rest2) = match after_mods.find([' ', '\t']) {
-                Some(p) => (&after_mods[..p], after_mods[p..].trim_start()),
-                None => (after_mods, ""),
-            };
-            if kw2 == "define" && !rest2.starts_with('=') {
-                let mut spec = rest2.trim().to_string();
-                let mut op = "=";
-                for o in [":::=", "::=", ":=", "+=", "?=", "!=", "="] {
-                    if let Some(s) = spec.strip_suffix(o) {
-                        op = o;
-                        spec = s.trim().to_string();
-                        break;
-                    }
-                }
-                let name = self.expand(&spec);
-                let mut body: Vec<String> = Vec::new();
-                let mut depth = 1;
-                let mut closed = false;
-                while i < lines.len() {
-                    let l = logical_line(&lines, &mut i);
-                    let tl = l.trim();
-                    if tl == "endef" || tl.starts_with("endef ") || tl.starts_with("endef\t") {
-                        depth -= 1;
-                        if depth == 0 {
-                            closed = true;
-                            break;
-                        }
-                    } else if tl.starts_with("define ") || tl == "define" {
-                        depth += 1;
-                    }
-                    body.push(l);
-                }
-                if !closed {
-                    return Err(MakeError(format!("{}:{lineno}: *** missing 'endef', unterminated 'define'.  Stop.", file)));
-                }
-                let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
-                let value = body.join("\n");
-                if op == "=" {
-                    if self.can_set(&name, origin) {
-                        self.vars.insert(name.clone(), VarDef::new(value, true, origin));
-                    }
-                } else {
-                    self.assign(&name, op, &value, origin);
-                }
-                if mods.contains(&"export") {
-                    if let Some(v) = self.vars.get_mut(&name) {
-                        v.export = Some(true);
-                    }
-                }
-                continue;
-            }
+            let (kw2, rest2) = first_word(t);
             match kw2 {
-                "include" | "-include" | "sinclude" if find_assign(after_mods).is_none() => {
+                "include" | "-include" | "sinclude" => {
                     let names = self.expand(rest2);
                     let optional = kw2 != "include";
                     for w in words(&names).map(|s| s.to_string()).collect::<Vec<_>>() {
                         let list = if qcore::has_glob_meta(&w) { self.glob(&w) } else { vec![w.clone()] };
                         for n in list {
+                            let n = Make::plain_name(&n).to_string();
                             let at = self.include_at.entry(Make::key(&n)).or_insert((file.clone(), 0));
                             if !optional && at.1 == 0 {
                                 *at = (file.clone(), lineno);
@@ -426,7 +439,7 @@ impl Make {
                     self.pos = (file.clone(), lineno);
                     continue;
                 }
-                "vpath" if find_assign(after_mods).is_none() => {
+                "vpath" => {
                     let r = self.expand(rest2);
                     let mut it = r.split_whitespace();
                     match it.next() {
@@ -442,120 +455,150 @@ impl Make {
                     }
                     continue;
                 }
-                "undefine" => {
-                    let n = self.expand(rest2.trim());
-                    let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
-                    if self.can_set(&n, origin) {
-                        self.vars.remove(&n);
+                "export" | "unexport" => {
+                    let exp = kw2 == "export";
+                    if rest2.is_empty() {
+                        self.export_all = exp;
+                    }
+                    let names = self.expand(rest2);
+                    for n in words(&names) {
+                        let d = self.vars.entry(n.to_string()).or_insert_with(|| VarDef::new(String::new(), true, Origin::File));
+                        d.export = Some(exp);
                     }
                     continue;
                 }
                 _ => {}
             }
-            // export / unexport without assignment.
-            if (mods == ["export"] || mods == ["unexport"]) && find_assign(after_mods).is_none() && find_colon(after_mods).is_none() {
-                let exp = mods[0] == "export";
-                if after_mods.is_empty() {
-                    self.export_all = exp;
-                } else {
-                    let names = self.expand(after_mods);
-                    for n in words(&names) {
-                        let d = self.vars.entry(n.to_string()).or_insert_with(|| {
-                            let mut d = VarDef::new(String::new(), true, Origin::File);
-                            d.export = None;
-                            d
-                        });
-                        d.export = Some(exp);
-                    }
+            if raw.starts_with(prefix) {
+                return Err(MakeError(format!("{file}:{lineno}: *** recipe commences before first target.  Stop.")));
+            }
+            // The recipe after a `;` keeps its line breaks.
+            let whole = if i - first > 1 {
+                let mut s = lines[first].to_string();
+                for l in &lines[first + 1..i] {
+                    s.push('\n');
+                    s.push_str(l.strip_prefix(prefix).unwrap_or(l));
                 }
-                continue;
-            }
-            // Assignment? (The value keeps trailing blanks, as in GNU make.)
-            let (_, after_mods_full) = take_modifiers(line.trim_start_matches([' ', '\t']));
-            if let Some((name, op, value)) = find_assign(after_mods_full) {
-                if !name.is_empty() && !name.contains(char::is_whitespace) || name.contains('$') {
-                    let name = self.expand(name);
-                    let name = name.trim().to_string();
-                    let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
-                    self.assign(&name, op, value, origin);
-                    if mods.contains(&"private") {
-                        if let Some(v) = self.vars.get_mut(&name) {
-                            v.private = true;
-                        }
-                    }
-                    if mods.contains(&"export") {
-                        if let Some(v) = self.vars.get_mut(&name) {
-                            v.export = Some(true);
-                        }
-                    }
-                    if mods.contains(&"unexport") {
-                        if let Some(v) = self.vars.get_mut(&name) {
-                            v.export = Some(false);
-                        }
-                    }
-                    continue;
-                }
-            }
-            // Rule.
-            if find_colon(t).is_some() {
-                ctx = self.parse_rule(t, &file, lineno)?;
-                continue;
-            }
-            // Something else: GNU's "missing separator".
-            let exp = self.expand(t);
-            if exp.trim().is_empty() {
-                continue;
-            }
-            let hint = if raw.starts_with("        ") { " (did you mean TAB instead of 8 spaces?)" } else { "" };
-            return Err(MakeError(format!("{}:{lineno}: *** missing separator{hint}.  Stop.", file)));
+                s
+            } else {
+                raw.to_string()
+            };
+            ctx = self.parse_rule(whole, &file, lineno)?;
         }
         if let Some(f) = self.fatal.take() {
             return Err(MakeError(f));
         }
         if !conds.is_empty() {
-            return Err(MakeError(format!("{}:{}: *** missing 'endif'.  Stop.", file, line0 + lines.len())));
+            return Err(MakeError(format!("{}:{}: *** missing 'endif'.  Stop.", file, line0 + lines.len() - lines.last().is_some_and(|l| l.is_empty()) as usize)));
         }
         Ok(())
     }
 
-    fn eval_cond(&mut self, kw: &str, rest: &str) -> MResult<bool> {
-        match kw {
-            "ifdef" | "ifndef" => {
-                let name = self.expand(rest.trim());
-                let v = self.lookup(name.trim()).map(|(v, _)| !v.is_empty()).unwrap_or(false);
-                Ok(if kw == "ifdef" { v } else { !v })
-            }
-            "ifeq" | "ifneq" => {
-                let (a, b) = self.cond_args(rest)?;
-                let a = self.expand(&a);
-                let b = self.expand(&b);
-                Ok((a == b) == (kw == "ifeq"))
-            }
-            _ => Err(MakeError(format!("{}: *** invalid syntax in conditional.  Stop.", self.here()))),
+    /// The expanded name of a variable that is set.
+    fn variable_name(&mut self, name: &str) -> MResult<String> {
+        let name = self.expand(name).trim().to_string();
+        if name.is_empty() {
+            return Err(MakeError(format!("{}: *** empty variable name.  Stop.", self.here())));
         }
+        Ok(name)
     }
 
-    fn cond_args(&self, rest: &str) -> MResult<(String, String)> {
-        let r = rest.trim();
-        let bad = || MakeError(format!("{}: *** invalid syntax in conditional.  Stop.", self.here()));
-        if let Some(inner) = r.strip_prefix('(') {
-            let inner = inner.strip_suffix(')').ok_or_else(bad)?;
-            let c = find_top(inner, b',').ok_or_else(bad)?;
-            return Ok((inner[..c].trim().to_string(), inner[c + 1..].trim().to_string()));
-        }
-        // "a" "b" or 'a' 'b'
-        let mut parts = Vec::new();
-        let mut s = r;
-        for _ in 0..2 {
-            let q = s.chars().next().ok_or_else(bad)?;
-            if q != '"' && q != '\'' {
-                return Err(bad());
+    fn extra_text(&mut self, directive: &str) {
+        let m = format!("{}: extraneous text after '{directive}' directive\n", self.here());
+        self.host.write_err(m.as_bytes());
+    }
+
+    /// A line with a condition, or `else` or `endif`. False: it is something else.
+    fn conditional(&mut self, conds: &mut Vec<Cond>, word: &str, rest: &str) -> MResult<bool> {
+        let stop = |m: &str| Err(MakeError(format!("{}: *** {m}.  Stop.", self.here())));
+        match word {
+            "endif" => {
+                if !rest.is_empty() {
+                    self.extra_text(word);
+                }
+                if conds.pop().is_none() {
+                    return Err(MakeError(format!("{}: *** extraneous 'endif'.  Stop.", self.here())));
+                }
             }
-            let end = s[1..].find(q).ok_or_else(bad)? + 1;
-            parts.push(s[1..end].to_string());
-            s = s[end + 1..].trim_start();
+            "else" => {
+                let Some(c) = conds.last_mut() else { return stop("extraneous 'else'") };
+                if c.last {
+                    return stop("only one 'else' per conditional");
+                }
+                c.skip = if c.skip == 1 { 0 } else { 2 };
+                if rest.is_empty() {
+                    c.last = true;
+                    return Ok(true);
+                }
+                let n = conds.len();
+                let (word, rest) = cond_word(rest);
+                if matches!(word, "else" | "endif") || !matches!(self.conditional(conds, word, rest), Ok(true)) {
+                    conds.truncate(n);
+                    self.extra_text("else");
+                } else if let Some(inner) = conds.pop() {
+                    let c = &mut conds[n - 1];
+                    if c.skip < 2 {
+                        c.skip = inner.skip;
+                    }
+                }
+            }
+            "ifdef" | "ifndef" | "ifeq" | "ifneq" => {
+                // Inside one that isn't read, conditions aren't looked at.
+                let skip = if conds.iter().any(|c| c.skip != 0) {
+                    1
+                } else {
+                    match self.condition(word, rest) {
+                        Some(yes) => !yes as u8,
+                        None => return Err(MakeError(format!("{}: *** invalid syntax in conditional.  Stop.", self.here()))),
+                    }
+                };
+                conds.push(Cond { skip, last: false });
+            }
+            _ => return Ok(false),
         }
-        Ok((parts[0].clone(), parts[1].clone()))
+        Ok(true)
+    }
+
+    /// Whether a condition is true. None: it isn't written as one.
+    fn condition(&mut self, word: &str, rest: &str) -> Option<bool> {
+        if word.ends_with("def") {
+            let name = self.expand(rest);
+            // One name, right at the start.
+            let (name, more) = name.split_at(name.find(char::is_whitespace).unwrap_or(name.len()));
+            let set = more.trim().is_empty().then(|| self.lookup(name).is_some_and(|(v, _)| !v.is_empty()))?;
+            return Some(set == (word == "ifdef"));
+        }
+        // The text up to `end`, which isn't one inside parentheses, and what is after it.
+        fn until(s: &str, end: u8) -> Option<(&str, &str)> {
+            let mut depth = 0;
+            for (i, c) in s.bytes().enumerate() {
+                match c {
+                    c if c == end && depth <= 0 => return Some((&s[..i], &s[i + 1..])),
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            None
+        }
+        let quote = |c: char| c == '"' || c == '\'';
+        let (a, b, more) = if let Some(r) = rest.strip_prefix('(') {
+            let (a, r) = until(r, b',')?;
+            let (b, r) = until(r.trim_start_matches(BLANK), b')')?;
+            (a.trim_end_matches(BLANK), b, r)
+        } else {
+            let q = rest.chars().next().filter(|c| quote(*c))?;
+            let (a, r) = rest[1..].split_once(q)?;
+            let r = r.trim_start_matches(BLANK);
+            let q = r.chars().next().filter(|c| quote(*c))?;
+            let (b, r) = r[1..].split_once(q)?;
+            (a, b, r)
+        };
+        if !more.trim().is_empty() {
+            self.extra_text(word);
+        }
+        let a = self.expand(a);
+        Some((a == self.expand(b)) == (word == "ifeq"))
     }
 
     fn add_recipe_line(&mut self, ctx: &Ctx, text: String, file: &Arc<str>, lineno: usize) {
@@ -570,10 +613,10 @@ impl Make {
                     if let Some(t) = self.targets.get_mut(k) {
                         if let Some(r) = t.rules.get_mut(*idx) {
                             // The rule with the recipe lists its prerequisites first.
-                            if r.recipe.is_none() && *start > 0 && start + len <= r.deps.len() {
+                            let stale = r.recipe.as_ref().is_some_and(|rc| *rc.file != **file || rc.line < *rule_line);
+                            if (stale || r.recipe.is_none()) && *start > 0 && start + len <= r.deps.len() {
                                 r.deps[..start + len].rotate_right(*len);
                             }
-                            let stale = r.recipe.as_ref().is_some_and(|rc| *rc.file != **file || rc.line < *rule_line);
                             if stale {
                                 let old = r.recipe.take().unwrap();
                                 warns.push_str(&format!(
@@ -652,81 +695,152 @@ impl Make {
         Some(d)
     }
 
-    fn parse_rule(&mut self, line: &str, file: &Arc<str>, lineno: usize) -> MResult<Ctx> {
-        let colon = find_colon(line).unwrap();
-        let targets_raw = &line[..colon];
-        let mut rest = &line[colon + 1..];
-        let mut double = false;
-        if let Some(r) = rest.strip_prefix(':') {
-            double = true;
-            rest = r;
+    /// A line that is a rule, or a variable for a target. Where its parts are is seen from
+    /// left to right, in expanded text: `$(RULE)` can have the colon and even the recipe.
+    fn parse_rule(&mut self, mut text: String, file: &Arc<str>, lineno: usize) -> MResult<Ctx> {
+        let stop = |m: &str| Err(MakeError(format!("{file}:{lineno}: *** {m}.  Stop.")));
+        let spaces = text.starts_with("        ");
+        let mut inline = None;
+        if let Some(p) = find_unquoted(&mut text, 0, b";#", true) {
+            if text.as_bytes()[p] == b';' {
+                inline = Some(text[p + 1..].to_string());
+            }
+            text.truncate(p);
         }
-        // `a b &: deps`: one run of the recipe makes all targets.
-        let (targets_raw, grouped) = match targets_raw.strip_suffix('&') {
-            Some(t) => (t, true),
-            None => (targets_raw, false),
+        if text.contains('\n') {
+            let lines: Vec<&str> = text.split('\n').collect();
+            text = logical_line(&lines, &mut 0);
+        }
+        // Word by word, up to the one with the colon.
+        let b = text.as_bytes();
+        let blank = |c: &u8| *c == b' ' || *c == b'\t';
+        let (mut buf, mut at) = (String::new(), 0);
+        let colon = loop {
+            let start = at + b[at..].iter().take_while(|c| blank(c)).count();
+            if start == b.len() {
+                if !buf.trim().is_empty() {
+                    let hint = if spaces { " (did you mean TAB instead of 8 spaces?)" } else { "" };
+                    return stop(&format!("missing separator{hint}"));
+                }
+                // It turned out to have nothing in it.
+                return if inline.is_some() && text.trim().is_empty() { stop("missing rule before recipe") } else { Ok(Ctx::None) };
+            }
+            let mut end = start;
+            while end < b.len() && !blank(&b[end]) && (b[end] != b':' || end == start || is_drive_colon(b, end) || b[end - 1] == b'\\') {
+                end = if b[end] == b'$' { after_ref(b, end).unwrap_or(b.len()) } else { end + 1 };
+            }
+            if start > at && !buf.is_empty() {
+                buf.push(' ');
+            }
+            let from = buf.len();
+            let piece = self.expand(&text[start..end]);
+            buf.push_str(&piece);
+            at = end;
+            if inline.is_none() && buf[from..].contains(';') {
+                if let Some(p) = find_unquoted(&mut buf, from, b";", false) {
+                    let rest = self.expand(&text[at..]);
+                    inline = Some(format!("{}{rest}", &buf[p + 1..]));
+                    buf.truncate(p);
+                    at = b.len();
+                }
+            }
+            if let Some(p) = find_unquoted(&mut buf, from, b":", false) {
+                break p;
+            }
         };
-        let targets_s = self.expand(targets_raw);
-        let targets = self.split_words_glob(&targets_s);
+        // `a b &: deps`: one run of the recipe makes all targets.
+        let (targets, grouped) = match buf[..colon].strip_suffix('&') {
+            Some(t) => (t, true),
+            None => (&buf[..colon], false),
+        };
+        let targets = self.split_words_glob(targets);
         let group = if grouped && targets.len() > 1 { targets.clone() } else { Vec::new() };
+        // What is after the colon: expanded, and still to be.
+        let mut known = &buf[colon + 1..];
+        let mut raw = &text[at..];
+        let double = known.starts_with(':') || known.is_empty() && raw.starts_with(':');
+        if double && known.is_empty() {
+            raw = &raw[1..];
+        } else if double {
+            known = &known[1..];
+        }
         if targets.is_empty() {
             return Ok(Ctx::Ignore);
         }
         // Target-specific variable?
-        if let Some((name, op, value)) = find_assign(rest) {
-            let (mods, name_m) = take_modifiers(name.trim());
-            let name = self.expand(name_m);
-            let name = name.trim().to_string();
-            if !name.is_empty() && !name.contains(char::is_whitespace) {
-                let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
-                let value = value.trim_start();
+        let rest = format!("{known}{raw}");
+        if let Some((mods, Setting::Is(name, op, value))) = setting(&rest, true) {
+            let name = self.variable_name(name)?;
+            let mut value = value.trim_start().to_string();
+            if let Some(more) = &inline {
+                value.push(';');
+                value.push_str(&logical_line(&more.split('\n').collect::<Vec<_>>(), &mut 0));
+            }
+            let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
+            let private = mods.contains(&"private");
+            self.any_private |= private;
+            self.any_extra |= name == ".EXTRA_PREREQS";
+            for t in &targets {
+                let pattern = find_percent(t).is_some();
+                let k = if pattern { t.clone() } else { Make::key(t) };
+                let at = self.pattern_vars.iter().position(|(p, _)| pattern && *p == k);
+                let own = if pattern { at.map(|i| self.pattern_vars[i].1.clone()) } else { self.target_vars.get(&k).cloned() };
+                // The target's variables so far count for the value.
+                let old = own.as_ref().and_then(|t| t.get(&name)).cloned();
+                self.scope = own.into_iter().collect();
                 let mut d = match op {
-                    ":=" | "::=" | ":::=" => VarDef::new(self.expand(value), false, origin),
+                    ":=" | "::=" | ":::=" => VarDef::new(self.expand(&value), false, origin),
                     "!=" => {
-                        let c = self.expand(value);
+                        let c = self.expand(&value);
                         VarDef::new(self.run_shell(&c).0, true, origin)
                     }
-                    _ => VarDef::new(value.to_string(), true, origin),
+                    _ => VarDef::new(value.clone(), true, origin),
                 };
                 d.append = op == "+=";
                 d.cond = op == "?=";
+                d.private = private;
                 if mods.contains(&"export") {
                     d.export = Some(true);
                 }
-                d.private = mods.contains(&"private");
-                self.any_private |= d.private;
-                self.any_extra |= name == ".EXTRA_PREREQS";
-                for t in &targets {
-                    let pattern = find_percent(t).is_some();
-                    let k = if pattern { t.clone() } else { Make::key(t) };
-                    let at = self.pattern_vars.iter().position(|(p, _)| pattern && *p == k);
-                    let tbl = if pattern { at.map(|i| &self.pattern_vars[i].1) } else { self.target_vars.get(&k) };
-                    let old = tbl.and_then(|t| t.get(&name)).cloned();
-                    let Some(d) = self.merge_local(&name, old, d.clone()) else { continue };
-                    let tbl = match at {
-                        Some(i) => &mut self.pattern_vars[i].1,
-                        None if pattern => {
-                            self.pattern_vars.push((k, Arc::default()));
-                            &mut self.pattern_vars.last_mut().unwrap().1
-                        }
-                        None => self.target_vars.entry(k).or_default(),
-                    };
-                    Arc::make_mut(tbl).insert(name.clone(), d);
-                }
-                return Ok(Ctx::None);
+                let d = self.merge_local(&name, old, d);
+                self.scope.clear();
+                let Some(d) = d else { continue };
+                let tbl = match at {
+                    Some(i) => &mut self.pattern_vars[i].1,
+                    None if pattern => {
+                        self.pattern_vars.push((k, Arc::default()));
+                        &mut self.pattern_vars.last_mut().unwrap().1
+                    }
+                    None => self.target_vars.entry(k).or_default(),
+                };
+                Arc::make_mut(tbl).insert(name.clone(), d);
+            }
+            return Ok(Ctx::None);
+        }
+        let mut deps_s = if raw.contains('$') { format!("{known}{}", self.expand(raw)) } else { rest };
+        if inline.is_none() && deps_s.contains(';') {
+            if let Some(p) = find_unquoted(&mut deps_s, 0, b";", false) {
+                inline = Some(deps_s[p + 1..].to_string());
+                deps_s.truncate(p);
             }
         }
-        // Recipe after ';'.
-        let (deps_raw, inline_recipe) = match find_top(rest, b';') {
-            Some(p) => (&rest[..p], Some(rest[p + 1..].to_string())),
-            None => (rest, None),
-        };
+        if deps_s.contains("\\=") {
+            deps_s = deps_s.replacen("\\=", "=", 1);
+        }
         // Static pattern rule: targets: tpat: deps
-        let (static_pat, deps_raw) = match find_colon(deps_raw) {
-            Some(c2) => (Some(self.expand(&deps_raw[..c2]).trim().to_string()), &deps_raw[c2 + 1..]),
-            None => (None, deps_raw),
-        };
-        let deps_s = self.expand(deps_raw);
+        let mut static_pat = None;
+        if deps_s.contains(':') {
+            if let Some(p) = find_unquoted(&mut deps_s, 0, b":", false) {
+                let pats = name_words(&deps_s[..p]);
+                static_pat = match pats.as_slice() {
+                    [] => return stop("missing target pattern"),
+                    [p] if find_percent(p).is_none() => return stop("target pattern contains no '%'"),
+                    [p] => Some(Make::plain_name(p).to_string()),
+                    _ => return stop("multiple target patterns"),
+                };
+                deps_s.replace_range(..p + 1, "");
+            }
+        }
         let (normal_s, oo_s) = match deps_s.find('|') {
             Some(p) => (&deps_s[..p], &deps_s[p + 1..]),
             None => (deps_s.as_str(), ""),
@@ -744,7 +858,7 @@ impl Make {
         if let Some(w) = targets.iter().chain(&deps).chain(&order_only).find(|w| w.ends_with("))") && w.find("((").is_some_and(|p| p > 0 && !w[..p].contains(['(', '$']))) {
             return Err(MakeError(format!("*** attempt to use unsupported feature: '{w}'.  Stop.")));
         }
-        let recipe = inline_recipe.map(|r| Recipe { lines: vec![r.trim_start().to_string()], file: file.clone(), line: lineno });
+        let recipe = inline.map(|r| Recipe { lines: vec![r.trim_start().to_string()], file: file.clone(), line: lineno });
 
         // Special targets.
         let first = targets[0].as_str();
@@ -872,7 +986,7 @@ impl Make {
                     Some(stem) => (deps.iter().map(|d| subst_percent(d, stem)).collect::<Vec<_>>(), Some(stem.to_string())),
                     None => {
                         self.err(&format!("{}:{lineno}: target '{t}' doesn't match the target pattern", file));
-                        (deps.clone(), None)
+                        (Vec::new(), None)
                     }
                 },
                 None if n + 1 == targets.len() => (std::mem::take(&mut deps), None),
@@ -997,32 +1111,26 @@ fn split_top_words(s: &str) -> Vec<String> {
     out
 }
 
-/// Leading `override`, `export`, `unexport`, `private` keywords.
-fn take_modifiers(s: &str) -> (Vec<&'static str>, &str) {
-    let mut mods = Vec::new();
-    let mut rest = s;
-    loop {
-        let mut matched = false;
-        for m in ["override", "export", "unexport", "private"] {
-            if let Some(r) = rest.strip_prefix(m) {
-                if r.is_empty() || r.starts_with([' ', '\t']) {
-                    // `export = x` is an assignment to a variable named export.
-                    let rt = r.trim_start();
-                    if rt.starts_with('=') || rt.starts_with(":=") || rt.starts_with("+=") || rt.starts_with("?=") {
-                        break;
-                    }
-                    mods.push(m);
-                    rest = rt;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched {
-            break;
-        }
+/// The word a condition starts with. (`ifeq(a,b)` will do.)
+fn cond_word(s: &str) -> (&str, &str) {
+    match s.find([' ', '\t', '(']) {
+        Some(p) if s[p..].starts_with('(') && !matches!(&s[..p], "ifeq" | "ifneq") => first_word(s),
+        Some(p) => (&s[..p], s[p..].trim_start_matches(BLANK)),
+        None => (s, ""),
     }
-    (mods, rest)
+}
+
+/// What a line in a `define` does to how deep they are nested, and whether there is more
+/// after an `endef`.
+fn define_level(line: &str, prefix: char) -> (i32, bool) {
+    if line.starts_with(prefix) {
+        return (0, false);
+    }
+    match first_word(line.trim()) {
+        ("define", _) => (1, false),
+        ("endef", more) => (-1, !strip_comment(more).trim().is_empty()),
+        _ => (0, false),
+    }
 }
 
 #[cfg(test)]
@@ -1037,9 +1145,16 @@ mod tests {
         assert_eq!(find_assign("all: foo"), None);
         assert_eq!(find_assign("C:/x/y.o: foo"), None);
         assert_eq!(find_assign("$(A:.c=.o): x"), None);
-        assert_eq!(find_colon("C:/x/y.o: foo"), Some(8));
-        assert_eq!(find_colon("$(A:.c=.o): foo"), Some(10));
-        assert_eq!(find_colon(" C:/x/y.h D:/z.h"), None);
+        assert_eq!(find_assign("a b = c"), None);
+        assert_eq!(find_assign(" x$(a =) ?=y"), Some(("x$(a =)", "?=", "y")));
+        let colon = |s: &str| {
+            let mut s = s.to_string();
+            find_unquoted(&mut s, 0, b":", true).map(|p| (p, s))
+        };
+        assert_eq!(colon("C:/x/y.o: foo").map(|c| c.0), Some(8));
+        assert_eq!(colon("$(A:.c=.o): foo").map(|c| c.0), Some(10));
+        assert_eq!(colon(" C:/x/y.h D:/z.h"), None);
+        assert_eq!(colon("a\\:b\\\\: c"), Some((4, "a:b\\: c".into())));
         assert_eq!(name_words("a  b\tC:/Program\\ Files/x\\ y.h \\ z\\\n"), ["a", "b", "C:/Program Files/x y.h", " z\\"]);
         assert_eq!(name_words(" \t"), Vec::<String>::new());
         assert_eq!(name_words("č\\ ž 日本"), ["č ž", "日本"]);

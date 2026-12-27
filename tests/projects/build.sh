@@ -113,14 +113,17 @@ b_zlib() { cmake_build && ./b/example; }
 
 # Libraries that bring no program: MODULE HEADER EXPRESSION links one with what
 # was installed and prints the number, which has to be the last argument.
-# (HEADER with its <>.)
+# (HEADER with its <>. MODULE is pkg-config's name for it, or the options themselves.)
 number() {
+    local flags=$1
     printf '#include <stdio.h>\n#include %s\nint main(void) { printf("%%ld\\n", (long)(%s)); return 0; }\n' "$2" "$3" >number.c
     export PKG_CONFIG_PATH="$inst/lib/pkgconfig;$inst/share/pkgconfig;$inst/libdata/pkgconfig"
+    case $flags in -*) ;; *) flags=$(pkg-config --cflags --libs "$1") || return ;; esac
     case $CC in
-        cl) cl -nologo -MD number.c $(pkg-config --cflags --libs "$1") -Fenumber.exe ;;
-        *) $CC number.c -o number.exe $(pkg-config --cflags --libs "$1") ;;
-    esac && [ "$(PATH="$inst/bin:$PATH" ./number)" = "$4" ] && echo "$1 works"
+        cl) cl -nologo -MD number.c $flags -Fenumber.exe ;;
+        clang*) $CC -fms-runtime-lib=dll number.c -o number.exe $flags ;;
+        *) $CC number.c -o number.exe $flags ;;
+    esac && [ "$(PATH="$inst/bin:$PWD/.libs:$PATH" ./number)" = "$4" ] && echo "$1 works"
 }
 b_fftw() { autotools_build --with-our-malloc --enable-shared --enable-sse2 --enable-avx2 --disable-fortran && ./tests/bench --verify 60 --verify 64x9 && number fftw3 '<fftw3.h>' 'fftw_alignment_of((double *)16)' 0; }
 b_fftw_cl() { cmake_build -DENABLE_AVX2=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && # (its CMakeLists.txt is from 2017)
@@ -138,14 +141,15 @@ b_gmp_clang() { export CC="clang -std=gnu17" && autotools_build && t_gmp; } # (i
 b_gmp_cl() { return 77; } # GNU assembler and compiler only
 b_libffi() { autotools_build --disable-docs && t_libffi; }
 b_libffi_clang() { export CC="clang -DFFI_STATIC_BUILD" && autotools_build --disable-docs --disable-shared && t_libffi; }
-b_libffi_cl() { # README.md
+b_libffi_cl() { # README.md; its libtool can't install what cl made
     export CPP='cl -nologo -EP' LD=link
-    CC="$PWD/msvcc.sh -m64" CXX="$PWD/msvcc.sh -m64" CPPFLAGS=-DFFI_BUILDING_DLL autotools_build --disable-docs --disable-static && t_libffi
+    CC="$PWD/msvcc.sh -m64" CXX="$PWD/msvcc.sh -m64" CPPFLAGS=-DFFI_BUILDING_DLL ./configure --disable-docs --disable-static && make -j"$jobs" &&
+        cd x86_64-* && number '-Iinclude .libs/libffi-8.lib' '<ffi.h>' 'ffi_type_double.size' 8
 }
 t_libffi() { number libffi '<ffi.h>' 'ffi_type_double.size' 8; }
 b_libpng() { need zlib && autotools_build && ./pngtest pngtest.png && number libpng16 '<png.h>' 'png_access_version_number()' 10659; }
 b_libpng_clang() { b_libpng_cl; }
-b_libpng_cl() { need zlib && cmake_build && ./b/pngtest pngtest.png && number libpng16 '<png.h>' 'png_access_version_number()' 10659; }
+b_libpng_cl() { need zlib && cmake_build && ./b/pngtest pngtest.png && number "-I$inst/include $inst/lib/libpng16.lib" '<png.h>' 'png_access_version_number()' 10659; }
 b_libsodium() { autotools_build && make -j"$jobs" check TESTS='aead_aes256gcm.exe box.exe sign.exe' && number libsodium '<sodium.h>' 'sodium_init() + crypto_hash_sha256_bytes()' 32; }
 b_libsodium_clang() { return 77; } # its configure is for MinGW
 b_libsodium_cl() { # builds/msvc

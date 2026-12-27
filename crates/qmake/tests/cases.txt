@@ -2986,3 +2986,347 @@ lib
 out from in (in)
 out from in ()
 [exit 0]
+
+
+
+=== how-a-line-is-read
+cmd: sh ./run.sh
+--- run.sh
+make 2>&1; for f in e*.mk; do echo "== $f"; make -f $f 2>&1; done
+--- Makefile
+all: rules odd conds defs
+
+# Whole rules, colons, recipes and separators from variables.
+RULE = from_var:
+SEMI = ;
+WITH = with_recipe: ; @echo $@
+BOTH = target_var: V=from_the_rule
+$(RULE)
+> @echo $@
+$(WITH)
+$(BOTH)
+target_var: ; @echo $@ $(V)
+later: $(SEMI) @echo $@
+$(SEMI)
+$(SEMI) $(SEMI)
+cut: ; @echo a\
+b
+E = =
+a$(E)b: ; @echo $@
+esc\:aped quot\#ed: ; @echo '$@'
+rules: from_var with_recipe target_var later cut a=b esc\:aped quot\#ed
+# Assignments whose names are words of make, and a tab without a rule.
+LAST = 1
+> TAB = after a tab
+ifeq = 1
+export = 2
+export export
+include := 3
+two words: ; @echo $@
+X := O(
+P := (
+$(P) := paren
+odd: two words ; @echo '$(TAB) $(ifeq) $(export) $(include) $(X:(=K) $(() $(subst a,{,xa)$(subst },b,}) $$|' $$export
+# A # in a reference is no comment.
+H := $(subst x,#,axb)# this is
+# Conditions: words around them, nested ones, quotes.
+conds: ; @echo '$(H) $(C1) $(C2) $(C3) $(C4) $(C5) $(C6)'
+ifeq (a,a )
+C1 = trailing blank ignored
+else
+C1 = trailing blank counts
+endif
+ifeq ( a,a)
+C2 = leading blank ignored
+else
+C2 = leading blank counts
+endif
+ifeq "a b" 'a b'
+C3 = quotes
+endif
+ifeq ((a,b),(a,b))
+C4 = parens
+endif
+ifdef NOTHING
+else ifeq (1,2)
+C5 = 1
+else ifdef ifeq
+C5 = 2
+else
+C5 = 3
+endif
+ifdef NOTHING
+ifeq this is not even looked at
+else
+define C6
+no
+endef
+endif
+else
+C6 = 6
+endif
+define D1 :=
+@echo one $(H)
+> endef
+endef
+define D2
+define inner
+x
+endef
+endef
+D3 = 1
+define D3 +=
+2
+endef
+defs: ; @echo '$(subst $(NL),/,$(D1)) $(subst $(NL),/,$(D2)) $(subst $(NL),/,$(D3))'
+define NL
+
+
+endef
+--- e01.mk
+> all: ; @echo tab
+--- e02.mk
+a b
+--- e03.mk
+        @echo eight
+--- e04.mk
+; @echo
+--- e05.mk
+:= x
+--- e06.mk
+all: = x
+--- e07.mk
+ifdef a b
+endif
+--- e08.mk
+ifeq (a,b
+endif
+--- e09.mk
+all: ; @echo $@
+ifdef X
+else this
+endif that
+ifeq (a,b) more
+else
+endif
+define Y = 1
+1
+endef # comment
+define Z
+endef 2
+--- e10.mk
+ifdef X
+else
+else
+endif
+--- e11.mk
+else
+--- e12.mk
+all: ; @echo
+ifdef X
+--- e13.mk
+$(info x
+--- e14.mk
+X = $(y
+all: ; @echo '$(X)'
+--- e15.mk
+a: b: c
+--- e22.mk
+a: x%: %.c ; @echo
+--- e16.mk
+a: \%: b
+--- e17.mk
+a: b% c%: d
+--- e18.mk
+$(word 0,a b)
+--- e19.mk
+$(word -1,a b)
+--- e20.mk
+define X
+1
+--- e21.mk
+endif
+--- expect
+from_var
+
+target_var from_the_rule
+
+ab
+a=b
+esc:aped
+quot#ed
+two
+words
+after a tab 1 2 3 OK paren x{b $| 2
+a#b trailing blank counts leading blank counts quotes parens 2 6
+@echo one a#b/	endef define inner/x/endef 1 2
+== e01.mk
+e01.mk:1: *** recipe commences before first target.  Stop.
+== e02.mk
+e02.mk:1: *** missing separator.  Stop.
+== e03.mk
+e03.mk:1: *** missing separator (did you mean TAB instead of 8 spaces?).  Stop.
+== e04.mk
+e04.mk:1: *** missing rule before recipe.  Stop.
+== e05.mk
+e05.mk:1: *** empty variable name.  Stop.
+== e06.mk
+e06.mk:1: *** empty variable name.  Stop.
+== e07.mk
+e07.mk:1: *** invalid syntax in conditional.  Stop.
+== e08.mk
+e08.mk:1: *** invalid syntax in conditional.  Stop.
+== e09.mk
+e09.mk:3: extraneous text after 'else' directive
+e09.mk:4: extraneous text after 'endif' directive
+e09.mk:5: extraneous text after 'ifeq' directive
+e09.mk:8: extraneous text after 'define' directive
+e09.mk:12: extraneous text after 'endef' directive
+all
+== e10.mk
+e10.mk:3: *** only one 'else' per conditional.  Stop.
+== e11.mk
+e11.mk:1: *** extraneous 'else'.  Stop.
+== e12.mk
+e12.mk:3: *** missing 'endif'.  Stop.
+== e13.mk
+e13.mk:1: *** unterminated call to function 'info': missing ')'.  Stop.
+== e14.mk
+e14.mk:1: *** unterminated variable reference.  Stop.
+== e15.mk
+e15.mk:1: *** target pattern contains no '%'.  Stop.
+== e16.mk
+e16.mk:1: *** target pattern contains no '%'.  Stop.
+== e17.mk
+e17.mk:1: *** multiple target patterns.  Stop.
+== e18.mk
+e18.mk:1: *** first argument to 'word' function must be greater than 0.  Stop.
+== e19.mk
+e19.mk:1: *** first argument to 'word' function must be greater than 0.  Stop.
+== e20.mk
+e20.mk:1: *** missing 'endef', unterminated 'define'.  Stop.
+== e21.mk
+e21.mk:1: *** extraneous 'endif'.  Stop.
+== e22.mk
+e22.mk:1: target 'a' doesn't match the target pattern
+
+[exit 0]
+
+
+
+=== calls-options-and-prefixes
+cmd: sh ./run.sh
+--- run.sh
+make --no-print --warn-un 2>&1; make --just 2>&1 | tail -n 1; make --no-such 2>&1 | head -n 1; make --print 2>&1 | head -n 1
+make -s over 2>&1; make -s v V=1 V+=2 'V+=3 4' V?=5; W=env make -s v 'W+=more'
+--- Makefile
+inner = {$1|$(origin 1),$2|$(origin 2)}
+outer = $(call inner,$1)$(call inner,x,)$(call inner)
+2 = global
+name = $(call $1,a)
+define two
+echo one
+echo two
+endef
+define two_quiet
+echo three
+@$(two)
+endef
+define fails
+@false
+@echo went on
+endef
+strips = [$(strip $1)]
+all: a/f a/../a/g
+> @echo '$(call outer,y) $(call outer) $(call name, inner )'
+> @$(two)
+> $(two_quiet)
+> -$(fails)
+> @echo '$(call strips,a \
+> b) c \
+> d'
+> @echo '$(value @D) $(value @)' $$
+> @echo '$^' '$(NOTHING)'
+a/f a/g a/../a/g:: ; @echo $@
+over: b
+> @echo never
+over: c
+> @echo '$^'
+b c: ;
+xyz:: %z: %a ; @echo 1 $*
+xyz:: x%: a% ; @echo 2 $*
+xya ayz: ; @echo $@
+./dot.x ./dot.y: ./%: ./%.in ; @echo $@ from $<
+%.in: ; @echo $@
+v: xyz dot.x ; @echo '$(V) $(W)'
+--- expect
+Makefile:32: warning: overriding recipe for target 'over'
+Makefile:30: warning: ignoring old recipe for target 'over'
+a/f
+a/../a/g
+Makefile:19: warning: undefined variable '1'
+Makefile:19: warning: undefined variable '1'
+Makefile:25: warning: undefined variable 'NOTHING'
+{y|automatic,global|file}{x|automatic,|automatic}{|automatic,global|file} {|automatic,global|file}{x|automatic,|automatic}{|undefined,global|file} {a|automatic,global|file}
+one
+two
+echo three
+three
+one
+echo two
+two
+make: [Makefile:22: all] Error 1 (ignored)
+went on
+[a b] c \
+d
+$(patsubst %/,%,$(dir $@)) all $
+a/f a/../a/g 
+echo 'a/f a/../a/g' ''
+make: unrecognized option '--no-such'
+make: option '--print' is ambiguous
+Makefile:32: warning: overriding recipe for target 'over'
+Makefile:30: warning: ignoring old recipe for target 'over'
+c b
+Makefile:32: warning: overriding recipe for target 'over'
+Makefile:30: warning: ignoring old recipe for target 'over'
+xya
+1 xy
+ayz
+2 yz
+dot.x.in
+dot.x from dot.x.in
+1 2 3 4 
+Makefile:32: warning: overriding recipe for target 'over'
+Makefile:30: warning: ignoring old recipe for target 'over'
+xya
+1 xy
+ayz
+2 yz
+dot.x.in
+dot.x from dot.x.in
+ env more
+[exit 0]
+
+
+
+=== links-with-L
+cmd: sh ./run.sh
+--- run.sh
+export MSYS=winsymlinks:nativestrict
+touch -d '10 seconds ago' dep; touch -d '5 seconds ago' targ; ln -s dep sym
+make; make -L | sed 's/^/L: /'; touch dep; make; make -L; sleep 1; touch targ; make; touch -h -d '20 seconds ago' sym; make --check-symlink-times
+sleep 1; mv dep dep1; ln -s dep1 dep; make; make -L; mv dep1 x; make 2>&1; make -L
+--- Makefile
+targ: sym ; @echo make $@ from $<
+--- expect
+make: 'targ' is up to date.
+L: make targ from sym
+make targ from sym
+make targ from sym
+make: 'targ' is up to date.
+make: 'targ' is up to date.
+make: 'targ' is up to date.
+make targ from sym
+make: *** No rule to make target 'sym', needed by 'targ'.  Stop.
+make targ from sym
+[exit 0]

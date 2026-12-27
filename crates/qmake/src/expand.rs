@@ -13,6 +13,12 @@ const FUNCS: &[&str] = &[
 
 /// Find the index of the closing delimiter matching an opening one at
 /// `start` (which is just after the opener). Counts only the same type.
+/// The function that `$(TEXT` calls.
+fn function_name(text: &str) -> Option<&str> {
+    let end = text.find([' ', '\t'])?;
+    FUNCS.contains(&&text[..end]).then(|| &text[..end])
+}
+
 pub fn find_close(b: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 1;
     let mut i = start;
@@ -30,20 +36,18 @@ pub fn find_close(b: &[u8], start: usize, open: u8, close: u8) -> Option<usize> 
     None
 }
 
-/// Split function arguments at top-level commas (at most `max` pieces).
-pub fn split_args(s: &str, max: usize) -> Vec<&str> {
-    let b = s.as_bytes();
+/// Split function arguments at the commas (at most `max` pieces) that aren't inside
+/// parentheses of the kind the function has, `open`.
+pub fn split_args(s: &str, max: usize, open: u8) -> Vec<&str> {
+    let close = if open == b'(' { b')' } else { b'}' };
     let mut out = Vec::new();
-    let mut depth_p = 0i32;
-    let mut depth_b = 0i32;
+    let mut depth = 0i32;
     let mut start = 0;
-    for i in 0..b.len() {
-        match b[i] {
-            b'(' => depth_p += 1,
-            b')' => depth_p -= 1,
-            b'{' => depth_b += 1,
-            b'}' => depth_b -= 1,
-            b',' if depth_p == 0 && depth_b == 0 && out.len() + 1 < max => {
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            c if c == open => depth += 1,
+            c if c == close => depth -= 1,
+            b',' if depth == 0 && out.len() + 1 < max => {
                 out.push(&s[start..i]);
                 start = i + 1;
             }
@@ -144,6 +148,7 @@ impl Make {
             out.push_str(&s[i..i + off]);
             i += off + 1;
             if i >= b.len() {
+                out.push('$');
                 return;
             }
             match b[i] {
@@ -156,14 +161,35 @@ impl Make {
                     match find_close(b, i + 1, open, close) {
                         Some(j) => {
                             let content = &s[i + 1..j];
-                            self.expand_ref(content, out);
                             i = j + 1;
+                            // Without a reference in it, a name ends at the first
+                            // closing one: `$(()` is the variable `(`.
+                            if content.contains(open as char) && !content.contains('$') && function_name(content).is_none() {
+                                let end = content.find(close as char).unwrap_or(content.len());
+                                i = i - 1 - content.len() + end + 1;
+                                self.expand_ref(&content[..end], open, out);
+                            } else {
+                                self.expand_ref(content, open, out);
+                            }
                         }
                         None => {
-                            if self.fatal.is_none() {
-                                self.fatal = Some(format!("{}: *** unterminated variable reference.  Stop.", self.here()));
+                            let rest = &s[i + 1..];
+                            if let Some(f) = function_name(rest) {
+                                self.fatal_at(&format!("unterminated call to function '{f}': missing '{}'", close as char));
+                                return;
                             }
-                            return;
+                            // There is an end, but one for an inner parenthesis: the name
+                            // goes up to that, and the rest is lost if it has references.
+                            let Some(end) = rest.find(close as char) else {
+                                self.fatal_at("unterminated variable reference");
+                                return;
+                            };
+                            if rest[..end].contains('$') {
+                                self.var_value_into(&rest[..end], out);
+                                return;
+                            }
+                            self.expand_ref(&rest[..end], open, out);
+                            i += end + 2;
                         }
                     }
                 }
@@ -179,13 +205,13 @@ impl Make {
         }
     }
 
-    fn expand_ref(&mut self, content: &str, out: &mut String) {
+    fn expand_ref(&mut self, content: &str, open: u8, out: &mut String) {
         // Function call?
         let fname_end = content.find([' ', '\t']).unwrap_or(content.len());
         let fname = &content[..fname_end];
         if fname_end < content.len() && FUNCS.contains(&fname) {
             let args = content[fname_end..].trim_start_matches([' ', '\t']);
-            self.call_func(fname, args, out);
+            self.call_func(fname, args, open, out);
             return;
         }
         // What is inside is expanded before it is looked at: in $(var:$(p))
@@ -326,23 +352,23 @@ impl Make {
         s
     }
 
-    fn call_func(&mut self, f: &str, args: &str, out: &mut String) {
+    fn call_func(&mut self, f: &str, args: &str, open: u8, out: &mut String) {
         self.depth += 1;
         if self.depth > 2000 {
             self.fatal.get_or_insert_with(|| "*** function nesting too deep.  Stop.".into());
             self.depth -= 1;
             return;
         }
-        self.call_func_inner(f, args, out);
+        self.call_func_inner(f, args, open, out);
         self.depth -= 1;
     }
 
-    fn call_func_inner(&mut self, f: &str, args: &str, out: &mut String) {
+    fn call_func_inner(&mut self, f: &str, args: &str, open: u8, out: &mut String) {
         match f {
             "subst" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 if a.len() < 3 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let from = self.expand(a[0]);
                 let to = self.expand(a[1]);
@@ -355,9 +381,9 @@ impl Make {
                 }
             }
             "patsubst" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 if a.len() < 3 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let pat = self.expand(a[0]);
                 let rep = self.expand(a[1]);
@@ -370,9 +396,9 @@ impl Make {
                 out.push_str(&join_words(words(&t)));
             }
             "findstring" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let find = self.expand(a[0]);
                 let inp = self.expand(a[1]);
@@ -381,9 +407,9 @@ impl Make {
                 }
             }
             "filter" | "filter-out" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let pats = self.expand(a[0]);
                 let text = self.expand(a[1]);
@@ -399,13 +425,13 @@ impl Make {
                 out.push_str(&v.join(" "));
             }
             "word" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let n = self.expand(a[0]);
                 let text = self.expand(a[1]);
-                match n.trim().parse::<usize>() {
+                match n.trim().parse::<i64>().map(|n| n.max(0) as usize) {
                     Ok(0) => self.fatal_at("first argument to 'word' function must be greater than 0"),
                     Ok(n) => {
                         if let Some(w) = words(&text).nth(n - 1) {
@@ -416,9 +442,9 @@ impl Make {
                 }
             }
             "wordlist" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 if a.len() < 3 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let s = self.expand(a[0]).trim().parse::<usize>().unwrap_or(1).max(1);
                 let e = self.expand(a[1]).trim().parse::<usize>().unwrap_or(0);
@@ -461,9 +487,9 @@ impl Make {
                 out.push_str(&join_words(words(&t).map(basename_of)));
             }
             "addsuffix" | "addprefix" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let x = self.expand(a[0]);
                 let text = self.expand(a[1]);
@@ -471,9 +497,9 @@ impl Make {
                 out.push_str(&v.join(" "));
             }
             "join" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let x = self.expand(a[0]);
                 let y = self.expand(a[1]);
@@ -508,7 +534,7 @@ impl Make {
                 out.push_str(&res.join(" "));
             }
             "if" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 let c = self.expand(a[0].trim());
                 if !c.trim().is_empty() {
                     if let Some(t) = a.get(1) {
@@ -519,7 +545,7 @@ impl Make {
                 }
             }
             "or" => {
-                for a in split_args(args, usize::MAX) {
+                for a in split_args(args, usize::MAX, open) {
                     let v = self.expand(a.trim());
                     if !v.is_empty() {
                         out.push_str(&v);
@@ -529,7 +555,7 @@ impl Make {
             }
             "and" => {
                 let mut last = String::new();
-                for a in split_args(args, usize::MAX) {
+                for a in split_args(args, usize::MAX, open) {
                     last = self.expand(a.trim());
                     if last.is_empty() {
                         return;
@@ -538,9 +564,9 @@ impl Make {
                 out.push_str(&last);
             }
             "intcmp" => {
-                let a = split_args(args, 5);
+                let a = split_args(args, 5, open);
                 if a.len() < 2 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let x: i128 = self.expand(a[0]).trim().parse().unwrap_or(0);
                 let y: i128 = self.expand(a[1]).trim().parse().unwrap_or(0);
@@ -561,9 +587,9 @@ impl Make {
                 }
             }
             "foreach" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 if a.len() < 3 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let var = self.expand(a[0].trim());
                 let list = self.expand(a[1]);
@@ -579,9 +605,9 @@ impl Make {
                 }
             }
             "let" => {
-                let a = split_args(args, 3);
+                let a = split_args(args, 3, open);
                 if a.len() < 3 {
-                    return self.bad_args(f);
+                    return self.bad_args(f, a.len());
                 }
                 let names = self.expand(a[0]);
                 let list = self.expand(a[1]);
@@ -596,21 +622,23 @@ impl Make {
                 self.locals.truncate(n);
             }
             "call" => {
-                let a = split_args(args, usize::MAX);
-                let name = self.expand(a[0].trim());
+                let a = split_args(args, usize::MAX, open);
+                let name = self.expand(a[0]).trim().to_string();
                 let vals: Vec<String> = a[1..].iter().map(|x| self.expand(x)).collect();
                 let n = self.locals.len();
                 self.locals.push(("0".into(), name.clone()));
                 for (i, v) in vals.iter().enumerate() {
                     self.locals.push(((i + 1).to_string(), v.clone()));
                 }
-                // Hide outer $(N) beyond our arguments.
-                for i in vals.len() + 1..10 {
+                // Hide what is beyond our arguments of those of an outer call.
+                let outer = self.call_args;
+                for i in vals.len() + 1..outer {
                     self.locals.push((i.to_string(), String::new()));
                 }
+                self.call_args = outer.max(vals.len() + 1);
                 if FUNCS.contains(&name.as_str()) {
                     let joined = vals.join(",");
-                    self.call_func(&name, &joined, out);
+                    self.call_func(&name, &joined, b'(', out);
                 } else if let Some((body, recursive)) = self.lookup(&name) {
                     if recursive {
                         if self.expanding.iter().filter(|e| **e == name).count() > 200 {
@@ -625,11 +653,15 @@ impl Make {
                     }
                 }
                 self.locals.truncate(n);
+                self.call_args = outer;
             }
             "value" => {
                 let name = self.expand(args.trim());
-                if let Some((v, _)) = self.lookup(&name) {
-                    out.push_str(&v);
+                match name.as_bytes() {
+                    // GNU make has these as text.
+                    [c, b'D'] if b"@%*<?^+".contains(c) => out.push_str(&format!("$(patsubst %/,%,$(dir ${}))", *c as char)),
+                    [c, b'F'] if b"@%*<?^+".contains(c) => out.push_str(&format!("$(notdir ${})", *c as char)),
+                    _ => out.push_str(&self.lookup(&name).unwrap_or_default().0),
                 }
             }
             "eval" => {
@@ -681,7 +713,7 @@ impl Make {
                 self.host.write_out(format!("{m}\n").as_bytes());
             }
             "file" => {
-                let a = split_args(args, 2);
+                let a = split_args(args, 2, open);
                 let spec = self.expand(a[0]);
                 let spec = spec.trim();
                 let text = a.get(1).map(|t| self.expand(t));
@@ -724,13 +756,16 @@ impl Make {
         }
     }
 
-    fn bad_args(&mut self, f: &str) {
-        self.fatal_at(&format!("insufficient number of arguments to function '{f}'"));
+    fn bad_args(&mut self, f: &str, n: usize) {
+        self.fatal_at(&format!("insufficient number of arguments ({n}) to function '{f}'"));
     }
 
+    /// Stop, with the line of the variable whose value is wrong, or else the one that is read.
     pub fn fatal_at(&mut self, m: &str) {
         if self.fatal.is_none() {
-            self.fatal = Some(format!("{}: *** {m}.  Stop.", self.here()));
+            let var = self.expanding.iter().rev().find(|n| !n.is_empty()).and_then(|n| self.vars.get(n)?.at.clone());
+            let at = var.map_or_else(|| self.here(), |(f, l)| format!("{f}:{l}"));
+            self.fatal = Some(format!("{at}: *** {m}.  Stop."));
         }
     }
 

@@ -170,6 +170,8 @@ pub struct Make {
     /// Some variable is `private`, or `.EXTRA_PREREQS` is set.
     pub any_private: bool,
     pub any_extra: bool,
+    /// How many `$(N)` the calls around this one have, $(0) among them.
+    pub call_args: usize,
     pub not_parallel: bool,
     pub oneshell: bool,
     pub export_all: bool,
@@ -270,6 +272,9 @@ impl Make {
             t = cache.stat(std::path::Path::new(&q));
         }
         drop(cache);
+        if self.opts.check_symlinks {
+            t = with_links(p, t);
+        }
         if let Some(tm) = t {
             let now = file_now();
             if tm > now + 1_000_000_000 {
@@ -396,6 +401,21 @@ pub fn file_now() -> i128 {
 fn fmt_g2(x: f64) -> String {
     let s = if x >= 10.0 { format!("{x:.0}") } else if x >= 1.0 { format!("{x:.1}") } else { format!("{x:.2}") };
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// `-L`: a file is as new as the newest of the links to it, and a link to nothing has its
+/// own time.
+fn with_links(mut p: std::path::PathBuf, mut t: Option<i128>) -> Option<i128> {
+    for _ in 0..40 {
+        let Ok(m) = std::fs::symlink_metadata(&p) else { break };
+        if !m.is_symlink() {
+            break;
+        }
+        t = t.max(mtime_of(&m));
+        let Ok(to) = std::fs::read_link(&p) else { break };
+        p = p.parent().map_or(to.clone(), |d| d.join(&to));
+    }
+    t
 }
 
 /// File times, filled a directory at a time: one FindFirstFileExW pass
@@ -561,7 +581,10 @@ pub fn file_mtime(p: &std::path::Path) -> Option<i128> {
     if unsafe { GetFileAttributesExW(w.as_ptr(), 0, &mut a) } != 0 && a.attrs & ATTR_REPARSE == 0 {
         return Some(filetime_ns(a.written));
     }
-    let m = std::fs::metadata(p).ok()?;
+    mtime_of(&std::fs::metadata(p).ok()?)
+}
+
+fn mtime_of(m: &std::fs::Metadata) -> Option<i128> {
     let t = m.modified().ok()?;
     Some(match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_nanos() as i128,

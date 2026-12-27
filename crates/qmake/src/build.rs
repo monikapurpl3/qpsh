@@ -301,6 +301,39 @@ fn is_recursive(line: &str) -> bool {
     calls_make(line) || line.chars().take_while(|c| matches!(c, '@' | '-' | '+' | ' ' | '\t')).any(|c| c == '+')
 }
 
+/// A recipe line without the line breaks (backslash, newline) inside its references: a
+/// function would get them in its arguments. Others stay, and show when it is printed.
+fn joined_in_refs(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(p) = rest.find('$') {
+        out.push_str(&rest[..p]);
+        let b = rest.as_bytes();
+        let end = match b.get(p + 1) {
+            Some(b'(') => crate::expand::find_close(b, p + 2, b'(', b')').map_or(b.len(), |e| e + 1),
+            Some(b'{') => crate::expand::find_close(b, p + 2, b'{', b'}').map_or(b.len(), |e| e + 1),
+            Some(_) => p + 1 + rest[p + 1..].chars().next().map_or(0, |c| c.len_utf8()),
+            None => b.len(),
+        };
+        let mut inner = &rest[p..end];
+        while let Some(k) = inner.find("\\\n") {
+            let quoted = inner[..k].bytes().rev().take_while(|c| *c == b'\\').count() % 2 == 1;
+            if quoted {
+                out.push_str(&inner[..k + 2]);
+                inner = &inner[k + 2..];
+            } else {
+                out.push_str(inner[..k].trim_end_matches([' ', '\t']));
+                out.push(' ');
+                inner = inner[k + 2..].trim_start_matches([' ', '\t']);
+            }
+        }
+        out.push_str(inner);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// MFLAGS: as options that make itself takes, without the variables.
 pub fn mflags(makeflags: &str) -> String {
     let s = makeflags.split(" -- ").next().unwrap_or("");
@@ -816,6 +849,7 @@ impl Make {
                 sn.dc_rule = true;
                 sn.dc_mtime = Some(t0);
                 sn.recipe = r.recipe.clone();
+                sn.stem = r.stem.clone().unwrap_or_default();
                 sn.set_group(&r);
                 sn.parents.push(id);
                 let (ids, names) = resolve_deps(self, g, &r.deps, 0, sid);
@@ -1051,9 +1085,15 @@ impl Make {
         let mut out = Vec::new();
         let pos = self.pos.clone();
         for (i, raw) in recipe.lines.iter().enumerate() {
+            if self.fatal.is_some() {
+                break;
+            }
             self.pos = (recipe.file.clone(), recipe.line + i);
             let is_sub = calls_make(raw);
-            let text = self.expand(raw);
+            // The prefixes of a line count for all that it expands to.
+            let marks = &raw[..raw.len() - raw.trim_start_matches(['@', '-', '+', ' ', '\t']).len()];
+            let (silent_all, ignore_all, is_sub) = (silent_all || marks.contains('@'), ignore_all || marks.contains('-'), is_sub || marks.contains('+'));
+            let text = if raw.contains("\\\n") { self.expand(&joined_in_refs(raw)) } else { self.expand(raw) };
             // A line may expand to several (canned recipes with newlines).
             for piece in split_recipe_lines(&text) {
                 let mut s = piece.as_str();
