@@ -354,7 +354,6 @@ pub const DETECT_VARS: &[&str] = &[
     "CONDA_PREFIX",
     "CONDA_DEFAULT_ENV",
     "PROCESSOR_ARCHITECTURE",
-    "LOCALAPPDATA",
     "CC",
     "CXX",
     "FC",

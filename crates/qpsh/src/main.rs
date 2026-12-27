@@ -597,6 +597,9 @@ fn install(args: &[String]) -> i32 {
         }
         linked += 1;
     }
+    // What an earlier version had in another place comes along now, not when
+    // the first shell starts.
+    organic::conda::cache_root();
     let d = dir.display();
     let _ = writeln!(out, "Installed qpsh to {d} ({linked} commands linked).");
     if !skipped.is_empty() {

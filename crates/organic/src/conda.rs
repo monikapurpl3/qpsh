@@ -457,7 +457,7 @@ pub struct Channel {
 /// own isn't: qpsh runs organic in shells whose stderr is redirected.)
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn warn(s: String) {
+pub(crate) fn warn(s: String) {
     let mut w = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
     if !w.contains(&s) {
         w.push(s);
@@ -477,7 +477,7 @@ pub fn set_home_from_env(env: &[(String, String)]) {
     *HOME.lock().unwrap_or_else(|e| e.into_inner()) = v.map(PathBuf::from);
 }
 
-/// organic's own directory: ORGANIC_HOME, else %LOCALAPPDATA%\organic.
+/// organic's own directory: ORGANIC_HOME, else %USERPROFILE%\.qpsh\organic.
 pub fn cache_root() -> PathBuf {
     if let Some(h) = HOME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return h;
@@ -485,14 +485,17 @@ pub fn cache_root() -> PathBuf {
     if let Some(h) = std::env::var_os("ORGANIC_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(h);
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("organic")
+    // Tests keep their hands off the folder of whoever runs them.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("organic-unit-tests-{}", std::process::id()));
+    }
+    static DEFAULT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DEFAULT.get_or_init(crate::home::find).clone()
 }
 
 /// Where libraries are built: next to organic's own directory if that was
-/// chosen, else %USERPROFILE%\.qpsh\b. Not in %LOCALAPPDATA%: each app from
-/// a package (the Store's Python, the program an agent runs in) has its own
-/// view of a new folder there, and a build uses several of them.
+/// chosen, else %USERPROFILE%\.qpsh\b, which is short: paths in a build can
+/// get too long for some compilers.
 pub fn build_root() -> PathBuf {
     let chosen = HOME.lock().unwrap_or_else(|e| e.into_inner()).is_some() || std::env::var_os("ORGANIC_HOME").is_some_and(|v| !v.is_empty());
     match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty() && !chosen) {

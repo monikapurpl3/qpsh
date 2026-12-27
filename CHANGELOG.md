@@ -2,6 +2,13 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
+## After 0.2.2
+
+* organic's own folder is `%USERPROFILE%\.qpsh\organic` now, no longer `%LOCALAPPDATA%\organic`. Apps
+  from a package, such as an AI agent's, have a copy of their own of a folder there: what an agent
+  installed with `organic add -g`, or a project you allowed, wasn't known in your terminal, and
+  the other way round. What is in the old place moves along by itself, both copies if there are two.
+
 ## 0.2.2 (2026-12-27)
 
 A faster start, and two fixes for builds.

@@ -214,7 +214,7 @@ fn without_ignore(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Prefix-placeholder replacement for one file.
-fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) -> Option<Vec<u8>> {
+pub(crate) fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) -> Option<Vec<u8>> {
     let mut out = data.to_vec();
     if binary {
         let (ph, new) = (placeholder.as_bytes(), prefix.as_bytes());
@@ -273,7 +273,7 @@ fn unix_prefix(data: &[u8], prefix: &str) -> Option<Vec<u8>> {
     drive.then(|| t.replace(old, &prefix.replace('\\', "/")).into_bytes())
 }
 
-fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+pub(crate) fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }

@@ -545,3 +545,40 @@ fn pkg_config_paths_with_spaces() {
     assert!(out.starts_with("split 4\n"), "{out}");
     assert!(out.contains("-L/not\\ here/x"), "{out}");
 }
+
+/// Until 0.2.2, organic's own folder was in %LOCALAPPDATA%.
+#[test]
+fn organic_moves_to_the_home_folder() {
+    let root = tmp("organic-home");
+    let (home, local) = (root.join("home"), root.join("home/AppData/Local"));
+    let lib = root.join("proj/.organic/env/Library");
+    std::fs::create_dir_all(lib.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("proj/organic.toml"), "[dependencies]\n").unwrap();
+    let old = local.join("organic");
+    let tool = old.join("global/env/Library/bin/greet");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::write(&tool, "#!/bin/sh\necho hello\n").unwrap();
+    let run = |script: &str, home_is: Option<&Path>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_qpsh"));
+        c.args(["-c", script]).current_dir(&root).env("PATH", "C:/Windows/System32").env("USERPROFILE", &home).env("LOCALAPPDATA", &local).env_remove("ORGANIC_HOME").env_remove("ORGANIC_PREFIX");
+        if let Some(h) = home_is {
+            c.env("ORGANIC_HOME", h);
+        }
+        let out = c.output().unwrap();
+        (String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)).replace("\r\n", "\n")
+    };
+    // What a version before it did: a project allowed, a global tool there.
+    run("cd proj; organic allow", Some(&old));
+    assert!(old.join("trusted").is_file());
+    let new = slash(&home.join(".qpsh/organic"));
+    let used = "greet; command -v greet; cd proj; case $PATH in *proj*Library*) echo used;; esac";
+    assert_eq!(run(used, None), format!("hello\n{new}/global/env/Library/bin/greet\nused\n"));
+    assert!(!old.exists());
+    // The installer does it as well, and says nothing about it.
+    std::fs::rename(home.join(".qpsh/organic"), &old).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).arg("--install").env("USERPROFILE", &home).env("LOCALAPPDATA", &local).env_remove("ORGANIC_HOME").output().unwrap();
+    assert!(out.status.success() && !old.exists() && home.join(".qpsh/organic/trusted").is_file(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(run(used, None), format!("hello\n{new}/global/env/Library/bin/greet\nused\n"));
+    std::fs::remove_dir_all(&root).unwrap();
+}

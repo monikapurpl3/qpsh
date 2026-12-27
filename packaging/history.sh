@@ -3,12 +3,14 @@
 #   sh packaging/history.sh VERSION... > Version-history.md
 #
 # VERSION...: those that can be downloaded. The first paragraph of a version in
-# CHANGELOG.md is its line in the table.
+# CHANGELOG.md is its line in the table. What has no version yet is left out.
 set -eu
 cd "$(dirname "$0")/.."
 awk -v released=" $* " -v repo=https://github.com/monikapurpl3/qpsh '
     { sub(/\r$/, "") }
     /^## / {
+        skip = $2 !~ /^[0-9]/
+        if (skip) next
         n++
         version[n] = $2
         date[n] = $3
@@ -16,7 +18,7 @@ awk -v released=" $* " -v repo=https://github.com/monikapurpl3/qpsh '
         head[n] = substr($0, 4)
         next
     }
-    !n { next }                                     # the title and what is before the first one
+    !n || skip { next }                                     # the title and what is before the first one
     { text[n] = text[n] $0 "\n" }
     !done[n] && $0 != "" { short[n] = short[n] (short[n] == "" ? "" : " ") $0 }
     $0 == "" && short[n] != "" { done[n] = 1 }

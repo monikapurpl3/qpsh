@@ -8,6 +8,7 @@
 
 pub use qarchive::{archive, bzip2, zstd};
 pub mod conda;
+mod home;
 pub mod install;
 pub mod net;
 pub mod pc;
