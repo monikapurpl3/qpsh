@@ -2,7 +2,7 @@
 //! arithmetic, field splitting, pathname expansion, quote removal.
 
 use super::ast::*;
-use super::exec::{Ctl, Shell};
+use super::exec::{Ctl, Ref, Shell};
 use super::vars::{Value, Var};
 use std::sync::Arc;
 
@@ -572,6 +572,11 @@ impl Shell {
         }
     }
 
+    /// `$r` after `declare -n r='a[@]'`: a list.
+    fn ref_to_all(&self, pe: &ParamExp) -> bool {
+        self.namerefs && !pe.indirect && pe.index.is_none() && self.ref_target(&pe.name).is_some_and(|t| t.ends_with("[@]") || t.ends_with("[*]"))
+    }
+
     fn param_values(&mut self, pe: &ParamExp) -> Result<(Vec<String>, bool), Ctl> {
         // Returns (values, is_list). is_list = "@"-style multi-field.
         let name = pe.name.as_str();
@@ -584,13 +589,24 @@ impl Shell {
             if pe.indirect && pe.index.is_none() {
                 let held = self.vars.get(name).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string();
                 // (See HIDDEN: such a name is shown as it was.)
-                let held = held.strip_prefix(super::exec::HIDDEN).and_then(|h| h.split_once('_')).map_or(held.as_str(), |(_, n)| n).to_string();
+                let held = super::exec::shown_ref(&held).to_string();
                 return Ok((if held.is_empty() { vec![] } else { vec![held] }, false));
             }
             if !pe.indirect {
-                if let Some(t) = self.ref_target(name) {
+                let r = self.follow(name);
+                if matches!(r, Some(Ref::Circle)) || matches!(&r, Some(Ref::To(t)) if t.starts_with(super::exec::HIDDEN)) {
+                    self.warn_circle(name);
+                }
+                if let Some(Ref::To(t)) = r {
                     let (base, idx) = match t.split_once('[') {
-                        Some((b, k)) => (b.to_string(), pe.index.clone().or_else(|| Some(Word::lit(k.trim_end_matches(']'))))),
+                        Some((b, _)) if pe.index.is_some() => (b.to_string(), pe.index.clone()),
+                        Some((b, k)) => {
+                            let key = self.ref_key(b, k.trim_end_matches(']')).map_err(|e| {
+                                self.error(e);
+                                self.soft_err()
+                            })?;
+                            (b.to_string(), Some(Word::lit(&key)))
+                        }
                         None => (t.clone(), pe.index.clone()),
                     };
                     let inner = ParamExp { name: base, index: idx, indirect: false, op: ParamOp::Plain };
@@ -621,8 +637,10 @@ impl Shell {
                 if matches!(pe.op, ParamOp::Default(..) | ParamOp::Alt(..)) && !super::parser::is_name(&pe.name) {
                     return Ok((vec![], false));
                 }
-                if pe.index.is_none() && !self.var(&pe.name).is_some_and(|v| v.value.is_some()) {
-                    self.error(format!("{}: invalid indirect expansion", pe.name));
+                let is_ref = self.follow(name).is_some();
+                if (pe.index.is_none() || is_ref) && !self.var(&pe.name).is_some_and(|v| v.value.is_some()) {
+                    let sub = pe.index.as_ref().map(|w| format!("[{}]", super::print::word(w))).unwrap_or_default();
+                    self.error(format!("{}{sub}: invalid indirect expansion", pe.name));
                     return Err(self.soft_err());
                 }
                 return Ok((vec![], false));
@@ -664,6 +682,10 @@ impl Shell {
             return Ok((self.positional.get(n.wrapping_sub(1)).cloned().map(|v| vec![v]).unwrap_or_default(), false));
         }
         if let Some(idx) = &pe.index {
+            if idx.parts.is_empty() {
+                self.error(format!("${{{name}[]}}: bad substitution"));
+                return Err(self.soft_err());
+            }
             let i = self.expand_word_str(idx)?;
             // (A key that is `*` or `@` in a variable is a key.)
             let all = matches!(idx.parts.as_slice(), [WordPart::Lit(s)] if s == "@" || s == "*");
@@ -880,6 +902,7 @@ impl Shell {
                     let t = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
                     multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
                 }
+                multi |= self.ref_to_all(pe);
                 if multi {
                     let sep = star_sep(&ifs_of_var(self));
                     self.push_list(e, &vals, is_list, in_dq, ifs, &sep);
@@ -908,6 +931,7 @@ impl Shell {
             let t = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
             multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
         }
+        multi |= self.ref_to_all(pe);
         // set -u: an operator other than those for unset variables needs one.
         if self.opts.nounset && !set && !multi && !matches!(pe.op, ParamOp::Default(..) | ParamOp::Alt(..) | ParamOp::Assign(..) | ParamOp::Error(..)) {
             let what = match &pe.index {
@@ -962,6 +986,12 @@ impl Shell {
                         self.error(format!("${}: cannot assign in this way", pe.name));
                         return Err(self.soft_err());
                     }
+                    let v = if pe.indirect { v } else {
+                        self.as_stored(&pe.name, v).map_err(|e| {
+                            self.error(e);
+                            self.soft_err()
+                        })?
+                    };
                     let r = match &pe.index {
                         // ${!ref:=x}: the variable ref names.
                         None if pe.indirect => {
@@ -982,8 +1012,6 @@ impl Shell {
                         self.error(msg);
                         return Err(self.soft_err());
                     }
-                    // (declare -i, -u: what became of it.)
-                    let v = if pe.index.is_none() && !pe.indirect { self.get(&pe.name).unwrap_or(v) } else { v };
                     if in_dq { e.cur.push_quoted(&v) } else { e.push_split(&v, ifs) }
                 } else if in_dq {
                     e.cur.push_quoted(&joined)
@@ -1027,7 +1055,7 @@ impl Shell {
                 if !set && (!multi || pe.index.is_some()) {
                     return Ok(());
                 }
-                let os = self.expand_word_str(ow)?;
+                let os = self.expand_word_str(&super::parser::Parser::arith_word(ow))?;
                 let off = match self.arith(&os) {
                     Ok(v) => v,
                     Err(m) => {
@@ -1038,7 +1066,7 @@ impl Shell {
                 let mut len_text = String::new();
                 let len = match lw {
                     Some(w) => {
-                        let ls = self.expand_word_str(w)?;
+                        let ls = self.expand_word_str(&super::parser::Parser::arith_word(w))?;
                         len_text = super::print::word(w);
                         match self.arith(&ls) {
                             Ok(v) => Some(v),
@@ -1377,7 +1405,9 @@ impl Shell {
                 })
             }
             CondExpr::Binary(op, a, b) => {
-                let l = self.expand_word_str(a)?;
+                let number = matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge");
+                let left = if number { super::parser::Parser::arith_word(a) } else { std::borrow::Cow::Borrowed(a) };
+                let l = self.expand_word_str(&left)?;
                 match op.as_str() {
                     "==" | "=" | "!=" => {
                         self.trace_pattern = self.opts.xtrace;
@@ -1400,9 +1430,12 @@ impl Shell {
                         self.trace_cond(not, &[&l, op, &r]);
                         Ok(if op == "<" { l < r } else { l > r })
                     }
-                    "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                        let r = self.expand_word_str(b)?;
-                        self.trace_cond(not, &[&l, op, &r]);
+                    _ if number => {
+                        let r = self.expand_word_str(&super::parser::Parser::arith_word(b))?;
+                        if self.opts.xtrace {
+                            let plain = |s: &str| s.replace([super::arith::KEY, super::arith::KEY_END], "");
+                            self.trace_cond(not, &[&plain(&l), op, &plain(&r)]);
+                        }
                         // An arithmetic error fails the [[ ]] (status 1), as
                         // in bash, without ending the script.
                         let x = match self.arith(&l) {

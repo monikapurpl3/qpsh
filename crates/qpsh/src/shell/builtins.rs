@@ -1,6 +1,6 @@
 //! Shell builtins.
 
-use super::exec::{global, BuiltinFn, Ctl, Shell, R};
+use super::exec::{global, BuiltinFn, Ctl, Ref, Shell, R};
 use super::io::{read_record, Fd};
 use super::lookup::{self, Resolved};
 use super::parser::is_name;
@@ -396,7 +396,7 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
     }
     if argv.len() >= 3 && argv[1] == "-v" {
         let var = argv[2].clone();
-        if !Shell::valid_target(&var) {
+        if !sh.valid_target(&var) {
             sh.error(format!("printf: `{var}': not a valid identifier"));
             return Ok(2);
         }
@@ -409,7 +409,7 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
         sh.fds.set(1, saved);
         let v = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
         if let Err(e) = sh.set_target(&var, v) {
-            sh.error(e);
+            sh.error(from_builtin("printf", e));
             return Ok(1);
         }
         return Ok(st);
@@ -893,7 +893,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
         i += 1;
     }
     let names: Vec<String> = argv[i..].to_vec();
-    if let Some(n) = names.iter().find(|n| !Shell::valid_target(n)).or(array.as_ref().filter(|a| !is_name(a))) {
+    if let Some(n) = names.iter().find(|n| !sh.valid_target(n)).or(array.as_ref().filter(|a| !is_name(a))) {
         sh.error(format!("read: `{n}': not a valid identifier"));
         return Ok(1);
     }
@@ -1159,7 +1159,10 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
         }
         if let Some(c) = callback.as_ref().filter(|_| (items.len() + 1) % quantum == 0) {
             // It sees the array as it is so far.
-            let _ = sh.set_array(&name, items.clone());
+            if let Err(e) = sh.set_array(&name, items.clone()) {
+                sh.error(from_builtin(&argv[0], e));
+                return Ok(1);
+            }
             sh.eval_string(&format!("{c} {} {}", origin + items.len() as i64, crate::shell::exec::quote_for_trace(&s)))?;
         }
         items.push(s);
@@ -1219,7 +1222,8 @@ pub fn dq_value(v: &str) -> String {
 }
 
 pub fn assoc_key(k: &str) -> String {
-    if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)) { k.to_string() } else { dq_value(k) }
+    let special = k.is_empty() || k == "@" || k.starts_with(['~', '#']) || k.contains(":~") || k.contains("=~") || k.chars().any(|c| c.is_control() || " '\"\\|&;()<>!{}*[]?^$`".contains(c));
+    if special { dq_value(k) } else { k.to_string() }
 }
 
 /// A variable's attributes as `declare` takes them, in bash's order.
@@ -1251,7 +1255,7 @@ pub fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
     let val = match &v.value {
         _ if empty_decl => String::new(),
         None => String::new(),
-        Some(Value::Str(s)) => format!("={}", dq_value(s)),
+        Some(Value::Str(s)) => format!("={}", dq_value(if v.nameref { super::exec::shown_ref(s) } else { s })),
         Some(Value::Arr(a)) => format!("=({})", a.iter().map(|(k, v)| format!("[{k}]={}", dq_value(v))).collect::<Vec<_>>().join(" ")),
         Some(Value::Assoc(m)) if m.is_empty() => "=()".into(),
         Some(Value::Assoc(m)) => format!("=({} )", crate::shell::vars::assoc_order(m).into_iter().map(|(k, v)| format!("[{}]={}", assoc_key(k), dq_value(v))).collect::<Vec<_>>().join(" ")),
@@ -1261,7 +1265,9 @@ pub fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
 
 /// Split "NAME=value" / "NAME+=value" / "NAME[k]=value".
 fn split_decl(a: &str) -> (String, Option<(bool, String)>) {
-    match a.find('=') {
+    // (The key may have a `=` as well.)
+    let key = a.find('[').filter(|b| is_name(&a[..*b])).and_then(|b| Some(b + super::vars::subscript_end(&a[b..])?)).unwrap_or(0);
+    match a[key..].find('=').map(|i| i + key) {
         Some(i) => {
             let (n, append) = if a[..i].ends_with('+') { (&a[..i - 1], true) } else { (&a[..i], false) };
             (n.to_string(), Some((append, a[i + 1..].to_string())))
@@ -1283,9 +1289,7 @@ fn assign_decl(sh: &mut Shell, name: &str, val: Option<(bool, String)>) -> Resul
             Some(k) => sh.set_elem(base, k, v, append)?,
             None => {
                 if append {
-                    let cur = sh.get_str(base);
-                    let sum = sh.vars.get(base).is_some_and(|v| v.integer);
-                    sh.set(base, if sum { format!("({}) + ({v})", if cur.is_empty() { "0" } else { &cur }) } else { cur + &v })?;
+                    sh.append(base, v)?;
                 } else {
                     sh.set(base, v)?;
                 }
@@ -1433,8 +1437,13 @@ fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
             st = 1;
             continue;
         }
-        let vars = Arc::make_mut(&mut sh.vars);
-        vars.entry(n.clone()).or_insert(Var::none()).readonly = true;
+        match sh.whole(&n) {
+            Ok(t) => Arc::make_mut(&mut sh.vars).entry(t.unwrap_or(n)).or_insert(Var::none()).readonly = true,
+            Err(e) => {
+                sh.error(format!("readonly: {e}"));
+                st = 1;
+            }
+        }
     }
     Ok(st)
 }
@@ -1470,7 +1479,11 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
             }
             _ => {}
         }
-        if refs && sh.vars.get(a.as_str()).is_some_and(|v| v.nameref) {
+        if refs {
+            // (Another variable stays.)
+            if !sh.vars.get(a.as_str()).is_some_and(|v| v.nameref) {
+                continue;
+            }
             if let Err(e) = sh.unset_plain(a) {
                 sh.error(format!("unset: {e}"));
                 st = 1;
@@ -1487,51 +1500,16 @@ fn b_unset(sh: &mut Shell, argv: &[String]) -> R {
             sh.unexport_function(a);
             continue;
         }
-        if let Some(b) = a.find('[') {
-            if a.ends_with(']') {
-                let named = sh.ref_target(&a[..b]).filter(|t| !t.contains('['));
-                let base = named.as_deref().unwrap_or(&a[..b]);
-                let key = sh.assoc_text_key(base, &a[b + 1..a.len() - 1]);
-                let key = key.as_ref();
-                let k_num = if super::arith::ArithEnv::is_assoc(sh, base) || key == "@" || key == "*" {
-                    None
-                } else {
-                    match sh.arith(key) {
-                        Ok(n) => Some(n),
-                        Err(m) => {
-                            sh.error(m);
-                            return Err(sh.soft_err());
-                        }
-                    }
-                };
-                let mut bad = false;
-                let vars = Arc::make_mut(&mut sh.vars);
-                if let Some(v) = vars.get_mut(base) {
-                    match &mut v.value {
-                        Some(Value::Arr(m)) => {
-                            if key == "@" || key == "*" {
-                                m.clear();
-                            } else if let Some(mut k) = k_num {
-                                // Negative: from the end.
-                                if k < 0 {
-                                    k += m.keys().next_back().map(|x| x + 1).unwrap_or(0);
-                                    bad = k < 0;
-                                }
-                                m.remove(&k);
-                            }
-                        }
-                        Some(Value::Assoc(m)) => {
-                            m.remove(key);
-                        }
-                        _ => {}
-                    }
+        if let Some((name, key)) = a.strip_suffix(']').and_then(|a| a.split_once('[')) {
+            if let Err(e) = sh.unset_elem(name, key) {
+                if e.ends_with("\")") {
+                    sh.error(e);
+                    return Err(sh.soft_err());
                 }
-                if bad {
-                    sh.error(format!("unset: [{key}]: bad array subscript"));
-                    st = 1;
-                }
-                continue;
+                sh.error(format!("unset: {e}"));
+                st = 1;
             }
+            continue;
         }
         if let Err(e) = sh.unset_scoped(a) {
             sh.error(format!("unset: {e}"));
@@ -1548,6 +1526,12 @@ fn b_local(sh: &mut Shell, argv: &[String]) -> R {
         sh.error("local: can only be used in a function");
         return Ok(1);
     }
+    if argv.len() == 1 || argv.len() == 2 && argv[1] == "-p" {
+        let mut names: Vec<&str> = sh.locals.last().iter().flat_map(|f| f.iter().map(|(n, _)| n.as_str())).filter(|n| is_name(n)).collect();
+        names.sort_unstable();
+        let list: String = names.iter().filter_map(|n| sh.vars.get(*n).map(|v| print_var_decl(n, v, "declare"))).collect();
+        return Ok(out(sh, &list));
+    }
     declare_impl(sh, argv, true)
 }
 
@@ -1563,7 +1547,8 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
     let mut unro = false;
     let mut unint = false;
     let mut unarr = false;
-    // -n / +n: nameref on / off.
+    // +l / +u, -I, and -n / +n.
+    let (mut uncase, mut inherit) = (None, false);
     let mut nref: Option<bool> = None;
     let mut names = Vec::new();
     let mut opts_done = false;
@@ -1596,13 +1581,15 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                         exp = on;
                         unexp = !on;
                     }
-                    'l' => lower = on,
-                    'u' => upper = on,
+                    'l' | 'u' if !on => uncase = Some(c == 'u'),
+                    'l' => lower = true,
+                    'u' => upper = true,
+                    'I' => inherit = true,
                     'p' => print = true,
                     'f' => funcs = true,
                     'F' => fnames = true,
                     'n' => nref = Some(on),
-                    'g' | 't' | 'I' => {}
+                    'g' | 't' => {}
                     _ => {
                         sh.error(format!("{}: -{c}: invalid option", argv[0]));
                         usage_line(sh, &argv[0], "declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]");
@@ -1685,6 +1672,10 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         out(sh, &s);
         return Ok(st);
     }
+    // Nothing said: variables and functions, as `set` shows them.
+    if argv.len() == 1 {
+        return b_set(sh, &["set".into()]);
+    }
     if names.is_empty() || print {
         sh.sync_special_assoc("BASH_CMDS");
         sh.sync_special_assoc("BASH_ALIASES");
@@ -1712,6 +1703,7 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
             } else if print && !names.is_empty() {
+                out(sh, &std::mem::take(&mut s));
                 sh.error(format!("{}: {k}: not found", argv[0]));
                 st = 1;
             }
@@ -1719,6 +1711,8 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         out(sh, &s);
         return Ok(st);
     }
+    let global = argv[1..].iter().take_while(|a| a.starts_with('-') || a.starts_with('+')).any(|a| a.starts_with('-') && a.contains('g'));
+    let set = Set { cmd: &argv[0], arr, assoc, int, ro, exp, lower, upper, unexp, unro, unint, unarr, uncase, inherit, nref, local };
     let mut st = 0;
     for a in names {
         if local && a == "-" {
@@ -1728,203 +1722,276 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             }
             continue;
         }
-        let (n, val) = split_decl(&a);
-        let base = n.split('[').next().unwrap_or(&n).to_string();
-        if !is_name(&base) {
-            sh.error(format!("{}: `{a}': not a valid identifier", argv[0]));
-            st = 1;
-            continue;
-        }
-        if local {
-            let old = sh.vars.get(&base).cloned();
-            // `v=x f`: a local v of f starts as x.
-            let depth = sh.locals.len();
-            let given = sh.temps.iter().rev().take_while(|t| t.depth + 1 >= depth).any(|t| t.call && t.depth + 1 == depth && t.has(&base));
-            let frame = sh.locals.last_mut().unwrap();
-            if !frame.iter().any(|(k, _)| *k == base) {
-                frame.push((base.clone(), old.clone()));
-                // Another new local starts unset (keeps nothing from the
-                // outer scope).
-                if !given {
-                    let vars = Arc::make_mut(&mut sh.vars);
-                    vars.insert(base.clone(), Var::none());
-                }
-            }
-        }
-        if unarr && sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_)))) {
-            sh.error(format!("{}: {base}: cannot destroy array variables in this way", argv[0]));
-            st = 1;
-            continue;
-        }
-        if unro && sh.vars.get(&base).is_some_and(|v| v.readonly) {
-            sh.error(format!("{}: {base}: readonly variable", argv[0]));
-            st = 1;
-            continue;
-        }
-        let kind = sh.vars.get(&base).and_then(|v| v.value.as_ref()).map(|v| match v {
-            Value::Arr(_) => 'a',
-            Value::Assoc(_) => 'A',
-            Value::Str(_) => 's',
-        });
-        if (assoc && kind == Some('a')) || (arr && kind == Some('A')) {
-            let what = if assoc { "indexed to associative" } else { "associative to indexed" };
-            sh.error(format!("{}: {base}: cannot convert {what} array", argv[0]));
-            st = 1;
-            continue;
-        }
-        {
-            let vars = Arc::make_mut(&mut sh.vars);
-            let v = vars.entry(base.clone()).or_insert(Var::none());
-            // declare -a x (no value): an array that is still unset.
-            if (arr || assoc) && v.value.is_none() && val.is_none() {
-                v.declared_only = true;
-            }
-            if assoc && !matches!(v.value, Some(Value::Assoc(_))) {
-                // (A string becomes the element "0".)
-                let old = v.value.as_ref().and_then(|x| x.scalar()).map(|s| ("0".to_string(), s.to_string()));
-                v.value = Some(Value::Assoc(old.into_iter().collect()));
-            } else if arr && !matches!(v.value, Some(Value::Arr(_))) {
-                let cur = match &v.value {
-                    Some(Value::Str(s)) => {
-                        let mut m = std::collections::BTreeMap::new();
-                        m.insert(0, s.clone());
-                        m
-                    }
-                    _ => Default::default(),
-                };
-                v.value = Some(Value::Arr(cur));
-            }
-            if int {
-                v.integer = true;
-            }
-            if unint {
-                v.integer = false;
-            }
-            if lower {
-                v.case = Some(false);
-            }
-            if upper {
-                v.case = Some(true);
-            }
-            if exp {
-                v.exported = true;
-            }
-            if unexp {
-                v.exported = false;
-            }
-        }
-        if let Some(on) = nref {
-            // typeset +n ref=v: v goes through the reference, then the
-            // reference becomes a plain variable (bash).
-            if !on {
-                if let Some(v) = &val {
-                    if let Err(e) = assign_decl(sh, &n, Some(v.clone())) {
-                        sh.error(format!("{}: {e}", argv[0]));
-                        st = 1;
-                    }
-                }
-                let vars = Arc::make_mut(&mut sh.vars);
-                if let Some(v) = vars.get_mut(&base) {
-                    v.nameref = false;
-                }
-                continue;
-            }
-            if n.contains('[') {
-                sh.error(format!("{}: {n}: reference variable cannot be an array", argv[0]));
-                st = 1;
-                continue;
-            }
-            if sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_)))) {
-                sh.error(format!("{}: {base}: reference variable cannot be an array", argv[0]));
-                st = 1;
-                continue;
-            }
-            // The name it will hold must be a variable name (or name[sub]).
-            if on {
-                let held = match &val {
-                    Some((_, t)) => t.clone(),
-                    None => sh.vars.get(&base).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).unwrap_or("").to_string(),
-                };
-                let tb = held.split('[').next().unwrap_or("");
-                if held == base && !sh.locals.is_empty() {
-                    // The caller's variable of that name.
-                    sh.error(format!("{}: warning: {base}: circular name reference", argv[0]));
-                    let depth = sh.locals.len();
-                    let old = sh.locals.last().and_then(|f| f.iter().find(|(n, _)| *n == base)).and_then(|(_, v)| v.clone());
-                    let hidden = super::exec::hidden_name(depth, &base);
-                    sh.namerefs = true;
-                    let vars = Arc::make_mut(&mut sh.vars);
-                    if let Some(v) = old {
-                        vars.insert(hidden.clone(), v);
-                    }
-                    let v = vars.entry(base.clone()).or_insert(Var::none());
-                    v.nameref = true;
-                    v.value = Some(Value::Str(hidden));
-                    continue;
-                }
-                if held == base {
-                    sh.error(format!("{}: {base}: nameref variable self references not allowed", argv[0]));
-                    st = 1;
-                    continue;
-                }
-                if !held.is_empty() && (!is_name(tb) || (held.contains('[') && !held.ends_with(']'))) {
-                    sh.error(format!("{}: `{held}': invalid variable name for name reference", argv[0]));
-                    st = 1;
-                    continue;
-                }
-            }
-            // The reference itself: its value is the name it holds.
-            if on {
-                sh.namerefs = true;
-            }
-            let vars = Arc::make_mut(&mut sh.vars);
-            let v = vars.entry(base.clone()).or_insert(Var::none());
-            v.nameref = on;
-            if on {
-                if let Some((_, t)) = &val {
-                    v.value = Some(Value::Str(t.clone()));
-                }
-                continue;
-            }
-        }
-        // declare -a x='(a b)': a quoted value of an array that looks like
-        // a compound assignment is one (bash).
-        if let Some((append, t)) = &val {
-            let is_arr = sh.vars.get(&base).is_some_and(|v| matches!(v.value, Some(Value::Arr(_)) | Some(Value::Assoc(_))));
-            if is_arr && !n.contains('[') && t.starts_with('(') && t.ends_with(')') {
-                if let Err(e) = sh.assign_compound_text(&base, *append, t) {
-                    sh.error(format!("{}: {e}", argv[0]));
-                    st = 1;
-                }
-                continue;
-            }
-        }
-        if let Err(e) = assign_decl(sh, &n, val) {
-            if e.ends_with("\")") {
-                // Arithmetic (declare -i n=1+): the rest of the line goes.
+        let one = |sh: &mut Shell| declare_one(sh, &set, &a);
+        match if global && !sh.locals.is_empty() { sh.at_global(one) } else { one(sh) } {
+            Ok(()) => {}
+            Err(e) => {
                 sh.error(format!("{}: {e}", argv[0]));
-                return Err(sh.soft_err());
-            }
-            sh.error(format!("{}: {e}", argv[0]));
-            st = 1;
-        }
-        if ro {
-            let vars = Arc::make_mut(&mut sh.vars);
-            if let Some(v) = vars.get_mut(&base) {
-                v.readonly = true;
-            }
-        }
-        if exp || unexp {
-            sh.export(&base);
-            if unexp {
-                let vars = Arc::make_mut(&mut sh.vars);
-                if let Some(v) = vars.get_mut(&base) {
-                    v.exported = false;
+                if e.ends_with("\")") {
+                    // Arithmetic (declare -i n=1+): the rest of the line goes.
+                    return Err(sh.soft_err());
                 }
+                st = 1;
             }
         }
     }
     Ok(st)
+}
+
+/// What a `declare` is to do to each name.
+struct Set<'a> {
+    cmd: &'a str,
+    arr: bool,
+    assoc: bool,
+    int: bool,
+    ro: bool,
+    exp: bool,
+    lower: bool,
+    upper: bool,
+    unexp: bool,
+    unro: bool,
+    unint: bool,
+    unarr: bool,
+    uncase: Option<bool>,
+    inherit: bool,
+    /// -n / +n
+    nref: Option<bool>,
+    local: bool,
+}
+
+impl Set<'_> {
+    fn attributes(&self, v: &mut Var) {
+        v.integer = (v.integer || self.int) && !self.unint;
+        if self.lower || self.upper {
+            v.case = Some(self.upper);
+        } else if self.uncase.is_some() && v.case == self.uncase {
+            v.case = None;
+        }
+        v.exported = (v.exported || self.exp) && !self.unexp;
+    }
+}
+
+/// One `NAME`, `NAME=VALUE` or `NAME[KEY]=VALUE` of a `declare`.
+fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
+    let (n, val) = split_decl(a);
+    let (name, sub) = sh.split_element(&n).map_or((n.as_str(), None), |(b, k)| (b, Some(k)));
+    if !is_name(name) {
+        return Err(format!("`{a}': not a valid identifier"));
+    }
+    if set.nref == Some(true) {
+        if sub.is_some() {
+            return Err(format!("{n}: reference variable cannot be an array"));
+        }
+        return declare_ref(sh, set, name, val);
+    }
+    let mut base = name.to_string();
+    // A reference stands for its variable, also in a function when it is
+    // one of its own. (With +n only if there is something to set.)
+    let here = sh.namerefs && (!set.local || sh.locals.last().is_some_and(|f| f.iter().any(|(k, _)| k == name)));
+    if here && (set.nref.is_none() || val.is_some() || set.int) {
+        match sh.follow(name) {
+            Some(Ref::To(_)) if (set.arr || set.assoc) && sub.is_some() => sh.drop_ref(name),
+            Some(Ref::To(t)) if t.contains('[') => {
+                let Some((append, v)) = val else { return Ok(()) };
+                return if append { sh.append(name, v) } else { sh.set(name, v) };
+            }
+            Some(Ref::To(t)) => base = t,
+            Some(Ref::Empty(r)) => {
+                if set.arr || set.assoc {
+                    if sub.is_some() {
+                        sh.drop_ref(&r);
+                    } else if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(&r) {
+                        v.nameref = false;
+                    }
+                } else if let Some((_, v)) = val {
+                    if !super::exec::valid_ref(&v) && !sh.vars.get(&r).is_some_and(|v| v.readonly) {
+                        if set.local {
+                            return Err(format!("`{v}': invalid variable name for name reference"));
+                        }
+                        sh.unset_plain(&r)?;
+                        return Err(format!("`{v}': not a valid identifier"));
+                    }
+                    return sh.set_ref(&r, v);
+                } else if set.unro {
+                    return Ok(());
+                }
+                base = r;
+            }
+            Some(Ref::Circle) => {
+                sh.warn_circle(name);
+                return Ok(());
+            }
+            None => {}
+        }
+    }
+    let base = base.as_str();
+    if set.local {
+        make_local(sh, base, set.inherit)?;
+    }
+    let kind = sh.vars.get(base).and_then(|v| v.value.as_ref()).map(|v| match v {
+        Value::Arr(_) => 'a',
+        Value::Assoc(_) => 'A',
+        Value::Str(_) => 's',
+    });
+    if set.unarr && matches!(kind, Some('a' | 'A')) {
+        return Err(format!("{base}: cannot destroy array variables in this way"));
+    }
+    let readonly = sh.vars.get(base).is_some_and(|v| v.readonly);
+    if set.nref == Some(false) && sh.vars.get(name).is_some_and(|v| v.nameref && v.readonly && v.value.is_some()) {
+        return Err(format!("{name}: readonly variable"));
+    }
+    if set.unro && readonly {
+        return Err(format!("{base}: readonly variable"));
+    }
+    if (set.assoc && kind == Some('a')) || (set.arr && kind == Some('A')) {
+        let what = if set.assoc { "indexed to associative" } else { "associative to indexed" };
+        return Err(format!("{base}: cannot convert {what} array"));
+    }
+    {
+        let v = Arc::make_mut(&mut sh.vars).entry(base.to_string()).or_insert(Var::none());
+        // declare -a x (no value): an array that is still unset.
+        if (set.arr || set.assoc) && v.value.is_none() && val.is_none() {
+            v.declared_only = true;
+        }
+        if set.assoc && kind != Some('A') {
+            // (A string becomes the element "0".)
+            let old = v.value.as_ref().and_then(|x| x.scalar()).map(|s| ("0".to_string(), s.to_string()));
+            v.value = Some(Value::Assoc(old.into_iter().collect()));
+        } else if (set.arr || sub.is_some()) && !matches!(kind, Some('a' | 'A')) {
+            let old = v.value.as_ref().and_then(|x| x.scalar()).map(|s| (0, s.to_string()));
+            v.value = Some(Value::Arr(old.into_iter().collect()));
+            v.declared_only |= val.is_none() && kind.is_none();
+        }
+        set.attributes(v);
+    }
+    if let Some((append, v)) = val {
+        let is_arr = matches!(sh.vars.get(base).and_then(|v| v.value.as_ref()), Some(Value::Arr(_) | Value::Assoc(_)));
+        if is_arr && (sub.is_none() || set.arr) && v.starts_with('(') && v.ends_with(')') {
+            // declare -a x='(a b)': a quoted value of an array that looks like
+            // a compound assignment is one (bash).
+            sh.assign_compound_text(base, append, &v)?;
+        } else {
+            let to = sub.map_or(base.to_string(), |k| format!("{base}[{k}]"));
+            assign_decl(sh, &to, Some((append, v)))?;
+        }
+    }
+    if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(base) {
+        v.readonly |= set.ro;
+    }
+    // `v=x declare -r v` keeps it.
+    if let Some(t) = sh.temps.last_mut().filter(|t| set.ro && !t.call) {
+        t.saved.retain(|(n, _)| n != base);
+    }
+    if set.exp || set.unexp {
+        sh.env_changed();
+    }
+    if set.nref == Some(false) {
+        if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(name) {
+            v.nameref = false;
+        }
+    }
+    Ok(())
+}
+
+/// `declare -n NAME[=VALUE]`
+fn declare_ref(sh: &mut Shell, set: &Set, name: &str, val: Option<(bool, String)>) -> Result<(), String> {
+    use super::exec::{hidden_name, valid_ref};
+    let in_function = !sh.locals.is_empty();
+    // With -i the name is worked out, and a number isn't one.
+    if set.int && val.is_some() {
+        return sh.unset_plain(name);
+    }
+    if set.local {
+        make_local(sh, name, set.inherit)?;
+    }
+    let var = sh.vars.get(name);
+    if var.is_some_and(|v| v.readonly && (!v.nameref || val.is_some() || set.unro)) {
+        return Err(format!("{name}: readonly variable"));
+    }
+    let array = matches!(var.and_then(|v| v.value.as_ref()), Some(Value::Arr(_) | Value::Assoc(_)));
+    let now = var.and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(super::exec::shown_ref);
+    let to = match &val {
+        Some((false, v)) if v.is_empty() => return Err("`': not a valid identifier".into()),
+        Some((append, v)) => Some(if *append { now.unwrap_or("").to_string() + v } else { v.clone() }),
+        None if array => None,
+        // What it is now becomes the name.
+        None => now.map(|s| s.to_string()),
+    };
+    let own = to.as_ref().is_some_and(|t| t.split('[').next() == Some(name));
+    if own && val.is_some() && !in_function {
+        if val.is_some_and(|(append, _)| append) {
+            sh.error(format!("{name}: nameref variable self references not allowed"));
+            return Ok(());
+        }
+        return Err(format!("{name}: nameref variable self references not allowed"));
+    }
+    if let Some(t) = to.as_ref().filter(|t| !valid_ref(t)) {
+        return Err(format!("`{t}': invalid variable name for name reference"));
+    }
+    if array {
+        return Err(format!("{name}: reference variable cannot be an array"));
+    }
+    let mut to = to;
+    if own && in_function {
+        sh.error(format!("{}: warning: {name}: circular name reference", set.cmd));
+        // The caller's variable of that name.
+        if to.as_deref() == Some(name) {
+            sh.warn_circle(name);
+            let hidden = hidden_name(sh.locals.len(), name);
+            let old = sh.locals.last().and_then(|f| f.iter().find(|(n, _)| n == name)).and_then(|(_, v)| v.clone());
+            if let Some(v) = old {
+                Arc::make_mut(&mut sh.vars).insert(hidden.clone(), v);
+            }
+            to = Some(hidden);
+        }
+    }
+    sh.namerefs = true;
+    let v = Arc::make_mut(&mut sh.vars).entry(name.to_string()).or_insert(Var::none());
+    v.nameref = true;
+    v.value = to.map(Value::Str);
+    v.integer = false;
+    set.attributes(v);
+    v.readonly |= set.ro;
+    if set.exp || set.unexp {
+        sh.env_changed();
+    }
+    Ok(())
+}
+
+/// Make `name` local to the function that runs, unless it is.
+fn make_local(sh: &mut Shell, name: &str, inherit: bool) -> Result<(), String> {
+    let own = |f: &Vec<(String, Option<Var>)>| f.iter().any(|(k, _)| k == name);
+    if sh.locals.last().is_none_or(own) {
+        return Ok(());
+    }
+    let inherit = inherit || sh.vars.get("\u{1}shopt_localvar_inherit").is_some_and(|v| v.value.as_ref().and_then(|v| v.scalar()) == Some("1"));
+    // (Moved, where nothing of it is needed here: it may be a large array.)
+    let mut old = if inherit { sh.vars.get(name).cloned() } else { Arc::make_mut(&mut sh.vars).remove(name) };
+    // A function's own can be hidden, but not a global one.
+    if old.as_ref().is_some_and(|v| v.readonly) && !sh.locals.iter().any(own) {
+        if let Some(v) = old {
+            Arc::make_mut(&mut sh.vars).insert(name.to_string(), v);
+        }
+        return Err(format!("{name}: readonly variable"));
+    }
+    // `v=x f`: a local v of f starts as x.
+    let depth = sh.locals.len();
+    let mut given = !sh.temps.is_empty() && sh.temps.iter().rev().take_while(|t| t.depth + 1 >= depth).any(|t| t.call && t.depth + 1 == depth && t.has(name));
+    // `v=x declare v`: as well, and it stays.
+    let mut now = if given || inherit { old.clone() } else { None };
+    if let Some(t) = sh.temps.last_mut().filter(|t| !t.call && t.depth == depth) {
+        if let Some(i) = t.saved.iter().position(|(n, _)| n == name) {
+            now = std::mem::replace(&mut old, t.saved.remove(i).1);
+            given = true;
+        }
+    }
+    if given || old.as_ref().is_some_and(|v| v.exported) {
+        sh.env_changed();
+    }
+    sh.locals.last_mut().unwrap().push((name.to_string(), old));
+    // Another new local starts unset (keeps nothing from the outer scope).
+    Arc::make_mut(&mut sh.vars).insert(name.to_string(), now.unwrap_or(Var::none()));
+    Ok(())
 }
 
 fn b_let(sh: &mut Shell, argv: &[String]) -> R {
@@ -2040,6 +2107,11 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
                 Some(Value::Assoc(m)) => s.push_str(&format!("{k}=({} )\n", crate::shell::vars::assoc_order(m).into_iter().map(|(i, v)| format!("[{}]={}", assoc_key(i), dq_value(v))).collect::<Vec<_>>().join(" "))),
                 None => {}
             }
+        }
+        if !sh.opts.posix {
+            let mut names: Vec<String> = sh.funcs.keys().cloned().collect();
+            names.sort();
+            s.extend(names.iter().filter_map(|n| sh.func_listing(n)));
         }
         return Ok(out(sh, &s));
     }
@@ -2991,11 +3063,36 @@ fn b_hash(sh: &mut Shell, argv: &[String]) -> R {
         sh.error("hash: hashing disabled");
         return Ok(1);
     }
+    // -p PATH NAME, -d NAME, -t NAME (-l: as commands that can be read again)
+    let opts: String = argv[1..].iter().take_while(|a| a.starts_with('-') && *a != "--").map(|a| &a[1..]).collect();
+    if let Some(p) = opts.find(['p', 'd', 't']) {
+        let mut names = argv[1..].iter().skip_while(|a| a.starts_with('-'));
+        let path = if opts[p..].starts_with('p') { names.next() } else { None };
+        let mut st = 0;
+        for n in names {
+            let known = sh.hashed.lock().unwrap().get(n).cloned();
+            match (path, known) {
+                (Some(p), _) => {
+                    sh.hashed.lock().unwrap().insert(n.clone(), qcore::resolve(&sh.cwd, p));
+                }
+                (None, Some(_)) if opts.contains('d') => {
+                    sh.hashed.lock().unwrap().remove(n);
+                }
+                (None, Some(p)) => {
+                    let p = qcore::display_path(&p);
+                    let many = argv.iter().filter(|a| !a.starts_with('-')).count() > 2;
+                    out(sh, &if opts.contains('l') { format!("builtin hash -p {p} {n}\n") } else if many { format!("{n}\t{p}\n") } else { format!("{p}\n") });
+                }
+                (None, None) => {
+                    sh.error(format!("hash: {n}: not found"));
+                    st = 1;
+                }
+            }
+        }
+        return Ok(st);
+    }
     let mut missing = 0;
     for n in argv[1..].iter().filter(|a| !a.starts_with('-')) {
-        if argv.iter().any(|a| a == "-p" || a == "-d" || a == "-t") {
-            break;
-        }
         if !n.contains('/') && lookup::find_in_path(sh, n).is_none() && crate::applets::find(n).is_none() {
             sh.error(format!("hash: {n}: not found"));
             missing = 1;
@@ -3016,7 +3113,7 @@ fn b_hash(sh: &mut Shell, argv: &[String]) -> R {
             out(sh, "hash: hash table empty\n");
             return Ok(0);
         }
-        let s: String = h.iter().map(|(k, v)| format!("{k}\t{}\n", qcore::display_path(v))).collect();
+        let s: String = std::iter::once("hits\tcommand\n".to_string()).chain(h.values().map(|v| format!("   0\t{}\n", qcore::display_path(v)))).collect();
         drop(h);
         return Ok(out(sh, &s));
     }
@@ -3133,10 +3230,19 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
             }
         }
     }
-    let _ = sh.set(&name, result_name);
+    let set = sh.set(&name, result_name);
     let _ = sh.set_optind_from_getopts(optind);
     let _ = sh.set("\u{1}getopts_ind", optind.to_string());
+    if let Err(e) = set {
+        sh.error(from_builtin("getopts", e));
+        return Ok(1);
+    }
     Ok(0)
+}
+
+/// An assignment's error, with the name of the builtin where bash has it.
+fn from_builtin(cmd: &str, e: String) -> String {
+    if e.starts_with('`') { format!("{cmd}: {e}") } else { e }
 }
 
 // ------------------------------------------------------------ jobs
@@ -3230,7 +3336,7 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
                 i += 1;
                 argv.get(i - 1).cloned().unwrap_or_default()
             };
-            if !Shell::valid_target(&v) {
+            if !sh.valid_target(&v) {
                 sh.error(format!("wait: `{v}': not a valid identifier"));
                 return Ok(1);
             }

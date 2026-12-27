@@ -68,6 +68,36 @@ pub fn assoc_order(m: &BTreeMap<String, String>) -> Vec<(&String, &String)> {
     order.into_iter().map(|(_, i)| entries[i as usize]).collect()
 }
 
+/// `s` starts with a `[`: where the `]` for it is. Others may be in between,
+/// in pairs, in quotes or after a backslash.
+pub fn subscript_end(s: &str) -> Option<usize> {
+    let (mut depth, mut quote, mut skip) = (0, None, false);
+    for (i, c) in s.char_indices() {
+        match (skip, quote, c) {
+            (true, ..) => skip = false,
+            (_, q, '\\') if q != Some('\'') => skip = true,
+            (_, Some(q), _) => quote = Some(q).filter(|q| *q != c),
+            (_, None, '\'' | '"') => quote = Some(c),
+            (_, None, '[') => depth += 1,
+            (_, None, ']') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `NAME[KEY]` as its two parts.
+pub fn split_element(s: &str) -> Option<(&str, &str)> {
+    let i = s.find('[')?;
+    let end = subscript_end(&s[i..])?;
+    (end > 1 && i + end + 1 == s.len()).then(|| (&s[..i], &s[i + 1..i + end]))
+}
+
 #[derive(Clone, Debug)]
 pub struct Var {
     pub value: Option<Value>,

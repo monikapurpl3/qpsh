@@ -9,6 +9,24 @@
   installed with `organic add -g`, or a project you allowed, wasn't known in your terminal, and
   the other way round. What is in the old place moves along by itself, both copies if there are two.
 
+**The shell, closer to bash**
+
+* `local a=("${a[@]}" x)` starts from the array outside, instead of an empty one, and in
+  `local a=(1 2) b=("${a[@]}")` the second sees the first.
+* References (`declare -n`) follow bash's rules everywhere: chains, elements (`declare -n r='a[$i]'`), whole
+  arrays (`'a[@]'`), references without a name yet, loops over them, and warnings about those that
+  lead back to themselves.
+* Associative arrays: in `m=($key value)` words stay whole, `*` is no longer all files, and `readonly -A m=(...)`
+  makes one. A key such as `]` in `$k` works in `((m[$k]++))`, `[[ m[$k] -eq 1 ]]` and `${s:m[$k]}`, one with a
+  `=` in `declare`. A subscript with a command in it may have blanks.
+* `declare -g` changes the global variable when a function has its own of that name. `declare -I`,
+  `shopt -s localvar_inherit`, `+l`, `+u` and `local` alone or with `-p` do something now, and `-i`, `-l` and `-u` count for
+  the elements of arrays and for `${a[i]=x}`.
+* A function can't hide a global read-only variable. `x=1 declare x` keeps to the function. After
+  `unset x`, a function's own x is still its own. `local X` without a value doesn't hide an exported X from programs.
+* `declare` alone lists variables and functions, like `set`. `hash -p`, `-d` and `-t` work.
+* `conformance/scripts.py` compares each script of bash's tests with what real bash prints.
+
 ## 0.2.2 (2026-12-27)
 
 A faster start, and two fixes for builds.

@@ -4193,3 +4193,104 @@ q
 r
 done s
 [exit 0]
+
+=== references-to-variables
+--- script
+v=(1 2); i=1
+declare -n e='v[$i]'; echo "$e"; e=x; e+=y; echo "${v[@]}"; i=0; echo "$e"
+declare -n all='v[@]'; printf '<%s>' "$all"; echo
+declare -n r; r=t; r=5; declare -p r t; unset r; declare -p r; echo "${t-unset}"
+declare +n r; echo "$r"
+f() { local -n out=$1; out+=(new); }; list=(a); f list; echo "${list[@]}"
+g() { local -n x=$1; x=inside; }; x=outside; g x 2> /dev/null; echo "$x"
+unset -n q; declare -n q=arr; q=(1 2 3); q[5]=6; declare -p arr; unset 'q[1]'; echo "${!arr[@]}"
+declare -n bad; { bad='a b'; } 2> /dev/null; echo "$? $(declare -p bad)"
+for w in one two; do declare -n p=w_$w; p=$w; done; echo "$w_one $w_two"
+declare -n loop=l; for loop in l1 l2; do loop=$((++n)); done; echo "$l1 $l2"
+readonly target=1; declare -n to=target; (to=2) 2> /dev/null; echo $? $target
+
+--- expect
+2
+1 xy
+1
+<1><xy>
+declare -n r="t"
+declare -- t="5"
+declare -n r="t"
+unset
+t
+a new
+inside
+declare -a arr=([0]="1" [1]="2" [2]="3" [5]="6")
+0 2 5
+one two
+1 2
+1 1
+[exit 0]
+
+=== variables-of-functions
+--- script
+a=(1 2); f() { local a=("${a[@]}" 3) b=("${a[@]}" 4); echo "${a[@]} / ${b[@]}"; }; f; echo "${a[@]}"
+g() { local x=1; declare -g x=2; declare -ga y=(3 4); echo "$x ${y[1]}"; }; x=0; g; echo "$x ${y[@]}"
+h() { local -I z; z+=b; echo "$z"; }; z=a; h; echo "$z"
+k() { v=5 declare v; echo "$v"; }; v=1; k; echo "$v"
+export E=out; m() { local E; sh -c 'echo "$E"'; E=in; echo "$E"; }; m
+u() { local n=1; unset n; echo "${n-gone}"; n=2; }; n=0; u; echo "$n"
+readonly ro=1; w() { local ro=2; echo "$? $ro"; }; w 2> /dev/null
+l() { local one=1 two; local | sort; }; l
+shopt -s localvar_inherit; i=(1); j() { local -a i+=(2); echo "${i[@]}"; }; j; echo "${i[@]}"
+
+--- expect
+1 2 3 / 1 2 3 4
+1 2
+1 4
+2 3 4
+ab
+a
+5
+1
+out
+in
+gone
+0
+1 1
+declare -- one="1"
+declare -- two
+1 2
+1
+[exit 0]
+
+=== arrays-more
+--- script
+k='a b'; declare -A m=($k 1 * star); for x in "${!m[@]}"; do echo "$x=${m[$x]}"; done | sort
+readonly -A ro=(one 1); echo "${ro[one]}"
+a[ 1 + 1 ]=x; a[$( echo 5 ) - 2 ]=y; declare -p a
+declare -ai n=(); echo "${n[2]=4+3}"; declare -au u=(ab); u+=(cd); echo "${u[@]} ${u[4]:=ef}"
+declare -l low=ABC; declare +l low; low=DEF; echo "$low"
+s=x; unset 's[0]'; echo "${s-unset}"; t=x; unset 't[2]' 2> /dev/null; echo "$? $t"
+let c=(4*3)/2; echo "$c"; declare -i d=(4*3)/2; echo "$d"
+declare -A o; o[']']=1; o[x=y]=2; k=']'; echo $((o[$k]+5)); [[ o[$k] -eq 1 ]] && echo same; w=abcdef; echo "${w:o[$k]:2}"
+read 'o[a]b]' <<< z 2> /dev/null; echo $?
+declare -a e; e[1]=x; unset 'e[1]'; declare -p e
+hash -p /some/where tool; hash -t tool | sed 's/.*some/some/'
+fn() { :; }; declare | grep -c '^fn ()'
+--- expect
+*=star
+a b=1
+1
+declare -a a=([2]="x" [3]="y")
+7
+AB CD EF
+DEF
+unset
+1 x
+6
+6
+6
+same
+bc
+1
+declare -a e=()
+some/where
+1
+[exit 0]

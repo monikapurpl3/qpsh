@@ -1284,6 +1284,13 @@ impl Parser {
             let start = self.pos;
             self.bump();
             let elems = self.parse_array_elems()?;
+            // x=(4*3)/2 is a value like others.
+            if self.peek().is_some_and(|c| !is_meta(c)) {
+                let text: String = self.src[start..self.pos].iter().collect();
+                let mut parts = vec![WordPart::Lit(text)];
+                parts.extend(self.read_word(Mode::Normal)?.map(|w| w.parts).unwrap_or_default());
+                return Ok(Some(Assign { raw: None, name, index, append, value: AssignValue::Scalar(Word { raw: None, parts }) }));
+            }
             // The source text runs on to the closing parenthesis.
             let raw = w.raw.as_ref().map(|r| {
                 let end = self.pos.min(self.src.len());
@@ -2150,8 +2157,9 @@ impl Parser {
                 self.comsubs += 1;
                 // (The quotes around it are not around what is in it.)
                 let quoted = std::mem::take(&mut self.dq_depth);
+                let blanks = self.subscript_blanks.take();
                 let node = self.parse_compound_list(true);
-                self.dq_depth = quoted;
+                (self.dq_depth, self.subscript_blanks) = (quoted, blanks);
                 self.comsubs -= 1;
                 let eof = if first.1 { first.0 } else { self.line + (self.src.last() != Some(&'\n')) as u32 };
                 let node = match node {
@@ -2617,6 +2625,37 @@ impl Parser {
 
     /// Parse arithmetic text into a word: `$` expansions and quotes are
     /// processed; everything else is literal.
+    /// A word that is a number to its command (`[[ a[$k] -gt 1 ]]`,
+    /// `${s:a[$k]}`): subscripts as in `$((...))`.
+    pub fn arith_word(w: &Word) -> std::borrow::Cow<'_, Word> {
+        if !w.parts.iter().any(|p| matches!(p, WordPart::Lit(s) if s.contains('['))) {
+            return std::borrow::Cow::Borrowed(w);
+        }
+        let mut b = WordBuilder::default();
+        let mut open: Vec<(String, WordBuilder)> = Vec::new();
+        for p in &w.parts {
+            let WordPart::Lit(s) = p else {
+                b.part(p.clone());
+                continue;
+            };
+            for c in s.chars() {
+                if c == '[' {
+                    open.push((b.last_name().to_string(), std::mem::take(&mut b)));
+                } else if let (']', Some((name, before))) = (c, if c == ']' { open.pop() } else { None }) {
+                    let inside = std::mem::replace(&mut b, before);
+                    b.index(name, inside, true);
+                } else {
+                    b.lit(c);
+                }
+            }
+        }
+        while let Some((_, before)) = open.pop() {
+            let inside = std::mem::replace(&mut b, before);
+            b.index(String::new(), inside, false);
+        }
+        std::borrow::Cow::Owned(b.finish().unwrap_or_default())
+    }
+
     pub fn parse_arith_word(text: &str, line: u32) -> PResult<Word> {
         let mut sub = Parser::new(text, line);
         let mut b = WordBuilder::default();

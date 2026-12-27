@@ -132,6 +132,28 @@ pub fn hidden_name(depth: usize, name: &str) -> String {
     format!("{HIDDEN}{depth}_{name}")
 }
 
+/// What a reference holds, as the script knows it.
+pub fn shown_ref(held: &str) -> &str {
+    held.strip_prefix(HIDDEN).and_then(|h| h.split_once('_')).map_or(held, |(_, n)| n)
+}
+
+/// Where a reference leads: see [`Shell::follow`].
+pub enum Ref {
+    /// To a variable or `arr[i]`, which needn't exist.
+    To(String),
+    /// Nowhere yet: this one, the last in the chain, has no name.
+    Empty(String),
+    Circle,
+}
+
+/// Can a reference have this name?
+pub fn valid_ref(to: &str) -> bool {
+    match to.split_once('[') {
+        Some((name, sub)) => is_name(name) && sub.len() > 1 && sub.ends_with(']'),
+        None => is_name(to),
+    }
+}
+
 /// In the owner of a [`Job`]: it is a process substitution of that shell.
 pub const PROCSUB: u64 = 1 << 63;
 
@@ -624,7 +646,7 @@ pub struct Temp {
     pub depth: usize,
     /// For a function: a `local v` there starts with this value.
     pub call: bool,
-    saved: Vec<(String, Option<Var>)>,
+    pub saved: Vec<(String, Option<Var>)>,
 }
 
 impl Temp {
@@ -913,6 +935,7 @@ impl Shell {
                 vars.insert(k.clone(), Var { readonly: false, integer: false, case: None, nameref: false, ..v.clone() });
             }
         }
+        vars.extend(self.behind_locals().into_iter().map(|(k, v)| (k, Var::exported(v))));
         let mut sh = Shell::new_bare();
         sh.vars = Arc::new(vars);
         sh.cwd = self.cwd.clone();
@@ -1127,31 +1150,99 @@ impl Shell {
 
     // ------------------------------------------------------------ variables
 
-    /// Where a nameref points, following chains: None if `name` isn't
-    /// a nameref (or names nothing). The target may be `arr[i]`.
-    pub fn ref_target(&self, name: &str) -> Option<String> {
+    /// Where a reference (`declare -n`) leads, through others if they are in
+    /// between: None if `name` isn't one.
+    pub fn follow(&self, name: &str) -> Option<Ref> {
         // Every variable access asks: no work until a nameref exists.
-        if !self.namerefs {
+        if !self.namerefs || !self.vars.get(name).is_some_and(|v| v.nameref) {
             return None;
         }
-        match self.vars.get(name) {
-            Some(v) if v.nameref => {}
-            _ => return None,
-        }
-        let mut cur = name.to_string();
-        for hop in 0..10 {
-            match self.vars.get(&cur) {
-                Some(v) if v.nameref => {
-                    let t = v.value.as_ref().and_then(|x| x.scalar()).unwrap_or("").to_string();
-                    if t.is_empty() || t == cur {
-                        return (hop > 0).then_some(cur);
-                    }
-                    cur = t;
-                }
-                _ => return (hop > 0).then_some(cur),
+        let mut cur = name;
+        for _ in 0..10 {
+            match self.vars.get(cur) {
+                Some(v) if v.nameref => match v.value.as_ref().and_then(|x| x.scalar()) {
+                    None | Some("") => return Some(Ref::Empty(cur.to_string())),
+                    Some(t) => cur = t,
+                },
+                _ => return Some(Ref::To(cur.to_string())),
             }
         }
-        None
+        Some(Ref::Circle)
+    }
+
+    /// The variable, or `arr[i]`, that a reference leads to.
+    pub fn ref_target(&self, name: &str) -> Option<String> {
+        match self.follow(name)? {
+            Ref::To(t) => Some(t),
+            Ref::Empty(r) if r != name => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The variable to use for `name`, when an element of an array won't do.
+    pub fn whole(&self, name: &str) -> Result<Option<String>, String> {
+        match self.follow(name) {
+            Some(Ref::To(t)) if t.contains('[') => Err(format!("`{t}': not a valid identifier")),
+            Some(Ref::To(t)) => Ok(Some(t)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn warn_circle(&self, name: &str) {
+        self.error(format!("warning: {name}: circular name reference"));
+    }
+
+    /// Give the reference `name` what it refers to.
+    pub fn set_ref(&mut self, name: &str, to: String) -> Result<(), String> {
+        if self.vars.get(name).is_some_and(|v| v.readonly) {
+            return Err(format!("{name}: readonly variable"));
+        }
+        if !valid_ref(&to) {
+            return Err(format!("`{to}': not a valid identifier"));
+        }
+        if to == name && self.locals.is_empty() {
+            return Err(format!("{name}: nameref variable self references not allowed"));
+        }
+        if let Some(v) = Arc::make_mut(&mut self.vars).get_mut(name) {
+            v.value = Some(Value::Str(to));
+        }
+        Ok(())
+    }
+
+    /// A reference that something makes an array of is none any more.
+    pub fn drop_ref(&mut self, name: &str) {
+        self.error(format!("warning: {name}: removing nameref attribute"));
+        if let Some(v) = Arc::make_mut(&mut self.vars).get_mut(name) {
+            (v.nameref, v.value) = (false, None);
+        }
+    }
+
+    /// Assign to the element that the reference `name` leads to.
+    fn set_ref_elem(&mut self, name: &str, to: &str, value: String, append: bool) -> Result<(), String> {
+        let (base, key) = to.split_once('[').unwrap_or((to, "0"));
+        let key = key.strip_suffix(']').unwrap_or(key);
+        if self.vars.get(base).is_some_and(|v| v.nameref) {
+            if base == name && self.vars.get(name).and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) == Some(to) {
+                self.warn_circle(name);
+                return Err(format!("`{to}': not a valid identifier"));
+            }
+            self.drop_ref(base);
+        }
+        let assoc = super::arith::ArithEnv::is_assoc(self, base);
+        if matches!(key, "@" | "*") && !assoc {
+            return Err(format!("{to}: bad array subscript"));
+        }
+        let key = self.ref_key(base, key)?;
+        self.set_elem(base, &key, value, append)
+    }
+
+    /// The subscript in a reference: `declare -n r='a[$i]'` looks at $i
+    /// each time.
+    pub fn ref_key(&mut self, base: &str, key: &str) -> Result<String, String> {
+        if super::arith::ArithEnv::is_assoc(self, base) {
+            return Ok(self.assoc_text_key(base, key).into_owned());
+        }
+        if key.contains(['$', '`', '"', '\'', '\\']) { super::arith::ArithEnv::expand_index(self, key) } else { Ok(key.to_string()) }
     }
 
     pub fn var(&self, name: &str) -> Option<&Var> {
@@ -1165,7 +1256,8 @@ impl Shell {
 
     /// Scalar value of a variable (including dynamic specials).
     pub fn get(&self, name: &str) -> Option<String> {
-        if let Some(t) = self.ref_target(name) {
+        if let Some(r) = self.follow(name) {
+            let Ref::To(t) = r else { return None };
             if let Some((base, key)) = t.split_once('[') {
                 let key = key.trim_end_matches(']');
                 return match self.vars.get(base).and_then(|v| v.value.as_ref()) {
@@ -1229,18 +1321,25 @@ impl Shell {
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        if let Some(t) = self.ref_target(name) {
+        if let Some(r) = self.follow(name) {
+            let Ref::To(t) = r else { return false };
             return if t.contains('[') { self.get(name).is_some() } else { self.is_set(&t) };
         }
         self.vars.get(name).is_some_and(|v| v.is_set()) || self.dynamic(name).is_some()
     }
 
+    /// `NAME[KEY]` as its two parts. After `shopt -s assoc_expand_once` all up
+    /// to the last `]` is the key of an associative array.
+    pub fn split_element<'a>(&self, s: &'a str) -> Option<(&'a str, &'a str)> {
+        super::vars::split_element(s).or_else(|| {
+            let (name, key) = s.strip_suffix(']')?.split_once('[')?;
+            (super::arith::ArithEnv::expand_once(self) && !key.is_empty() && super::arith::ArithEnv::is_assoc(self, name)).then_some((name, key))
+        })
+    }
+
     /// `NAME` or `NAME[KEY]`: what `read` and `printf -v` can store in.
-    pub fn valid_target(s: &str) -> bool {
-        match s.split_once('[') {
-            Some((name, key)) => is_name(name) && key.len() > 1 && key.ends_with(']'),
-            None => is_name(s),
-        }
+    pub fn valid_target(&self, s: &str) -> bool {
+        if s.contains('[') { self.split_element(s).is_some_and(|(n, _)| is_name(n)) } else { is_name(s) }
     }
 
     /// The value of `x` or `a[1]`.
@@ -1347,10 +1446,20 @@ impl Shell {
         if name == "OPTIND" {
             self.getopts_sub = 0;
         }
-        if let Some(t) = self.ref_target(name) {
-            return match t.split_once('[') {
-                Some((base, key)) => self.set_elem(base, key.trim_end_matches(']'), value, false),
-                None => self.set(&t, value),
+        if let Some(r) = self.follow(name) {
+            return match r {
+                Ref::To(t) if t.contains('[') => self.set_ref_elem(name, &t, value, false),
+                Ref::To(t) => {
+                    if t.starts_with(HIDDEN) {
+                        self.warn_circle(name);
+                    }
+                    self.set(&t, value)
+                }
+                Ref::Empty(r) => self.set_ref(&r, value),
+                Ref::Circle => {
+                    self.warn_circle(name);
+                    Ok(())
+                }
             };
         }
         let allexport = self.opts.allexport;
@@ -1411,6 +1520,70 @@ impl Shell {
         Ok(())
     }
 
+    /// What an assignment to `name` makes of a value, if it has -i, -l or -u.
+    pub fn as_stored(&mut self, name: &str, value: String) -> Result<String, String> {
+        match self.var(name).map(|v| (v.integer, v.case)) {
+            Some((true, _)) => Ok(self.arith(&value)?.to_string()),
+            Some((_, Some(up))) => Ok(if up { qcore::upper(&value) } else { qcore::lower(&value) }),
+            _ => Ok(value),
+        }
+    }
+
+    /// `NAME+=VALUE`: added to a number, or put behind a text.
+    pub fn append(&mut self, name: &str, value: String) -> Result<(), String> {
+        if let Some(Ref::To(t)) = self.follow(name) {
+            return if t.contains('[') { self.set_ref_elem(name, &t, value, true) } else { self.append(&t, value) };
+        }
+        match self.vars.get(name) {
+            Some(Var { value: Some(Value::Arr(_)), .. }) => self.set_elem(name, "0", value, true),
+            Some(v) if v.integer => {
+                let cur = self.get_str(name);
+                let n = self.arith(&value)? + if cur.is_empty() { 0 } else { self.arith(&cur)? };
+                self.set(name, n.to_string())
+            }
+            _ => {
+                let cur = self.get_str(name);
+                self.set(name, cur + &value)
+            }
+        }
+    }
+
+    /// Do something to the global variables, whatever this function and the
+    /// ones around it have made local (`declare -g`).
+    pub fn at_global<T>(&mut self, f: impl FnOnce(&mut Shell) -> T) -> T {
+        let mut inner: Vec<(String, Option<Var>)> = Vec::new();
+        for i in 0..self.locals.len() {
+            for j in 0..self.locals[i].len() {
+                let (name, old) = self.locals[i][j].clone();
+                if !inner.iter().any(|(n, _)| *n == name) {
+                    let vars = Arc::make_mut(&mut self.vars);
+                    let now = vars.remove(&name);
+                    if let Some(v) = old {
+                        vars.insert(name.clone(), v);
+                    }
+                    inner.push((name, now));
+                }
+            }
+        }
+        let r = f(self);
+        for (name, now) in inner {
+            let vars = Arc::make_mut(&mut self.vars);
+            let global = vars.remove(&name);
+            if let Some(v) = now {
+                vars.insert(name.clone(), v);
+            }
+            if let Some(e) = self.locals.iter_mut().flatten().find(|(n, _)| *n == name) {
+                e.1 = global;
+            }
+        }
+        r
+    }
+
+    /// Something was exported, or isn't any more.
+    pub fn env_changed(&mut self) {
+        self.env_gen = next_gen();
+    }
+
     pub fn set_exported(&mut self, name: &str, value: impl Into<String>) -> Result<(), String> {
         self.set(name, value)?;
         self.export(name);
@@ -1429,10 +1602,46 @@ impl Shell {
 
     /// Unset a variable; through a nameref, the variable it names.
     pub fn unset(&mut self, name: &str) -> Result<(), String> {
-        if let Some(t) = self.ref_target(name).filter(|t| !t.contains('[')) {
-            return self.unset_plain(&t);
+        match self.ref_target(name) {
+            Some(t) => match t.strip_suffix(']').and_then(|t| t.split_once('[')) {
+                Some((base, key)) => self.unset_elem(base, key),
+                None => self.unset_plain(&t),
+            },
+            None => self.unset_plain(name),
         }
-        self.unset_plain(name)
+    }
+
+    /// `unset 'NAME[KEY]'`
+    pub fn unset_elem(&mut self, name: &str, key: &str) -> Result<(), String> {
+        let named = self.whole(name)?;
+        let base = named.as_deref().unwrap_or(name);
+        if self.vars.get(base).is_some_and(|v| v.readonly) {
+            return Err(format!("{base}: cannot unset: readonly variable"));
+        }
+        let key = self.assoc_text_key(base, key);
+        let key = key.as_ref();
+        let all = key == "@" || key == "*";
+        let n = if super::arith::ArithEnv::is_assoc(self, base) || all { 0 } else { self.arith(key)? };
+        let mut bad = false;
+        if matches!(self.vars.get(base).and_then(|v| v.value.as_ref()), Some(Value::Str(_))) {
+            return if n == 0 { self.unset(&base.to_string()) } else { Err(format!("{base}: not an array variable")) };
+        }
+        if let Some(v) = Arc::make_mut(&mut self.vars).get_mut(base) {
+            match &mut v.value {
+                Some(Value::Arr(m)) if all => m.clear(),
+                Some(Value::Arr(m)) => {
+                    // Negative: from the end.
+                    let n = if n < 0 { n + m.keys().next_back().map_or(0, |x| x + 1) } else { n };
+                    bad = n < 0;
+                    m.remove(&n);
+                }
+                Some(Value::Assoc(m)) => {
+                    m.remove(key);
+                }
+                _ => {}
+            }
+        }
+        if bad { Err(format!("[{key}]: bad array subscript")) } else { Ok(()) }
     }
 
     /// `unset NAME`: a variable that is local to a function further up, or
@@ -1445,7 +1654,11 @@ impl Shell {
         }
         let find = |f: &[(String, Option<Var>)]| f.iter().position(|(n, _)| n == name);
         if self.locals.last().is_some_and(|f| find(f).is_some()) {
-            return self.unset(name);
+            // (It is still this function's.)
+            let exported = self.vars.get(name).is_some_and(|v| v.exported);
+            self.unset(name)?;
+            Arc::make_mut(&mut self.vars).insert(name.to_string(), Var { exported, ..Var::none() });
+            return Ok(());
         }
         let mut hidden = None;
         // From the inside out: what is set for a call is around its function.
@@ -1488,8 +1701,15 @@ impl Shell {
 
     /// Set an array element (indexed or associative).
     pub fn set_elem(&mut self, name: &str, key: &str, value: String, append: bool) -> Result<(), String> {
-        if let Some(t) = self.ref_target(name).filter(|t| !t.contains('[')) {
-            return self.set_elem(&t, key, value, append);
+        match self.follow(name) {
+            Some(Ref::To(t)) if t.contains('[') => return Err(format!("`{t}': not a valid identifier")),
+            Some(Ref::To(t)) => return self.set_elem(&t, key, value, append),
+            Some(Ref::Empty(_)) => return Err("`': not a valid identifier".into()),
+            Some(Ref::Circle) => {
+                self.warn_circle(name);
+                return Ok(());
+            }
+            None => {}
         }
         // BASH_CMDS and BASH_ALIASES are the hash table and the aliases.
         if name == "BASH_CMDS" {
@@ -1525,6 +1745,11 @@ impl Shell {
             value = (base + n).to_string();
             append = false;
         }
+        match self.vars.get(name).and_then(|v| v.case) {
+            Some(true) => value = qcore::upper(&value),
+            Some(false) => value = qcore::lower(&value),
+            None => {}
+        }
         let mut idx = if is_assoc || key.trim().is_empty() {
             0
         } else if let Some(n) = super::arith::decimal(key.trim()) {
@@ -1546,6 +1771,7 @@ impl Shell {
         }
         let vars = Arc::make_mut(&mut self.vars);
         let v = vars.entry(name.to_string()).or_insert(Var::none());
+        v.declared_only = false;
         match &mut v.value {
             Some(Value::Assoc(m)) => {
                 let e = m.entry(key.to_string()).or_default();
@@ -1574,8 +1800,11 @@ impl Shell {
     }
 
     pub fn set_array(&mut self, name: &str, items: Vec<String>) -> Result<(), String> {
-        if let Some(t) = self.ref_target(name).filter(|t| !t.contains('[')) {
+        if let Some(t) = self.whole(name)? {
             return self.set_array(&t, items);
+        }
+        if let Some(Ref::Empty(_)) = self.follow(name) {
+            self.drop_ref(name);
         }
         if self.vars.get(name).is_some_and(|v| v.readonly) {
             return Err(format!("{name}: readonly variable"));
@@ -1625,8 +1854,25 @@ impl Shell {
         e
     }
 
+    /// Exported variables behind a function's `local X` without a value:
+    /// that doesn't hide them from programs.
+    fn behind_locals(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        for (i, (k, _)) in self.locals.iter().enumerate().flat_map(|(i, f)| f.iter().map(move |v| (i, v))) {
+            if self.vars.get(k).is_some_and(|v| v.is_set()) || self.locals[i + 1..].iter().flatten().any(|(n, _)| n == k) {
+                continue;
+            }
+            let outer = self.locals[..=i].iter().rev().filter_map(|f| f.iter().find(|(n, _)| n == k)?.1.as_ref()).find(|v| v.is_set());
+            if let Some(v) = outer.filter(|v| v.exported).and_then(|v| v.value.as_ref()?.scalar()) {
+                pairs.push((k.clone(), v.to_string()));
+            }
+        }
+        pairs
+    }
+
     fn exported_pairs(&self) -> Vec<(String, String)> {
-        let mut pairs: Vec<(String, String)> = Vec::with_capacity(self.vars.len());
+        let mut pairs = self.behind_locals();
+        pairs.reserve(self.vars.len());
         for (k, v) in self.vars.iter() {
             if !v.exported {
                 continue;
@@ -2275,11 +2521,7 @@ impl Shell {
                         if sh.opts.xtrace {
                             sh.trace(&super::print::command_line(n));
                         }
-                        if is_ref {
-                            if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut(var.as_str()) {
-                                v.value = Some(Value::Str(it));
-                            }
-                        } else if let Err(e) = sh.set(var, it) {
+                        if let Err(e) = if is_ref { sh.set_ref(var, it) } else { sh.set(var, it) } {
                             sh.error(e);
                             return Ok(1);
                         }
@@ -2510,7 +2752,10 @@ impl Shell {
             }
             let _ = self.set("REPLY", line.clone());
             let choice = line.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= items.len());
-            let _ = self.set(var, choice.map(|n| items[n - 1].clone()).unwrap_or_default());
+            if let Err(e) = self.set(var, choice.map(|n| items[n - 1].clone()).unwrap_or_default()) {
+                self.error(e);
+                return Ok(1);
+            }
             self.loop_depth += 1;
             let r = self.run(body);
             self.loop_depth -= 1;
@@ -2673,8 +2918,8 @@ impl Shell {
                 return Ok(());
             }
             fd = (10..).find(|n| self.fds.get(*n).is_none()).unwrap_or(10);
-            if self.set_target(name, fd.to_string()).is_err() {
-                self.error(format!("{name}: readonly variable"));
+            if let Err(e) = self.set_target(name, fd.to_string()) {
+                self.error(e);
                 return Err(format!("{name}: cannot assign fd to variable"));
             }
         }
@@ -3012,8 +3257,11 @@ impl Shell {
         }
         self.fds.set(fds[0], None);
         self.coprocs.remove(i);
-        let _ = self.unset_scoped(&name);
-        let _ = self.unset_scoped(&format!("{name}_PID"));
+        for v in [name.clone(), format!("{name}_PID")] {
+            if let Err(e) = self.unset_scoped(&v) {
+                self.error(e);
+            }
+        }
     }
 
     /// After a `wait` for everything.
@@ -3250,6 +3498,28 @@ impl Shell {
     /// `declare/local/export/readonly/typeset NAME=(...)`: run the builtin
     /// with just the names, then assign the arrays (readonly: before).
     fn run_decl_arrays(&mut self, assigns: &[Assign], words: &[Word], redirs: &[Redir], line: u32) -> R {
+        // `local a=(1 2) b=("${a[@]}") c=$x`: from left to right, but each array
+        // is there at once and the others are set after all of them.
+        let options = words.iter().skip(1).take_while(|w| w.as_plain().is_some_and(|p| p.starts_with(['-', '+']))).count() + 1;
+        // (One array with nothing behind it that may use it: all at once.)
+        let is_array = |w: &Word| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)));
+        let simple = words.iter().skip(options).skip_while(|w| !is_array(w)).skip(1).all(|w| w.as_plain().is_some());
+        if words.len() > options + 1 && redirs.is_empty() && !simple {
+            let (options, names) = words.split_at(options);
+            let (mut st, mut others) = (0, options.to_vec());
+            for w in names {
+                if is_array(w) {
+                    let one: Vec<Word> = options.iter().chain([w]).cloned().collect();
+                    st = st.max(self.run_simple(assigns, &one, redirs, line)?);
+                } else {
+                    others.extend(self.expand_words(std::slice::from_ref(w))?.into_iter().map(|t| Word { raw: None, parts: vec![WordPart::Quoted(t)] }));
+                }
+            }
+            if others.len() > options.len() {
+                st = st.max(self.run_simple(assigns, &others, redirs, line)?);
+            }
+            return Ok(st);
+        }
         let mut plain: Vec<Word> = Vec::with_capacity(words.len());
         let mut arrays: Vec<Assign> = Vec::new();
         for w in words {
@@ -3270,6 +3540,30 @@ impl Shell {
         }
         let cmd = plain.first().and_then(|w| w.as_plain()).unwrap_or_default();
         let before = cmd == "readonly";
+        // An array can't be a reference: said, and it is just an array.
+        let mut refs = false;
+        for w in plain.iter_mut().skip(1) {
+            let Some(p) = w.as_plain().filter(|p| p.starts_with('-') && p.len() > 1 && p != "--" && cmd != "readonly" && cmd != "export") else { break };
+            if p.contains('n') {
+                refs = true;
+                let rest: String = p.chars().filter(|&c| c != 'n').collect();
+                *w = Word::lit(if rest == "-" { "-a" } else { &rest });
+            }
+        }
+        // `local a=("${a[@]}" x)`: the one before is meant.
+        if matches!(cmd.as_str(), "local" | "declare" | "typeset") {
+            let assoc = plain.iter().skip(1).map_while(|w| w.as_plain().filter(|p| p.starts_with('-') && p != "--")).any(|p| p.contains('A'));
+            for a in &mut arrays {
+                let assoc = assoc || matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
+                if let AssignValue::Array(elems) = &mut a.value {
+                    *elems = self.expand_elems(elems, assoc)?;
+                }
+            }
+        }
+        for a in arrays.iter().filter(|_| refs) {
+            self.lineno = line;
+            self.error(format!("{cmd}: {}: reference variable cannot be an array", a.name));
+        }
         // declare/local/typeset -r NAME=(...): declare without -r, assign
         // the arrays, then make them readonly.
         let mut make_ro = false;
@@ -3290,6 +3584,13 @@ impl Shell {
             plain = kept;
         }
         if before {
+            let assoc = plain.iter().skip(1).map_while(|w| w.as_plain().filter(|p| p.starts_with('-') && p != "--")).any(|p| p.contains('A'));
+            for a in arrays.iter().filter(|_| assoc) {
+                let v = Arc::make_mut(&mut self.vars).entry(a.name.clone()).or_insert(Var::none());
+                if v.value.is_none() {
+                    v.value = Some(Value::Assoc(Default::default()));
+                }
+            }
             for a in &arrays {
                 if let Err(e) = self.do_assign(a) {
                     if let Some(c) = self.assign_fatal.take() {
@@ -3312,9 +3613,10 @@ impl Shell {
             }
         }
         let st = self.run_simple(assigns, &plain, redirs, line)?;
+        let global = !self.locals.is_empty() && plain.iter().skip(1).map_while(|w| w.as_plain().filter(|p| p.starts_with('-'))).any(|p| p.contains('g'));
         if !before && st == 0 {
             for a in &arrays {
-                if let Err(e) = self.do_assign(a) {
+                if let Err(e) = if global { self.at_global(|sh| sh.do_assign(a)) } else { self.do_assign(a) } {
                     if let Some(c) = self.assign_fatal.take() {
                         return Err(c);
                     }
@@ -3336,6 +3638,25 @@ impl Shell {
         Ok(st)
     }
 
+    /// The words in `(...)` as what they stand for.
+    fn expand_elems(&mut self, elems: &[ArrayElem], assoc: bool) -> Result<Vec<ArrayElem>, Ctl> {
+        let known = |s: String| Word { raw: None, parts: if s.is_empty() { vec![WordPart::DQuoted(Vec::new())] } else { vec![WordPart::Quoted(s)] } };
+        let simple = |w: &Word| w.parts.iter().all(|p| matches!(p, WordPart::Lit(s) if !s.contains(['*', '?', '[', '{', '~'])) || matches!(p, WordPart::Quoted(_)));
+        let mut out = Vec::with_capacity(elems.len());
+        for el in elems {
+            if simple(&el.value) && el.key.as_ref().is_none_or(simple) || el.key.is_some() && super::expand::has_braces(&el.value) {
+                out.push(el.clone());
+            } else if let Some(k) = &el.key {
+                let key = if simple(k) { k.clone() } else { known(self.expand_word_str(k)?) };
+                out.push(ArrayElem { key: Some(key), value: known(self.expand_word_str(&el.value)?), append: el.append });
+            } else {
+                let words = if assoc { vec![self.expand_word_str(&el.value)?] } else { self.expand_words(std::slice::from_ref(&el.value))? };
+                out.extend(words.into_iter().map(|w| ArrayElem { key: None, value: known(w), append: false }));
+            }
+        }
+        Ok(out)
+    }
+
     /// An expansion error in an assignment: fatal ones (set -u, ${x?},
     /// interrupt) are kept for the caller, which ends the shell with them.
     fn assign_err(&mut self, c: Ctl) -> Option<String> {
@@ -3353,10 +3674,24 @@ impl Shell {
             }
         }
         // Through a nameref to the variable it names.
-        if let Some(t) = self.ref_target(&a.name).filter(|t| !t.contains('[')) {
-            let mut a2 = a.clone();
-            a2.name = t;
-            return self.do_assign(&a2);
+        match self.follow(&a.name) {
+            Some(Ref::To(t)) if !t.contains('[') => {
+                if t.starts_with(HIDDEN) {
+                    self.warn_circle(&a.name);
+                }
+                let mut a2 = a.clone();
+                a2.name = t;
+                return self.do_assign(&a2);
+            }
+            // (An element: only a value can go there.)
+            Some(Ref::To(t)) => {
+                let (AssignValue::Scalar(w), None) = (&a.value, &a.index) else {
+                    return Err(Some(format!("`{t}': not a valid identifier")));
+                };
+                let v = self.expand_word_str(w).map_err(|c| self.assign_err(c))?;
+                return self.set_ref_elem(&a.name, &t, v, a.append).map_err(Some);
+            }
+            _ => {}
         }
         match &a.value {
             AssignValue::Scalar(w) => {
@@ -3376,23 +3711,7 @@ impl Shell {
                         self.set_elem(&a.name, &k, v, a.append)
                     }
                     None => {
-                        if a.append {
-                            if self.var(&a.name).is_some_and(|v| v.integer) {
-                                let cur = self.get_str(&a.name);
-                                let n = self.arith(&format!("({}) + ({v})", if cur.is_empty() { "0" } else { &cur }));
-                                match n {
-                                    Ok(n) => self.set(&a.name, n.to_string()),
-                                    Err(e) => Err(e),
-                                }
-                            } else if matches!(self.var(&a.name).and_then(|v| v.value.as_ref()), Some(Value::Arr(_))) {
-                                self.set_elem(&a.name, "0", v, true)
-                            } else {
-                                let cur = self.get_str(&a.name);
-                                self.set(&a.name, cur + &v)
-                            }
-                        } else {
-                            self.set(&a.name, v)
-                        }
+                        if a.append { self.append(&a.name, v) } else { self.set(&a.name, v) }
                     }
                 };
                 r.map_err(Some)
@@ -3419,12 +3738,21 @@ impl Shell {
                         Some(kw) => {
                             let key = self.expand_word_str(kw).map_err(|c| self.assign_err(c))?;
                             let val = self.expand_word_str(&el.value).map_err(|c| self.assign_err(c))?;
-                            if key.is_empty() && is_assoc {
-                                self.error(format!("[{}]={}: bad array subscript", super::print::word(kw), super::print::word(&el.value)));
+                            let what = if key.is_empty() && (is_assoc || kw.parts.is_empty()) {
+                                "bad array subscript"
+                            } else if matches!(key.as_str(), "*" | "@") && !is_assoc {
+                                "cannot assign to non-numeric index"
+                            } else {
+                                ""
+                            };
+                            if !what.is_empty() {
+                                self.error(format!("[{}]={}: {what}", super::print::word(kw), super::print::word(&el.value)));
                                 continue;
                             }
                             items.push((Some(key), vec![val], el.append));
                         }
+                        // (Keys and values of an associative one stay whole.)
+                        None if is_assoc => items.push((None, vec![self.expand_word_str(&el.value).map_err(|c| self.assign_err(c))?], false)),
                         None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|c| self.assign_err(c))?, false)),
                     }
                 }
@@ -3458,6 +3786,10 @@ impl Shell {
                     }
                     if all_plain {
                         for pair in words.chunks(2) {
+                            if pair[0].is_empty() {
+                                self.error("\"\": bad array subscript");
+                                continue;
+                            }
                             items.push((Some(pair[0].clone()), vec![pair.get(1).cloned().unwrap_or_default()], false));
                         }
                     }
@@ -3609,9 +3941,17 @@ impl Shell {
     fn with_temp_scope<F: FnOnce(&mut Shell) -> R>(&mut self, assigns: &[Assign], call: bool, f: F) -> R {
         let mut saved: Vec<(String, Option<Var>)> = Vec::with_capacity(assigns.len());
         for a in assigns {
+            if a.index.is_some() {
+                self.error(format!("`{}[{}]': not a valid identifier", a.name, a.index.as_ref().map(super::print::word).unwrap_or_default()));
+                continue;
+            }
             // (Through a nameref it is that variable which comes back.)
             let name = self.ref_target(&a.name).filter(|t| !t.contains('[')).unwrap_or_else(|| a.name.clone());
             let old = self.vars.get(&name).cloned();
+            // A reference without a variable is an ordinary one meanwhile.
+            if old.as_ref().is_some_and(|v| v.nameref && v.value.is_none()) {
+                Arc::make_mut(&mut self.vars).insert(name.clone(), Var::none());
+            }
             saved.push((name, old));
             let r = match &a.value {
                 // bash passes an array literal as its text: B=(b b) cmd
@@ -3728,10 +4068,11 @@ impl Shell {
     pub fn call_function(&mut self, name: &str, body: &Arc<Node>, argv: &[String]) -> R {
         // FUNCNEST as in bash; without it 4000 (bash has no limit and
         // crashes).
-        let limit = self.get("FUNCNEST").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(4000);
+        let own = self.get("FUNCNEST").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0);
+        let limit = own.unwrap_or(4000);
         if self.func_depth >= limit {
             self.error(format!("{name}: maximum function nesting level exceeded ({limit})"));
-            return Err(Ctl::Error(1));
+            return Err(if own.is_some() { self.discard_err() } else { Ctl::Error(1) });
         }
         let call_line = self.lineno;
         let saved_pos = std::mem::replace(&mut self.positional, argv[1..].to_vec());
@@ -4421,7 +4762,12 @@ pub fn flush_pending_io() {
 
 impl super::arith::ArithEnv for Shell {
     fn get_var(&mut self, name: &str, index: Option<&Index>) -> Option<String> {
-        let Some(index) = index else { return self.get(name) };
+        let Some(index) = index else {
+            return match self.ref_target(name) {
+                Some(t) if t.contains('[') => self.target_value(&t),
+                _ => self.get(name),
+            };
+        };
         let target = self.ref_target(name);
         match (self.vars.get(target.as_deref().unwrap_or(name)).and_then(|v| v.value.as_ref())?, index) {
             (_, Index::Key(k)) if k.is_empty() => {
@@ -4484,6 +4830,9 @@ impl super::arith::ArithEnv for Shell {
     }
     fn depth(&mut self) -> &mut u32 {
         &mut self.arith_depth
+    }
+    fn expand_once(&self) -> bool {
+        self.vars.get("\u{1}shopt_assoc_expand_once").is_some_and(|v| v.value.as_ref().and_then(|v| v.scalar()) == Some("1"))
     }
     fn nounset(&self) -> bool {
         self.opts.nounset

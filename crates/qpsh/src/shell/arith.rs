@@ -20,6 +20,10 @@ pub trait ArithEnv {
     fn is_assoc(&self, name: &str) -> bool;
     /// Expand the `$name` that is still in a subscript (`let 'n[$k]++'`).
     fn expand_index(&mut self, text: &str) -> Result<String, String>;
+    /// `shopt -s assoc_expand_once`: a key is as it stands.
+    fn expand_once(&self) -> bool {
+        false
+    }
     /// set -u: an unset variable is an error.
     fn nounset(&self) -> bool {
         false
@@ -239,8 +243,9 @@ fn lex<E: ArithEnv>(env: &E, s: &str) -> (Vec<Tok>, Vec<usize>) {
                     i = end + 1;
                 } else {
                     let text = &s[i + 1..end];
-                    let raw = text.contains(['$', '\'', '"', '\\']);
-                    if raw || env.is_assoc(name) {
+                    let assoc = env.is_assoc(name);
+                    let raw = text.contains(['$', '\'', '"', '\\']) && !(assoc && env.expand_once());
+                    if raw || assoc {
                         starts.push(i);
                         out.push(if raw { Tok::Raw(text.to_string()) } else { Tok::Key(text.to_string()) });
                         i = end + 1;

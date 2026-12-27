@@ -7,20 +7,21 @@ with failures are the same for both.
 The shell follows bash, measured five ways: the Oils
 project's spec tests, bash's own test suite, random scripts, bats-core's test
 suite (a large real bash program), and release configure scripts. The scripts
-here run the suites. The first three were measured on 2026-12-26, the others on
-2026-12-21, all against bash 5.2.
+here run the suites. The first two were measured on 2026-12-27, random scripts on 2026-12-26, the
+others on 2026-12-21, all against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.7% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 87.7% (25 scripts pass) |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.3% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 91.1% (25 scripts pass) |
 | random scripts, `bench/fuzz.py shell` (8,000 of them) | same output and status as bash | — | 99.7% |
 | [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 468 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |
 
 For scale: bash itself matches what the Oils spec files expect of bash in
-92.3% of the cases, so the spec files aren't an exact description of bash.
-The comparison here is with what bash 5.2.26 actually printed.
+93.9% of the cases, so the spec files aren't an exact description of bash.
+The comparison here is with what bash 5.2.26 actually printed. That was recorded anew on
+2026-12-27: with it, qpsh 0.2.2 has 86.2%, not the 86.7% that stood here before.
 
 bats was run per file with a 180 s limit, with one local change to a
 scratch copy: its absolute-path checks also accept `C:/` (`[[ $p == /* ]]`
@@ -49,7 +50,7 @@ Both set the build triple to `x86_64-w64-mingw32` through a `config.site`
 
 ## What still differs
 
-Of the 322 Oils cases that differ from bash:
+Of the Oils cases that differ from bash (332; counted when there were 322):
 
 * 101 are interactive features: prompt escapes, completion, `fc`, history,
   `bind`, startup files.
@@ -65,10 +66,9 @@ Of bash's own test suite, what is missing is mostly in a few scripts:
 | script | lines that differ | why |
 |---|---|---|
 | `intl` | 906 | locales such as `zh_HK.big5hkscs`, and strings that are no UTF-8 |
-| `nameref` | 750 | about half are warnings about references to themselves; references as loop variables and to array elements that don't exist |
 | `history`, `histexpand` | 530 | `set -o history` in scripts |
-| `varenv` | 390 | `set -k`, and the list of all variables, which is another on Windows |
-| `globstar` | 240 | which of the folders that `**` finds end in `/` |
+| `globstar` | 240 | `**/a/**`: some folders are there twice, once with a `/` at the end (bash lists some names several times) |
+| `dbg-support` | 240 | `shopt -s extdebug`, `BASH_ARGV` |
 | `builtins`, `dirstack`, `type` | 350 | paths such as `/usr`, `/bin/sh` |
 | `complete`, `jobs`, `shopt` | 170 | interactive features and job control |
 
@@ -183,6 +183,16 @@ few variables, arrays and files, and runs each in bash there and in qpsh here.
 
    Record `bash.json` the same way with bash on Linux (helpers built with
    gcc) to compare.
+
+4. To work on the differences, `scripts.py` runs each of the 471 scripts in there on its own. Once with
+   bash on Linux, then as often as needed (half a minute) with qpsh:
+
+   ```sh
+   python3 conformance/scripts.py record /usr/bin/bash /path/to/bash-5.2/tests ref       # on Linux
+   python -I conformance/scripts.py record C:/path/to/bash.exe C:/path/to/bash-5.2/tests got
+   python -I conformance/scripts.py compare ref got            # which ones, by the number of lines
+   python -I conformance/scripts.py compare ref got -v nameref15
+   ```
 
 ### bats-core
 
