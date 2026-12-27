@@ -276,6 +276,93 @@ fn console_after_first_one_leaves_or_is_killed() {
 }
 
 /// What an argument of a batch file holds is never a command, nor replaced.
+/// libtool's function that makes a path absolute, in short: it takes a component off the
+/// front as long as there is one. With C:/x it never ended (every link with -bindir).
+#[test]
+fn libtool_and_drives() {
+    let d = tmp("libtool");
+    let script = r#"
+func_normal_abspath () {
+    func_normal_abspath_result=
+    func_normal_abspath_tpath=$1
+    case $func_normal_abspath_tpath in /*) ;; *) func_normal_abspath_tpath=`pwd`/$func_normal_abspath_tpath ;; esac
+    n=0
+    while test -n "$func_normal_abspath_tpath" && test $n -lt 50; do
+        n=$((n + 1))
+        part=`echo "$func_normal_abspath_tpath" | sed 's|^/*\([^/]*\).*$|\1|'`
+        func_normal_abspath_tpath=`echo "$func_normal_abspath_tpath" | sed 's|^/[^/]*||'`
+        test -z "$part" || func_normal_abspath_result="$func_normal_abspath_result/$part"
+    done
+}
+for p in C:/a/b/ 'd:\x\y' /usr/lib; do func_normal_abspath "$p"; echo "$func_normal_abspath_result"; done
+func_normal_abspath sub/x; test "$func_normal_abspath_result" = "$PWD/sub/x" && echo same
+"#;
+    assert_eq!(qpsh(script, &d).0, "C:/a/b\nd:/x/y\n/usr/lib\nsame\n");
+}
+
+/// sed, grep and awk take CR LF for a line end, as MSYS2's do, unless a pattern or an
+/// option asks for the CR; the other tools keep it.
+#[test]
+fn crlf_is_a_line_end() {
+    let d = tmp("crlf");
+    std::fs::write(d.join("c.txt"), "one\r\ntwo\r\n").unwrap();
+    std::fs::write(d.join("mixed.txt"), "one\r\ntwo\n").unwrap();
+    std::fs::write(d.join("bin"), "\0one\r\ntwo\r\n").unwrap();
+    std::fs::write(d.join("s.sed"), "s/one$/1/\r\ns/two$/2/\r\n").unwrap();
+    let show = |script: &str| qpsh(script, &d).0.replace('\r', "~").replace('\n', "|");
+    // (`qpsh` above makes CR LF an LF, so the output goes through tr.)
+    for (script, want) in [
+        ("sed 's/e$/E/' c.txt | tr '\\r' '~'", "onE|two|"),
+        ("sed 's/e$/E/' < c.txt | tr '\\r' '~'", "onE|two|"),
+        ("sed -f s.sed c.txt | tr '\\r' '~'", "1|2|"),
+        ("echo x | sed 'r c.txt' | tr '\\r' '~'", "x|one|two|"),
+        ("sed -b 's/e$/E/' c.txt | tr '\\r' '~'", "one~|two~|"),
+        ("sed 's/\\r$/!/' c.txt | tr '\\r' '~'", "one!|two!|"),
+        ("sed 's/$/\\r/' c.txt | tr '\\r' '~'", "one~|two~|"),
+        ("sed 's/one/1/' bin | tr '\\r\\0' '~0'", "01~|two~|"),
+        ("grep 'e$' c.txt | tr '\\r' '~'", "one|"),
+        ("grep -c $'\\r' c.txt", "2|"),
+        ("grep -cP '\\r$' c.txt", "2|"),
+        ("grep -U one c.txt | tr '\\r' '~'", "one~|"),
+        ("grep -b two c.txt | tr '\\r' '~'", "5:two~|"),
+        ("awk '{print length}' c.txt", "3|3|"),
+        ("cat c.txt | awk '/e$/' | tr '\\r' '~'", "one|"),
+        ("awk -v BINMODE=3 '{print length}' c.txt", "4|4|"),
+        ("awk '/\\r$/{n++} END{print n}' c.txt", "2|"),
+        ("awk -v 'RS=\\r\\n' '{print length}' c.txt", "3|3|"),
+        ("awk '{sub(\"\\r\", \"!\")} 1' c.txt", "one!|two!|"),
+        ("awk -v 'ORS=\\r\\n' 1 c.txt | tr '\\r' '~'", "one~|two~|"),
+        ("QPSH_KEEPCR=1 awk '{print length}' c.txt", "4|4|"),
+        ("cut -c1- c.txt | tr '\\r' '~'", "one~|two~|"),
+        // Edited files keep the line ends they have.
+        ("cp c.txt e.txt; sed -i 's/e$/E/; $a end' e.txt; tr '\\r' '~' < e.txt", "onE~|two~|end~|"),
+        ("cp c.txt e.txt; sed -i 's/\\r$//' e.txt; tr '\\r' '~' < e.txt", "one|two|"),
+        ("cp mixed.txt e.txt; sed -i 's/e$/E/' e.txt; tr '\\r' '~' < e.txt", "onE|two|"),
+    ] {
+        assert_eq!(show(script), want, "{script}");
+    }
+}
+
+/// What a batch file such as vcvars64.bat sets is taken over, and nothing else changes:
+/// configure exports a variable that is a newline, and lost it when Visual Studio's
+/// environment was loaded while it ran.
+#[test]
+fn environment_of_batch_files() {
+    let d = tmp("batenv");
+    std::fs::write(d.join("set.bat"), "@set NEW=from the batch file\r\n@set CHANGED=after\r\n@set GONE=\r\n").unwrap();
+    let script = r#"
+export nl=$'\n' two=$'a\nb=c' EMPTY= CHANGED=before GONE=x KEPT='a=b "c" %d%'
+f() { local x=1; echo "f $x"; }; export -f f
+for i in cached not; do
+    (batenv ./set.bat; echo "<$nl> <$two> <$EMPTY> <${EMPTY+set}> <$CHANGED> <${GONE-unset}> <$KEPT> <$NEW> <${b-unset}>"; sh -c 'f; echo "<$nl>"')
+done
+"#;
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", script]).current_dir(&d).env("LOCALAPPDATA", d.join("cache")).output().unwrap();
+    let once = "<\n> <a\nb=c> <> <set> <after> <unset> <a=b \"c\" %d%> <from the batch file> <unset>\nf 1\n<\n>\n";
+    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(got, format!("{once}{once}"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn arguments_of_batch_files() {
     let d = std::env::temp_dir().join("qpsh-winpaths-tests").join("batch");

@@ -5,9 +5,11 @@
 //! x86_64-w64-mingw32, MinGW-w64's own triple, through autoconf's site file
 //! ($CONFIG_SITE); qpsh does the same.
 
+use crate::shell::ast::Node;
 use crate::shell::exec::Shell;
+use crate::shell::parser::Parser;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const SITE: &str = r#"# Defaults for autoconf's configure scripts, written by qpsh. Set CONFIG_SITE
 # to a file of your own to use that instead.
@@ -155,6 +157,40 @@ pub fn perl_env(script: &str, get: impl Fn(&str) -> Option<String>) -> Vec<(&'st
     [("PERL5OPT", slashes(get("PERL5OPT"))), ("ACLOCAL_PATH", macros)].into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
 }
 
+/// libtool's function that makes a path absolute knows only those that start with
+/// `/`: it puts the working directory before C:/x, which starts with a drive as well,
+/// and then takes "/NAME" off the front forever. So every link with -bindir hung.
+/// Its own function works on what comes after the drive.
+const NORMAL_ABSPATH: &str = r#"func_normal_abspath ()
+{
+    case $1 in
+      [A-Za-z]:[\\/]*) qpsh_path=${1//\\//} ;;
+      /*) qpsh_path=$1 ;;
+      *) qpsh_path=`pwd`/$1 ;;
+    esac
+    case $qpsh_path in
+      [A-Za-z]:*)
+        qpsh_func_normal_abspath "${qpsh_path#??}"
+        func_normal_abspath_result=${qpsh_path%"${qpsh_path#??}"}$func_normal_abspath_result ;;
+      *) qpsh_func_normal_abspath "$qpsh_path" ;;
+    esac
+}
+"#;
+
+/// What to define instead when a script defines the function `name`: the new body, and
+/// the name for the script's own, which is `body`.
+pub fn instead_of(name: &str, body: &Node) -> Option<(Arc<Node>, &'static str)> {
+    static BODY: OnceLock<Option<Arc<Node>>> = OnceLock::new();
+    if name != "func_normal_abspath" || !crate::shell::print::function(name, body).contains("func_normal_abspath_tpath") {
+        return None;
+    }
+    let body = BODY.get_or_init(|| match Parser::new(NORMAL_ABSPATH, 1).parse_next() {
+        Ok(Some(Node::FuncDef { body, .. })) => Some(body),
+        _ => None,
+    });
+    Some((body.clone()?, "qpsh_func_normal_abspath"))
+}
+
 /// Before `sh` runs the script `src` from the file `name`.
 pub fn prepare(sh: &mut Shell, name: &str, src: &str) {
     // libtoolize looks for a file called m4 in $PATH.
@@ -173,6 +209,16 @@ pub fn prepare(sh: &mut Shell, name: &str, src: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libtool_paths() {
+        let instead = |src: &str| match Parser::new(src, 1).parse_next() {
+            Ok(Some(Node::FuncDef { name, body, .. })) => instead_of(&name, &body).is_some(),
+            _ => panic!("{src}"),
+        };
+        assert!(instead("func_normal_abspath () { func_normal_abspath_tpath=$1; }"));
+        assert!(!instead("func_normal_abspath () { echo; }") && !instead("f () { func_normal_abspath_tpath=$1; }"));
+    }
 
     #[test]
     fn autotools_perl() {

@@ -81,6 +81,8 @@ impl Colors {
 }
 
 struct Opts {
+    /// CR LF is a line end.
+    text: bool,
     invert: bool,
     count: bool,
     list: bool,
@@ -553,18 +555,19 @@ fn grep_input(
     if o.max_count == Some(0) {
         return Ok(FileRes::default());
     }
+    let mut text = qcore::crlf::TextInput::new(o.text);
     let mut filled = 0usize; // bytes in buf
     let mut start = 0usize; // first unprocessed byte
     let mut first = true;
     let mut eof = false;
     loop {
         // Fill.
-        if filled == buf.len() {
+        if filled + 2 > buf.len() {
             let n = buf.len() * 2;
             buf.resize(n, 0);
         }
         let n = loop {
-            match rdr.read(&mut buf[filled..]) {
+            match text.read(&mut buf[filled..], |d| rdr.read(d)) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -1012,6 +1015,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut context: Option<usize> = None;
     let mut color_mode = "never".to_string();
     let mut o = Opts {
+        text: true,
         invert: false,
         count: false,
         list: false,
@@ -1204,7 +1208,8 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
                     color_mode = if v.is_empty() { "auto".to_string() } else { v };
                 }
                 "line-buffered" => o.flush = true,
-                "binary" | "unix-byte-offsets" => {}
+                "binary" => o.text = false,
+                "unix-byte-offsets" => {}
                 "directories" => {
                     o.dirs = match v.as_str() {
                         "read" => Dirs::Read,
@@ -1324,7 +1329,8 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
                         o.deref = true;
                     }
                     b'T' => o.initial_tab = true,
-                    b'U' | b'u' => {}
+                    b'U' => o.text = false,
+                    b'u' => {}
                     b'V' => {
                         let _ = writeln!(ctx.stdout, "grep (qpsh qtext) 3.11");
                         return 0;
@@ -1370,6 +1376,8 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
         let p = operands.remove(0);
         split_patterns(p.as_bytes(), &mut pats);
     }
+    // Offsets are those of the file, and a pattern with a CR is to find it.
+    o.text &= !o.byte_offset && !pats.iter().any(|p| p.contains(&b'\r') || perl && qcore::crlf::asks_for_cr(p)) && !qcore::crlf::keep_cr(|k| ctx.var(k).map(|v| v.to_string()));
     o.after = after.or(context).unwrap_or(0);
     o.before = before.or(context).unwrap_or(0);
     o.context_on = after.is_some() || before.is_some() || context.is_some();

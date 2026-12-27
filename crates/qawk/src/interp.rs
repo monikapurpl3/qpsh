@@ -75,6 +75,8 @@ pub struct Interp<'p, 'c, 'a> {
     pub streams: Vec<OutStream>,
     pub inputs: Vec<(Vec<u8>, Reader)>,
     pub stdin_rd: Reader,
+    /// `-v BINMODE=3` or so, which the program needn't mention.
+    binmode: bool,
     pub main_cur: MainCur,
     pub argi: usize,
     pub used_file: bool,
@@ -218,7 +220,8 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
             out_max,
             streams: Vec::new(),
             inputs: Vec::new(),
-            stdin_rd: Reader::new(Src::Stdin),
+            stdin_rd: Reader::new(Src::Stdin, true),
+            binmode: false,
             main_cur: MainCur::None,
             argi: 1,
             used_file: false,
@@ -673,7 +676,20 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
     }
 
     /// Assign `name=value` from the command line / -v.
+    /// Whether input that is opened now has CR LF for a line end: not if the program
+    /// looks for a CR itself, or gawk's BINMODE is set.
+    fn text_input(&self) -> bool {
+        let binmode = || {
+            let v = self.prog.global_names.iter().position(|n| n == "BINMODE").map(|i| &self.g[i]);
+            v.is_some_and(|v| v.to_num() as i64 & 1 == 1 || v.to_str(&self.convfmt).contains(&b'r'))
+        };
+        !(self.prog.wants_cr || self.binmode || self.g[RS as usize].to_str(&self.convfmt).contains(&b'\r') || binmode() || qcore::crlf::keep_cr(|k| self.ctx.var(k).map(|v| v.to_string())))
+    }
+
     pub fn cmdline_assign(&mut self, name: &str, val: &[u8]) -> R<()> {
+        if name == "BINMODE" {
+            self.binmode = matches!(val, b"1" | b"3" | b"r" | b"rw" | b"wr");
+        }
         if self.name_slots.is_none() {
             let m = self.prog.global_names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
             self.name_slots = Some(m);
@@ -1323,6 +1339,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
             if self.argi >= argc {
                 if !self.used_file {
                     self.used_file = true;
+                    self.stdin_rd.set_text(self.text_input());
                     self.main_cur = MainCur::Stdin;
                     self.g[FNR as usize] = Value::Num(0.0);
                     return Ok(true);
@@ -1349,12 +1366,13 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
             self.g[FNR as usize] = Value::Num(0.0);
             let name = String::from_utf8_lossy(&arg).into_owned();
             if name == "-" || name == "/dev/stdin" {
+                self.stdin_rd.set_text(self.text_input());
                 self.main_cur = MainCur::Stdin;
                 return Ok(true);
             }
             match self.open_file(&name) {
                 Ok(f) => {
-                    self.main_cur = MainCur::File(Reader::new(Src::File(f)));
+                    self.main_cur = MainCur::File(Reader::new(Src::File(f), self.text_input()));
                     return Ok(true);
                 }
                 Err(e) => {
@@ -1436,6 +1454,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
 
     fn input_ref(&mut self, name: &[u8], cmd: bool) -> R<Option<InRef>> {
         if !cmd && (name == b"-" || name == b"/dev/stdin") {
+            self.stdin_rd.set_text(self.text_input());
             return Ok(Some(InRef::Stdin));
         }
         if let Some(i) = self.inputs.iter().position(|(n, _)| n == name) {
@@ -1459,7 +1478,7 @@ impl<'p, 'c, 'a> Interp<'p, 'c, 'a> {
                 Err(_) => return Ok(None),
             }
         };
-        self.inputs.push((name.to_vec(), Reader::new(src)));
+        self.inputs.push((name.to_vec(), Reader::new(src, self.text_input())));
         Ok(Some(InRef::Idx(self.inputs.len() - 1)))
     }
 

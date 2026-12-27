@@ -2601,3 +2601,388 @@ make: Target 'g' not remade because of errors.
 :
 e
 [exit 0]
+
+
+
+=== second-expansion-in-pattern-rules
+cmd: sh run.sh
+--- run.sh
+make -s all; make -s odd; make -s -k order; make -s fallback; make -s peers; make -s explicit
+--- Makefile
+.SECONDEXPANSION:
+all: app lib.dll obj/sub/a.o obj/b.o
+LINKS := .link
+EXE_app := .exe
+dep = cache/$1$(FLAGS)
+$(LINKS)/% : $$(call dep,$$*)$$(EXE_$$*)
+> @echo ln $< $*$(EXE_$*)
+cache/% :
+> @echo build $@ for $*
+.PRECIOUS: cache/%
+.PHONY: app lib.dll all
+app : $(LINKS)/app
+app : FLAGS := -m32
+lib.dll : $(LINKS)/lib.dll
+# The usual one: make the folder first.
+obj/%.o: %.c | $$(@D)/.dir
+> @echo compile $< to $@, order-only $|
+%/.dir:
+> @mkdir -p $(@D); echo folder $(@D)
+%.c: ; @echo source $@
+# Folders, several words, % in functions, automatic variables.
+.PHONY: odd order fallback peers explicit
+odd: d/e/x.q d/e/y.r z.s t.u x/1.m
+%.q: $$*.q1 %.q2 $$(*F).q3 a$$(X)b fix.q4 $$(@F).q5
+> @echo $@: $^ stem $*
+%.r: $$(addsuffix .r1,% two) %$$(X)%.r3 $$(dir %)j.r1
+> @echo $@: $^
+%.s: $$(foreach i,1 2 3,$$*$$i.s1) $$(EMPTY) $$(if $$<,has,no).s2
+> @echo $@: $^
+z.s: extra.s2
+t.u: more.v
+%.u: $$^.u1 $$+.u2 last.u3
+> @echo $@: $^
+x/%.m: $$(dir $$@)%.s1 %.s2 $$(addprefix y/,%).s1
+> @echo $@: $^ stem $*
+explicit: $$(OO) e.w1
+> @echo $@: $^ / $|
+%.q1 %.q2 %.q3 %.q4 %.q5 %.r1 %.r2 %.r3 %.s1 %.s2 %.u1 %.u2 %.u3: ; @:
+more.v: ; @:
+aXb ab: ; @:
+order: o.w
+.PRECIOUS: o.w1 e.w1
+mentioned: o.w1 g.x1 e.w1 sub/a.c b.c
+%.w: %.w1 $$(OO)
+> @echo $@: $^ / $|
+OO = n.w1 | m.w1 k.w1
+%.w1: ; @echo $@
+fallback: f.x g.x
+%.x: $$(HAVE_$$*)
+> @echo first rule: $@ from $<
+%.x: %.x1
+> @echo second rule: $@ from $<
+HAVE_f = here.x1
+HAVE_g = not.there
+here.x1 g.x1: ; @echo $@
+peers: p.y1
+%.y1 %.y2: $$*.y3 $$(@F).y3
+> @echo $@: $^
+%.y3: ; @echo $@
+--- expect
+build cache/app-m32.exe for app-m32.exe
+ln cache/app-m32.exe app.exe
+build cache/lib.dll for lib.dll
+ln cache/lib.dll lib.dll
+source sub/a.c
+folder obj/sub
+compile sub/a.c to obj/sub/a.o, order-only obj/sub/.dir
+source b.c
+folder obj
+compile b.c to obj/b.o, order-only obj/.dir
+d/e/x.q: d/e/x.q1 d/e/x.q2 x.q3 ab fix.q4 x.q.q5 stem d/e/x
+d/e/y.r: d/e/y.r1 d/e/two.r1 d/e/y%.r3 d/e/j.r1
+z.s: z1.s1 z2.s1 z3.s1 has.s2 extra.s2
+t.u: more.v.u1 more.v.u2 last.u3 more.v
+x/1.m: x/1.s1 1.s2 y/1.s1 stem 1
+o.w1
+n.w1
+m.w1
+k.w1
+o.w: o.w1 n.w1 / m.w1 k.w1
+here.x1
+first rule: f.x from here.x1
+g.x1
+second rule: g.x from g.x1
+p.y3
+p.y1.y3
+p.y1: p.y3 p.y1.y3
+n.w1
+m.w1
+k.w1
+e.w1
+explicit: n.w1 / m.w1 k.w1 e.w1
+[exit 0]
+
+
+
+=== second-expansion-only-after-it-is-asked-for
+cmd: make -k
+--- Makefile
+all: a.o b.p
+Makefile: ;
+%.o: $$*.c
+> @echo $@: $^
+.SECONDEXPANSION:
+%.p: $$*.c $$(basename $$@)2.c
+> @echo $@: $^
+.PHONY: all
+%.c: ; @:
+--- expect
+a.o: .c
+b.p: b.c b2.c
+[exit 0]
+
+
+
+=== how-MAKEFLAGS-looks
+cmd: sh ./run.sh
+--- run.sh
+for o in '' -k -kr -s --no-print-directory '-I x -k' -w --warn-undefined-variables 'X=1' '-k X=1' -R; do make $o 2>&1; done | sed 's/directory .*/directory/'
+--- Makefile
+all: ; @echo '<$(MAKEFLAGS)> <$(MFLAGS)> <$(findstring n,$(firstword -$(MAKEFLAGS)))>' "<$$MAKEFLAGS> <$$MFLAGS>"
+--- expect
+<> <> <> <> <>
+<k> <-k> <> <k> <-k>
+<kr> <-kr> <> <kr> <-kr>
+<s> <-s> <> <s> <-s>
+< --no-print-directory> <--no-print-directory> <> < --no-print-directory> <--no-print-directory>
+<k -Ix> <-k -Ix> <> <k -Ix> <-k -Ix>
+make: Entering directory
+<w> <-w> <> <w> <-w>
+make: Leaving directory
+< --warn-undefined-variables> <--warn-undefined-variables> <> < --warn-undefined-variables> <--warn-undefined-variables>
+< -- X=1> <> <> < -- X=1> <>
+<k -- X=1> <-k> <> <k -- X=1> <-k>
+<rR> <-rR> <> <rR> <-rR>
+[exit 0]
+
+
+
+=== options-in-MAKEFLAGS-of-the-makefile
+cmd: sh ./run.sh
+--- run.sh
+for f in k s n i r vars j d w v; do echo "== $f"; make --no-print-directory -f $f.mk 2>&1; echo "status $?"; done
+echo "== empty"; make --no-print-directory -k -f empty.mk 2>&1
+echo "== sub"; make -f sub.mk 2>&1
+echo "== -I"; make -f inc.mk 2>&1; make -I nowhere -I conf --include-dir=conf2 -f inc.mk 2>&1; make -f inc2.mk 2>&1
+echo '== -C'; for o in '' -w --no-print-directory; do make $o -C conf here nothing 2>&1; make $o -C conf nothing 2>&1; done | sed 's/directory .*/directory/'
+echo '== with a variable'; make --no-print-directory -f k.mk X=1 2>&1
+--- k.mk
+MAKEFLAGS += -k
+.PHONY: all bad good
+all: bad good
+k.mk: ;
+bad: ; @false
+good: ; @echo 'good $(MAKEFLAGS)'
+--- s.mk
+MAKEFLAGS += --silent
+all: ; echo quiet
+s.mk: ;
+--- n.mk
+MAKEFLAGS += -n
+all: ; echo not run
+n.mk: ;
+--- i.mk
+MAKEFLAGS += -i
+all: one ; @echo all
+one: ; @false
+i.mk: ;
+--- r.mk
+MAKEFLAGS += --no-builtin-rules
+all: ; @echo '<$(CC)> <$(SUFFIXES)> <$(.SUFFIXES)>'; $(MAKE) -f r.mk prog.o
+r.mk: ;
+--- vars.mk
+MAKEFLAGS += -rR
+$(info $(origin CC) $(origin RM))
+all: ; @echo '$(origin CC) $(origin RM)'
+vars.mk: ;
+--- prog.c
+int x;
+--- j.mk
+MAKEFLAGS += -j3
+all: a b
+a: ; @i=0; until test -f b.done || test $$i = 30; do sleep 0.1; i=$$((i+1)); done; test -f b.done && echo at the same time
+b: ; @touch b.done
+j.mk: ;
+--- d.mk
+MAKEFLAGS += --warn-undefined-variables
+all: ; @echo "<$(NOTHING)>"
+d.mk: ;
+--- w.mk
+MAKEFLAGS := $(MAKEFLAGS) -k
+all: bad good ;
+bad: ; @false
+good: ; @echo 'still $(firstword $(MAKEFLAGS))'
+w.mk: ;
+--- empty.mk
+MAKEFLAGS =
+.PHONY: all bad good
+all: bad good
+bad: ; @false
+good: ; @echo 'good <$(MAKEFLAGS)>'
+empty.mk: ;
+--- sub.mk
+MAKEFLAGS += --no-print-directory
+all: ; @$(MAKE) -f sub.mk inner
+inner: ; @echo inner
+sub.mk: ;
+--- inc.mk
+-include some.mk
+all: ; @echo 'some: $(SOME) more: $(MORE) $(MAKEFILE_LIST)'
+inc.mk: ;
+--- inc2.mk
+MAKEFLAGS += -I conf --include-dir conf2
+include some.mk
+all: ; @echo 'some: $(SOME) more: $(MORE) $(MAKEFILE_LIST) <$(MAKEFLAGS)>'
+inc2.mk: ;
+--- conf/some.mk
+SOME = conf
+include more.mk
+--- conf/Makefile
+MAKEFLAGS += --no-print-directory
+here: ; @echo here
+nothing: ; @:
+--- v.mk
+MAKEFLAGS += V=1 -k
+V = 2
+all: ; @echo 'V=$(V) $(origin V) <$(MAKEFLAGS)>'
+v.mk: ;
+--- conf2/more.mk
+MORE = conf2
+--- expect
+== k
+make: *** [k.mk:5: bad] Error 1
+good k --no-print-directory
+make: Target 'all' not remade because of errors.
+status 2
+== s
+quiet
+status 0
+== n
+echo not run
+status 0
+== i
+make: [i.mk:3: one] Error 1 (ignored)
+all
+status 0
+== r
+<cc> <> <>
+make[1]: *** No rule to make target 'prog.o'.  Stop.
+make: *** [r.mk:2: all] Error 2
+status 2
+== vars
+default default
+undefined undefined
+status 0
+== j
+at the same time
+status 0
+== d
+d.mk:2: warning: undefined variable 'NOTHING'
+<>
+status 0
+== w
+make: *** [w.mk:3: bad] Error 1
+still k
+make: Target 'all' not remade because of errors.
+status 2
+== v
+V=2 file <k --no-print-directory>
+status 0
+== empty
+make: *** [empty.mk:4: bad] Error 1
+good <k --no-print-directory>
+make: Target 'all' not remade because of errors.
+== sub
+inner
+== -I
+some:  more:  inc.mk
+some: conf more: conf2 inc.mk conf/some.mk conf2/more.mk
+some: conf more: conf2 inc2.mk conf/some.mk conf2/more.mk < -Iconf -Iconf2>
+== -C
+here
+make: Entering directory
+here
+make: Leaving directory
+here
+== with a variable
+make: *** [k.mk:5: bad] Error 1
+good k --no-print-directory -- X=1
+make: Target 'all' not remade because of errors.
+[exit 2]
+
+
+
+=== less-common-features
+cmd: sh ./run.sh
+--- run.sh
+mkdir libdir; touch libdir/libmine.a here.lib
+make -k 2>&1; make wait -j4; make -k failing -j4 2>&1; make -s kept.z; ls *.y; make -s goal2 -f goal.mk; make -s -f goal.mk; make -f posix.mk 2>&1
+make -s -f extra.mk; sleep 1; touch tool; make -s -f extra.mk; make -s -f extra.mk
+--- Makefile
+all: libs privates vars defs
+# -lNAME
+libs: -lmine -lhere ; @echo 'lib: $^'
+vpath %.a libdir
+# private
+privates: private P = mine
+privates: P2 = theirs
+privates: priv2 ; @echo 'P=$(P) P2=$(P2) G=$(G)'
+priv2: ; @echo 'P=$(P) P2=$(P2)'
+private G = global
+$(info G=$(G))
+MYVAR1 = a
+MYVAR2 := b
+vars: ; @echo '$(filter MYVAR%,$(.VARIABLES)) $(.DEFAULT_GOAL) $(filter archives extra-prereqs,$(.FEATURES))'
+defs: ; @echo '$(.LIBPATTERNS)'
+# .WAIT: what comes before is finished before anything after it starts.
+wait: slow quick .WAIT late.o ; @echo '$@: $^'
+slow: ; @sleep 0.3; echo slow
+quick: ; @echo quick
+late.o: late.c ; @echo $@
+late.c: ; @echo $@
+failing: bad .WAIT good ; @echo never
+bad: ; @sleep 0.2; false
+good: ; @echo good
+.PHONY: wait slow quick late.o late.c failing bad good
+# An intermediate file that is kept.
+%.z: %.y ; @cp $< $@
+%.y: %.x ; @cp $< $@
+.NOTINTERMEDIATE: %.y
+--- kept.x
+x
+--- goal.mk
+goal1: ; @echo 1
+$(info $(.DEFAULT_GOAL))
+.DEFAULT_GOAL :=
+goal2: ; @echo 2
+$(info $(.DEFAULT_GOAL))
+--- posix.mk
+.POSIX:
+all: ; @false; echo after
+--- extra.mk
+out: .EXTRA_PREREQS = tool | lib
+out: in ; @echo 'out from $^ ($?)'; touch $@
+in tool lib: ; @echo $@; touch $@
+--- expect
+G=global
+lib: libdir/libmine.a here.lib
+P= P2=theirs
+P=mine P2=theirs G=
+MYVAR1 MYVAR2 all extra-prereqs archives
+lib%.dll.a %.dll.a lib%.a %.lib lib%.dll %.dll
+G=global
+quick
+slow
+late.c
+late.o
+wait: slow quick late.o
+G=global
+make: *** [Makefile:23: bad] Error 1
+good
+make: Target 'failing' not remade because of errors.
+G=global
+kept.y
+goal1
+goal2
+2
+goal1
+goal2
+2
+make: *** [posix.mk:2: all] Error 1
+in
+tool
+lib
+out from in (in)
+out from in ()
+[exit 0]

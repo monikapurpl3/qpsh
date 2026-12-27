@@ -54,10 +54,16 @@ fn upper_env(env: &[(String, String)]) -> HashMap<String, (String, String)> {
     env.iter().map(|(k, v)| (k.to_ascii_uppercase(), (k.clone(), v.clone()))).collect()
 }
 
+/// What a batch file gets of the shell's environment: not the variables with several
+/// lines, which can't be read back from what `set` prints (configure exports one that is
+/// a newline, and would find it empty).
+fn batch_env(sh: &mut Shell) -> Vec<(String, String)> {
+    sh.native_env_pairs().iter().filter(|(_, v)| !v.contains(['\n', '\r'])).cloned().collect()
+}
+
 /// Run `bat args` through cmd and return the resulting full environment.
-fn run_bat(sh: &mut Shell, bat: &Path, args: &[String]) -> Result<Vec<(String, String)>, String> {
+fn run_bat(sh: &mut Shell, env: &[(String, String)], bat: &Path, args: &[String]) -> Result<Vec<(String, String)>, String> {
     let comspec = sh.get("ComSpec").or_else(|| sh.get("COMSPEC")).unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
-    let env = sh.native_env_pairs();
     let mut inner = String::new();
     inner.push_str("call \"");
     inner.push_str(&bat.to_string_lossy().replace('/', "\\"));
@@ -173,9 +179,11 @@ pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh:
         sh.error(format!("{}: No such file", qcore::display_path(bat)));
         return 1;
     }
-    let env = sh.native_env_pairs();
+    let env = batch_env(sh);
     let up = upper_env(&env);
     let mut h = fnv(bat.to_string_lossy().to_ascii_lowercase().as_bytes(), 0xcbf29ce484222325);
+    // (0.2.0's results could have variables of the script that ran then.)
+    h = fnv(b"2", h);
     h = fnv(&mtime(bat).to_le_bytes(), h);
     for a in args {
         h = fnv(a.as_bytes(), h);
@@ -216,7 +224,7 @@ pub fn import(sh: &mut Shell, bat: &Path, args: &[String], quiet: bool, refresh:
     if !quiet {
         let _ = writeln!(sh.stderr(), "qpsh: importing environment from {} (cached afterwards)", qcore::display_path(bat));
     }
-    let after = match run_bat(sh, bat, args) {
+    let after = match run_bat(sh, &env, bat, args) {
         Ok(a) => a,
         Err(e) => {
             sh.error(e);

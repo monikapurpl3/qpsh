@@ -250,6 +250,8 @@ pub struct Program {
     pub nranges: usize,
     pub uses_rt: bool,
     pub uses_procinfo: bool,
+    /// A pattern in it asks for a CR.
+    pub wants_cr: bool,
 }
 
 // Special variable slots (fixed).

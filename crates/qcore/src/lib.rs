@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub mod alloc;
 pub mod clipboard;
+pub mod crlf;
 pub mod deflate;
 pub mod glob;
 pub mod gzip;

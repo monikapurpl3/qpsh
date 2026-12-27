@@ -2,6 +2,7 @@
 
 use crate::common::{open_file, parse_num, resolve, resolve_long, Arg, OUTBUF};
 use qcore::{Ctx, Dev};
+use qcore::crlf::TextInput;
 use qregex::bytes::memchr;
 use qregex::{Config, Regex, Syntax};
 use std::collections::HashMap;
@@ -124,6 +125,8 @@ struct Prog {
     regexes: Vec<Regex>,
     wfiles: Vec<String>,
     quiet_hash: bool,
+    /// It looks for a CR, or shows one: lines keep theirs.
+    wants_cr: bool,
 }
 
 const END: usize = usize::MAX;
@@ -143,6 +146,7 @@ struct Parser<'a> {
     blocks: Vec<usize>,
     labels: HashMap<String, usize>,
     jumps: Vec<(usize, String)>,
+    wants_cr: bool,
 }
 
 type PResult<T> = Result<T, String>;
@@ -312,6 +316,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         let pat = Self::convert_regex(raw);
+        self.wants_cr |= pat.contains(&b'\r');
         let cfg = Config {
             syntax: if self.ext { Syntax::Extended } else { Syntax::Basic },
             icase,
@@ -556,6 +561,7 @@ impl Parser<'_> {
             Ok(v) => unesc(v),
             Err(_) => return self.err("unterminated `y' command"),
         };
+        self.wants_cr |= a.contains(&b'\r');
         let b = match self.delimited(delim, false) {
             Ok(v) => unesc(v),
             Err(_) => return self.err("unterminated `y' command"),
@@ -784,6 +790,8 @@ impl Parser<'_> {
                 b'h' => K::Hold,
                 b'H' => K::HoldAppend,
                 b'l' => {
+                    // (It is there to show what a line has in it.)
+                    self.wants_cr = true;
                     self.skip_ws();
                     K::List(self.number().map(|n| n as usize))
                 }
@@ -856,9 +864,10 @@ fn compile(script: &[u8], ext: bool, delim: u8) -> PResult<Prog> {
         blocks: Vec::new(),
         labels: HashMap::new(),
         jumps: Vec::new(),
+        wants_cr: false,
     };
     p.parse()?;
-    Ok(Prog { cmds: p.cmds, regexes: p.regexes, wfiles: p.wfiles, quiet_hash })
+    Ok(Prog { cmds: p.cmds, regexes: p.regexes, wfiles: p.wfiles, quiet_hash, wants_cr: p.wants_cr })
 }
 
 // ---------------------------------------------------------------------------
@@ -870,11 +879,12 @@ struct LineReader {
     pos: usize,
     len: usize,
     eof: bool,
+    text: TextInput,
 }
 
 impl LineReader {
-    fn new(f: Option<File>) -> LineReader {
-        LineReader { f, buf: vec![0; OUTBUF], pos: 0, len: 0, eof: false }
+    fn new(f: Option<File>, text: bool) -> LineReader {
+        LineReader { f, buf: vec![0; OUTBUF], pos: 0, len: 0, eof: false, text: TextInput::new(text) }
     }
 
     /// Read one line (without delimiter) into `out`; Some(chomped) or None at EOF.
@@ -898,8 +908,8 @@ impl LineReader {
             }
             let n = loop {
                 let r = match &mut self.f {
-                    Some(f) => f.read(&mut self.buf),
-                    None => stdin.read(&mut self.buf),
+                    Some(f) => self.text.read(&mut self.buf, |d| f.read(d)),
+                    None => self.text.read(&mut self.buf, |d| stdin.read(d)),
                 };
                 match r {
                     Ok(n) => break n,
@@ -927,6 +937,8 @@ struct Input {
     errors: bool,
     cwd: PathBuf,
     spare: Vec<u8>,
+    /// CR LF is a line end.
+    text: bool,
 }
 
 impl Input {
@@ -935,7 +947,7 @@ impl Input {
             let name = self.files[self.idx].clone();
             self.idx += 1;
             if name == "-" || matches!(qcore::special_dev(&name), Some(Dev::Stdin)) {
-                self.cur = Some(LineReader::new(None));
+                self.cur = Some(LineReader::new(None, self.text));
                 self.cur_file = self.idx - 1;
                 return true;
             }
@@ -950,7 +962,7 @@ impl Input {
             }
             match open_file(&self.cwd, &name) {
                 Ok(f) => {
-                    self.cur = Some(LineReader::new(Some(f)));
+                    self.cur = Some(LineReader::new(Some(f), self.text));
                     self.cur_file = self.idx - 1;
                     return true;
                 }
@@ -1002,11 +1014,72 @@ impl Input {
 // ---------------------------------------------------------------------------
 // Output
 
+/// The new contents of a file that `-i` edits.
+struct Edited {
+    f: File,
+    /// Its lines end in CR LF.
+    crlf: bool,
+    /// The last byte was a CR.
+    cr: bool,
+    out: Vec<u8>,
+}
+
+impl Write for Edited {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if !self.crlf {
+            return self.f.write(data);
+        }
+        self.out.clear();
+        let mut rest = data;
+        while let Some(k) = memchr(b'\n', rest) {
+            self.out.extend_from_slice(&rest[..k]);
+            if k > 0 && rest[k - 1] != b'\r' || k == 0 && !self.cr {
+                self.out.push(b'\r');
+            }
+            self.out.push(b'\n');
+            self.cr = false;
+            rest = &rest[k + 1..];
+        }
+        self.out.extend_from_slice(rest);
+        if let Some(&c) = rest.last() {
+            self.cr = c == b'\r';
+        }
+        self.f.write_all(&self.out)?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.f.flush()
+    }
+}
+
+/// Whether every line of the file ends in CR LF. (For the others that is known after
+/// the first one.)
+fn all_crlf(path: &std::path::Path) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let (mut buf, mut cr, mut any) = (vec![0; OUTBUF], false, false);
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) | Err(_) => return any,
+            Ok(n) => n,
+        };
+        let mut i = 0;
+        while let Some(k) = memchr(b'\n', &buf[i..n]) {
+            let at = i + k;
+            if !(if at == 0 { cr } else { buf[at - 1] == b'\r' }) {
+                return false;
+            }
+            any = true;
+            i = at + 1;
+        }
+        cr = buf[n - 1] == b'\r';
+    }
+}
+
 struct Outs<'a> {
     stdout: BufWriter<&'a mut dyn Write>,
     stdout_missing: bool,
     stderr: &'a mut dyn Write,
-    inplace: Option<(BufWriter<File>, bool)>,
+    inplace: Option<(BufWriter<Edited>, bool)>,
     files: Vec<Option<(BufWriter<File>, bool)>>,
     unbuffered: bool,
     host: &'a dyn qcore::Host,
@@ -1138,6 +1211,8 @@ struct Exec<'p> {
     quit: Option<i32>,
     cur_file: usize,
     rfiles: HashMap<String, LineReader>,
+    /// CR LF is a line end.
+    text: bool,
     cwd: PathBuf,
     caches: Vec<Option<Box<qregex::Cache>>>,
     /// What `s` writes to, kept for the next line.
@@ -1330,6 +1405,10 @@ impl Exec<'_> {
                         let _ = stdin.read_to_end(&mut data);
                     } else if let Ok(mut fh) = open_file(&self.cwd, &f) {
                         let _ = fh.read_to_end(&mut data);
+                        if self.text && !data.contains(&0) {
+                            let n = qcore::crlf::squeeze(&mut data);
+                            data.truncate(n);
+                        }
                     }
                     if !data.is_empty() {
                         outs.text(Dest::Main, &data, self.delim)?;
@@ -1580,14 +1659,15 @@ impl Exec<'_> {
                 K::ReadFile(f) => self.queue.push(Queued::File(f.clone())),
                 K::ReadLine(f) => {
                     let cwd = self.cwd.clone();
+                    let text = self.text;
                     let rd = self.rfiles.entry(f.clone()).or_insert_with(|| {
                         if f == "-" || matches!(qcore::special_dev(f), Some(Dev::Stdin)) {
-                            LineReader::new(None)
+                            LineReader::new(None, text)
                         } else {
                             match open_file(&cwd, f) {
-                                Ok(fh) => LineReader::new(Some(fh)),
+                                Ok(fh) => LineReader::new(Some(fh), text),
                                 Err(_) => {
-                                    let mut r = LineReader::new(None);
+                                    let mut r = LineReader::new(None, text);
                                     r.eof = true;
                                     r
                                 }
@@ -1735,6 +1815,20 @@ fn usage(ctx: &mut Ctx, msg: &str) -> i32 {
     1
 }
 
+/// A script from a file, which Windows editors begin with a byte order mark and end
+/// lines in CR LF.
+fn script_text(mut d: Vec<u8>) -> Vec<u8> {
+    let n = qcore::crlf::squeeze(&mut d);
+    d.truncate(n);
+    if d.starts_with(b"\xEF\xBB\xBF") {
+        d.drain(..3);
+    }
+    if d.last() == Some(&b'\n') {
+        d.pop();
+    }
+    d
+}
+
 pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut quiet = false;
     let mut script: Vec<u8> = Vec::new();
@@ -1747,6 +1841,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
     let mut posix = false;
     let mut line_len = 70usize;
     let mut files: Vec<String> = Vec::new();
+    let mut text = true;
     let add_script = |script: &mut Vec<u8>, s: &[u8]| {
         if !script.is_empty() {
             script.push(b'\n');
@@ -1791,11 +1886,8 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                 "file" => {
                     let f = val.unwrap_or_default();
                     match crate::common::read_operand(ctx, &f) {
-                        Ok(mut d) => {
-                            if d.last() == Some(&b'\n') {
-                                d.pop();
-                            }
-                            add_script(&mut script, &d);
+                        Ok(d) => {
+                            add_script(&mut script, &script_text(d));
                             have_script = true;
                         }
                         Err(e) => {
@@ -1813,6 +1905,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                 "null-data" | "zero-terminated" => delim = 0,
                 "unbuffered" => unbuffered = true,
                 "posix" => posix = true,
+                "binary" => text = false,
                 "line-length" => match val.as_deref().and_then(parse_num) {
                     Some(n) => line_len = n as usize,
                     None => return usage(ctx, "invalid line length"),
@@ -1841,7 +1934,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                     b's' => separate = true,
                     b'z' => delim = 0,
                     b'u' => unbuffered = true,
-                    b'b' => {}
+                    b'b' => text = false,
                     b'i' => {
                         inplace = Some(String::from_utf8_lossy(&b[j..]).into_owned());
                         separate = true;
@@ -1864,15 +1957,8 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                                 have_script = true;
                             }
                             b'f' => match crate::common::read_operand(ctx, &v) {
-                                Ok(mut d) => {
-                                    // A UTF-8 byte order mark (Windows editors) isn't a command.
-                                    if d.starts_with(b"\xEF\xBB\xBF") {
-                                        d.drain(..3);
-                                    }
-                                    if d.last() == Some(&b'\n') {
-                                        d.pop();
-                                    }
-                                    add_script(&mut script, &d);
+                                Ok(d) => {
+                                    add_script(&mut script, &script_text(d));
                                     have_script = true;
                                 }
                                 Err(e) => {
@@ -1910,6 +1996,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
     if prog.quiet_hash {
         quiet = true;
     }
+    text &= !prog.wants_cr && !qcore::crlf::keep_cr(|k| ctx.var(k).map(|v| v.to_string()));
     if files.is_empty() {
         if inplace.is_some() {
             let _ = writeln!(ctx.stderr, "{P}: no input files");
@@ -1948,6 +2035,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
         quit: None,
         cur_file: 0,
         rfiles: HashMap::new(),
+        text,
         cwd: cwd.clone(),
         caches: (0..prog.regexes.len()).map(|_| None).collect(),
         spare: Vec::new(),
@@ -1969,7 +2057,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
     let result: io::Result<()> = (|| {
         match &inplace {
             None => {
-                let mut input = Input { files: files.clone(), idx: 0, cur: None, cur_file: 0, next: None, separate, delim, errors: false, cwd: cwd.clone(), spare: Vec::new() };
+                let mut input = Input { files: files.clone(), idx: 0, cur: None, cur_file: 0, next: None, separate, delim, errors: false, cwd: cwd.clone(), spare: Vec::new(), text };
                 if let Some(q) = ex.process(&mut input, &mut outs, stdin)? {
                     status = q;
                 }
@@ -2003,9 +2091,11 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                             continue;
                         }
                     };
-                    outs.inplace = Some((BufWriter::with_capacity(OUTBUF, tf), false));
+                    // A file keeps the line ends it has.
+                    let crlf = text && all_crlf(&path);
+                    outs.inplace = Some((BufWriter::with_capacity(OUTBUF, Edited { f: tf, crlf, cr: false, out: Vec::new() }), false));
                     ex.start();
-                    let mut input = Input { files: vec![f.clone()], idx: 0, cur: None, cur_file: 0, next: None, separate: true, delim, errors: false, cwd: cwd.clone(), spare: Vec::new() };
+                    let mut input = Input { files: vec![f.clone()], idx: 0, cur: None, cur_file: 0, next: None, separate: true, delim, errors: false, cwd: cwd.clone(), spare: Vec::new(), text };
                     let q = ex.process(&mut input, &mut outs, stdin);
                     let (mut w, _) = outs.inplace.take().unwrap_or_else(|| unreachable!());
                     w.flush()?;

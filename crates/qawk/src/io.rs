@@ -4,6 +4,7 @@
 use crate::regex::Re;
 use crate::util::{char_len_at, memchr, memchr2};
 use crate::value::{Value, num_to_bytes};
+use qcore::crlf::TextInput;
 use qcore::{ChildReader, ChildWriter};
 use std::io::{self, Read, Write};
 use std::rc::Rc;
@@ -27,13 +28,22 @@ pub struct Reader {
     end: usize,
     scan: usize,
     eof: bool,
+    text: TextInput,
 }
 
 const INIT_BUF: usize = 128 * 1024;
 
 impl Reader {
-    pub fn new(src: Src) -> Reader {
-        Reader { src: Some(src), buf: Vec::new(), start: 0, end: 0, scan: 0, eof: false }
+    /// With `text`, CR LF is a line end.
+    pub fn new(src: Src, text: bool) -> Reader {
+        Reader { src: Some(src), buf: Vec::new(), start: 0, end: 0, scan: 0, eof: false, text: TextInput::new(text) }
+    }
+
+    /// The same for one that nothing was read from yet.
+    pub fn set_text(&mut self, text: bool) {
+        if self.buf.is_empty() {
+            self.text = TextInput::new(text);
+        }
     }
 
     /// Read more data. Returns false at end of input.
@@ -56,18 +66,19 @@ impl Reader {
                 self.start = 0;
             }
         }
-        if self.end == self.buf.len() {
+        if self.end + 2 > self.buf.len() {
             let n = self.buf.len() * 2;
             self.buf.resize(n, 0);
         }
         loop {
             let dst = &mut self.buf[self.end..];
-            let r = match &mut self.src {
+            let src = &mut self.src;
+            let r = self.text.read(dst, |dst| match src {
                 Some(Src::Stdin) => stdin.read(dst),
                 Some(Src::File(f)) => qcore::signals::read_file(f, dst),
                 Some(Src::Pipe(p)) => p.read(dst),
                 None => Ok(0),
-            };
+            });
             match r {
                 Ok(0) => {
                     self.eof = true;

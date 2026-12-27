@@ -215,8 +215,12 @@ impl Make {
         }
         self.vars.insert(name.to_string(), d);
         match name {
-            ".DEFAULT_GOAL" => {}
-            "VPATH" => {}
+            // Emptied: the next target is the default goal.
+            ".DEFAULT_GOAL" if self.var(name).trim().is_empty() => {
+                self.default_goal = None;
+                self.vars.remove(name);
+            }
+            ".EXTRA_PREREQS" => self.any_extra = true,
             _ => {}
         }
     }
@@ -231,12 +235,23 @@ impl Make {
         let text = String::from_utf8_lossy(&data).into_owned();
         self.makefiles.push(name.to_string());
         let list = self.makefiles.join(" ");
-        self.vars.insert("MAKEFILE_LIST".into(), VarDef::new(format!(" {list}"), false, Origin::File));
+        self.vars.insert("MAKEFILE_LIST".into(), VarDef::new(list, false, Origin::File));
         let file: Arc<str> = Arc::from(name);
         let saved = self.pos.clone();
         let r = self.parse_text(&text, file, 1);
         self.pos = saved;
         r.map(|_| true)
+    }
+
+    /// The makefile `name` to include: one that isn't here may be in a folder of `-I`.
+    fn included(&mut self, name: String) -> String {
+        if std::path::Path::new(&name).is_absolute() || name.starts_with('/') || self.resolve_path(&name).exists() {
+            return name;
+        }
+        // (The makefile may have added some since.)
+        let mut dirs = self.opts.include_dirs.clone();
+        dirs.extend(crate::include_dirs(&self.expand("$(MAKEFLAGS)")));
+        dirs.iter().map(|d| format!("{}/{name}", d.trim_end_matches('/'))).find(|n| self.resolve_path(n).exists()).unwrap_or(name)
     }
 
     fn recipe_prefix(&self) -> char {
@@ -402,6 +417,7 @@ impl Make {
                             if !optional && at.1 == 0 {
                                 *at = (file.clone(), lineno);
                             }
+                            let n = self.included(n);
                             if !self.read_makefile(&n)? {
                                 self.missing_includes.push((n.clone(), file.clone(), if optional { 0 } else { lineno }));
                             }
@@ -462,6 +478,11 @@ impl Make {
                     let name = name.trim().to_string();
                     let origin = if mods.contains(&"override") { Origin::Override } else { Origin::File };
                     self.assign(&name, op, value, origin);
+                    if mods.contains(&"private") {
+                        if let Some(v) = self.vars.get_mut(&name) {
+                            v.private = true;
+                        }
+                    }
                     if mods.contains(&"export") {
                         if let Some(v) = self.vars.get_mut(&name) {
                             v.export = Some(true);
@@ -582,7 +603,7 @@ impl Make {
         }
     }
 
-    fn split_words_glob(&self, s: &str) -> Vec<String> {
+    pub(crate) fn split_words_glob(&self, s: &str) -> Vec<String> {
         let mut v = Vec::new();
         let mut words = name_words(s);
         if ar::has_group(s) {
@@ -672,6 +693,9 @@ impl Make {
                 if mods.contains(&"export") {
                     d.export = Some(true);
                 }
+                d.private = mods.contains(&"private");
+                self.any_private |= d.private;
+                self.any_extra |= name == ".EXTRA_PREREQS";
                 for t in &targets {
                     let pattern = find_percent(t).is_some();
                     let k = if pattern { t.clone() } else { Make::key(t) };
@@ -707,8 +731,13 @@ impl Make {
             Some(p) => (&deps_s[..p], &deps_s[p + 1..]),
             None => (deps_s.as_str(), ""),
         };
-        let (deps, order_only) = if self.second_expansion && deps_s.contains('$') {
-            (split_top_words(normal_s), split_top_words(oo_s))
+        let again = self.second_expansion && deps_s.contains('$');
+        let (deps, order_only) = if again {
+            // (A `|` may also be part of a function's text.)
+            let mut w = split_top_words(&deps_s);
+            let bar = w.iter().position(|w| w == "|").unwrap_or(w.len());
+            let oo = w.split_off(bar);
+            (w, oo.into_iter().filter(|w| w != "|").collect())
         } else {
             (self.split_words_glob(normal_s), self.split_words_glob(oo_s))
         };
@@ -753,7 +782,12 @@ impl Make {
                     self.secondary.extend(deps.iter().map(|d| Make::key(d)));
                     true
                 }
-                ".NOTINTERMEDIATE" | ".LOW_RESOLUTION_TIME" | ".EXTRA_PREREQS" => true,
+                ".NOTINTERMEDIATE" => {
+                    self.all_kept |= all;
+                    self.kept.extend(deps.iter().map(|d| Make::key(d)));
+                    true
+                }
+                ".LOW_RESOLUTION_TIME" => true,
                 ".DELETE_ON_ERROR" => {
                     self.delete_on_error = true;
                     true
@@ -786,6 +820,9 @@ impl Make {
                 }
                 ".POSIX" => {
                     self.posix = true;
+                    if self.vars.get(".SHELLFLAGS").is_none_or(|v| v.origin == Origin::Default) {
+                        self.vars.insert(".SHELLFLAGS".into(), VarDef::new("-ec".into(), false, Origin::Default));
+                    }
                     true
                 }
                 ".SECONDEXPANSION" => {
@@ -821,7 +858,7 @@ impl Make {
             if let Some(pos) = self.pattern_rules.iter().position(|r| r.targets == targets && r.deps == deps) {
                 self.pattern_rules.remove(pos);
             }
-            self.pattern_rules.push(PatternRule { targets, deps, order_only, recipe, terminal: double, extra: false });
+            self.pattern_rules.push(PatternRule { targets, deps, order_only, recipe, terminal: double, extra: false, again });
             return Ok(Ctx::Pattern(self.pattern_rules.len() - 1));
         }
 

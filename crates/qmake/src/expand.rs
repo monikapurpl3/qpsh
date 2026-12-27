@@ -264,16 +264,30 @@ impl Make {
             }
         }
         if base.is_none() {
-            if let Some(d) = self.vars.get(name) {
+            // (A recipe doesn't see the private ones.)
+            if let Some(d) = self.vars.get(name).filter(|d| !d.private || self.auto.is_none()) {
                 // A command-line value beats target-specific assignments
                 // that are not `override`.
                 base = Some((d.value.clone(), d.recursive));
             }
         }
         if appends.is_empty() {
-            return base.map(|b| vec![b]);
+            return base.or_else(|| Some((self.special(name)?, false))).map(|b| vec![b]);
         }
         Some(base.into_iter().chain(appends.into_iter().rev().map(|(a, r)| (a.to_string(), r))).collect())
+    }
+
+    /// Variables that make itself knows the value of.
+    fn special(&self, name: &str) -> Option<String> {
+        match name {
+            ".DEFAULT_GOAL" => self.default_goal.clone(),
+            ".VARIABLES" => {
+                let mut names: Vec<&str> = self.vars.keys().map(|k| k.as_str()).filter(|k| !k.starts_with('\u{1}')).collect();
+                names.sort_unstable();
+                Some(names.join(" "))
+            }
+            _ => None,
+        }
     }
 
     pub fn var_value_into(&mut self, name: &str, out: &mut String) {

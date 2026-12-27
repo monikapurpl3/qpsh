@@ -230,7 +230,7 @@ pub fn basename(args: &[String], ctx: &mut Ctx) -> i32 {
     const L: &[LongOpt] = &[lo("multiple", HasArg::No, 'a'), lo("suffix", HasArg::Req, 's'), lo("zero", HasArg::No, 'z')];
     let (mut multi, mut zero) = (false, false);
     let mut suffix = String::new();
-    let mut g = Getopt::new(args, "as:z", L);
+    let mut g = Getopt::new(args, "+as:z", L);
     while let Some(r) = g.next() {
         match r {
             Ok(('a', _)) => multi = true,

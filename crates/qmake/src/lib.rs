@@ -17,7 +17,8 @@ mod state;
 
 use state::*;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// One recipe invocation.
 pub struct RunRequest<'a> {
@@ -73,6 +74,51 @@ impl MakeHost for Painted {
     }
     fn is_admin(&self) -> bool {
         self.0.is_admin()
+    }
+}
+
+/// The same with "Entering directory" before the first thing that is written, as GNU
+/// make has it: the makefile may turn that off, and what writes nothing says nothing.
+struct Announced {
+    host: Arc<dyn MakeHost>,
+    line: String,
+    /// Whether to, as far as the options are known.
+    wanted: AtomicBool,
+    done: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl Announced {
+    fn say(&self) {
+        if self.done.load(Ordering::Acquire) || !self.wanted.load(Ordering::Relaxed) {
+            return;
+        }
+        let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.done.load(Ordering::Relaxed) {
+            self.host.write_out(self.line.as_bytes());
+            self.done.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl MakeHost for Announced {
+    fn run(&self, req: RunRequest<'_>) -> i32 {
+        self.say();
+        self.host.run(req)
+    }
+    fn capture(&self, cmd: &str, cwd: &Path, env: &[(String, String)], shell: &str, shellflags: &str) -> (Vec<u8>, i32) {
+        self.host.capture(cmd, cwd, env, shell, shellflags)
+    }
+    fn write_out(&self, data: &[u8]) {
+        self.say();
+        self.host.write_out(data);
+    }
+    fn write_err(&self, data: &[u8]) {
+        self.say();
+        self.host.write_err(data);
+    }
+    fn is_admin(&self) -> bool {
+        self.host.is_admin()
     }
 }
 
@@ -335,9 +381,7 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
                 "check-symlink-times" => opts.check_symlinks = true,
                 "warn-undefined-variables" => opts.warn_undefined = true,
                 "eval" => cli.evals.push(take(&mut i)?),
-                "include-dir" => {
-                    take(&mut i)?;
-                }
+                "include-dir" => opts.include_dirs.push(take(&mut i)?),
                 "load-average" | "max-load" | "shuffle" | "no-shuffle" => {}
                 "version" => cli.version = true,
                 "help" => cli.help = true,
@@ -377,7 +421,7 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
                     break;
                 }
                 'I' => {
-                    arg(&mut i)?;
+                    opts.include_dirs.push(arg(&mut i)?);
                     break;
                 }
                 'E' => {
@@ -504,11 +548,17 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         all_silent: false,
         all_ignore: false,
         all_secondary: false,
+        kept: Default::default(),
+        all_kept: false,
+        any_private: false,
+        any_extra: false,
         not_parallel: false,
         oneshell: false,
         export_all: false,
         delete_on_error: false,
         second_expansion: false,
+        found: Default::default(),
+        jobserver: None,
         posix: false,
         auto: None,
         scope: Vec::new(),
@@ -543,6 +593,7 @@ fn builtin_pattern_rules() -> Vec<PatternRule> {
             recipe: Some(builtin_recipe(r)),
             terminal: false,
             extra: false,
+            again: false,
         })
         .collect()
 }
@@ -552,6 +603,7 @@ struct Env<'a> {
     mf: &'a Cli,
     opts: Opts,
     js: Option<Arc<jobserver::JobServer>>,
+    entering: Arc<Announced>,
     env: &'a [(String, String)],
     cwd: PathBuf,
     host: Arc<dyn MakeHost>,
@@ -693,7 +745,6 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
         return 2;
     }
     let cwd = PathBuf::from(qcore::normalize(&qcore::display_path(&cwd)));
-    let print_dir = opts.print_dir.unwrap_or(!opts.silent && (level > 0 || !cli.dirs.is_empty()));
     let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
 
     let colors = !getenv("NO_COLOR").is_some_and(|v| !v.is_empty()) && !getenv("QMAKE_COLOR").is_some_and(|v| v == "0");
@@ -702,17 +753,79 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
 
     let dir_msg = |what: &str| {
         let m = format!("{pfx}: {what} directory '{}'", qcore::display_path(&cwd));
-        host.write_out(format!("{}\n", if colors { paint::dim(&m) } else { m }).as_bytes());
+        format!("{}\n", if colors { paint::dim(&m) } else { m })
     };
-    if print_dir {
-        dir_msg("Entering");
-    }
-    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: host.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress, colors };
+    let wanted = AtomicBool::new(print_dir(&opts, &cli, level));
+    let entering = Arc::new(Announced { host: host.clone(), line: dir_msg("Entering"), wanted, done: AtomicBool::new(false), lock: Mutex::new(()) });
+    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: entering.clone(), entering: entering.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress, colors };
     let st = run(&e);
-    if print_dir {
-        dir_msg("Leaving");
+    if entering.done.load(Ordering::Acquire) {
+        host.write_out(dir_msg("Leaving").as_bytes());
     }
     st
+}
+
+/// Whether to say which directory make works in.
+fn print_dir(opts: &Opts, cli: &Cli, level: u32) -> bool {
+    opts.print_dir.unwrap_or(!opts.silent && (level > 0 || !cli.dirs.is_empty()))
+}
+
+/// Folders that `-I` in `text`, the value of MAKEFLAGS, gives.
+fn include_dirs(text: &str) -> Vec<String> {
+    let mut o = Opts::default();
+    let _ = parse_cli(&split_makeflags(text), &mut o, true);
+    o.include_dirs
+}
+
+/// The options a makefile gave itself: `MAKEFLAGS += -j8 --no-builtin-rules`.
+fn own_options(m: &mut Make, e: &Env, text: &str) {
+    let mut o = m.opts.clone();
+    o.include_dirs.clear();
+    // `+=` puts them after the variables of the command line (`-- X=1 -k`).
+    let mut args = split_makeflags(text);
+    if let Some(p) = args.iter().position(|w| w == "--") {
+        let mut vars = args.split_off(p);
+        let n = vars[1..].iter().position(|w| w.starts_with('-')).map_or(vars.len(), |n| n + 1);
+        args.extend(vars.split_off(n));
+        args.append(&mut vars);
+    }
+    let Ok(cli) = parse_cli(&args, &mut o, true) else { return };
+    for (i, d) in m.opts.include_dirs.iter().enumerate() {
+        if !o.include_dirs.contains(d) {
+            o.include_dirs.insert(i, d.clone());
+        }
+    }
+    let was = std::mem::replace(&mut m.opts, o);
+    m.opts.print_dir = was.print_dir.or(m.opts.print_dir);
+    if m.opts.no_builtin_rules && !was.no_builtin_rules {
+        m.builtin_rules.clear();
+        if m.vars.get(".SUFFIXES").is_some_and(|v| v.origin == Origin::Default) {
+            m.vars.insert(".SUFFIXES".into(), VarDef::new(String::new(), false, Origin::Default));
+        }
+    }
+    if m.opts.no_builtin_vars && !was.no_builtin_vars {
+        for k in DEFAULT_VARS.iter().map(|(k, _)| *k).chain(e.cfg.default_vars.iter().map(|(k, _)| k.as_str())) {
+            if m.vars.get(k).is_some_and(|v| v.origin == Origin::Default) {
+                m.vars.remove(k);
+            }
+        }
+    }
+    // The command line's -j goes first.
+    if let Some(n) = cli.jobs.filter(|_| e.cli.jobs.is_none()) {
+        let n = if n == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) } else { n };
+        if n != was.jobs {
+            if e.mf.jobserver_auth.is_some() {
+                m.err(&format!("warning: -j{n} forced in makefile: resetting jobserver mode."));
+            }
+            m.opts.jobs = n;
+            m.jobserver = if n > 1 { jobserver::JobServer::create(n - 1).map(Arc::new) } else { None };
+            match &m.jobserver {
+                Some(j) => m.vars.insert("\u{1}jobserver".into(), VarDef::new(j.name.clone(), false, Origin::Automatic)),
+                None => m.vars.remove("\u{1}jobserver"),
+            };
+        }
+    }
+    e.entering.wanted.store(print_dir(&m.opts, e.cli, e.level), Ordering::Relaxed);
 }
 
 fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
@@ -750,9 +863,13 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
     simple(&mut m, "CURDIR", qcore::display_path(&e.cwd), Origin::File);
     simple(&mut m, "MAKECMDGOALS", e.cli.goals.join(" "), Origin::Default);
     simple(&mut m, "MAKE_RESTARTS", if restarts > 0 { restarts.to_string() } else { String::new() }, Origin::Default);
-    simple(&mut m, ".FEATURES", "target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export".into(), Origin::Default);
+    simple(&mut m, ".FEATURES", "target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export archives jobserver output-sync check-symlink".into(), Origin::Default);
     simple(&mut m, ".RECIPEPREFIX", String::new(), Origin::Default);
     simple(&mut m, "MAKEFILE_LIST", String::new(), Origin::File);
+    // GNU make's list for Windows.
+    simple(&mut m, ".LIBPATTERNS", "lib%.dll.a %.dll.a lib%.a %.lib lib%.dll %.dll".into(), Origin::Default);
+    simple(&mut m, ".INCLUDE_DIRS", opts.include_dirs.join(" "), Origin::Default);
+    m.jobserver = e.js.clone();
     if let Some(j) = &e.js {
         simple(&mut m, "\u{1}jobserver", j.name.clone(), Origin::Automatic);
     }
@@ -767,7 +884,7 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
     }
     let mflags = m.makeflags();
     simple(&mut m, "MAKEFLAGS", mflags.clone(), Origin::File);
-    simple(&mut m, "MFLAGS", mflags.split(" -- ").next().unwrap_or("").to_string(), Origin::File);
+    simple(&mut m, "MFLAGS", build::mflags(&mflags), Origin::File);
     for (i, ev) in e.cli.evals.iter().enumerate() {
         if let Err(err) = m.parse_text(ev, Arc::from("--eval"), i + 1) {
             m.err(&err.0);
@@ -821,12 +938,19 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
         m.err(&f);
         return Err(2);
     }
+    let text = m.expand("$(MAKEFLAGS)");
+    if text != mflags {
+        own_options(&mut m, e, &text);
+        let mflags = m.makeflags();
+        simple(&mut m, "MFLAGS", build::mflags(&mflags), Origin::File);
+        simple(&mut m, "MAKEFLAGS", mflags, Origin::File);
+    }
     m.second_expand();
     Ok((m, found_any))
 }
 
 /// Try to remake the makefiles. Returns Ok(true) if any changed (restart).
-fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>, goals: &[String], restarts: u32) -> Result<bool, i32> {
+fn remake_makefiles(m: &mut Make, goals: &[String], restarts: u32) -> Result<bool, i32> {
     let mut names: Vec<String> = m.makefiles.clone();
     names.extend(m.missing_includes.iter().map(|(n, _, _)| n.clone()));
     if m.opts.dry_run {
@@ -870,7 +994,8 @@ fn remake_makefiles(m: &mut Make, js: &Option<Arc<jobserver::JobServer>>, goals:
     g.set_optional(&optional, &required);
     let times = |m: &Make, g: &build::Graph| -> Vec<Option<i128>> { goal_ids.iter().map(|&i| m.mtime(g.file(i))).collect() };
     let before = times(m, &g);
-    let (st, ran) = m.execute(&mut g, &goal_ids, true, js.clone());
+    let js = m.jobserver.clone();
+    let (st, ran) = m.execute(&mut g, &goal_ids, true, js);
     m.opts.dry_run = n;
     m.opts.question = q;
     m.opts.touch = t;
@@ -904,7 +1029,7 @@ fn run(e: &Env) -> i32 {
             Err(st) => return st,
         };
         if restarts < 10 {
-            match remake_makefiles(&mut m, &e.js, &e.cli.goals, restarts) {
+            match remake_makefiles(&mut m, &e.cli.goals, restarts) {
                 Ok(true) => {
                     restarts += 1;
                     continue;
@@ -927,7 +1052,7 @@ fn run(e: &Env) -> i32 {
                 return 2;
             }
         }
-        if e.opts.print_db {
+        if m.opts.print_db {
             print_db(&m);
         }
         let goals: Vec<String> = if !e.cli.goals.is_empty() {
@@ -963,7 +1088,8 @@ fn run(e: &Env) -> i32 {
         m.set_vpath();
         let ids = m.plan_goals(&mut g, &goals, false);
         let goal_ids: Vec<usize> = ids.iter().flatten().copied().collect();
-        let (st, _) = m.execute(&mut g, &goal_ids, false, e.js.clone());
+        let js = m.jobserver.clone();
+        let (st, _) = m.execute(&mut g, &goal_ids, false, js);
         if m.clock_skew.load(std::sync::atomic::Ordering::Relaxed) {
             m.err("warning:  Clock skew detected.  Your build may be incomplete.");
         }

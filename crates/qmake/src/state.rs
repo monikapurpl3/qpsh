@@ -41,13 +41,16 @@ pub struct VarDef {
     pub append: bool,
     /// Target-specific `?=`: only if not set further up.
     pub cond: bool,
+    /// Only for the target itself, not for what it needs; a global one only for the
+    /// makefile, not for recipes.
+    pub private: bool,
     /// Where a makefile defined it (GNU names it in errors).
     pub at: Option<(Arc<str>, usize)>,
 }
 
 impl VarDef {
     pub fn new(value: String, recursive: bool, origin: Origin) -> VarDef {
-        VarDef { value, recursive, origin, export: None, append: false, cond: false, at: None }
+        VarDef { value, recursive, origin, export: None, append: false, cond: false, private: false, at: None }
     }
 }
 
@@ -86,6 +89,8 @@ pub struct PatternRule {
     pub terminal: bool,
     /// One of qpsh's own, for when no other rule applies.
     pub extra: bool,
+    /// The prerequisites are expanded again for each target (`.SECONDEXPANSION`).
+    pub again: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,6 +115,8 @@ pub struct Opts {
     pub print_db: bool,
     pub check_symlinks: bool,
     pub warn_undefined: bool,
+    /// Where to look for makefiles that are included (`-I`).
+    pub include_dirs: Vec<String>,
 }
 
 /// Automatic variables of the recipe being expanded.
@@ -157,11 +164,20 @@ pub struct Make {
     pub all_silent: bool,
     pub all_ignore: bool,
     pub all_secondary: bool,
+    /// `.NOTINTERMEDIATE`: files that are kept, patterns among them.
+    pub kept: std::collections::HashSet<String>,
+    pub all_kept: bool,
+    /// Some variable is `private`, or `.EXTRA_PREREQS` is set.
+    pub any_private: bool,
+    pub any_extra: bool,
     pub not_parallel: bool,
     pub oneshell: bool,
     pub export_all: bool,
     pub delete_on_error: bool,
     pub second_expansion: bool,
+    pub(crate) jobserver: Option<Arc<crate::jobserver::JobServer>>,
+    /// With it: the rules found for files that only other rules need.
+    pub(crate) found: HashMap<String, crate::build::Implicit>,
     pub posix: bool,
     // Expansion state.
     pub auto: Option<Arc<Auto>>,
@@ -327,7 +343,8 @@ impl Make {
     /// The folders of the variable VPATH: as it is once the makefiles are
     /// read, like GNU make, which doesn't look at it again.
     pub fn set_vpath(&mut self) {
-        self.vpath_all = split_path_list(&self.expand("$(VPATH)"));
+        let dirs = if self.vars.contains_key("VPATH") { self.expand("$(VPATH)") } else { String::new() };
+        self.vpath_all = split_path_list(&dirs);
     }
 
     /// Search VPATH / vpath for a prerequisite that does not exist as named.

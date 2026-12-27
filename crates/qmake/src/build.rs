@@ -64,6 +64,8 @@ struct Node {
     group: Option<String>,
     /// What the peers' own rules add: made first, and newer ones count.
     peer_deps: Vec<usize>,
+    /// These are finished first, whether they fail or not (`.WAIT`).
+    waits: Vec<usize>,
     /// No file and no rule when the graph was planned: the path to it from
     /// the goal. Looked at again when its turn comes, since a recipe that
     /// ran before may have made it.
@@ -77,7 +79,7 @@ struct Node {
 impl Node {
     /// Every node that has to be done before this one.
     fn kids(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self.deps.iter().chain(&self.oo).chain(self.dcolon.iter().flat_map(|(d, _, _)| d)).chain(&self.peer_deps).copied().collect();
+        let mut v: Vec<usize> = self.deps.iter().chain(&self.peer_deps).chain(&self.oo).chain(self.dcolon.iter().flat_map(|(d, _, _)| d)).copied().collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -92,7 +94,7 @@ impl Node {
     }
 }
 
-struct Implicit {
+pub(crate) struct Implicit {
     deps: Vec<String>,
     oo: Vec<String>,
     recipe: Option<Recipe>,
@@ -299,6 +301,16 @@ fn is_recursive(line: &str) -> bool {
     calls_make(line) || line.chars().take_while(|c| matches!(c, '@' | '-' | '+' | ' ' | '\t')).any(|c| c == '+')
 }
 
+/// MFLAGS: as options that make itself takes, without the variables.
+pub fn mflags(makeflags: &str) -> String {
+    let s = makeflags.split(" -- ").next().unwrap_or("");
+    match s.strip_prefix(' ') {
+        Some(long) => long.to_string(),
+        None if s.is_empty() => String::new(),
+        None => format!("-{s}"),
+    }
+}
+
 impl Make {
     // ------------------------------------------------------------ planning
 
@@ -311,7 +323,12 @@ impl Make {
         let mut pv: Vec<(usize, &Arc<VarTable>)> = self.pattern_vars.iter().filter_map(|(p, t)| pattern_match(p, name).filter(|st| !st.is_empty()).map(|st| (st.len(), t))).collect();
         pv.sort_by_key(|(l, _)| *l);
         s.extend(pv.into_iter().map(|(_, t)| t.clone()));
-        s.extend(parent.iter().cloned());
+        if self.any_private {
+            let shared = |t: &Arc<VarTable>| if t.values().any(|d| d.private) { Arc::new(t.iter().filter(|(_, d)| !d.private).map(|(k, d)| (k.clone(), d.clone())).collect()) } else { t.clone() };
+            s.extend(parent.iter().map(shared));
+        } else {
+            s.extend(parent.iter().cloned());
+        }
         s
     }
 
@@ -345,12 +362,12 @@ impl Make {
         let mut sorted: Vec<_> = found.into_iter().collect();
         sorted.sort_by_key(|(k, _)| *k);
         // `.c.a` is also a rule for the members of archives.
-        let members: Vec<PatternRule> = sorted.iter().filter(|(_, (_, b, _))| *b == ".a").map(|(_, (a, _, r))| PatternRule { targets: vec!["(%.o)".into()], deps: vec![format!("%{a}")], order_only: Vec::new(), recipe: Some((*r).clone()), terminal: false, extra: false }).collect();
+        let members: Vec<PatternRule> = sorted.iter().filter(|(_, (_, b, _))| *b == ".a").map(|(_, (a, _, r))| PatternRule { targets: vec!["(%.o)".into()], deps: vec![format!("%{a}")], order_only: Vec::new(), recipe: Some((*r).clone()), terminal: false, extra: false, again: false }).collect();
         v.extend(members);
         let extra = self.extra_suffixes.iter().filter(|(a, b, _)| !self.opts.no_builtin_rules && order.contains_key(a) && order.contains_key(b)).map(|(a, b, r)| (a.as_str(), b.as_str(), r));
         let pattern = |(a, b, r): (&str, &str, &Recipe), extra: bool| {
             let (t, d) = (format!("%{b}"), format!("%{a}"));
-            (!taken(&t, &d)).then(|| PatternRule { targets: vec![t], deps: vec![d], order_only: Vec::new(), recipe: Some(r.clone()), terminal: false, extra })
+            (!taken(&t, &d)).then(|| PatternRule { targets: vec![t], deps: vec![d], order_only: Vec::new(), recipe: Some(r.clone()), terminal: false, extra, again: false })
         };
         v.extend(sorted.into_iter().filter_map(|(_, r)| pattern(r, false)));
         if !self.opts.no_builtin_rules {
@@ -364,6 +381,9 @@ impl Make {
     /// count with their own case, else `x.F` would match rules for `x.f`;
     /// `other_case` is set when one was turned down for that.
     fn ought_to_exist(&self, name: &str, any_case: bool, other_case: &mut bool) -> bool {
+        if name == ".WAIT" || name.starts_with("-l") {
+            return true;
+        }
         if self.targets.contains_key(&Make::key(name)) {
             return true;
         }
@@ -379,31 +399,33 @@ impl Make {
 
     /// The implicit rule for `name`. Without one whose files match exactly,
     /// one whose files differ in case will do (makefiles written for Windows).
-    fn find_implicit(&self, rules: &[PatternRule], name: &str, depth: u32) -> Option<Implicit> {
+    /// `scope` has the variables of the target.
+    fn find_implicit(&mut self, rules: &[PatternRule], name: &str, depth: u32, scope: &[Arc<VarTable>]) -> Option<Implicit> {
         let mut other_case = false;
-        let r = self.search_implicit(rules, name, depth, false, &mut other_case);
+        let r = self.search_implicit(rules, name, depth, Some(scope), false, &mut other_case);
         if r.is_none() && other_case {
-            return self.search_implicit(rules, name, depth, true, &mut other_case);
+            return self.search_implicit(rules, name, depth, Some(scope), true, &mut other_case);
         }
         r
     }
 
-    fn search_implicit(&self, rules: &[PatternRule], name: &str, depth: u32, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
+    #[allow(clippy::too_many_arguments)]
+    fn search_implicit(&mut self, rules: &[PatternRule], name: &str, depth: u32, scope: Option<&[Arc<VarTable>]>, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
         if depth > 4 {
             return None;
         }
         // An archive member: rules for its whole name, then those for `(%.o)`.
         if let Some((archive, _)) = ar::split(name) {
             let inner = &name[archive.len()..];
-            return self.search_rules(rules, name, 0, "", depth, any_case, other_case).or_else(|| self.search_rules(rules, inner, 0, archive, depth, any_case, other_case));
+            return self.search_rules(rules, name, 0, "", depth, scope, any_case, other_case).or_else(|| self.search_rules(rules, inner, 0, archive, depth, scope, any_case, other_case));
         }
         let dir = name.rfind('/').map_or(0, |i| i + 1);
-        self.search_rules(rules, name, dir, "", depth, any_case, other_case)
+        self.search_rules(rules, name, dir, "", depth, scope, any_case, other_case)
     }
 
     /// The first `dir` bytes of `name` are its folder; `archive` comes before.
     #[allow(clippy::too_many_arguments)]
-    fn search_rules(&self, rules: &[PatternRule], name: &str, dir: usize, archive: &str, depth: u32, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
+    fn search_rules(&mut self, rules: &[PatternRule], name: &str, dir: usize, archive: &str, depth: u32, scope: Option<&[Arc<VarTable>]>, any_case: bool, other_case: &mut bool) -> Option<Implicit> {
         let (dir, base) = name.split_at(dir);
         let member = ar::split(name).is_some();
         // GNU make: a non-terminal match-anything rule never applies to a
@@ -434,7 +456,8 @@ impl Make {
                     if r.recipe.is_none() && r.deps.is_empty() {
                         continue;
                     }
-                    cands.push((stem.len(), ri, stem, !has_slash));
+                    // The folder is part of the stem: `obj/%.o` goes before `%.o`.
+                    cands.push((stem.len() + if has_slash { 0 } else { dir.len() }, ri, stem, !has_slash));
                 }
             }
         }
@@ -454,14 +477,25 @@ impl Make {
                 }
                 // Not for the built-in rules: C1.C is no C file for c1.o.
                 let any_case = any_case && r.recipe.as_ref().is_some_and(|r| r.line > 0);
-                let (deps, oo) = deps_of(r, stem, *pre);
-                let ok = deps.iter().all(|d| {
+                let (deps, oo) = if r.again { self.expand_again(r, &format!("{archive}{name}"), if *pre { dir } else { "" }, stem, scope) } else { deps_of(r, stem, *pre) };
+                let mut found = Vec::new();
+                let ok = deps.iter().chain(&oo).all(|d| {
                     if self.ought_to_exist(d, any_case, other_case) {
                         return true;
                     }
-                    pass == 1 && !r.terminal && self.search_implicit(rules, d, depth + 1, any_case, other_case).is_some()
+                    if pass == 0 || r.terminal {
+                        return false;
+                    }
+                    let imp = self.search_implicit(rules, d, depth + 1, None, any_case, other_case);
+                    let ok = imp.is_some();
+                    if self.second_expansion {
+                        found.extend(imp.map(|i| (Make::key(d), i)));
+                    }
+                    ok
                 });
                 if ok {
+                    // Not searched for again: the prerequisites could turn out others.
+                    self.found.extend(found);
                     let full_stem = if *pre { format!("{dir}{stem}") } else { stem.to_string() };
                     let mut peers = Vec::new();
                     if r.targets.len() > 1 {
@@ -473,6 +507,36 @@ impl Make {
             }
         }
         None
+    }
+
+    /// `.SECONDEXPANSION` in a pattern rule: its prerequisites for `target`, with `$@`,
+    /// `$*` and the variables of the target. `dir` is the folder that the pattern left out.
+    fn expand_again(&mut self, r: &PatternRule, target: &str, dir: &str, stem: &str, scope: Option<&[Arc<VarTable>]>) -> (Vec<String>, Vec<String>) {
+        let key = Make::key(target);
+        let scope = scope.map_or_else(|| self.scope_for(target, &key, &[]), |s| s.to_vec());
+        // What other rules say it needs.
+        let (deps, order_only) = self.targets.get(&key).and_then(|t| t.rules.first()).map(|r| (r.deps.clone(), r.order_only.clone())).unwrap_or_default();
+        let auto = Auto { target: target.to_string(), newer: Vec::new(), deps, order_only, stem: format!("{dir}{stem}") };
+        let saved = (self.auto.replace(Arc::new(auto)), std::mem::replace(&mut self.scope, scope));
+        let (mut deps, mut order_only) = (Vec::new(), Vec::new());
+        let mut bar = false;
+        for (i, w) in r.deps.iter().chain(&r.order_only).enumerate() {
+            bar |= i >= r.deps.len();
+            // The first % of a word is the stem, and then the folder comes before all
+            // that the word turns into.
+            let (text, dir) = match w.find('%') {
+                Some(p) if dir.is_empty() => (format!("{}$*{}", &w[..p], &w[p + 1..]), ""),
+                Some(p) => (format!("{}$(*F){}", &w[..p], &w[p + 1..]), dir),
+                None => (w.clone(), ""),
+            };
+            for (n, part) in self.expand(&text).split('|').enumerate() {
+                bar |= n > 0;
+                let names = self.split_words_glob(part).into_iter().map(|d| if dir.is_empty() { d } else { format!("{dir}{d}") });
+                if bar { order_only.extend(names) } else { deps.extend(names) }
+            }
+        }
+        (self.auto, self.scope) = saved;
+        (deps, order_only)
     }
 
     fn new_node(&self, g: &mut Graph, name: &str, key: String) -> usize {
@@ -509,6 +573,7 @@ impl Make {
             peers: Vec::new(),
             group: None,
             peer_deps: Vec::new(),
+            waits: Vec::new(),
             missing: None,
             optional: false,
             archive: ar::split(name).map(|(a, _)| Make::file_key(a)),
@@ -520,7 +585,7 @@ impl Make {
     /// Build the graph for `name`. `chain` is the path from the goal, for
     /// error messages. Returns None if the target has no rule and no file
     /// (error recorded) or is part of a cycle.
-    fn plan(&self, g: &mut Graph, rules: &[PatternRule], name: &str, parent: Option<usize>, chain: &mut Vec<String>, soft: bool) -> Option<usize> {
+    fn plan(&mut self, g: &mut Graph, rules: &[PatternRule], name: &str, parent: Option<usize>, chain: &mut Vec<String>, soft: bool) -> Option<usize> {
         let key = Make::key(name);
         if let Some(&id) = g.index.get(&key) {
             if g.nodes[id].state == St::Visiting {
@@ -551,21 +616,46 @@ impl Make {
         if let Some(p) = parent {
             g.nodes[id].parents.push(p);
         }
+        if name.starts_with("-l") && !self.targets.contains_key(&key) && !self.exists(name) {
+            // A library: the file, or else what it is called, for the linker to find.
+            // (GNU make fails then: it only knows /lib and /usr/lib.)
+            let n = &mut g.nodes[id];
+            n.leaf = true;
+            n.state = St::Planned;
+            match self.library(&name[2..]) {
+                Some(f) => n.file = f,
+                None => (n.skipped, n.vmtime) = (true, Some(i128::MIN)),
+            }
+            return Some(id);
+        }
         let parent_scope = parent.map(|p| g.nodes[p].scope.clone()).unwrap_or_default();
         g.nodes[id].scope = self.scope_for(name, &key, &parent_scope);
         let phony = g.nodes[id].phony;
+        // Makefiles and prerequisites of implicit rules are never made through
+        // match-anything rules.
+        let imp = match self.targets.get(&key) {
+            _ if phony => None,
+            Some(t) if t.double_colon || t.rules[0].recipe.is_some() => None,
+            t => {
+                let start = u32::from((t.is_none() && parent.is_none() && g.makefile_goals) || g.implicit_prereqs.contains(&key));
+                match self.found.remove(&key) {
+                    Some(i) => Some(i),
+                    None => self.find_implicit(rules, name, start, &g.nodes[id].scope),
+                }
+            }
+        };
         let target = self.targets.get(&key);
         let mut deps: Vec<String> = Vec::new();
         let mut oo: Vec<String> = Vec::new();
         let mut recipe: Option<Recipe> = None;
         let mut stem = String::new();
-        let mut dcolon_rules: Vec<&Rule> = Vec::new();
+        let mut dcolon_rules: Vec<Rule> = Vec::new();
         // How many leading entries of `deps` an implicit rule supplied.
         let mut n_imp = 0usize;
         match target {
             Some(t) if t.double_colon && t.rules.len() > 1 => {
                 // Each rule becomes its own node, made in order.
-                dcolon_rules.extend(&t.rules);
+                dcolon_rules.extend(t.rules.iter().cloned());
                 g.nodes[id].dc_parent = true;
             }
             Some(t) if t.double_colon => {
@@ -576,7 +666,7 @@ impl Make {
                         recipe = r.recipe.clone();
                         g.nodes[id].set_group(r);
                     } else {
-                        dcolon_rules.push(r);
+                        dcolon_rules.push(r.clone());
                     }
                 }
             }
@@ -588,8 +678,7 @@ impl Make {
                 stem = r.stem.clone().unwrap_or_default();
                 g.nodes[id].set_group(r);
                 if recipe.is_none() && !phony {
-                    let start = if g.implicit_prereqs.contains(&key) { 1 } else { 0 };
-                    if let Some(imp) = self.find_implicit(rules, name, start) {
+                    if let Some(imp) = imp {
                         n_imp = imp.deps.len();
                         let mut d = imp.deps;
                         d.extend(deps);
@@ -610,10 +699,6 @@ impl Make {
                 }
             }
             None => {
-                // Makefiles and prerequisites of implicit rules are never
-                // made through match-anything rules.
-                let start = if (parent.is_none() && g.makefile_goals) || g.implicit_prereqs.contains(&key) { 1 } else { 0 };
-                let imp = if phony { None } else { self.find_implicit(rules, name, start) };
                 match imp {
                     Some(imp) => {
                         n_imp = imp.deps.len();
@@ -652,22 +737,29 @@ impl Make {
         g.nodes[id].recipe = recipe;
         g.nodes[id].stem = stem;
         chain.push(name.to_string());
-        let mut resolve_deps = |g: &mut Graph, list: &[String], n_imp: usize, id: usize| -> (Vec<usize>, Vec<String>) {
+        let mut resolve_deps = |m: &mut Make, g: &mut Graph, list: &[String], n_imp: usize, id: usize| -> (Vec<usize>, Vec<String>) {
             let mut ids = Vec::new();
             let mut names = Vec::new();
+            // How many there were before each `.WAIT`.
+            let mut waits = Vec::new();
             for (i, d) in list.iter().enumerate() {
                 if d.is_empty() {
+                    continue;
+                }
+                if d == ".WAIT" {
+                    waits.push(ids.len());
                     continue;
                 }
                 if i < n_imp {
                     g.implicit_prereqs.insert(Make::key(d));
                 }
-                match self.plan(g, rules, d, Some(id), chain, false) {
+                match m.plan(g, rules, d, Some(id), chain, false) {
                     Some(did) => {
                         if i < n_imp {
                             let dn = &g.nodes[did];
-                            let mentioned = g.mentioned.as_ref().is_some_and(|m| m.contains(&dn.key));
-                            if !mentioned && !dn.leaf && !dn.phony && dn.recipe.is_some() && !self.targets.contains_key(&dn.key) && self.mtime(&dn.file).is_none() {
+                            let mentioned = g.mentioned.as_ref().is_some_and(|s| s.contains(&dn.key));
+                            let mentioned = mentioned || m.is_kept(&dn.key);
+                            if !mentioned && !dn.leaf && !dn.phony && dn.recipe.is_some() && !m.targets.contains_key(&dn.key) && m.mtime(&dn.file).is_none() {
                                 g.nodes[did].intermediate = true;
                             }
                         }
@@ -685,10 +777,13 @@ impl Make {
                     }
                 }
             }
+            for at in waits {
+                g.wait(&ids[..at], &ids[at..]);
+            }
             (ids, names)
         };
-        let (mut dids, mut dnames) = resolve_deps(g, &deps, n_imp, id);
-        let (oids, onames) = resolve_deps(g, &oo, 0, id);
+        let (mut dids, mut dnames) = resolve_deps(self, g, &deps, n_imp, id);
+        let (mut oids, onames) = resolve_deps(self, g, &oo, 0, id);
         let mut peer_deps = Vec::new();
         if !g.nodes[id].peers.is_empty() {
             let peers = g.nodes[id].peers.clone();
@@ -696,9 +791,15 @@ impl Make {
             for p in &peers {
                 if let Some(t) = self.targets.get(&Make::key(p)).filter(|t| !t.double_colon) {
                     let more: Vec<String> = t.rules[0].deps.iter().filter(|d| !ours(d) && !deps.contains(d)).cloned().collect();
-                    peer_deps.extend(resolve_deps(g, &more, 0, id).0);
+                    peer_deps.extend(resolve_deps(self, g, &more, 0, id).0);
                 }
             }
+        }
+        if self.any_extra {
+            let mut more = self.extra_prereqs(name, &key, &g.nodes[id].scope);
+            let order_only = more.split_off(more.iter().position(|d| d == "|").unwrap_or(more.len()));
+            peer_deps.extend(resolve_deps(self, g, &more, 0, id).0);
+            oids.extend(resolve_deps(self, g, order_only.get(1..).unwrap_or_default(), 0, id).0);
         }
         g.nodes[id].peer_deps = peer_deps;
         let mut dc = Vec::new();
@@ -715,9 +816,9 @@ impl Make {
                 sn.dc_rule = true;
                 sn.dc_mtime = Some(t0);
                 sn.recipe = r.recipe.clone();
-                sn.set_group(r);
+                sn.set_group(&r);
                 sn.parents.push(id);
-                let (ids, names) = resolve_deps(g, &r.deps, 0, sid);
+                let (ids, names) = resolve_deps(self, g, &r.deps, 0, sid);
                 let sn = &mut g.nodes[sid];
                 sn.deps = ids;
                 sn.dep_names = names;
@@ -731,7 +832,7 @@ impl Make {
             }
         } else {
             for r in dcolon_rules {
-                let (ids, names) = resolve_deps(g, &r.deps, 0, id);
+                let (ids, names) = resolve_deps(self, g, &r.deps, 0, id);
                 dc.push((ids, names, r.recipe.clone()));
             }
         }
@@ -766,7 +867,7 @@ impl Make {
 
     /// Look for a missing file again. True if it's there now, or if a rule
     /// can make it, which is then added to the running graph.
-    fn retry_missing(&self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
+    fn retry_missing(&mut self, g: &mut Graph, id: usize, ready: &mut BTreeSet<(usize, usize)>) -> bool {
         self.forget_all_mtimes();
         let name = g.nodes[id].name.clone();
         let key = g.nodes[id].key.clone();
@@ -780,7 +881,7 @@ impl Make {
         }
         let rules = self.all_pattern_rules();
         let start = if g.implicit_prereqs.contains(&key) { 1 } else { 0 };
-        if self.find_implicit(&rules, &name, start).is_none() {
+        if self.find_implicit(&rules, &name, start, &g.nodes[id].scope).is_none() {
             return false;
         }
         // Plan it again as a new node, and move the result to this one.
@@ -948,7 +1049,9 @@ impl Make {
         let silent_all = self.opts.silent || self.all_silent || self.silent_targets.contains(&n.key);
         let ignore_all = self.opts.ignore_errors || self.all_ignore || self.ignore_targets.contains(&n.key);
         let mut out = Vec::new();
+        let pos = self.pos.clone();
         for (i, raw) in recipe.lines.iter().enumerate() {
+            self.pos = (recipe.file.clone(), recipe.line + i);
             let is_sub = calls_make(raw);
             let text = self.expand(raw);
             // A line may expand to several (canned recipes with newlines).
@@ -974,6 +1077,7 @@ impl Make {
                 out.push(Line { text: s.to_string(), silent, ignore, force, lineno: recipe.line + i });
             }
         }
+        self.pos = pos;
         self.auto = None;
         self.scope.clear();
         out
@@ -1028,12 +1132,14 @@ impl Make {
         }
         map.retain(|(k, _)| !k.is_empty());
         let mf = self.makeflags();
-        set(&mut map, &mut idx, "MAKEFLAGS", mf.clone());
-        set(&mut map, &mut idx, "MFLAGS", mf.split(" -- ").next().unwrap_or("").to_string());
+        set(&mut map, &mut idx, "MFLAGS", mflags(&mf));
+        set(&mut map, &mut idx, "MAKEFLAGS", mf);
         set(&mut map, &mut idx, "MAKELEVEL", (self.level + 1).to_string());
         map
     }
 
+    /// Without one-letter options it starts with a space, so that a makefile finds none
+    /// in `$(firstword -$(MAKEFLAGS))`.
     pub fn makeflags(&self) -> String {
         let mut letters = String::new();
         if self.opts.keep_going {
@@ -1057,6 +1163,12 @@ impl Make {
         if self.opts.no_builtin_rules {
             letters.push('r');
         }
+        if self.opts.no_builtin_vars {
+            letters.push('R');
+        }
+        if self.opts.print_dir == Some(true) {
+            letters.push('w');
+        }
         if self.opts.question {
             letters.push('q');
         }
@@ -1079,6 +1191,12 @@ impl Make {
         if self.opts.print_dir == Some(false) {
             s.push_str(" --no-print-directory");
         }
+        if self.opts.warn_undefined {
+            s.push_str(" --warn-undefined-variables");
+        }
+        for d in &self.opts.include_dirs {
+            s.push_str(&format!(" -I{}", d.replace('\\', "/").replace(' ', "\\ ")));
+        }
         let mut overrides: Vec<String> = self
             .vars
             .iter()
@@ -1090,12 +1208,12 @@ impl Make {
             s.push_str(" -- ");
             s.push_str(&overrides.join(" "));
         }
-        s.trim_start().to_string()
+        s
     }
 
     // ------------------------------------------------------------ running
 
-    pub fn plan_goals(&self, g: &mut Graph, goals: &[String], soft: bool) -> Vec<Option<usize>> {
+    pub fn plan_goals(&mut self, g: &mut Graph, goals: &[String], soft: bool) -> Vec<Option<usize>> {
         if g.mentioned.is_none() {
             let mut s = std::collections::HashSet::new();
             for t in self.targets.values() {
@@ -1115,6 +1233,7 @@ impl Make {
         if let Some(m) = &mut g.mentioned {
             m.extend(goals.iter().map(|goal| Make::key(goal)));
         }
+        self.found.clear();
         let rules = self.all_pattern_rules();
         let mut out = Vec::new();
         for goal in goals {
@@ -1136,7 +1255,7 @@ impl Make {
             }
             seen[id] = true;
             let n = &g.nodes[id];
-            for &k in n.deps.iter().chain(&n.oo).chain(n.dcolon.iter().flat_map(|(d, _, _)| d)).chain(&n.peer_deps) {
+            for &k in n.deps.iter().chain(&n.peer_deps).chain(&n.oo).chain(n.dcolon.iter().flat_map(|(d, _, _)| d)) {
                 dfs(g, k, seen, order);
             }
             order.push(id);
@@ -1220,9 +1339,12 @@ impl Make {
                 // at once would spoil their archive.
                 let blocked = |o: usize, id: usize| {
                     let n = &g.nodes[id];
-                    n.missing.is_some() && busy.iter().any(|&r| g.nodes[r].order < o) || n.archive.is_some() && busy.iter().any(|&r| g.nodes[r].archive == n.archive)
+                    n.missing.is_some() && busy.iter().any(|&r| g.nodes[r].order < o)
+                        || n.archive.is_some() && busy.iter().any(|&r| g.nodes[r].archive == n.archive)
+                        || n.waits.iter().any(|&w| g.nodes[w].needed && g.nodes[w].state != St::Done)
                 };
-                let Some(&(o, id)) = ready.iter().find(|&&(o, id)| !blocked(o, id)) else { break };
+                let next = ready.iter().find(|&&(o, id)| !blocked(o, id)).or_else(|| ready.first().filter(|_| running == 0));
+                let Some(&(o, id)) = next else { break };
                 if g.nodes[id].missing.is_some() {
                     ready.remove(&(o, id));
                     if self.retry_missing(g, id, &mut ready) {
@@ -1530,12 +1652,13 @@ impl Make {
                     }
                     let n = &g.nodes[id];
                     let member_was = n.archive.as_ref().and_then(|_| self.mtime(&n.file));
+                    let was = (!n.peers.is_empty()).then(|| self.mtime(&n.file)).flatten();
                     self.forget_mtime(&n.file);
                     for p in &n.peers {
                         self.forget_mtime(p);
                     }
                     if r.status == 0 {
-                        self.check_peers(n);
+                        self.check_peers(n, was);
                         g.nodes[id].rebuilt = true;
                         // Rebuilt targets live under their own name (GNU without GPATH).
                         if g.nodes[id].file != g.nodes[id].name {
@@ -1688,6 +1811,34 @@ impl Make {
         }
     }
 
+    /// Not an intermediate file, whatever it is made for (`.NOTINTERMEDIATE`).
+    fn is_kept(&self, key: &str) -> bool {
+        self.all_kept || !self.kept.is_empty() && (self.kept.contains(key) || self.kept.iter().any(|p| find_percent(p).is_some() && pattern_match(p, key).is_some()))
+    }
+
+    /// The file of the prerequisite `-lNAME`, by the patterns of .LIBPATTERNS: here or
+    /// where `vpath` and VPATH say.
+    fn library(&mut self, name: &str) -> Option<String> {
+        let patterns = self.expand("$(.LIBPATTERNS)");
+        let files: Vec<String> = words(&patterns).map(|p| subst_percent(p, name)).collect();
+        files.iter().find_map(|f| if self.exists(f) { Some(f.clone()) } else { self.vpath_find(f) })
+    }
+
+    /// `.EXTRA_PREREQS`: what the target `name` needs that no automatic variable shows. Its
+    /// own, or the one for all targets of the makefile.
+    fn extra_prereqs(&mut self, name: &str, key: &str, scope: &[Arc<VarTable>]) -> Vec<String> {
+        const VAR: &str = ".EXTRA_PREREQS";
+        let own = self.target_vars.get(key).and_then(|t| t.get(VAR)).or_else(|| self.pattern_vars.iter().find(|(p, t)| t.contains_key(VAR) && pattern_match(p, name).is_some()).and_then(|(_, t)| t.get(VAR)));
+        let of_all = own.is_none();
+        let Some(value) = own.or_else(|| self.vars.get(VAR).filter(|_| self.targets.contains_key(key))).map(|d| d.value.clone()) else { return Vec::new() };
+        let saved = std::mem::replace(&mut self.scope, scope.to_vec());
+        let text = self.expand(&value);
+        self.scope = saved;
+        let list = self.split_words_glob(&text);
+        // Those for all targets aren't for themselves.
+        if of_all && list.iter().any(|d| Make::key(d) == key) { Vec::new() } else { list }
+    }
+
     fn is_precious(&self, key: &str) -> bool {
         self.precious.contains(key) || self.precious.iter().any(|p| find_percent(p).is_some() && pattern_match(p, key).is_some())
     }
@@ -1773,12 +1924,20 @@ impl Make {
                 let plain: Vec<String> = r.deps.iter().filter(|d| !d.contains('$')).cloned().collect();
                 self.auto = Some(Arc::new(Auto { target: k.clone(), deps: plain, newer: Vec::new(), order_only: Vec::new(), stem: r.stem.clone().unwrap_or_else(|| infer_stem(ar::member(&k), &suffixes)) }));
                 self.scope = self.scope_for(&k, &k, &[]);
+                // What comes after a `|` that was in a variable is order-only.
+                let (mut late, mut bar) = (Vec::new(), false);
                 for list in [&mut r.deps, &mut r.order_only] {
                     let mut out = Vec::with_capacity(list.len());
                     for d in list.iter() {
                         if d.contains('$') {
                             let e = self.expand(d);
-                            out.extend(words(&e).map(|s| Make::plain_name(s).to_string()));
+                            let (now, oo) = e.split_once('|').unwrap_or((&e, ""));
+                            let names = |s: &str| words(s).filter(|w| *w != "|").map(|s| Make::plain_name(s).to_string()).collect::<Vec<_>>();
+                            if bar { late.extend(names(now)) } else { out.extend(names(now)) }
+                            late.extend(names(oo));
+                            bar |= e.contains('|');
+                        } else if bar {
+                            late.push(d.clone());
                         } else if d.contains('(') {
                             out.extend(words(d).map(|s| s.to_string()));
                         } else {
@@ -1787,6 +1946,7 @@ impl Make {
                     }
                     *list = ar::join_groups(out);
                 }
+                r.order_only.append(&mut late);
                 self.auto = None;
                 self.scope.clear();
             }
@@ -1796,11 +1956,12 @@ impl Make {
         }
     }
 
-    /// GNU's warning about a pattern rule's recipe that left out a target.
-    fn check_peers(&self, n: &Node) {
+    /// GNU's warning about a pattern rule's recipe that left out a target. `was` is the
+    /// time of the target it was run for: one that didn't change that either (`@:`, for
+    /// "never mind", as in FFmpeg's `%.h %_template.c:`) is no reason to warn.
+    fn check_peers(&self, n: &Node, was: Option<i128>) {
         let Some(r) = n.recipe.as_ref().filter(|_| n.group.is_none() && !self.opts.dry_run) else { return };
-        // `@:` is the idiom for "never mind", as in FFmpeg's `%.h %_template.c:`.
-        if r.lines.iter().all(|l| l.trim_start_matches(['@', '-', '+', ' ', '\t']).trim_end() == ":") {
+        if self.mtime(&n.file).is_none_or(|now| was.is_some_and(|was| now <= was)) {
             return;
         }
         for p in n.peers.iter().filter(|p| self.mtime(p).is_none()) {
@@ -1946,6 +2107,24 @@ impl Graph {
             return n.deps.iter().any(|&d| self.nodes[d].dc_rule && self.nodes[d].recipe.is_some());
         }
         n.recipe.is_some() || n.dcolon.iter().any(|(_, _, r)| r.is_some())
+    }
+
+    /// `.WAIT`: none of what `after` need starts before `before` are finished, except what
+    /// those need themselves.
+    fn wait(&mut self, before: &[usize], after: &[usize]) {
+        let reach = |g: &Graph, from: &[usize], waits: bool| {
+            let mut seen: std::collections::HashSet<usize> = from.iter().copied().collect();
+            let mut todo = from.to_vec();
+            while let Some(i) = todo.pop() {
+                let more = g.nodes[i].kids().into_iter().chain(g.nodes[i].waits.iter().copied().filter(|_| waits));
+                todo.extend(more.filter(|&k| seen.insert(k)));
+            }
+            seen
+        };
+        let first = reach(self, before, true);
+        for i in reach(self, after, false).difference(&first) {
+            self.nodes[*i].waits.extend(before);
+        }
     }
 
     pub fn has_recipe_or_deps(&self, id: usize) -> bool {

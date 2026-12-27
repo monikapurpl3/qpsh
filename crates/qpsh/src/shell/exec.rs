@@ -2399,7 +2399,16 @@ impl Shell {
                     self.error(format!("{name}: readonly function"));
                     return Ok(1);
                 }
-                Arc::make_mut(&mut self.funcs).insert(name.clone(), body.clone());
+                let funcs = Arc::make_mut(&mut self.funcs);
+                match crate::autoconf::instead_of(name, body) {
+                    Some((ours, theirs)) => {
+                        funcs.insert(theirs.to_string(), body.clone());
+                        funcs.insert(name.clone(), ours);
+                    }
+                    None => {
+                        funcs.insert(name.clone(), body.clone());
+                    }
+                }
                 // An exported function exports its new definition.
                 if self.func_exports && self.vars.contains_key(&format!("BASH_FUNC_{name}%%")) {
                     self.export_function(name);

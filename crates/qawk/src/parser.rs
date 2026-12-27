@@ -50,6 +50,7 @@ pub struct Parser {
     nranges: usize,
     uses_rt: bool,
     uses_procinfo: bool,
+    wants_cr: bool,
     guard: StackGuard,
     begin: Vec<Vec<Stmt>>,
     end: Vec<Vec<Stmt>>,
@@ -78,6 +79,7 @@ pub fn parse(src: &[u8]) -> Result<Program, String> {
         nranges: 0,
         uses_rt: false,
         uses_procinfo: false,
+        wants_cr: false,
         guard: StackGuard::new(),
         begin: Vec::new(),
         end: Vec::new(),
@@ -818,6 +820,7 @@ impl Parser {
             self.advance();
             self.chain_step()?;
             let r = self.cmp()?;
+            self.wants_cr |= matches!(&r, Expr::Str(s) if s.contains(&b'\r'));
             l = Expr::Match(neg, Box::new(l), Box::new(r));
         }
     }
@@ -1131,6 +1134,14 @@ impl Parser {
         if matches!(b, Bi::Sub | Bi::Gsub) && args.len() == 3 && !is_lvalue(&args[2]) {
             return Err(format!("line {line}: {}: third argument is not a changeable object", format!("{b:?}").to_lowercase()));
         }
+        // A string that is searched for.
+        let sought = match b {
+            Bi::Sub | Bi::Gsub => args.first(),
+            Bi::Match | Bi::Index => args.get(1),
+            Bi::Split => args.get(2),
+            _ => None,
+        };
+        self.wants_cr |= matches!(sought, Some(Expr::Str(s)) if s.contains(&b'\r'));
         Ok(Expr::Builtin(b, args))
     }
 
@@ -1148,6 +1159,7 @@ impl Parser {
             }
             Tok::Regex(r) => {
                 self.advance();
+                self.wants_cr |= qcore::crlf::asks_for_cr(&r);
                 self.compile_regex(r)
             }
             Tok::Dollar => {
@@ -1321,6 +1333,7 @@ impl Parser {
             nranges: self.nranges,
             uses_rt: self.uses_rt,
             uses_procinfo: self.uses_procinfo,
+            wants_cr: self.wants_cr,
         })
     }
 }
