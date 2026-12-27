@@ -26,6 +26,7 @@ pub mod paths;
 pub mod ls;
 pub mod fileops;
 pub mod expr;
+pub mod getopt;
 pub mod printf;
 pub mod test;
 pub mod gzip;
@@ -52,6 +53,7 @@ pub const TABLES: &[&[(&str, Applet)]] = &[
     ls::APPLETS,
     fileops::APPLETS,
     expr::APPLETS,
+    getopt::APPLETS,
     printf::APPLETS,
     test::APPLETS,
     gzip::APPLETS,

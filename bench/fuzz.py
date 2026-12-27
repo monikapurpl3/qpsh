@@ -136,6 +136,37 @@ def grep(r):
     return data, opts, []
 
 
+def getopt(r):
+    """Its own options, wrong ones too, and command lines that may fit them."""
+    letters = 'abcxW'
+    short = ''.join(c + r.choice(['', '', ':', '::']) for c in letters if r.random() < .6)
+    if r.random() < .3:
+        short = r.choice(['+', '-', ':', '+:', '-:', 'W;', '::', ' ']) + short
+    names = ['foo', 'fox', 'foobar', 'bar', 'b', 'a', 'baz-2', 'x_y', 'long']
+    longs = [n + r.choice(['', '', ':', '::']) for n in names if r.random() < .5]
+    word = lambda: ''.join(r.choices(['a', 'b', 'x', ' ', "'", '"', '\\', '!', '$', '\t', '\n', '=', '-', '\u00e9', '*', '#'], k=r.randrange(4)))
+    def param():
+        k = r.random()
+        if k < .4:
+            return '-' + ''.join(r.choices(letters + 'z', k=r.randrange(1, 4))) + r.choice(['', '', '', '=', '=v', word()])
+        if k < .7:
+            n = r.choice(names + ['nope'])
+            return r.choice(['--', '--', '--', '-']) + n[:r.randrange(1, len(n) + 1)] + r.choice(['', '', '=', '=v', '=' + word()])
+        return r.choice(['--', '-', '', 'word', word(), word()])
+    params = [param() for _ in range(r.randrange(6))]
+    env = [e for e in ('POSIXLY_CORRECT=1', 'GETOPT_COMPATIBLE=1') if r.random() < .08]
+    if r.random() < .15:
+        return b'', env + ['getopt', short] + params, []
+    own = [o for o in (['-a'], ['--alt'], ['-u'], ['-q'], ['-Q'], ['-n', 'prog x'], ['--name=p'], ['-s', r.choice(['sh', 'bash', 'csh', 'tcsh', 'ksh'])], ['--unq'], ['-T'], ['--qu'], ['-z']) if r.random() < (.02 if o[0] in ('-T', '--qu', '-z') else .12)]
+    if r.random() < .9:
+        own.append(r.choice([['-o', short], ['--options=' + short], ['-o' + short]]) if r.random() < .9 else ['--opt'])
+    while longs:
+        own.append([r.choice(['-l', '--long', '--longoptions']), r.choice([',', ',', ' ', ',,']).join(longs[:3])])
+        longs = longs[3:]
+    r.shuffle(own)
+    return b'', env + ['getopt'] + sum(own, []) + ['--'] * (r.random() < .95) + params, []
+
+
 def awk(r):
     """Programs from a small grammar; every loop in them ends."""
     pieces = [b'a', b'b', b'ab', b'abc', b' ', b' ', b'  ', b'\t', b'1', b'12', b'3.5', b'-2', b'0x1f', b'1e3', b'+4', b',', b':', b'A', b'.', b'\xc3\xa9', b'007']
@@ -386,7 +417,7 @@ def shell(r):
     return '\n'.join(lines + ['echo "end $?"', '']).encode(), [], []
 
 
-TOOLS = {'sort': sort, 'sed': sed, 'grep': grep, 'awk': awk, 'shell': shell}
+TOOLS = {'sort': sort, 'sed': sed, 'grep': grep, 'awk': awk, 'shell': shell, 'getopt': getopt}
 
 a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 a.add_argument('tool', choices=TOOLS)
@@ -405,7 +436,8 @@ with tempfile.TemporaryDirectory(prefix='fuzz') as d:
     scripts = {who: f'export {env}\n' for who in ('ref', 'qpsh')}
     for seed in range(a.seed, a.seed + a.count):
         data, opts, ours = TOOLS[a.tool](random.Random(seed))
-        tool = 'bash' if a.tool == 'shell' else a.tool
+        # (getopt with variables, and a last parameter.)
+        tool = {'shell': 'bash', 'getopt': 'env'}.get(a.tool, a.tool)
         calls[str(seed)] = shlex.join([tool] + opts + [str(seed)] * (a.tool == 'shell'))
         if a.show and a.tool == 'shell':
             calls[str(seed)] += '\n' + data.decode()

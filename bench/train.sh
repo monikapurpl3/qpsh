@@ -247,6 +247,7 @@ rest_work() {
     mktemp -u; mkdir -p rd/$h; rmdir rd/$h; touch ul$h; unlink ul$h; df . ; dir src; cp -r src srccopy$h; du -a srccopy$h | wc -l; ls -R srccopy$h; true; false
   done
   file src/file1.c.in w.gz t.tar; tree src | tail -1; ps > plist; cp -p words.txt w2.txt; mv w2.txt w3.txt; dd if=words.txt of=dd.out bs=4k status=none
+  eval set -- "$(getopt -o ab:c:: -l all,file:,color:: -n train -- -ab 'x y' file --col --file="q'r" -cred)"; echo $# "$@"
   less small.txt | wc -l; ls -la --color=always src | wc -c; uptime; groups; timeout 5 true; nice true
 }
 
