@@ -443,7 +443,8 @@ impl Env {
         }
         // Add the name builds use when nothing has it.
         for f in files.clone() {
-            let Some(alias) = usual_name(&f) else { continue };
+            let gnu = gnu_name(&f).filter(|(_, others)| !others.iter().any(|o| files.iter().any(|x| x.eq_ignore_ascii_case(o)))).map(|(n, _)| n).filter(|_| is_import_library(&self.prefix.join(&f)));
+            let Some(alias) = usual_name(&f).or(gnu) else { continue };
             let (src, dst) = (self.prefix.join(&f), self.prefix.join(&alias));
             if dst.exists() || files.iter().any(|x| x.eq_ignore_ascii_case(&alias)) {
                 continue;
@@ -585,9 +586,67 @@ fn usual_name(f: &str) -> Option<String> {
     lib.then(|| format!("Library/lib/{}", &rest[3..]))
 }
 
+/// What MinGW calls the import library `z.lib`, and what else would do in its place.
+/// gcc's linker takes z.lib for `-lz` as well, but libtool only looks for `libz.*`, and
+/// without one it makes static libraries only.
+fn gnu_name(f: &str) -> Option<(String, [String; 2])> {
+    let stem = f.strip_prefix("Library/lib/")?.strip_suffix(".lib")?;
+    let ok = !stem.is_empty() && !stem.contains('/') && !stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("lib"));
+    ok.then(|| (format!("Library/lib/lib{stem}.dll.a"), [format!("Library/lib/lib{stem}.lib"), format!("Library/lib/lib{stem}.a")]))
+}
+
+/// Whether a library is one for a DLL: after the tables of names and three objects that
+/// describe the DLL, its members are short records instead of code.
+fn is_import_library(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let look = || -> std::io::Result<bool> {
+        let mut f = std::fs::File::open(path)?;
+        let mut magic = [0; 8];
+        f.read_exact(&mut magic)?;
+        let mut at = 8;
+        for _ in 0..if magic == *b"!<arch>\n" { 12 } else { 0 } {
+            let mut head = [0; 64];
+            f.seek(SeekFrom::Start(at))?;
+            f.read_exact(&mut head)?;
+            if head[60..] == [0, 0, 0xFF, 0xFF] {
+                return Ok(true);
+            }
+            let Some(size) = std::str::from_utf8(&head[48..58]).ok().and_then(|s| s.trim().parse::<u64>().ok()) else { break };
+            at += 60 + size + size % 2;
+        }
+        Ok(false)
+    };
+    look().unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_libraries_get_mingws_name() {
+        let n = |f| gnu_name(f).map(|(n, _)| n).unwrap_or_default();
+        assert_eq!(n("Library/lib/z.lib"), "Library/lib/libz.dll.a");
+        for f in ["Library/lib/libpng16.lib", "Library/lib/cmake/z.lib", "Library/lib/z.a", "Library/bin/z.lib", "Library/lib/.lib"] {
+            assert_eq!(n(f), "", "{f}");
+        }
+        let member = |name: &str, data: &[u8]| {
+            let mut m = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, "", "", 0, data.len()).into_bytes();
+            m.extend_from_slice(data);
+            m.resize(m.len() + m.len() % 2, b'\n');
+            m
+        };
+        let file = std::env::temp_dir().join(format!("organic-import-{}.lib", std::process::id()));
+        let is = |members: &[Vec<u8>]| {
+            std::fs::write(&file, [b"!<arch>\n".to_vec(), members.concat()].concat()).unwrap();
+            is_import_library(&file)
+        };
+        let (table, object) = (member("/", &[0; 7]), member("x.obj/", &[0x64, 0x86, 1, 0, 0]));
+        assert!(is(&[table.clone(), table.clone(), object.clone(), member("z.dll/", &[0, 0, 0xFF, 0xFF, 0, 0])]));
+        assert!(!is(&[table, object.clone(), object]));
+        assert!(!is(&[]));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn names_of_packages() {

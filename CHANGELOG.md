@@ -8,6 +8,9 @@
   accounts are loaded when something needs them. Always from Windows' own folder, as before.
 * curl's `configure` finds `ar` when gcc's folder is the last in `PATH`: it looks through
   `$PATH:/usr/bin`, with a `:` after a Windows list, which `IFS=";"` splits there now.
+* With a gcc that has no libraries of its own (WinLibs, w64devkit), projects with libtool make DLLs
+  that use a library from organic, such as libpng with zlib. They only became static libraries:
+  libtool doesn't find conda-forge's `z.lib`, which has the name `libz.dll.a` as well now.
 * `bench/kernel.py` shows with Windows Performance Recorder what Windows' kernel and Defender do for
   qpsh and MSYS2, which VTune doesn't.
 
