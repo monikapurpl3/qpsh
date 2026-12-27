@@ -93,6 +93,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   pass with GNU make 4.4.1 on Windows and with ours.
 * Run test suites of others, and all that could get out of hand, with
   `python -I bench/guard.py COMMAND ...`: it caps memory, processes and time.
+* When a release is published, `.github/workflows/history.yml` writes the wiki page "Version history"
+  from `CHANGELOG.md` (`packaging/history.sh`). The first paragraph of a version there is its line in the
+  page's table.
 * `.github/workflows/projects.yml` builds the 30 projects of
   `tests/projects/build.sh` on GitHub after each push and writes the wiki page "Projects".
 * The real-world checks need network access and take a few minutes:

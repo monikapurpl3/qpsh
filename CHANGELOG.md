@@ -2,7 +2,13 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
-## After 0.2.1
+## 0.2.2 (2026-12-27)
+
+A faster start, and two fixes for builds.
+
+Who has something older than
+[0.2.1](https://github.com/monikapurpl3/qpsh/releases/tag/v0.2.1) should read its list too: it has the
+security fixes, which are all in here.
 
 * qpsh starts in a fifth less time (5.8 ms instead of 7.4): the DLLs for downloads, checksums and
   accounts are loaded when something needs them. Always from Windows' own folder, as before.
@@ -15,6 +21,9 @@
   qpsh and MSYS2, which VTune doesn't.
 
 ## 0.2.1 (2026-12-27)
+
+The first version to download. Security fixes, a make that does as well as GNU's in GNU's own tests,
+colours while you type, a much faster shell, and builds with more compilers.
 
 **Security**
 
@@ -217,6 +226,9 @@ to be had as source, have all of them: please update.
 
 ## 0.2.0 (2026-12-25)
 
+All that came after the first version: archives, `patch`, `m4`, `doas` and other commands, gcc and more
+compilers, bash's behaviour in many places, and progress for quiet builds.
+
 **New**
 
 * organic has recipes of its own for 24 libraries that neither conda-forge nor
@@ -241,12 +253,37 @@ to be had as source, have all of them: please update.
 
 **Since 0.1.0, before there was a list of changes**
 
-* `doas`, the terminal's title, folder and prompt marks, the clipboard as
-  `/dev/clipboard`.
-* make: archive members, `QMAKE_ISOLATE`; GNU make's behaviour in the details real
-  projects depend on.
-* patch, m4, tar, xz, zstd and bzip2 built in; perl on first use.
-* Libraries for gcc, llvm-mingw and zig; Fortran, CUDA and Intel's compilers.
-* A project's libraries are used only if organic made them on this PC, or after
-  `organic allow`.
-* bash's behaviour in many more places, and every command timed against MSYS2's.
+* Commands: `tar`, `xz`, `zstd` and `bzip2`, `patch`, `m4`, `less`, `file`, `tree`, `iconv`, `watch`, `pgrep`,
+  `pkill`, `killall`, `free`, `uptime`, `cal`, `clear`, `tput`, `cksum`, `dos2unix`, `whereis` and
+  `doas`, which asks Windows for administrator rights. perl on first use.
+* The shell: history with `!!` and `fc`, completion that scripts can program, `extglob`, `declare -n`,
+  `getopts`, traps and Ctrl-C as in bash, and bash's behaviour and messages in many more places.
+* The terminal: its title, folder and prompt marks, links, and the clipboard as `/dev/clipboard`.
+* Text and paths: a console in UTF-8, tools that count characters and not bytes, paths over 260
+  characters. `chmod` stores Unix modes the way WSL does.
+* make: archive members (`lib.a(x.o)`), recipes in processes of their own (`QMAKE_ISOLATE`), makefiles from
+  standard input, and GNU make's behaviour in the details real projects depend on.
+* Compilers: libraries for gcc, llvm-mingw and zig, Fortran, CUDA and Intel's; CMake, Meson and Ninja
+  get Visual Studio's environment as `cl` does.
+* organic: `organic scan`, which reads a project's build files, and libraries from vcpkg in `organic.toml`.
+  Packages without a SHA-256 are refused, and a project's libraries are used only if organic made
+  them on this PC, or after `organic allow`.
+* A crash in one tool no longer takes the whole shell along where that can be helped.
+* Every command was timed against MSYS2's, and those that lost were made faster. `bench/pgo.sh` builds
+  with a profile.
+
+## 0.1.0 (2026-12-14)
+
+The first version: a shell, make, the usual Unix tools and a library manager in one native program.
+
+* A shell like `sh` and `bash`: arrays, `[[ ]]`, `local`, process substitution, a line editor with history
+  search and completion. Pipelines, subshells and make's recipes run inside one process, since Windows has
+  no `fork`.
+* GNU make 4.4, checked against 75 recorded cases, with a job server for `-j`, `[n/total]` on a terminal, and
+  a hint when a tool is missing.
+* coreutils, `grep`, `sed`, `awk`, and `gzip` on all processor cores (from the 15th).
+* The environments of Visual Studio and Intel's oneAPI, loaded when `cl`, `link` or `icx` is run.
+* organic: `add`, `remove`, `sync`, `update` and `search` for libraries from conda-forge, vcpkg or pixi, a
+  `pkg-config` that knows them, and projects whose libraries are there after `cd`.
+* `examples/build-ffmpeg.sh` built FFmpeg 9.1 with Visual Studio's compiler and clang-cl.
+* `qpsh --agent-guide`, the instructions for AI agents (from the 15th).

@@ -14,7 +14,7 @@ packages, and don't set up Visual Studio environments by hand.
 ## Is it there?
 
 ```powershell
-qpsh --version                      # qpsh 0.2.1 (x86_64-pc-windows-msvc, COMMIT)
+qpsh --version                      # qpsh 0.2.2 (x86_64-pc-windows-msvc, COMMIT)
 ```
 
 The usual install folder is `%USERPROFILE%\.qpsh\bin`. It also contains

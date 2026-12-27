@@ -1,0 +1,38 @@
+# Writes the wiki page "Version history" when a release is published.
+name: Version history
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make the page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --exclude-drafts --limit 200 --json tagName --jq '.[].tagName | ltrimstr("v")' > versions
+          sh packaging/history.sh $(cat versions) > Version-history.md
+          cat Version-history.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Put it in the wiki
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.wiki.git" wiki
+          cp Version-history.md wiki/
+          cd wiki
+          git add Version-history.md
+          git diff --cached --quiet && exit
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Version history: ${GITHUB_REF_NAME}"
+          git push
