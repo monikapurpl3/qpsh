@@ -97,7 +97,15 @@ pub struct Manifest {
     pub channel: String,
     /// `toolchain = "gnu"` or `"msvc"`: whose C++ libraries to use.
     pub toolchain: Option<String>,
+    /// Entries whose names can't be those of a library.
+    pub wrong: Vec<String>,
     text: String,
+}
+
+/// Can this be a library's name? They become parts of paths, of vcpkg's
+/// settings and of scripts.
+pub fn is_name(n: &str) -> bool {
+    n.len() <= 128 && n.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-_.".contains(&c)) && !n.contains("..") && !n.ends_with('.')
 }
 
 pub const DEPS: &str = "dependencies";
@@ -115,7 +123,7 @@ fn unquote(v: &str) -> String {
 impl Manifest {
     pub fn read(path: &Path) -> Manifest {
         let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
-        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), source: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, text: text.clone() };
+        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), source: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, wrong: Vec::new(), text: text.clone() };
         let mut section = String::new();
         for line in text.lines() {
             let t = line.trim();
@@ -128,6 +136,10 @@ impl Manifest {
             }
             let Some((k, v)) = t.split_once('=') else { continue };
             let (k, v) = (unquote(k), unquote(v));
+            if LISTS.contains(&section.as_str()) && !is_name(&k) {
+                m.wrong.push(crate::value::plain_text(&k));
+                continue;
+            }
             match section.as_str() {
                 DEPS => m.deps.push((k, v)),
                 VCPKG => m.vcpkg.push((k, v)),
@@ -311,7 +323,7 @@ const BASELINE: &str = "# vcpkg baseline: ";
 /// The vcpkg registry commit the `[vcpkg]` libraries were built from.
 pub fn lock_baseline(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    text.lines().find_map(|l| l.strip_prefix(BASELINE)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    text.lines().find_map(|l| l.strip_prefix(BASELINE)).map(|s| s.trim().to_string()).filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// Record (or drop) the vcpkg baseline in organic.lock, keeping the rest.
@@ -447,6 +459,33 @@ pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd:
         ui.say(&format!("{} packages ({}) in {where_}: {} added, {} removed, {secs:.1}s", pins.len(), human(total), added.len(), removed.len()));
     }
     Ok(())
+}
+
+/// The packages that [`conda_sync`] would add from another place than
+/// conda-forge, by place. The project's author chooses it: `channel` in
+/// organic.toml, or any address in organic.lock.
+pub fn from_elsewhere(p: &Project, m: &Manifest) -> Vec<(String, Vec<String>)> {
+    let home = crate::conda::base_of(DEFAULT_CHANNEL);
+    let there = Env::new(p.env_dir()).installed();
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut put = |place: &str, name: &str| match out.iter_mut().find(|(p, _)| p == place) {
+        Some((_, names)) => names.push(name.to_string()),
+        None => out.push((place.to_string(), vec![name.to_string()])),
+    };
+    match read_lock(&p.lock()) {
+        Some((hash, pins)) if hash == m.hash() && !pins.is_empty() => {
+            for x in pins.iter().filter(|x| !x.url.starts_with(&format!("{home}/")) && !there.iter().any(|i| i.filename == x.filename() && i.sha256 == x.sha256)) {
+                put(x.url.rsplitn(3, '/').nth(2).unwrap_or(&x.url), &x.name);
+            }
+        }
+        _ => {
+            let base = crate::conda::base_of(&m.channel);
+            if base != home {
+                m.deps.iter().filter(|(n, _)| !there.iter().any(|i| i.name == *n)).for_each(|(n, _)| put(&base, n));
+            }
+        }
+    }
+    out
 }
 
 /// For packages that installed nothing to build against, the development
@@ -1002,6 +1041,33 @@ mod tests {
         std::fs::remove_dir_all(&t).unwrap();
     }
 
+    /// A lock file can name any server; only conda-forge's packages need no
+    /// question.
+    #[test]
+    fn packages_from_elsewhere() {
+        let root = std::env::temp_dir().join(format!("organic-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let p = Project { root: root.clone(), backend: Backend::Conda, global: false };
+        std::fs::write(root.join(MANIFEST), "[dependencies]\nzlib = \"*\"\n").unwrap();
+        let m = Manifest::read(&root.join(MANIFEST));
+        assert!(from_elsewhere(&p, &m).is_empty());
+        let pin = |name: &str, url: &str| Pin { name: name.into(), version: "1".into(), build: "0".into(), url: url.into(), sha256: "00".into(), size: 1 };
+        let pins = [pin("zlib", "https://conda.anaconda.org/conda-forge/win-64/zlib-1-0.conda"), pin("git", "https://e.org/ch/win-64/git-1-0.conda"), pin("ls", "https://conda.anaconda.org/conda-forge.e.org/win-64/ls-1-0.conda")];
+        write_lock(&p.lock(), &m.hash(), &pins).unwrap();
+        let want = [("https://e.org/ch".to_string(), vec!["git".to_string()]), ("https://conda.anaconda.org/conda-forge.e.org".to_string(), vec!["ls".to_string()])];
+        let mut got = from_elsewhere(&p, &m);
+        got.sort_by_key(|(_, n)| n.clone());
+        assert_eq!(got, want);
+        // With another list of dependencies the lock doesn't count.
+        write_lock(&p.lock(), "other", &pins).unwrap();
+        assert!(from_elsewhere(&p, &m).is_empty());
+        // Nor a baseline that is no commit.
+        std::fs::write(p.lock(), "# vcpkg baseline: x\", \"repository\": \"https://e.org/r\n").unwrap();
+        assert_eq!(lock_baseline(&p.lock()), None);
+        assert!(is_name("libstdc++") && is_name("_openmp_mutex") && !is_name("..") && !is_name("a\\b") && !is_name("-x") && !is_name("a\"b") && !is_name(""));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn vcpkg_section() {
         let mut m = Manifest::read(Path::new("does-not-exist"));
@@ -1024,9 +1090,9 @@ mod tests {
         assert!(r.remove("fdk-aac") && !r.remove("fdk-aac") && r.vcpkg.is_empty());
         // The baseline line survives a rewrite of the lock.
         let lock = dir.join(LOCK);
-        set_lock_baseline(&lock, Some("abc123")).unwrap();
+        set_lock_baseline(&lock, Some("0123456789abcdef0123456789abcdef01234567")).unwrap();
         write_lock(&lock, "h", &[]).unwrap();
-        assert_eq!(lock_baseline(&lock).as_deref(), Some("abc123"));
+        assert_eq!(lock_baseline(&lock).as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
         set_lock_baseline(&lock, None).unwrap();
         assert_eq!(lock_baseline(&lock), None);
         let _ = std::fs::remove_dir_all(&dir);

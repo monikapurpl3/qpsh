@@ -90,6 +90,10 @@ fn site_file() -> Option<&'static str> {
                 std::fs::create_dir_all(&dir).ok()?;
                 std::fs::write(&file, SITE).ok()?;
             }
+            // Nobody else may be able to change it afterwards.
+            if !crate::sys::trusted_owner(&dir) || !crate::sys::trusted_owner(&file) {
+                return None;
+            }
             let mut name = qcore::display_path(&file);
             if name.contains(char::is_whitespace) {
                 name = qcore::display_path(&crate::sys::short_path(&file)?);

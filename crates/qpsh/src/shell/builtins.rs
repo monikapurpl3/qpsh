@@ -4047,12 +4047,14 @@ fn b_fc(sh: &mut Shell, argv: &[String]) -> R {
     }
     // Edit the commands, then run what the editor saved.
     let ed = editor.or_else(|| sh.get("FCEDIT")).or_else(|| sh.get("EDITOR")).or_else(|| sh.get("VISUAL")).unwrap_or_else(|| "notepad".into());
-    let tmp = std::env::temp_dir().join(format!("qpsh-fc-{}-{}.sh", std::process::id(), hist.len()));
     let body: String = idxs.iter().map(|&k| format!("{}\n", hist[k])).collect();
-    if let Err(e) = std::fs::write(&tmp, body) {
-        sh.error(format!("fc: {}: {}", tmp.display(), qcore::strerror(&e)));
-        return Ok(1);
-    }
+    let tmp = match qcore::temp_file("qpsh-fc-", ".sh").and_then(|(p, mut f)| f.write_all(body.as_bytes()).map(|_| p)) {
+        Ok(p) => p,
+        Err(e) => {
+            sh.error(format!("fc: {}: {}", qcore::display_path(&qcore::temp_dir()), qcore::strerror(&e)));
+            return Ok(1);
+        }
+    };
     let tmp_s = qcore::display_path(&tmp);
     let st = sh.eval_string(&format!("{ed} {}", shell_quote(&tmp_s)))?;
     let cmds = std::fs::read_to_string(&tmp).unwrap_or_default();

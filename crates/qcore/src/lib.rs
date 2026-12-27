@@ -408,6 +408,21 @@ pub fn special_dev(p: &str) -> Option<Dev> {
 pub const NULL_DEVICE: &str = r"\\.\NUL";
 
 /// The directory `/tmp` maps to.
+/// A new file in the temporary folder, `PREFIX` and 16 random digits and
+/// `SUFFIX`: never one that is there, or a link that somebody put there.
+pub fn temp_file(prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    loop {
+        let mut r = [0u8; 8];
+        hash::random(&mut r);
+        let path = temp_dir().join(format!("{prefix}{}{suffix}", hash::hex(&r)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub fn temp_dir() -> PathBuf {
     static TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     TMP.get_or_init(|| {

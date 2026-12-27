@@ -48,6 +48,8 @@ def tree(r):
             if r.random() < .08:
                 n += 'n' * r.choice([80, 97, 98, 99, 100, 101, 150])
             n = n.rstrip(' .') or 'x'
+            if not folder and n in ('a:', 'b:'):
+                continue  # `a:/x` is on a drive, and tar takes that away
             if len(folder + n) < 600 and (folder + n).lower() not in taken and n.lower() not in ('con', 'nul', 'aux'):
                 taken.add((folder + n).lower())
                 return folder + n
@@ -203,6 +205,10 @@ def run(cwd, *cmd, data=None, limit=30):
         p = subprocess.run([a.qpsh, '-c', '"$@"', 'sh', *cmd], cwd=cwd, input=data if data is not None else b'', capture_output=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise Failed(f'{cmd}: still running after {limit} s')
+    # (A build with AddressSanitizer, bench/asan.sh, on a Windows newer than that.)
+    p.stderr = b''.join(l for l in p.stderr.splitlines(True) if not l.startswith(b'interception_win: '))
+    if b'AddressSanitizer' in p.stderr:
+        raise Failed(f'{cmd}: {p.stderr[:1500].decode(errors="replace")}')
     if p.returncode > 255 or p.returncode in (101, 134, 139) or b'panicked' in p.stderr:
         raise Failed(f'{cmd}: crashed, status {p.returncode}: {p.stderr[-300:]}')
     return p

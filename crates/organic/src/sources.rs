@@ -7,7 +7,7 @@
 
 use crate::conda::{cache_root, Version};
 use crate::net;
-use crate::value::{parse_json, Value};
+use crate::value::{parse_json, plain_text, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -124,7 +124,7 @@ fn brew_list() -> Result<String, String> {
     weekly("homebrew.txt", "https://formulae.brew.sh/api/formula.json", &|t| {
         let v = parse_json(t)?;
         let other = ["go", "rust", "node", "ghc", "cabal-install", "openjdk", "maven", "gradle", "ocaml", "opam", "pnpm", "yarn", "bun", "zig", "erlang", "elixir", "crystal", "nim", "ruby", "dotnet", "swift", "haskell-stack", "dune", "deno", "uv"];
-        let field = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let field = plain_text;
         let mut out = String::new();
         for f in v.arr() {
             let list = |k: &str| f.get(k).map(|d| d.strs()).unwrap_or_default();
@@ -142,7 +142,7 @@ fn brew_list() -> Result<String, String> {
             };
             let names = [vec![f.s("name").to_string()], list("aliases"), list("oldnames")].concat().join(",");
             let needs: Vec<String> = deps.into_iter().chain(build).filter(|d| !build_tool(d)).collect();
-            out.push_str(&[&names, version, &spec, f.s("license"), f.s("desc"), &needs.join(",")].map(field).join("\t"));
+            out.push_str(&[&names, version, &spec, f.s("license"), f.s("desc"), &needs.join(",")].map(|s| field(s)).join("\t"));
             out.push('\n');
         }
         if out.is_empty() { Err("no formulas in the list".into()) } else { Ok(out) }
@@ -293,7 +293,7 @@ fn xmake_recipe(name: &str, lua: &str) -> Option<Found> {
         };
         (!spec.contains("$(")).then(|| (v.raw.clone(), spec))
     })?;
-    let one = |c: &str| quoted(lua, c).first().and_then(|a| a.first()).unwrap_or(&"").to_string();
+    let one = |c: &str| plain_text(quoted(lua, c).first().and_then(|a| a.first()).unwrap_or(&""));
     // Those it always needs: at the top level of the package.
     let needs = lua.lines().filter(|l| l.starts_with("    add_deps(")).flat_map(|l| quoted(l, "add_deps(")).flatten().map(|d| d.split(' ').next().unwrap_or(d).to_string()).filter(|d| !build_tool(d)).collect();
     Some(Found { place: Place::Xmake, name: name.to_string(), version, spec, about: one("set_description("), license: one("set_license("), needs })
@@ -345,7 +345,7 @@ pub fn github(term: &str) -> Vec<(String, i64, String, String)> {
     let t: String = term.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
     let Ok(b) = net::fetch(&format!("https://api.github.com/search/repositories?q={t}+in:name&sort=stars&per_page=5")) else { return Vec::new() };
     let Ok(v) = parse_json(&String::from_utf8_lossy(&b)) else { return Vec::new() };
-    v.get("items").map(|i| i.arr()).unwrap_or(&[]).iter().map(|r| (r.s("full_name").to_string(), r.get("stargazers_count").and_then(|s| s.int()).unwrap_or(0), r.s("language").to_string(), r.s("description").to_string())).collect()
+    v.get("items").map(|i| i.arr()).unwrap_or(&[]).iter().map(|r| (plain_text(r.s("full_name")), r.get("stargazers_count").and_then(|s| s.int()).unwrap_or(0), plain_text(r.s("language")), plain_text(r.s("description")))).collect()
 }
 
 /// The folder for lists, which `organic clean` empties.

@@ -50,6 +50,9 @@ fn session() -> Result<&'static Session, String> {
         let http2: u32 = 1; // WINHTTP_PROTOCOL_FLAG_HTTP2
         WinHttpSetOption(h, 133, &http2 as *const u32 as *const c_void, 4);
         WinHttpSetTimeouts(h, 30_000, 30_000, 60_000, 120_000);
+        // Never from https:// to http://, whatever a server answers.
+        let redirects: u32 = 1; // WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        WinHttpSetOption(h, 88, &redirects as *const u32 as *const c_void, 4);
         Some(Session(h))
     });
     s.as_ref().ok_or_else(|| "cannot initialise WinHTTP".to_string())
@@ -63,6 +66,9 @@ impl Drop for Handle {
         }
     }
 }
+
+/// More than any package has. A server could send without end.
+const MOST: u64 = 4 << 30;
 
 pub struct Response {
     pub status: u32,
@@ -162,6 +168,9 @@ fn get_once(s: &Session, host: &str, port: u16, path: &str, secure: bool, inm: O
             }
             if got == 0 {
                 break;
+            }
+            if (body.len() + got as usize) as u64 > MOST {
+                return Err(format!("more than {} GB from {host}: stopped", MOST >> 30));
             }
             body.extend_from_slice(&buf[..got as usize]);
             progress(body.len() as u64, total);

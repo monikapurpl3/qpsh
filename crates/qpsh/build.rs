@@ -11,6 +11,14 @@ fn main() {
     println!("cargo:rustc-env=QPSH_COMMIT={}", commit.as_deref().unwrap_or(""));
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        // DLLs from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32). Windows looks
+        // for some of them next to the program first, and in a folder with
+        // downloads anything can be there.
+        // (AddressSanitizer's is there: bench/asan.sh.)
+        println!("cargo:rerun-if-env-changed=QPSH_ASAN");
+        if std::env::var_os("QPSH_ASAN").is_none() {
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        }
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", dir.join("qpsh.manifest").display());
         let res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("version.res");
         std::fs::write(&res, version_resource(&std::env::var("CARGO_PKG_VERSION").unwrap())).unwrap();

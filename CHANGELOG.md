@@ -4,6 +4,31 @@
 
 ## 0.2.1 (2026-12-27)
 
+**Security**
+
+Found by going through all that an attacker could reach. Earlier versions, which were only
+to be had as source, have all of them: please update.
+
+* An argument of a batch file (`npm`, `code` and many others are) could be run as a command:
+  `tool.cmd "$x"` with `%CMDCMDLINE:~-1%&command` in `x`. `cmd` replaces `%...%` inside quotes too.
+  Other languages had this as "BatBadBut".
+* `qpsh.exe` loaded a `winhttp.dll` or `bcrypt.dll` that lay next to it, in a folder with
+  downloads for example. System DLLs only come from Windows' own folder now.
+* `organic sync` installed ready-made packages from any server that a project's
+  `organic.toml` or `organic.lock` names, and their programs come before yours in `PATH`. It
+  asks now when they aren't from conda-forge.
+* Names in `organic.toml`, addresses in `organic.lock` and links in packages could lead out of
+  organic's folders, and a crafted baseline could give vcpkg another source.
+* Descriptions from package indexes could hold terminal sequences. They are shown as plain text.
+* The pipes behind `<(...)` and `>(...)` could be read by other accounts on the PC.
+* PowerShell scripts ran with `-ExecutionPolicy Bypass`. With `RemoteSigned`, one that was
+  downloaded has to be signed.
+* `configure`'s settings are not taken from a folder in `C:\ProgramData` that another account made
+  (only for user names with a space, on drives without short names).
+* Downloads end at 4 GB, and never go from `https://` to `http://`.
+* `bench/asan.sh` builds qpsh with AddressSanitizer, its C libraries too: 13,750 random and
+  damaged archives and thousands of random calls of the text tools found no memory error.
+
 **Building with other compilers**
 
 * FFmpeg's `./configure --toolchain=llvm` and `--cc=clang` work. They stopped with

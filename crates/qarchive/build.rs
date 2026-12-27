@@ -168,6 +168,9 @@ fn build_lib(tc: &Toolchain, name: &str, root: &Path, sources: &[&str], includes
                 c.args(["/nologo", "/c", "/O2", "/W0", "/std:c11", "/utf-8"]);
                 // clang-cl leaves the preprocessed .S where it runs.
                 c.current_dir(&obj_dir);
+                if env("QPSH_ASAN").is_some() {
+                    c.arg("/fsanitize=address");
+                }
                 // Same C runtime as the Rust side (+crt-static: static).
                 c.arg(if crt_static() { "/MT" } else { "/MD" });
                 if tc.clang {

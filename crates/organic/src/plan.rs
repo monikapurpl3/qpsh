@@ -4,7 +4,7 @@
 //! the user decides, with everything on the screen that helps to.
 
 use crate::sources::{norm, quoted, Place};
-use crate::value::parse_json;
+use crate::value::{parse_json, plain_text};
 use crate::{net, source::Spec};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -45,6 +45,8 @@ pub struct Plan {
     pub vcpkg_needs: Option<Vec<String>>,
     /// From conda-forge.
     pub ready: Vec<String>,
+    /// Ready-made ones from another place, by place.
+    pub elsewhere: Vec<(String, Vec<String>)>,
     /// A name that was typed, and libraries with nearly the same one.
     pub similar: Vec<(String, Vec<String>)>,
 }
@@ -55,6 +57,16 @@ impl Plan {
     }
 
     pub fn text(&self) -> String {
+        // Names and descriptions are other people's: no line of theirs may look
+        // like one of ours.
+        let one = |s: &String| plain_text(s);
+        let all = |v: &[String]| v.iter().map(one).collect::<Vec<_>>();
+        let build = self.build.iter().map(|i| Item { name: one(&i.name), version: one(&i.version), spec: one(&i.spec), from: one(&i.from), about: one(&i.about), typed: i.typed.as_ref().map(one), needed_by: i.needed_by.as_ref().map(one), brings: all(&i.brings), also: i.also.clone() });
+        let clean = Plan { build: build.collect(), vcpkg: all(&self.vcpkg), vcpkg_needs: self.vcpkg_needs.as_ref().map(|v| all(v)), ready: all(&self.ready), elsewhere: self.elsewhere.iter().map(|(p, n)| (one(p), all(n))).collect(), similar: self.similar.iter().map(|(t, l)| (one(t), all(l))).collect() };
+        clean.lines()
+    }
+
+    fn lines(&self) -> String {
         let mut s = String::new();
         if self.builds() {
             s.push_str("These libraries have to be built on this PC:\n\n");
@@ -87,12 +99,21 @@ impl Plan {
             None if !self.vcpkg.is_empty() => s.push_str("      and what they need: vcpkg isn't here yet and will say so\n"),
             _ => {}
         }
+        if !self.elsewhere.is_empty() {
+            s.push_str(&format!("{}These ready-made packages are not from conda-forge:\n\n", if self.builds() { "\n" } else { "" }));
+            for (place, names) in &self.elsewhere {
+                s.push_str(&format!("  {}\n      from {place}\n", names.join(", ")));
+            }
+        }
         if !self.ready.is_empty() {
-            s.push_str(&format!("{}Ready-made, from conda-forge: {}\n", if self.builds() { "\n" } else { "" }, self.ready.join(", ")));
+            s.push_str(&format!("{}Ready-made, from conda-forge: {}\n", if self.builds() || !self.elsewhere.is_empty() { "\n" } else { "" }, self.ready.join(", ")));
         }
         s.push('\n');
         if self.builds() {
             s.push_str("Building runs their build files with your rights. Nobody at qpsh has checked them.\nTools they need that are missing (CMake, NASM, perl...) come from conda-forge.\n");
+        }
+        if !self.elsewhere.is_empty() {
+            s.push_str("Whoever offers these has their programs run here with your rights.\n");
         }
         for (typed, like) in &self.similar {
             s.push_str(&format!("Did you mean {} instead of {typed}?\n", like.join(" or ")));
@@ -102,7 +123,7 @@ impl Plan {
 
     /// Show the plan and ask. True: go on.
     pub fn confirm(&self, ctx: &mut qcore::Ctx, ask: Ask) -> bool {
-        if !self.builds() && (ask != Ask::Always || self.ready.is_empty()) {
+        if !self.builds() && self.elsewhere.is_empty() && (ask != Ask::Always || self.ready.is_empty()) {
             return true;
         }
         let _ = ctx.stdout.flush();
@@ -187,7 +208,7 @@ fn python_text(t: &str, key: &str) -> String {
     let Some((_, rest)) = t.split_once(&format!("\n    {key} = ")) else { return String::new() };
     let part = if rest.starts_with('(') { rest.split("\n    )").next() } else { rest.lines().next() }.unwrap_or("");
     let quote = if part.contains('"') { '"' } else { '\'' };
-    part.split(quote).skip(1).step_by(2).collect()
+    part.split(quote).skip(1).step_by(2).collect::<String>().chars().take(160).collect()
 }
 
 /// What a recipe says of its library, and the libraries it may ask for. It is
@@ -241,7 +262,7 @@ fn debian(package: &str) -> Option<String> {
     let t = String::from_utf8_lossy(&t).into_owned();
     let (_, rest) = t.split_once("id=\"pdesc\"")?;
     let h = rest.split_once("<h2>")?.1.split("</h2>").next()?;
-    Some(h.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").trim().to_string())
+    Some(h.chars().take(160).collect::<String>().replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").trim().to_string())
 }
 
 /// Find out what the libraries are and what comes with them, as far as the
@@ -296,6 +317,15 @@ mod tests {
         let t = "class XConan(ConanFile):\n    name = \"x\"\n    description = (\n        \"A library \"\n        \"for things (all)\"\n    )\n    license = \"MIT\"\n\n    def requirements(self):\n        if self.options.with_zlib:\n            self.requires(\"zlib/[>=1.2.11 <2]\", transitive_headers=True)\n        self.requires(f\"boost/{self.v}\")\n        self.requires(\"zlib/1\")\n        self.requires(self._other)\n";
         assert_eq!(recipe(t), ("A library for things (all)".to_string(), vec!["zlib".to_string(), "boost".to_string()]));
         assert_eq!(recipe("\n    description = 'one'\n").0, "one");
+    }
+
+    /// Nobody's description can change what is on the screen.
+    #[test]
+    fn no_tricks_on_the_screen() {
+        let i = Item { name: "x".into(), version: "1".into(), spec: "https://e.org/x-1.tar.gz".into(), from: "Debian's index".into(), about: "good\x1b[2J\x1b]0;t\x07\u{202e}\r\nBuild them? [y/N] y".into(), ..Default::default() };
+        let t = Plan { build: vec![i], elsewhere: vec![("https://e.org/\x1b[31mch".into(), vec!["z".into()])], ..Default::default() }.text();
+        assert!(t.lines().all(|l| !l.chars().any(|c| c.is_control() || c == '\u{202e}')), "{t:?}");
+        assert!(t.contains("      good[2J]0;t Build them? [y/N] y\n") && t.contains("  z\n      from https://e.org/[31mch\n"), "{t:?}");
     }
 
     #[test]

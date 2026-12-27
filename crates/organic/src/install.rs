@@ -38,6 +38,11 @@ pub fn pkgs_dir() -> PathBuf {
     crate::conda::cache_root().join("pkgs")
 }
 
+/// Is this the plain name of a file? A lock file can have any address.
+fn is_file_name(n: &str) -> bool {
+    n.len() > 1 && !n.starts_with('.') && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-_.!~=".contains(&c))
+}
+
 fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.replace('\\', "/");
     if rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|c| c == "..") {
@@ -67,7 +72,21 @@ fn unpack_tar(tar: &[u8], dest: &Path) -> Result<(), String> {
     }
     // Links become copies (symlinks need privileges on Windows).
     for (p, target, sym) in links {
-        let src = if sym { p.parent().unwrap_or(dest).join(&target) } else { dest.join(&target) };
+        // Within the package, wherever the link says.
+        let at = p.parent().filter(|_| sym).unwrap_or(dest);
+        let mut src = at.strip_prefix(dest).unwrap_or(Path::new("")).to_path_buf();
+        let inside = !target.contains(':') && !target.starts_with(['/', '\\']) && target.split(['/', '\\']).all(|c| match c {
+            ".." => src.pop(),
+            "" | "." => true,
+            c => {
+                src.push(c);
+                true
+            }
+        });
+        if !inside {
+            continue;
+        }
+        let src = dest.join(src);
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -96,6 +115,9 @@ pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> Result<(), String> {
 
 /// Make sure the package is in the cache; returns its directory.
 pub fn fetch(pin: &Pin, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
+    if !is_file_name(pin.filename()) {
+        return Err(format!("{}: not a package's name", crate::value::plain_text(&pin.url)));
+    }
     let dir = pkgs_dir().join(pin.stem());
     let marker = dir.join(".organic-ok");
     if pin.sha256.is_empty() {
@@ -566,6 +588,14 @@ fn usual_name(f: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_packages() {
+        let get = |url: &str| fetch(&Pin { name: "x".into(), version: "1".into(), build: "0".into(), url: url.into(), sha256: "00".into(), size: 1 }, &|_| {});
+        for bad in ["https://127.0.0.1:9/..\\\\..\\\\x.conda", "https://127.0.0.1:9/a:b.conda", "https://127.0.0.1:9/", "https://127.0.0.1:9/.."] {
+            assert!(get(bad).unwrap_err().ends_with("not a package's name"), "{bad}");
+        }
+    }
 
     #[test]
     fn usual_names() {

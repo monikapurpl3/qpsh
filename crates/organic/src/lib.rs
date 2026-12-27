@@ -439,6 +439,10 @@ fn manage_asking(cmd: &str, args: &[String], ask: plan::Ask, ctx: &mut qcore::Ct
             let had: Vec<String> = m.deps.iter().map(|(n, _)| n.clone()).collect();
             let in_source: Vec<String> = m.source.iter().map(|(n, _)| n.clone()).collect();
             let mut changed = false;
+            if !m.wrong.is_empty() {
+                let _ = writeln!(ctx.stderr, "organic: {}: not names of libraries: {}", qcore::display_path(&mpath), m.wrong.join(", "));
+                return 1;
+            }
             let old = m.clone();
             let mut find = Finder { chan: conda::Channel::new(&m.channel, refresh), conda: None, vcpkg: None, others: None, needs: Vec::new(), guessed, from: HashMap::new(), typed: HashMap::new(), needed_by: HashMap::new() };
             // More places for those that may not build.
@@ -698,7 +702,8 @@ impl Finder {
     /// What `m` would add to `old`, and what of it would be built here.
     fn plan(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &project::Manifest, old: &project::Manifest, update: bool, places: &Places) -> Result<plan::Plan, String> {
         let new = |now: &[(String, String)], old: &[(String, String)]| now.iter().map(|(n, _)| n.clone()).filter(|n| !old.iter().any(|(k, _)| k == n)).collect::<Vec<_>>();
-        let mut plan = plan::Plan { ready: new(&m.deps, &old.deps), ..Default::default() };
+        let mut plan = plan::Plan { ready: new(&m.deps, &old.deps), elsewhere: project::from_elsewhere(p, m), ..Default::default() };
+        plan.ready.retain(|n| !plan.elsewhere.iter().any(|(_, names)| names.contains(n)));
         for (name, spec) in source::todo(ctx, p, m) {
             let parsed = source::Spec::parse(&spec)?;
             let plain = |s: &str| s.split('#').next().unwrap_or("").to_string();
@@ -791,7 +796,7 @@ impl Finder {
             return self.found(ctx, p, m, name.unwrap_or(f.name.clone()), vec![f], true, places);
         }
         let mut ms = conda::MatchSpec::parse(n);
-        if ms.name.is_empty() {
+        if !project::is_name(&ms.name) {
             return Err(format!("bad package spec '{n}'"));
         }
         if !vcpkg_flag && !m.has(&ms.name) {
@@ -882,6 +887,9 @@ impl Finder {
     #[allow(clippy::too_many_arguments)]
     fn found(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &mut project::Manifest, name: String, found: Vec<sources::Found>, chosen: bool, places: &mut Places) -> Result<Needs, String> {
         let f = found[0].clone();
+        if !project::is_name(&name) {
+            return Err(format!("{}: not a library's name", f.place.name()));
+        }
         let first = if chosen { String::new() } else { format!("{name} isn't on {} or in vcpkg; ", m.channel) };
         let _ = writeln!(ctx.stderr, "organic: {first}{} has {} {}{}", f.place.name(), f.name, f.version, if f.place == sources::Place::Conan { String::new() } else { format!(": {}", f.spec.split(['#', '?']).next().unwrap_or("")) });
         places.insert(name.clone(), found);
@@ -899,7 +907,7 @@ impl Finder {
 
     /// Get a library's source, and see what it can't be built without.
     fn from_source(&mut self, ctx: &mut qcore::Ctx, p: &project::Project, m: &mut project::Manifest, name: &str, mut spec: String) -> Result<Needs, String> {
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-_.".contains(&c)) || name.starts_with('.') {
+        if !project::is_name(name) {
             return Err(format!("what should '{name}' be called? Use `organic add NAME={spec}`"));
         }
         let s = source::wants(ctx, p, name, &mut spec)?;
@@ -930,6 +938,9 @@ impl Finder {
                     let _ = writeln!(ctx.stderr, "organic: {by} may need {n}, which organic can't find");
                     return Ok(Vec::new());
                 };
+                if !project::is_name(&f.name) {
+                    return Ok(Vec::new());
+                }
                 let _ = writeln!(ctx.stderr, "organic: {by} needs {}, from {}", f.name, f.place.name());
                 places.insert(f.name.clone(), found);
                 self.from.insert(f.name.clone(), f.place.name().into());
@@ -1343,7 +1354,7 @@ fn info(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
     versions.truncate(12);
     let mut out = std::io::BufWriter::new(&mut *ctx.stdout);
     let _ = writeln!(out, "{} {} ({}, {})", r.name, r.version, r.subdir, install::human(r.size));
-    let _ = writeln!(out, "  license   {}", r.license);
+    let _ = writeln!(out, "  license   {}", value::plain_text(&r.license));
     let _ = writeln!(out, "  versions  {}{}", versions.join(", "), if n > 12 { format!(" (+{} older)", n - 12) } else { String::new() });
     let _ = writeln!(out, "  build     {} (built {})", r.build, install::fmt_time(r.timestamp / 1000).split(' ').next().unwrap_or(""));
     if r.depends.is_empty() {

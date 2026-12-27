@@ -64,13 +64,7 @@ fn run_bat(sh: &mut Shell, bat: &Path, args: &[String]) -> Result<Vec<(String, S
     inner.push('"');
     for a in args {
         inner.push(' ');
-        if a.contains([' ', '&', '(', ')', '^', '|', '<', '>']) {
-            inner.push('"');
-            inner.push_str(a);
-            inner.push('"');
-        } else {
-            inner.push_str(a);
-        }
+        crate::sys::quote_cmd_arg(&mut inner, a);
     }
     inner.push_str(" >nul 2>&1 & echo ");
     inner.push_str(MARKER);

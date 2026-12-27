@@ -3919,7 +3919,7 @@ impl Shell {
                 let ps = lookup::find_in_path(self, "pwsh").or_else(|| lookup::find_in_path(self, "powershell"));
                 match ps {
                     Some(ps) => {
-                        let mut v = vec![ps.to_string_lossy().into_owned(), "-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), path.to_string_lossy().into_owned()];
+                        let mut v = vec![ps.to_string_lossy().into_owned(), "-NoProfile".into(), "-ExecutionPolicy".into(), "RemoteSigned".into(), "-File".into(), path.to_string_lossy().into_owned()];
                         v.extend(argv[1..].iter().cloned());
                         match self.spawn_external(&ps, &v) {
                             Ok(child) => self.wait_child(&child, &argv[0]),

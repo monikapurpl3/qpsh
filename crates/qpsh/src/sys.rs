@@ -1197,22 +1197,39 @@ pub fn quote_arg(out: &mut String, arg: &str, force: bool) {
     out.push('"');
 }
 
-/// Quote for a cmd.exe command line (batch files). Wraps arguments that
-/// contain cmd metacharacters in quotes and doubles embedded quotes.
+/// Quote for a cmd.exe command line (batch files), so that cmd takes the
+/// argument as text and nothing in it as a command.
+///
+/// Quotes alone aren't enough: cmd replaces `%NAME%` inside them too, and
+/// `%CMDCMDLINE:~-1%` is a quote, after which `&command` is run. A `%` becomes
+/// `%%cd:~,%`: the second one begins a part of the variable `cd` that is
+/// empty, and the first is left. Backslashes before a quote are doubled for
+/// the program that the batch file hands its arguments to.
 pub fn quote_cmd_arg(out: &mut String, arg: &str) {
-    let special = arg.is_empty() || arg.chars().any(|c| " \t&|<>()^\"%!,;=".contains(c));
+    let special = arg.is_empty() || arg.ends_with('\\') || arg.chars().any(|c| " &|<>()^\"%!,;=".contains(c) || c.is_control() || c.is_whitespace());
     if !special {
         out.push_str(arg);
         return;
     }
     out.push('"');
+    let mut backslashes = 0;
     for c in arg.chars() {
-        if c == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(c);
+        match c {
+            '\\' => {
+                backslashes += 1;
+                out.push(c);
+                continue;
+            }
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push_str("\"\"");
+            }
+            '%' => out.push_str("%%cd:~,%"),
+            _ => out.push(c),
         }
+        backslashes = 0;
     }
+    out.extend(std::iter::repeat_n('\\', backslashes));
     out.push('"');
 }
 
@@ -1449,6 +1466,79 @@ pub fn pipe_available(h: HANDLE) -> Option<u32> {
     }
 }
 
+/// Is this file or folder this user's, an administrator's or the system's? In
+/// C:\ProgramData every account may put something that wasn't there.
+pub fn trusted_owner(path: &Path) -> bool {
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_USER: i32 = 1;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetNamedSecurityInfoW(name: *const u16, kind: u32, what: u32, owner: *mut *mut c_void, group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void, descriptor: *mut *mut c_void) -> u32;
+        fn EqualSid(a: *const c_void, b: *const c_void) -> BOOL;
+        fn IsWellKnownSid(sid: *const c_void, kind: i32) -> BOOL;
+        fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+        fn GetTokenInformation(token: HANDLE, class: i32, info: *mut c_void, len: u32, got: *mut u32) -> BOOL;
+        fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> BOOL;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(p: *mut c_void) -> *mut c_void;
+        fn GetCurrentProcess() -> HANDLE;
+    }
+    let null = std::ptr::null_mut::<*mut c_void>();
+    let (mut owner, mut descriptor) = (std::ptr::null_mut::<c_void>(), std::ptr::null_mut::<c_void>());
+    // SAFETY: NUL-terminated names, out pointers, and a buffer of the length
+    // given for TOKEN_USER, whose first field is a pointer to the SID in it.
+    unsafe {
+        if GetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null, null, null, &mut descriptor) != 0 {
+            return false;
+        }
+        let mut ok = IsWellKnownSid(owner, WIN_LOCAL_SYSTEM_SID) != 0 || IsWellKnownSid(owner, WIN_BUILTIN_ADMINISTRATORS_SID) != 0;
+        let mut token: HANDLE = std::ptr::null_mut();
+        if !ok && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+            let token = OwnedHandle::from_raw_handle(token as RawHandle);
+            let (mut user, mut got) = ([0usize; 32], 0u32);
+            ok = GetTokenInformation(raw(&token), TOKEN_USER, user.as_mut_ptr().cast(), size_of_val(&user) as u32, &mut got) != 0 && EqualSid(owner, user[0] as *const c_void) != 0;
+        }
+        if !ok {
+            // Windows' installer.
+            let name = wide_str("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+            let mut sid = std::ptr::null_mut::<c_void>();
+            if ConvertStringSidToSidW(name.as_ptr(), &mut sid) != 0 {
+                ok = EqualSid(owner, sid) != 0;
+                LocalFree(sid);
+            }
+        }
+        LocalFree(descriptor);
+        ok
+    }
+}
+
+/// Who may open the pipes of process substitution: this user, administrators
+/// and the system. By default every account may read from a named pipe.
+fn own_only() -> *const SECURITY_ATTRIBUTES {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, out: *mut *mut c_void, len: *mut u32) -> BOOL;
+    }
+    static A: OnceLock<usize> = OnceLock::new();
+    *A.get_or_init(|| {
+        let text = wide_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)");
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: NUL-terminated text and an out pointer; what it gives is kept
+        // as long as the process.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+            return 0;
+        }
+        let a = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor, bInheritHandle: 0 };
+        Box::leak(Box::new(a)) as *const _ as usize
+    }) as *const SECURITY_ATTRIBUTES
+}
+
 /// Create one instance of a named pipe for process substitution. The
 /// pipe is duplex so the server can tell (PeekNamedPipe) whether its client
 /// is still there; any number of instances may exist (see `serve_procsub`).
@@ -1456,17 +1546,23 @@ pub fn named_pipe(name: &str, first: bool) -> io::Result<OwnedHandle> {
     const PIPE_ACCESS_DUPLEX: u32 = 3;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    // (Nor may other PCs.)
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+    let access = own_only();
+    if access.is_null() {
+        return Err(last_err());
+    }
     let w = wide_str(name);
     let h = unsafe {
         CreateNamedPipeW(
             w.as_ptr(),
             PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
-            0,
+            PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             0,
-            std::ptr::null(),
+            access,
         )
     };
     if h == INVALID_HANDLE_VALUE {
@@ -1655,5 +1751,19 @@ pub fn command_line() -> String {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owners() {
+        let f = std::env::temp_dir().join(format!("qpsh-owner-{}", std::process::id()));
+        std::fs::write(&f, "").unwrap();
+        assert!(trusted_owner(&f) && trusted_owner(Path::new(r"C:\Windows\System32\cmd.exe")) && trusted_owner(Path::new(r"C:\ProgramData")));
+        assert!(!trusted_owner(Path::new(r"C:\no such file")));
+        std::fs::remove_file(&f).unwrap();
     }
 }

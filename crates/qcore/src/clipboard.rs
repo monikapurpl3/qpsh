@@ -9,7 +9,7 @@ type H = *mut c_void;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn LoadLibraryA(name: *const u8) -> H;
+    fn LoadLibraryExW(name: *const u16, file: H, flags: u32) -> H;
     fn GetProcAddress(h: H, name: *const u8) -> *const c_void;
     fn GlobalAlloc(flags: u32, n: usize) -> H;
     fn GlobalFree(h: H) -> H;
@@ -33,7 +33,9 @@ struct User32 {
 fn user32() -> io::Result<User32> {
     // SAFETY: NUL-terminated names of functions with these signatures.
     unsafe {
-        let h = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+        let dll: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let h = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         let f = |name: &std::ffi::CStr| {
             let p = if h.is_null() { std::ptr::null() } else { GetProcAddress(h, name.as_ptr().cast()) };
             if p.is_null() { Err(Error::last_os_error()) } else { Ok(p) }

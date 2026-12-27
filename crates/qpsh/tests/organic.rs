@@ -422,6 +422,17 @@ fn organic_builds_nothing_unasked() {
     assert_eq!(run("echo y | organic sync; echo $?"), format!("{plan}{no}1\n"));
     let out = run("organic sync --yes; echo $?");
     assert!(out.starts_with(plan) && out.contains("organic: building x 1.2") && out.contains("organic: could not build x: ") && out.ends_with("1\n"), "{out}");
+    // Packages from another place than conda-forge, which the lock file names.
+    std::fs::create_dir_all(root.join("lock")).unwrap();
+    std::fs::write(root.join("lock/organic.toml"), "[organic]\nchannel = \"https://127.0.0.1:9/ch\"\n\n[dependencies]\nzlib = \"*\"\n").unwrap();
+    let out = run("cd lock; organic sync; echo $?; ls -A");
+    assert!(out.contains("not from conda-forge:\n\n  zlib\n      from https://127.0.0.1:9/ch\n") && out.contains("to add them, use --yes") && out.ends_with("1\norganic.toml\n"), "{out}");
+    // Names that lead somewhere else, or into vcpkg's settings.
+    for bad in ["..\\\\..\\\\x", "a/b", "x\\\", \\\"y", "../x"] {
+        std::fs::write(root.join("lock/organic.toml"), format!("[vcpkg]\n\"{bad}\" = \"*\"\n")).unwrap();
+        let out = run("cd lock; organic sync; echo $?; ls -A");
+        assert!(out.contains("not names of libraries: ") && out.ends_with("1\norganic.toml\n"), "{bad}: {out}");
+    }
     let out = run("organic sync -y; organic add -q zlib; echo $?");
     assert!(out.contains("could not build x") && out.ends_with("organic: add: unknown option -q\n2\n"), "{out}");
     assert_eq!(std::fs::read_to_string(root.join("organic.toml")).unwrap(), toml);

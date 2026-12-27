@@ -1,0 +1,11 @@
+# The actions of the workflows are pinned to commits: this proposes newer ones.
+# (qpsh itself has no packages.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

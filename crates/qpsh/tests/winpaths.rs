@@ -274,3 +274,34 @@ fn console_after_first_one_leaves_or_is_killed() {
     assert!(read("killed.txt").contains("65001"));
     assert_eq!(read("next.txt"), read("before.txt"));
 }
+
+/// What an argument of a batch file holds is never a command, nor replaced.
+#[test]
+fn arguments_of_batch_files() {
+    let d = std::env::temp_dir().join("qpsh-winpaths-tests").join("batch");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // It hands its arguments on, as npm's and code's do.
+    std::fs::write(d.join("t.cmd"), format!("@\"{}\" -c \"for a; do echo \\\"$a\\\"; done\" x %*\r\n", env!("CARGO_BIN_EXE_qpsh"))).unwrap();
+    let args = ["%CMDCMDLINE:~-1%&echo RUN", "x\" & echo RUN & \"", "%PATHEXT%", "100%", "%%a%%", "a\\", "a b\\", "a\\\"b", "a^b!c", "(a)|b>c", "a;b,c=d", "", "\t", "\"", "a&b"];
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", "./t.cmd \"$@\"", "x"]).args(args).current_dir(&d).output().unwrap();
+    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(got.lines().collect::<Vec<_>>(), args, "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A DLL next to the program isn't taken for the system's: in a folder with
+/// downloads anything can be there.
+#[test]
+fn dlls_come_from_windows() {
+    let d = std::env::temp_dir().join("qpsh-winpaths-tests").join("dlls");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_qpsh"), d.join("qpsh.exe")).unwrap();
+    for n in ["winhttp.dll", "bcrypt.dll", "bcryptprimitives.dll", "advapi32.dll", "user32.dll", "version.dll"] {
+        std::fs::write(d.join(n), "not a DLL").unwrap();
+    }
+    let out = std::process::Command::new(d.join("qpsh.exe")).args(["-c", "echo $((6 * 7)); echo x | sha256sum"]).current_dir(&d).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("42\n"), "{:?}", out.status);
+    std::fs::remove_dir_all(&d).unwrap();
+}

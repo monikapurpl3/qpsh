@@ -76,6 +76,14 @@ impl Value {
 
 // ------------------------------------------------------------ JSON
 
+/// Text that somebody else wrote, for the terminal: one line, without
+/// characters that move the cursor, change colours, or turn the direction of
+/// what follows.
+pub fn plain_text(s: &str) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    s.split_whitespace().map(|w| w.chars().filter(|c| !hidden(*c)).collect::<String>()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_json(s: &str) -> Result<Value, String> {
     let mut p = Json { b: s.as_bytes(), i: 0 };
     p.ws();

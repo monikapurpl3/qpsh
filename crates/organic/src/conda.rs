@@ -501,9 +501,14 @@ pub fn build_root() -> PathBuf {
     }
 }
 
+/// The address of a channel, which may be given by its name on anaconda.org.
+pub fn base_of(channel: &str) -> String {
+    if channel.contains("://") { channel.trim_end_matches('/').to_string() } else { format!("https://conda.anaconda.org/{channel}") }
+}
+
 impl Channel {
     pub fn new(base: &str, refresh: bool) -> Channel {
-        let base = if base.contains("://") { base.trim_end_matches('/').to_string() } else { format!("https://conda.anaconda.org/{base}") };
+        let base = base_of(base);
         let key = net::hex(&net::sha256(base.as_bytes())[..6]);
         Channel {
             cache: cache_root().join("repodata").join(key),
