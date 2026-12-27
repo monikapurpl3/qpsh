@@ -38,7 +38,7 @@ zlib|1.3.1|cmake|9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df2
 '
 
 # What a project needs besides a compiler comes from conda-forge.
-need() { organic add "$@"; }
+need() { organic add --yes "$@"; } # (jq's autoconf is built from GNU's source)
 
 case $compiler in
     gcc) export CC=gcc CXX=g++ ;;

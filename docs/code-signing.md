@@ -32,9 +32,7 @@ SignPath, have to use multi-factor authentication.
 ## Privacy
 
 This program will not transfer any information to other networked systems unless
-specifically requested by the user or the person installing or operating it, with one
-exception: when a script needs `perl` and there is none, qpsh downloads it once from
-conda-forge and says so. `QPSH_AUTO_PERL=0` turns that off.
+specifically requested by the user or the person installing or operating it.
 
 `organic`, the library manager, downloads what you ask it for from others, who
 see your IP address, as with any download. Depending on the library these are

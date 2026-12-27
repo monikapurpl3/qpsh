@@ -46,6 +46,15 @@ test -z "$PKG_CONFIG" && : "${ac_cv_path_PKG_CONFIG=/usr/bin/pkg-config}" "${ac_
 test -z "$PKGCONFIG" && : "${ac_cv_path_PKGCONFIG=/usr/bin/pkg-config}" "${ac_cv_path_ac_pt_PKGCONFIG=/usr/bin/pkg-config}"
 : "${INSTALL=/usr/bin/install -c}" "${MKDIR_P=/usr/bin/mkdir -p}"
 
+# LLVM's tools have names of their own (llvm-ar, ld.lld), and configure looks for
+# files. The commands ar, ld and so on are there without GNU's as well.
+for qpsh_tool in LD:ld NM:nm AR:ar RANLIB:ranlib STRIP:strip OBJDUMP:objdump DLLTOOL:dlltool RC:windres WINDRES:windres; do
+  eval "test -z \"\$${qpsh_tool%%:*}\"" || continue
+  case `command -v ${qpsh_tool#*:}` in
+  *llvm-* | *ld.lld* | */windres-*) eval "${qpsh_tool%%:*}=${qpsh_tool#*:}" ;;
+  esac
+done
+
 # GNU Autoconf itself: Perl on Windows starts a program without a shell where
 # it can, and m4 would get its file names with the quotes around them.
 if test "x$PACKAGE_NAME" = "xGNU Autoconf" && test -z "$M4"; then

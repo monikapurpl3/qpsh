@@ -100,7 +100,7 @@ impl Spec {
     }
 
     /// Its version, as far as the address tells.
-    fn version(&self) -> String {
+    pub fn version(&self) -> String {
         // The number with the most parts: `argtable-2.13/argtable2-13.tar.gz`,
         // `vid.obe.1.7.0`.
         let of = |s: &str| {
@@ -407,10 +407,15 @@ fn launchers(root: &Path) -> Result<Vec<String>, String> {
     Ok(made)
 }
 
-fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name: &str) -> Result<Build<'a, 'b>, String> {
-    // Short, since compilers and CMake still stop at 260 characters.
+/// Where a library is built. Short, since compilers and CMake still stop at
+/// 260 characters.
+fn work_dir(p: &Project, family: Family, name: &str) -> PathBuf {
     let id = format!("{} {name}", show(&p.source_dir(family)).to_lowercase());
-    let work = build_root().join(&net::hex(&net::sha256(id.as_bytes()))[..8]);
+    build_root().join(&net::hex(&net::sha256(id.as_bytes()))[..8])
+}
+
+fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name: &str) -> Result<Build<'a, 'b>, String> {
+    let work = work_dir(p, family, name);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", show(&work)))?;
     let env = project::with_env_bin(p, ctx.env.to_vec());
     let get = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
@@ -438,7 +443,7 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
     crate::invalidate();
     let mut prefixes: Vec<String> = crate::detect(&p.root, &env).iter().map(|x| show(&x.root)).collect();
     prefixes.dedup();
-    let setup = format!("unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS DESTDIR MAKEFLAGS\nexport {}={} ORGANIC_PREFIX={} CC={} CXX={}\ncommand -v \"${{CC%% *}}\" >/dev/null || {{ echo \"$CC: not found\"; exit 1; }}", toolchain::VAR, family.name(), sq(&prefixes.join(";")), sq(&cc), sq(&cxx));
+    let setup = format!("unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS DESTDIR MAKEFLAGS\nexport QPSH_AUTO_PERL=1 {}={} ORGANIC_PREFIX={} CC={} CXX={}\ncommand -v \"${{CC%% *}}\" >/dev/null || {{ echo \"$CC: not found\"; exit 1; }}", toolchain::VAR, family.name(), sq(&prefixes.join(";")), sq(&cc), sq(&cxx));
     Ok(Build { ctx, family, work, setup, path, unix: false })
 }
 
@@ -1016,6 +1021,20 @@ pub fn wants(ctx: &mut qcore::Ctx, p: &Project, name: &str, spec: &mut String) -
     Ok(crate::scan::scan(&src))
 }
 
+/// Remove a source that [`wants`] got and nobody will build.
+pub fn forget(ctx: &qcore::Ctx, p: &Project, name: &str) {
+    let family = toolchain::family_from(&p.root, &project::with_env_bin(p, ctx.env.to_vec())).0;
+    let _ = std::fs::remove_dir_all(work_dir(p, family, name));
+    let _ = std::fs::remove_dir(build_root());
+}
+
+/// The `[source]` libraries that [`sync`] would build.
+pub fn todo(ctx: &qcore::Ctx, p: &Project, m: &Manifest) -> Vec<(String, String)> {
+    let family = toolchain::family_from(&p.root, &project::with_env_bin(p, ctx.env.to_vec())).0;
+    let there = installed(&p.source_dir(family));
+    m.source.iter().filter(|e| !there.contains(e)).cloned().collect()
+}
+
 /// Make the prefix hold exactly the `[source]` libraries. `others` has more
 /// places for a library, for when the first doesn't build. Returns those
 /// that couldn't be built, and why.
@@ -1042,15 +1061,7 @@ pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMa
     if !p.global {
         let _ = std::fs::write(p.root.join(".organic").join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
     }
-    let unchecked: Vec<&String> = todo.iter().filter(|(_, s)| s != "gnu:autotools").map(|(n, _)| n).collect();
-    let what = match unchecked[..] {
-        [] => None,
-        [n] => Some(format!("{n} is")),
-        _ => Some(format!("{} libraries are", unchecked.len())),
-    };
-    if let Some(what) = what {
-        let _ = writeln!(ctx.stderr, "organic: WARNING: {what} built on this PC, by build files or recipes that nobody at qpsh has\norganic:          checked. Small libraries take seconds, big ones long. Ctrl-C stops it.");
-    }
+    let _ = writeln!(ctx.stderr, "organic: building on this PC. Small libraries take seconds, big ones long. Ctrl-C stops it.");
     let mut failed = Vec::new();
     for (name, spec) in todo {
         let more = others.get(&name).cloned().unwrap_or_default();

@@ -189,6 +189,17 @@ impl Indexes {
         Found { place: Place::Homebrew, name, version: f[1].clone(), spec: f[2].clone(), license: f[3].clone(), about: f[4].clone(), needs: f[5].split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect() }
     }
 
+    /// The newest version of each of ConanCenter's packages.
+    pub fn conan_versions(&self) -> HashMap<String, String> {
+        self.conan.iter().map(|(n, v)| (n.clone(), v.split(' ').next().unwrap_or("").to_string())).collect()
+    }
+
+    /// All names in the lists.
+    pub fn names(&self) -> Vec<String> {
+        let brew = self.brew.iter().flat_map(|f| f[0].split(',')).map(|n| n.to_string());
+        self.conan.iter().map(|c| c.0.clone()).chain(self.xmake.iter().cloned()).chain(brew).collect()
+    }
+
     /// The indexes on this PC (and xmake's recipe) that have a library of one
     /// of these names, the most likely name first.
     fn local(&self, names: &[String]) -> Vec<Found> {
@@ -248,7 +259,7 @@ impl Indexes {
 }
 
 /// The text between the quotes of `call("...`, for each such call.
-fn quoted<'a>(t: &'a str, call: &str) -> Vec<Vec<&'a str>> {
+pub(crate) fn quoted<'a>(t: &'a str, call: &str) -> Vec<Vec<&'a str>> {
     let mut out = Vec::new();
     let mut rest = t;
     while let Some(i) = rest.find(call) {
@@ -304,7 +315,7 @@ fn debian(names: &[String]) -> Option<Found> {
     let b = net::fetch(&format!("https://api.ftp-master.debian.org/madison?package={}&s=sid&f=json", ask.join("+").replace("++", "%2B%2B"))).ok()?;
     let v = parse_json(&String::from_utf8_lossy(&b)).ok()?;
     let found = v.arr().first()?;
-    let (_, about) = ask.iter().find_map(|a| found.get(a)?.obj().first()?.1.obj().first().cloned())?;
+    let (package, (_, about)) = ask.iter().find_map(|a| Some((a, found.get(a)?.obj().first()?.1.obj().first().cloned()?)))?;
     let source = about.s("source").to_string();
     let d = net::fetch(&format!("https://api.ftp-master.debian.org/dsc_in_suite/sid/{source}")).ok()?;
     let d = parse_json(&String::from_utf8_lossy(&d)).ok()?;
@@ -316,7 +327,7 @@ fn debian(names: &[String]) -> Option<Found> {
     let dsc = net::fetch(&format!("https://deb.debian.org/debian/pool/main/{}", d.s("filename"))).ok()?;
     let (file, sum) = orig_archive(&String::from_utf8_lossy(&dsc))?;
     let version = file.split('_').nth(1)?.split(".orig").next()?.split(".tar").next()?.to_string();
-    Some(Found { place: Place::Debian, name: source, version, spec: format!("{dir}/{file}#sha256={sum}"), about: String::new(), license: String::new(), needs: Vec::new() })
+    Some(Found { place: Place::Debian, name: source, version, spec: format!("{dir}/{file}#sha256={sum}"), about: package.clone(), license: String::new(), needs: Vec::new() })
 }
 
 /// The project's own archive in a Debian .dsc, with its SHA-256.

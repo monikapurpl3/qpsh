@@ -148,9 +148,11 @@ inspect what exists:
 Everything else comes from `PATH` as usual: python, git, cmake, ninja,
 node, cargo. `.bat`, `.cmd` and `.ps1` files run directly.
 
-`perl` is used if it is installed. If not, its first use gets perl from
-conda-forge into organic's global environment, with one line on stderr
-(`QPSH_AUTO_PERL=0` disables this); `qpsh --install` links a `perl.exe`
+`perl` is used if it is installed. If not, qpsh asks at a terminal whether to get
+it from conda-forge into organic's global environment. Without a terminal, as for
+you, it says that `organic add -g perl` does that, and the script fails: run
+that if the user agrees. (`QPSH_AUTO_PERL=1` gets it without asking, `0` never
+asks.) `qpsh --install` links a `perl.exe`
 stand-in, so configure scripts that look for perl find it. Perl's
 `system()`, backticks and pipes run in qpsh when the command has a
 redirection or a pipe (`PERL5SHELL`), and so do scripts; without one, Windows
@@ -205,9 +207,16 @@ pkg-config --cflags --libs libpng zlib
   It lists each library with whether it is required or behind an option
   (`[--enable-libx264]`, `[-Dglib=enabled]`, `[WITH_OPUS]`), whether it
   is already here, and the package `organic add` would install. `organic
-  scan --add` installs the missing required ones. Unix-only libraries
+  scan --add` installs the missing required ones, after asking: what a scan
+  finds is a guess. Unix-only libraries
   (ALSA, X11...) and programs the build looks for are listed apart.
 
+* **organic asks before it builds a library on this PC**: with `add`, `sync`,
+  `update` and `scan --add` it shows all libraries at once, where each comes
+  from and what needs it. Your terminal is most likely none, so there it
+  changes nothing, ends with status 1 and names `--yes`. Show that list to the
+  user and add `--yes` only after they agreed; "Did you mean ...?" in it means
+  a typo. Ready-made libraries from conda-forge need no question.
 * `organic add` writes `organic.toml` and `organic.lock`; commit both.
   Packages go into `.organic/env`, which ignores itself in git. `organic
   sync` recreates exactly what the lock lists.
@@ -254,7 +263,7 @@ pkg-config --cflags --libs libpng zlib
   in the `[source]` section. If nobody lists it, `organic search NAME` shows
   GitHub's matches; `organic add https://github.com/OWNER/NAME` (or the address
   of a `.tar.gz`) builds that one. That runs the build files of whoever made
-  it: ask the user before you add an address they didn't give you. A library
+  it: don't add an address the user hasn't seen. A library
   written for Unix may only build with `CC=gcc`; organic says so.
 * Tools go global: `organic add -g ninja nasm bison flex`.
 * `organic add autoconf automake libtool` gets GNU's own (and a perl), so

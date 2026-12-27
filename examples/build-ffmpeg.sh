@@ -40,7 +40,8 @@ cd "build-$TC"
 [ -f organic.toml ] || echo "[dependencies]" > organic.toml
 
 step "libraries"
-organic add $libs
+# (--yes: build those that nobody has ready-made without asking.)
+organic add --yes $libs
 
 step "configure ($TC)"
 ../src/configure $CFG --prefix="$W/install-$TC" --disable-doc $enable

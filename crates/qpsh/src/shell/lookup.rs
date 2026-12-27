@@ -441,7 +441,7 @@ fn is_script_file(p: &Path) -> bool {
 }
 
 /// Native tools to try when a POSIX tool name is not on PATH.
-fn fallbacks(name: &str) -> &'static [&'static str] {
+pub fn fallbacks(name: &str) -> &'static [&'static str] {
     match name {
         "cc" | "c99" | "c11" => &["clang", "gcc", "icx"],
         "c++" | "CC" => &["clang++", "g++", "icpx"],
@@ -458,6 +458,9 @@ fn fallbacks(name: &str) -> &'static [&'static str] {
         "size" => &["llvm-size"],
         "strings" => &["llvm-strings"],
         "addr2line" => &["llvm-addr2line"],
+        "dlltool" => &["llvm-dlltool"],
+        "c++filt" => &["llvm-cxxfilt"],
+        "windres" => &["llvm-windres", "llvm-rc"],
         "ld" => &["ld.lld"],
         "gfortran" | "f77" | "f95" | "fc" => &["ifx", "flang"],
         "python3" => &["python", "py"],
@@ -492,7 +495,8 @@ pub fn resolve(sh: &mut Shell, name: &str) -> Resolved {
     r
 }
 
-fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
+/// The same without loading or getting anything for it.
+pub fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
     if name.is_empty() {
         return Resolved::NotFound;
     }
@@ -546,6 +550,9 @@ fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
                 let compiler = matches!(name, "cc" | "c99" | "c11" | "c++" | "CC" | "gcc" | "g++" | "gfortran" | "f77" | "f95" | "fc");
                 if compiler && organic::toolchain::wrong_substitute(&sh.cwd, &crate::envimport::family_env(sh), &p) {
                     continue;
+                }
+                if *f == "llvm-rc" {
+                    return crate::envimport::windres(&p).map_or(Resolved::NotFound, Resolved::External);
                 }
                 return Resolved::External(p);
             }

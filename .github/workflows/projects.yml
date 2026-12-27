@@ -13,9 +13,11 @@ on:
 permissions:
   contents: read
 
+# (One after another. The README's badge says "failing" for a run that a newer one
+# has cancelled.)
 concurrency:
   group: projects-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   qpsh:
@@ -48,7 +50,16 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          bin/qpsh.exe tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} | Tee-Object results-${{ matrix.compiler }}.txt
+          $qpsh = 'bin/qpsh.exe'
+          if ('${{ matrix.compiler }}' -ne 'gcc') {
+            # As on a PC with nothing but Visual Studio or LLVM: this one has Git's
+            # tools and a gcc on PATH, which hide what is missing. (gcc's builds
+            # keep that PATH, with a qpsh.exe that isn't installed.)
+            & $qpsh --install
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:USERPROFILE\.qpsh\bin"
+            $qpsh = "$env:USERPROFILE\.qpsh\bin\qpsh.exe"
+          }
+          & $qpsh tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} | Tee-Object results-${{ matrix.compiler }}.txt
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7
         if: always()

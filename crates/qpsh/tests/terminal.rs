@@ -358,6 +358,53 @@ fn progress() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// Nothing is built from source without a yes, and Enter is a no.
+#[test]
+fn organic_asks() {
+    if redrawn() {
+        return;
+    }
+    let d = temp("organic");
+    let toml = "[source]\nx = \"https://127.0.0.1:9/x/x-1.2.tar.gz\"\n";
+    std::fs::write(d.join("organic.toml"), toml).unwrap();
+    let home = d.join("home").display().to_string();
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0"), ("ORGANIC_HOME", &home), ("ORGANIC_AUTO", "0")]);
+    t.send("", "$ ");
+    for answer in ["\r", "n\r", "what\r"] {
+        let s = t.send("organic sync\r", "[y/N] ");
+        assert!(s.contains("  x 1.2, from organic.toml\r\n      https://127.0.0.1:9/x/x-1.2.tar.gz\r\n") && s.contains("Build them? [y/N] "), "{s:?}");
+        t.send(answer, "nothing was changed\r\n");
+        t.send("", "$ ");
+    }
+    // A yes goes on, here to an address where nobody answers.
+    t.send("organic sync\r", "[y/N] ");
+    let s = t.send("y\r", "could not build x");
+    assert!(s.contains("building x 1.2"), "{s:?}");
+    assert_eq!(std::fs::read_to_string(d.join("organic.toml")).unwrap(), toml);
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The same for a perl that a script needs, whatever its input and output are.
+#[test]
+fn perl_is_asked_for() {
+    if redrawn() {
+        return;
+    }
+    let d = temp("perl");
+    let home = d.join("home").display().to_string();
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0"), ("ORGANIC_HOME", &home), ("PATH", "C:/Windows/System32"), ("QPSH_AUTO_PERL", "")]);
+    t.send("", "$ ");
+    let q = "Get it from conda-forge, for all your projects? [y/N] ";
+    t.send("echo x | perl -v > out 2> err < /dev/null; cat err\r", q);
+    // Not asked twice.
+    let s = t.send("\r", "perl: command not found\r\n");
+    let s = s + &t.send("perl -v\r", "perl: command not found\r\n");
+    assert!(!s.contains("[y/N]") && !d.join("home").exists(), "{s:?}");
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// `tail -f log | grep x`: a filter that writes to a terminal shows each line
 /// when it comes, not when its input ends.
 #[test]

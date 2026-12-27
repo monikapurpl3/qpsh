@@ -248,6 +248,38 @@ pub fn windres_args(path: &Path, argv: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `ld` where that is LLVM's ld.lld: for Windows programs, as every `ld` here.
+/// Without `-m` it makes Linux ones, and its `--help`, in which libtool looks
+/// for what the linker can do, is about those. And LLVM's windres takes the
+/// headers of MinGW unless it's told to take Microsoft's.
+pub fn llvm_args(path: &Path, argv: &[String]) -> Option<Vec<String>> {
+    if crate::envimport::own_windres(path) {
+        // GNU's name for 64-bit Windows, which LLVM takes for MinGW.
+        const GNU: &str = "pe-x86-64";
+        const TARGET: &str = "x86_64-pc-windows-msvc";
+        let mut out = argv.to_vec();
+        let mut has = false;
+        for i in 1..out.len() {
+            let own = out[i].starts_with("-F") || out[i].starts_with("--target");
+            if own && out[i].ends_with(GNU) || matches!(&out[i - 1][..], "-F" | "--target") && out[i] == GNU {
+                out[i] = out[i].replace(GNU, TARGET);
+            }
+            has |= own || out[i] == "--version" || out[i] == "--help";
+        }
+        if !has {
+            out.splice(1..1, ["-F".to_string(), TARGET.to_string()]);
+        }
+        return Some(out);
+    }
+    let name = argv.first()?.rsplit(['/', '\\']).next()?;
+    if !matches!(name, "ld" | "ld.exe") || !path.file_stem()?.eq_ignore_ascii_case("ld.lld") || argv[1..].iter().any(|a| a.starts_with("-m")) {
+        return None;
+    }
+    let mut out = argv.to_vec();
+    out.splice(1..1, ["-m".to_string(), "i386pep".to_string()]);
+    Some(out)
+}
+
 /// `-mno-cygwin` asked the gcc of old Cygwin for a plain Windows program.
 /// That is what every compiler here makes, but gcc and clang of today stop
 /// at the option, which some configure scripts (Xvid's) still pass.
@@ -401,6 +433,25 @@ pub fn builtins_args(path: &Path, argv: &[String], root: impl Fn() -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_for_llvm() {
+        let run = |exe: &str, s: &str| llvm_args(Path::new(exe), &s.split(' ').map(|a| a.to_string()).collect::<Vec<_>>()).map(|v| v.join(" "));
+        let lld = "C:/LLVM/bin/ld.lld.exe";
+        assert_eq!(run(lld, "ld --help").unwrap(), "ld -m i386pep --help");
+        assert_eq!(run(lld, "/usr/bin/ld -v").unwrap(), "/usr/bin/ld -m i386pep -v");
+        // Who says what to make, or calls it by its own name, gets that.
+        assert_eq!(run(lld, "ld -m elf_x86_64 x.o"), None);
+        assert_eq!(run(lld, "ld.lld x.o"), None);
+        assert_eq!(run("C:/mingw64/bin/ld.exe", "ld -v"), None);
+        let windres = "C:/Users/x/AppData/Local/qpsh/windres-0123abcd/windres.exe";
+        assert_eq!(run(windres, "windres -i a.rc -o a.o").unwrap(), "windres -F x86_64-pc-windows-msvc -i a.rc -o a.o");
+        assert_eq!(run(windres, "windres --target=pe-x86-64 a.rc a.o").unwrap(), "windres --target=x86_64-pc-windows-msvc a.rc a.o");
+        assert_eq!(run(windres, "windres -F pe-x86-64 a.rc a.o").unwrap(), "windres -F x86_64-pc-windows-msvc a.rc a.o");
+        assert_eq!(run(windres, "windres --target=pe-i386 a.rc a.o").unwrap(), "windres --target=pe-i386 a.rc a.o");
+        assert_eq!(run(windres, "windres --version").unwrap(), "windres --version");
+        assert_eq!(run("C:/mingw64/bin/windres.exe", "windres -i a.rc -o a.o"), None);
+    }
 
     #[test]
     fn options_for_clang() {

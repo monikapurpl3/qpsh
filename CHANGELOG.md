@@ -2,7 +2,7 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
-## 0.2.1 (2026-12-25)
+## 0.2.1 (2026-12-27)
 
 **Building with other compilers**
 
@@ -25,6 +25,10 @@
   `C:\Program Files`, builds stopped with "no acceptable ld found" or "Something went
   wrong bootstrapping makefile fragments". For scripts that look for a tool themselves,
   Git's Unix folders on `PATH` have their short names (`C:/PROGRA~1/Git/usr/bin`).
+* On a PC with only LLVM or Visual Studio, `ar`, `nm`, `ranlib`, `ld`, `dlltool` and
+  `windres` are LLVM's, also when it isn't on `PATH`, which its installer doesn't do. Only
+  `clang` was found there: projects with libtool stopped with "no acceptable ld found",
+  and curl, xz, libiconv and OpenSSL for want of `windres`.
 * Programs of Git, MSYS2 and Cygwin can write to `>> file` ("Bad file descriptor").
 * Meson with clang links with LLVM's linker. Some versions of clang start
   Microsoft's, which can't read the archives Meson makes.
@@ -64,6 +68,13 @@
 
 **organic**
 
+* Before it builds a library on your PC, organic shows all of it at once, with where each
+  comes from, what needs it, and "Did you mean ...?" for a likely typo, and asks. So it does for
+  `organic sync` and `update`, for what vcpkg builds, and always for `scan --add`. Nothing is
+  changed without a `y`. In a script it needs `--yes`.
+* If a script needs `perl` and there is none, qpsh asks before it gets one from conda-forge, and
+  without a terminal it only says how. It used to get it by itself, which
+  `QPSH_AUTO_PERL=1` still does.
 * A library that is neither on conda-forge nor in vcpkg is looked for in more
   places: the project's own build files (CMake's FetchContent, Meson's wraps),
   ConanCenter, and its own source, which xmake's repository, Homebrew's index or

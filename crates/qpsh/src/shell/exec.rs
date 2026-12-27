@@ -4108,7 +4108,7 @@ impl Shell {
         let argv = libtool.as_deref().unwrap_or(argv);
         let with_libs = if conv { super::gnuld::msvc_args(path, argv, &self.cwd, |v| self.get(v)).or_else(|| super::gnuld::windres_args(path, argv)).or_else(|| lookup::library_args(path, argv, &self.cwd, |v| self.get(v))) } else { None };
         let argv = with_libs.as_deref().unwrap_or(argv);
-        let plain = if conv { super::gnuld::without_cygwin(path, argv).or_else(|| super::gnuld::newer_cxx(path, argv)).or_else(|| super::gnuld::cl_args(path, argv)) } else { None };
+        let plain = if conv { super::gnuld::without_cygwin(path, argv).or_else(|| super::gnuld::newer_cxx(path, argv)).or_else(|| super::gnuld::cl_args(path, argv)).or_else(|| super::gnuld::llvm_args(path, argv)) } else { None };
         let argv = plain.as_deref().unwrap_or(argv);
         let runtime = if conv { super::gnuld::runtime_args(path, argv, || self.get("LIB")) } else { None };
         let argv = runtime.as_deref().unwrap_or(argv);

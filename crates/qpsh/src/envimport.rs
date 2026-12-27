@@ -251,18 +251,50 @@ pub const PROVIDED_TOOLS: &[(&str, &str)] = &[("perl", "perl")];
 /// Packages already fetched (or tried) by this process.
 static PROVISIONED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Get a missing tool from conda-forge into organic's global environment
-/// (once per process; parallel jobs wait for the first). Returns true if
-/// `tool` now resolves in `sh`.
+/// Ask the user, on the terminal whatever a command's input and output are.
+/// None: nobody is there to ask. (A program without a window can have a
+/// console too: what counts is where qpsh itself was started.)
+fn ask(question: &str) -> Option<bool> {
+    use std::io::{IsTerminal, Read};
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return None;
+    }
+    let open = |n: &str| std::fs::OpenOptions::new().read(true).write(true).open(n).ok();
+    let (mut input, mut output) = (open("CONIN$")?, open("CONOUT$")?);
+    write!(output, "{question} [y/N] ").ok()?;
+    let mut line = Vec::new();
+    let mut b = [0u8; 256];
+    while let Ok(n @ 1..) = input.read(&mut b) {
+        line.extend_from_slice(&b[..n]);
+        if line.contains(&b'\n') {
+            break;
+        }
+    }
+    Some(!qcore::interrupted() && matches!(String::from_utf8_lossy(&line).trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Get a missing tool from conda-forge into organic's global environment, if
+/// the user says so (once per process; parallel jobs wait for the first).
+/// Returns true if `tool` now resolves in `sh`.
 pub fn provision(sh: &mut Shell, tool: &str) -> bool {
     let Some(&(_, pkg)) = PROVIDED_TOOLS.iter().find(|(c, _)| *c == tool) else { return false };
-    if sh.get("QPSH_AUTO_PERL").as_deref() == Some("0") {
+    let auto = sh.get("QPSH_AUTO_PERL");
+    if auto.as_deref() == Some("0") {
         return false;
     }
     let mut done = PROVISIONED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.iter().any(|p| p == pkg) {
         done.push(pkg.to_string());
-        let _ = writeln!(sh.stderr(), "qpsh: {tool} is not installed; getting {pkg} from conda-forge into organic's global environment (once; set QPSH_AUTO_PERL=0 to disable)");
+        let yes = auto.as_deref() == Some("1") || match ask(&format!("qpsh: {tool} is needed here and isn't installed. Get it from conda-forge, for all your projects?")) {
+            Some(yes) => yes,
+            None => {
+                let _ = writeln!(sh.stderr(), "qpsh: {tool} is needed here and isn't installed: `organic add -g {pkg}` gets it from conda-forge");
+                false
+            }
+        };
+        if !yes {
+            return false;
+        }
         let Some((f, canon)) = crate::applets::find("organic") else { return false };
         let argv: Vec<String> = ["organic", "add", "-g", pkg].iter().map(|s| s.to_string()).collect();
         if crate::host::run_applet(sh, f, canon, &argv) != 0 {
@@ -271,7 +303,8 @@ pub fn provision(sh: &mut Shell, tool: &str) -> bool {
     }
     drop(done);
     organic_refresh(sh);
-    !matches!(sh.resolve(tool), crate::shell::lookup::Resolved::NotFound)
+    // (`resolve` would come here again.)
+    !matches!(crate::shell::lookup::resolve_inner(sh, tool), crate::shell::lookup::Resolved::NotFound)
 }
 
 static VS_FAILED: AtomicBool = AtomicBool::new(false);
@@ -280,16 +313,49 @@ static NOTED_VS: AtomicBool = AtomicBool::new(false);
 static NOTED_ONEAPI: AtomicBool = AtomicBool::new(false);
 static NOTED_LLVM: AtomicBool = AtomicBool::new(false);
 
+/// GNU's `windres` where there is only LLVM's `llvm-rc`: that is both, and goes
+/// by the name of its file. It gets a copy with the other name.
+pub fn windres(rc: &Path) -> Option<PathBuf> {
+    let m = std::fs::metadata(rc).ok()?;
+    let id = format!("{} {} {:?}", rc.display(), m.len(), m.modified().ok());
+    let id = &qcore::hash::hex(&qcore::hash::sha256(id.as_bytes()))[..8];
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("qpsh").join(format!("windres-{id}"));
+    let exe = dir.join("windres.exe");
+    if !exe.is_file() {
+        let part = dir.join(format!("part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        // Of two that do this at a time, one is enough.
+        if std::fs::copy(rc, &part).and_then(|_| std::fs::rename(&part, &exe)).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    exe.is_file().then_some(exe)
+}
+
+/// Is this the copy that [`windres`] makes?
+pub fn own_windres(p: &Path) -> bool {
+    let named = |p: Option<&Path>, n: &str| p.and_then(|p| p.file_name()).is_some_and(|f| f.to_string_lossy().starts_with(n));
+    named(Some(p), "windres.") && named(p.parent(), "windres-") && named(p.parent().and_then(|p| p.parent()), "qpsh")
+}
+
 /// LLVM's installer doesn't add it to PATH unless told to, and Visual
-/// Studio's clang never is: add the folder that has `tool`, at the end.
+/// Studio's clang never is: add the folder that has `tool`, at the end. Also
+/// for `ar`, `nm`, `ld`... that LLVM has under other names. (Not for `gcc` and
+/// `gfortran`: that there is none may be what a script wants to know.)
 fn find_llvm(sh: &mut Shell, tool: &str) -> bool {
-    if !matches!(tool, "clang" | "clang++" | "clang-cl" | "clang-cpp" | "lld-link" | "llvm-lib" | "llvm-ar" | "llvm-ranlib" | "llvm-nm" | "llvm-rc" | "llvm-mt" | "llvm-objdump" | "llvm-strip" | "clang-format" | "clang-tidy") {
+    let own = tool.starts_with("llvm-") || matches!(tool, "clang" | "clang++" | "clang-cl" | "clang-cpp" | "lld-link" | "ld.lld" | "clang-format" | "clang-tidy");
+    let names = if own { &[tool][..] } else { crate::shell::lookup::fallbacks(tool) };
+    if names.is_empty() || matches!(tool, "gcc" | "g++" | "gfortran" | "f77" | "f95" | "fc") {
         return false;
     }
-    let pf = sh.get("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    // (Git Bash has it in capitals.)
+    let pf = sh.get("ProgramFiles").or_else(|| sh.get("PROGRAMFILES")).unwrap_or_else(|| r"C:\Program Files".into());
     let mut dirs = vec![Path::new(&pf).join(r"LLVM\bin")];
     dirs.extend(vs_roots(sh).iter().map(|r| r.join(r"VC\Tools\Llvm\x64\bin")));
-    let Some(dir) = dirs.iter().find(|d| d.join(format!("{tool}.exe")).is_file()) else { return false };
+    let Some((dir, tool)) = dirs.iter().find_map(|d| Some((d, names.iter().find(|n| d.join(format!("{n}.exe")).is_file())?))) else { return false };
+    if matches!(names, ["clang" | "clang++", _, ..]) && organic::toolchain::wrong_substitute(&sh.cwd, &family_env(sh), &dir.join(format!("{tool}.exe"))) {
+        return false;
+    }
     let dir = dir.to_string_lossy().replace('\\', "/");
     let path = sh.get_str("PATH");
     if crate::shell::lookup::split_path_list(&path).iter().any(|d| d.replace('\\', "/").eq_ignore_ascii_case(&dir)) {
@@ -344,7 +410,9 @@ pub fn auto_import(sh: &mut Shell, name: &str, path: Option<&Path>) -> bool {
     if path.is_none() && find_llvm(sh, &base) {
         return true;
     }
-    let clang_native = matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++" | "flang" | "flang-new" | "gfortran" | "f77" | "f95" | "fc")
+    // (Its preprocessor is clang.)
+    let windres = base == "windres" && path.is_some_and(own_windres);
+    let clang_native = windres || matches!(base.as_str(), "clang" | "clang++" | "clang-cl" | "lld-link" | "cc" | "c++" | "flang" | "flang-new" | "gfortran" | "f77" | "f95" | "fc")
         && path.is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
             !crate::shell::gnuld::mingw_folder(p)

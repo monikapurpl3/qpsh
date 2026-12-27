@@ -5,6 +5,7 @@
 use crate::conda::{cache_root, Channel, MatchSpec, Solver};
 use crate::install::{human, Env, Pin};
 use crate::toolchain::Family;
+use crate::plan::{Ask, Plan};
 use crate::value::{parse_json, to_json, Value};
 use qcore::RunOpts;
 use std::collections::HashMap;
@@ -87,6 +88,7 @@ impl Project {
 
 /// `[dependencies]` (conda-forge), `[vcpkg]` and `[source]` entries and the
 /// channel, in file order.
+#[derive(Clone)]
 pub struct Manifest {
     pub deps: Vec<(String, String)>,
     pub vcpkg: Vec<(String, String)>,
@@ -624,7 +626,41 @@ fn vcpkg_tools(path: &[String]) -> Vec<String> {
     git.into_iter().chain(shell).cloned().collect()
 }
 
-pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
+/// What a run of vcpkg would build, from its dry run: (asked for, needed by
+/// those). `cmd` starts vcpkg in the right folder with the right variables.
+fn dry_run(ctx: &mut qcore::Ctx, cmd: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let _ = ctx.stdout.flush();
+    let (out, st) = match ctx.host.popen_read(cmd) {
+        Ok(mut r) => {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut b);
+            (String::from_utf8_lossy(&b).into_owned(), r.wait())
+        }
+        Err(e) => return Err(format!("vcpkg: {e}")),
+    };
+    if let Some(i) = out.find("does not contain an entry for port ") {
+        let port = out[i + 35..].split_whitespace().next().unwrap_or("").to_string();
+        return Err(format!("{port}: {NO_PORT} (try `organic search {port}`)"));
+    }
+    if st != 0 {
+        let tail: Vec<&str> = out.lines().rev().take(15).collect();
+        return Err(format!("vcpkg could not plan the build:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+    }
+    Ok(planned(&out))
+}
+
+const NO_PORT: &str = "vcpkg has no package of that name";
+
+/// Show what vcpkg would build, and ask.
+fn may_build(ctx: &mut qcore::Ctx, ask: Ask, (asked, needed): (Vec<String>, Vec<String>)) -> Result<(), String> {
+    let plan = Plan { vcpkg: asked, vcpkg_needs: Some(needed), ..Default::default() };
+    if plan.confirm(ctx, ask) { Ok(()) } else { Err(STOPPED.into()) }
+}
+
+/// The error when the user doesn't want something built.
+pub const STOPPED: &str = "stopped before building";
+
+pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String], ask: Ask) -> Result<(), String> {
     let exe = get_vcpkg(ctx)?;
     let exe_s = exe.to_string_lossy().into_owned();
     let manifest = p.root.join("vcpkg.json");
@@ -635,6 +671,7 @@ pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[Strin
             return Err("vcpkg new failed".into());
         }
     }
+    let original = std::fs::read(&manifest).ok();
     match action {
         "add" => {
             for n in names {
@@ -671,8 +708,18 @@ pub fn vcpkg_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[Strin
         }
         _ => {}
     }
-    let _ = writeln!(ctx.stderr, "organic: vcpkg install (builds from source the first time)");
     let env = vcpkg_env(ctx, &exe);
+    if ask != Ask::Never {
+        let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
+        let cmd = format!("cd {} && {path}{} install --dry-run --x-wait-for-lock 2>&1", sq(&qcore::display_path(&p.root)), sq(&exe_s));
+        if let Err(e) = dry_run(ctx, &cmd).and_then(|b| may_build(ctx, ask, b)) {
+            if let Some(t) = original.filter(|_| action == "add") {
+                let _ = std::fs::write(&manifest, t);
+            }
+            return Err(e);
+        }
+    }
+    let _ = writeln!(ctx.stderr, "organic: vcpkg install (builds from source the first time)");
     if run_env(ctx, &[exe_s, "install".into()], &p.root, Some(env)) != 0 {
         return Err("vcpkg install failed".into());
     }
@@ -763,11 +810,40 @@ fn read_baseline(dir: &Path) -> Option<String> {
 /// section is empty). The registry baseline is kept in organic.lock, so
 /// `organic sync` elsewhere builds the same versions; `update` moves it to
 /// the registry's newest commit.
-pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool) -> Result<(), String> {
+/// Asks before it builds more than the user has `agreed` to.
+pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool, ask: Ask, agreed: &[String]) -> Result<(), String> {
+    vcpkg_steps(ctx, p, m, update, Some((ask, agreed))).map(|_| ())
+}
+
+/// What [`vcpkg_sync`] would build: (asked for, needed by those). None if
+/// that can't be told yet (no vcpkg, or no compiler).
+pub fn vcpkg_plan(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
+    let family = crate::toolchain::family_from(&p.root, &with_env_bin(p, ctx.env.to_vec())).0;
+    let (dir, made) = (p.vcpkg_dir(family), p.root.join(".organic"));
+    let new = !dir.exists();
+    let r = vcpkg_steps(ctx, p, m, update, None);
+    if new {
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in dir.ancestors().skip(1).take_while(|d| *d != made) {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+    match r {
+        Err(e) if !e.contains(NO_PORT) => Ok(None),
+        r => r,
+    }
+}
+
+/// `ask`: None only plans, without a word and without changing anything that
+/// is installed.
+fn vcpkg_steps(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool, ask: Option<(Ask, &[String])>) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
     let family = crate::toolchain::family_from(&p.root, &with_env_bin(p, ctx.env.to_vec())).0;
     let replaced = for_vcpkg(p, m);
     // The other families' builds stay until nothing is to be built at all.
     if m.vcpkg.is_empty() && replaced.is_empty() {
+        if ask.is_none() {
+            return Ok(Some(Default::default()));
+        }
         let mut removed = false;
         for dir in Family::ALL.iter().map(|f| p.vcpkg_dir(*f)).filter(|d| d.exists()) {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
@@ -776,31 +852,37 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
         if removed {
             let _ = writeln!(ctx.stderr, "organic: removed the libraries built by vcpkg");
         }
-        return set_lock_baseline(&p.lock(), None);
+        return set_lock_baseline(&p.lock(), None).map(|_| None);
     }
     let mut replaced = if family.mingw() { replaced } else { Vec::new() };
     if !replaced.is_empty() {
         let ports = crate::scan::vcpkg_ports(ctx.env);
         let has = |port: &String| ports.is_empty() || ports.binary_search(port).is_ok();
-        for (n, _) in replaced.iter().filter(|(_, port)| !has(port)) {
+        for (n, _) in replaced.iter().filter(|(_, port)| ask.is_some() && !has(port)) {
             let _ = writeln!(ctx.stderr, "organic: {n} is C++ made with MSVC, which {} can't link, and vcpkg doesn't have it", family.compiler());
         }
         replaced.retain(|(_, port)| has(port));
     }
     if m.vcpkg.is_empty() && replaced.is_empty() {
-        return Ok(());
+        return Ok(Some(Default::default()));
     }
     if family.mingw() && crate::toolchain::builder(family, &with_env_bin(p, ctx.env.to_vec())).is_none() {
         let how = if family == Family::Gnu { ": `organic add gcc gxx` installs one" } else { "" };
         return Err(format!("{} isn't on PATH, and it has to build {}{how}", family.compiler(), m.vcpkg.iter().map(|(n, _)| n).chain(replaced.iter().map(|(n, _)| n)).cloned().collect::<Vec<_>>().join(", ")));
     }
-    if !replaced.is_empty() {
+    if !replaced.is_empty() && ask.is_some() {
         let names: Vec<&str> = replaced.iter().map(|(n, _)| n.as_str()).collect();
         let _ = writeln!(ctx.stderr, "organic: conda-forge's {} {} C++ made with MSVC, which {} can't link", names.join(", "), if names.len() == 1 { "is" } else { "are" }, family.compiler());
     }
     let dir = p.vcpkg_dir(family);
     let lock = p.lock();
-    let exe = get_vcpkg(ctx)?;
+    let exe = match ask {
+        Some(_) => get_vcpkg(ctx)?,
+        None => match find_vcpkg(ctx.env) {
+            Some(exe) => exe,
+            None => return Ok(None),
+        },
+    };
     let exe_s = exe.to_string_lossy().into_owned();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", qcore::display_path(&dir)))?;
     let cfg = dir.join("vcpkg-configuration.json");
@@ -847,24 +929,11 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     }
     let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
     let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run --x-wait-for-lock {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
-    let _ = ctx.stdout.flush();
-    let (out, st) = match ctx.host.popen_read(&cmd) {
-        Ok(mut r) => {
-            let mut b = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut b);
-            (String::from_utf8_lossy(&b).into_owned(), r.wait())
-        }
-        Err(e) => return Err(format!("vcpkg: {e}")),
-    };
-    if let Some(i) = out.find("does not contain an entry for port ") {
-        let port = out[i + 35..].split_whitespace().next().unwrap_or("").to_string();
-        return Err(format!("{port}: vcpkg has no package of that name (try `organic search {port}`)"));
+    let (asked, needed) = dry_run(ctx, &cmd)?;
+    let Some((ask, agreed)) = ask else { return Ok(Some((asked, needed))) };
+    if asked.iter().chain(&needed).any(|n| !agreed.contains(n)) {
+        may_build(ctx, ask, (asked.clone(), needed.clone()))?;
     }
-    if st != 0 {
-        let tail: Vec<&str> = out.lines().rev().take(15).collect();
-        return Err(format!("vcpkg could not plan the build:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
-    }
-    let (asked, needed) = planned(&out);
     if !asked.is_empty() || !needed.is_empty() {
         let what = if asked.is_empty() { &needed } else { &asked };
         let _ = writeln!(ctx.stderr, "organic: building {} from source with {} (vcpkg, {triplet})", what.join(", "), family.compiler());
@@ -891,7 +960,7 @@ pub fn vcpkg_sync(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool)
     if !p.global {
         let _ = std::fs::write(p.root.join(".organic").join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
     }
-    set_lock_baseline(&lock, read_baseline(&dir).as_deref())
+    set_lock_baseline(&lock, read_baseline(&dir).as_deref()).map(|_| None)
 }
 
 pub fn pixi_cmd(ctx: &mut qcore::Ctx, p: &Project, action: &str, names: &[String]) -> Result<(), String> {
