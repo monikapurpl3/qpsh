@@ -127,6 +127,8 @@ struct Prog {
     quiet_hash: bool,
     /// It looks for a CR, or shows one: lines keep theirs.
     wants_cr: bool,
+    /// It removes them, so files it edits have none in the end.
+    drops_cr: bool,
 }
 
 const END: usize = usize::MAX;
@@ -147,6 +149,7 @@ struct Parser<'a> {
     labels: HashMap<String, usize>,
     jumps: Vec<(usize, String)>,
     wants_cr: bool,
+    drops_cr: bool,
 }
 
 type PResult<T> = Result<T, String>;
@@ -647,7 +650,12 @@ impl Parser<'_> {
         // An error in the regex is reported after the command's end.
         let end = self.i;
         self.i += matches!(self.peek(), Some(b'\n' | b';')) as usize;
+        let looked = std::mem::take(&mut self.wants_cr);
         let re = self.compile_re(&raw, icase, multi)?;
+        // One that only removes them does without: they are gone as part of the line end.
+        let removes = rraw.is_empty() && !print && wfile.is_none();
+        self.drops_cr |= self.wants_cr && removes;
+        self.wants_cr = looked || self.wants_cr && !removes;
         let (repl, maxg, has_case) = self.replacement(&rraw);
         if let Some(ri) = re {
             if maxg > self.regexes[ri].groups() {
@@ -865,9 +873,10 @@ fn compile(script: &[u8], ext: bool, delim: u8) -> PResult<Prog> {
         labels: HashMap::new(),
         jumps: Vec::new(),
         wants_cr: false,
+        drops_cr: false,
     };
     p.parse()?;
-    Ok(Prog { cmds: p.cmds, regexes: p.regexes, wfiles: p.wfiles, quiet_hash, wants_cr: p.wants_cr })
+    Ok(Prog { cmds: p.cmds, regexes: p.regexes, wfiles: p.wfiles, quiet_hash, wants_cr: p.wants_cr, drops_cr: p.drops_cr })
 }
 
 // ---------------------------------------------------------------------------
@@ -2092,7 +2101,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                         }
                     };
                     // A file keeps the line ends it has.
-                    let crlf = text && all_crlf(&path);
+                    let crlf = text && !prog.drops_cr && all_crlf(&path);
                     outs.inplace = Some((BufWriter::with_capacity(OUTBUF, Edited { f: tf, crlf, cr: false, out: Vec::new() }), false));
                     ex.start();
                     let mut input = Input { files: vec![f.clone()], idx: 0, cur: None, cur_file: 0, next: None, separate: true, delim, errors: false, cwd: cwd.clone(), spare: Vec::new(), text };

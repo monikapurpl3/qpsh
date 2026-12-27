@@ -1,6 +1,10 @@
 # Conformance
 
-How closely qpsh's shell follows bash, measured five ways: the Oils
+How closely qpsh follows the originals. Its `make` passes GNU make's own test suite as far as
+GNU make 4.4.1 does on Windows: 1,330 checks (`make.sh`, 2026-12-27). The five of its files
+with failures are the same for both.
+
+The shell follows bash, measured five ways: the Oils
 project's spec tests, bash's own test suite, random scripts, bats-core's test
 suite (a large real bash program), and release configure scripts. The scripts
 here run the suites. The first three were measured on 2026-12-26, the others on

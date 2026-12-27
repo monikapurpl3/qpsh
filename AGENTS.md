@@ -46,7 +46,7 @@ read with `std::env::var` is not what the user set with `export`.
 ```powershell
 cargo build --release -p qpsh
 cargo test --workspace
-cargo test -p qpsh --test make            # 93 cases recorded from GNU make 4.4.1
+cargo test -p qpsh --test make            # 103 cases recorded from GNU make 4.4.1
 cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activation
 ```
 
@@ -88,11 +88,15 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   output: run these after changing how a tool works.
 * `python -I bench/profile.py --help` shows with VTune where the time goes in each part, in
   qpsh and in MSYS2.
-* `.github/workflows/projects.yml` builds the 15 projects of
+* After changing make, run GNU make's own test suite as well, `conformance/make.sh`: 1,330 checks
+  pass with GNU make 4.4.1 on Windows and with ours.
+* Run test suites of others, and all that could get out of hand, with
+  `python -I bench/guard.py COMMAND ...`: it caps memory, processes and time.
+* `.github/workflows/projects.yml` builds the 30 projects of
   `tests/projects/build.sh` on GitHub after each push and writes the wiki page "Projects".
 * The real-world checks need network access and take a few minutes:
   `qpsh examples/build-ffmpeg.sh msvc` (also `clang` and `gcc`), and
-  `qpsh tests/projects/build.sh gcc` (also `clang` and `cl`), which builds 15
+  `qpsh tests/projects/build.sh gcc` (also `clang` and `cl`), which builds 30
   projects such as curl, OpenSSL, SQLite and libvpx from their releases.
 
 ## How to change things

@@ -7,10 +7,16 @@ most that much memory and that many processes at a time, and all of them end whe
 command does, when the time is up, or when this script is closed. For test suites of other
 projects above all: one that started copies of itself once used up all memory.
 """
+import sys
+
+if sys.platform != 'win32':
+    sys.exit('guard: this needs Python for Windows, not MSYS2 or Cygwin')
+
 import argparse
 import ctypes
+import os
+import shutil
 import subprocess
-import sys
 from ctypes import wintypes
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -21,6 +27,12 @@ ap.add_argument('command', nargs=argparse.REMAINDER)
 a = ap.parse_args()
 if not a.command:
     ap.error('no command')
+found = shutil.which(a.command[0])
+if not found:
+    sys.exit(f'guard: {a.command[0]}: not found')
+if 'windowsapps' in os.path.abspath(found).lower().split(os.sep):
+    # Windows starts these itself, as no child of ours and in no job of ours.
+    sys.exit(f'guard: {found} is from the Microsoft Store and would run outside of the limits')
 
 k = ctypes.WinDLL('kernel32', use_last_error=True)
 k.CreateJobObjectW.restype = wintypes.HANDLE
@@ -57,7 +69,7 @@ if not k.AssignProcessToJobObject(job, k.GetCurrentProcess()):
     sys.exit(f'guard: no job: {ctypes.WinError(ctypes.get_last_error())}')
 
 try:
-    code = subprocess.run(a.command, timeout=a.minutes * 60).returncode
+    code = subprocess.run([found] + a.command[1:], timeout=a.minutes * 60).returncode
 except subprocess.TimeoutExpired:
     print(f'guard: ended after {a.minutes:g} minutes', file=sys.stderr)
     code = 124

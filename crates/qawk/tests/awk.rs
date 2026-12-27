@@ -374,7 +374,7 @@ fn records() {
     t("END { print NR }", "", "0\n");
     t("{ print length() }", "\n\nabc\n", "0\n0\n3\n");
     t("BEGIN { RS = \"x\" } { print \"[\" $0 \"]\" }", "1x2xx3", "[1]\n[2]\n[]\n[3]\n");
-    t("{ print }", "crlf\r\n", "crlf\r\n");
+    t("{ print }", "crlf\r\n", "crlf\n");
     t("BEGIN { ORS = \"|\" } { print } END { printf \"\\n\" }", "a\nb\n", "a|b|\n");
     t("BEGIN { OFS = \":\" } { print $1, $2 }", "a b\n", "a:b\n");
     t("BEGIN { RS = \"\" } { n = split($0, a, \"\\n\"); print n }", "l1\nl2\nl3\n", "3\n");

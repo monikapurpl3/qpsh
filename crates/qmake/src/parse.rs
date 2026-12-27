@@ -100,8 +100,7 @@ fn after_ref(b: &[u8], p: usize) -> Option<usize> {
 }
 
 /// Strip a `#` comment (not escaped with `\`, nor in a reference). `\#` becomes `#`.
-fn strip_comment(s: &str) -> String {
-    let mut s = s.to_string();
+fn strip_comment(mut s: String) -> String {
     if s.contains('#') {
         if let Some(p) = find_unquoted(&mut s, 0, b"#", true) {
             s.truncate(p);
@@ -322,7 +321,7 @@ impl Make {
             // Logical line.
             i -= 1;
             let first = i;
-            let line = strip_comment(&logical_line(&lines, &mut i));
+            let line = strip_comment(logical_line(&lines, &mut i));
             // (The value keeps trailing blanks, as in GNU make.)
             let t = line.trim_start();
             // A variable first: its name may be `ifeq` or `export`.
@@ -473,7 +472,9 @@ impl Make {
                 return Err(MakeError(format!("{file}:{lineno}: *** recipe commences before first target.  Stop.")));
             }
             // The recipe after a `;` keeps its line breaks.
-            let whole = if i - first > 1 {
+            let whole = if lines[first..i].iter().all(|l| !l.contains(';') && !l.contains('#')) {
+                line
+            } else if i - first > 1 {
                 let mut s = lines[first].to_string();
                 for l in &lines[first + 1..i] {
                     s.push('\n');
@@ -701,7 +702,8 @@ impl Make {
         let stop = |m: &str| Err(MakeError(format!("{file}:{lineno}: *** {m}.  Stop.")));
         let spaces = text.starts_with("        ");
         let mut inline = None;
-        if let Some(p) = find_unquoted(&mut text, 0, b";#", true) {
+        let special = text.contains(';') || text.contains('#');
+        if let Some(p) = special.then(|| find_unquoted(&mut text, 0, b";#", true)).flatten() {
             if text.as_bytes()[p] == b';' {
                 inline = Some(text[p + 1..].to_string());
             }
@@ -733,8 +735,11 @@ impl Make {
                 buf.push(' ');
             }
             let from = buf.len();
-            let piece = self.expand(&text[start..end]);
-            buf.push_str(&piece);
+            if text[start..end].contains('$') {
+                self.expand_into(&text[start..end], &mut buf);
+            } else {
+                buf.push_str(&text[start..end]);
+            }
             at = end;
             if inline.is_none() && buf[from..].contains(';') {
                 if let Some(p) = find_unquoted(&mut buf, from, b";", false) {
@@ -824,7 +829,7 @@ impl Make {
                 deps_s.truncate(p);
             }
         }
-        if deps_s.contains("\\=") {
+        if deps_s.contains('=') {
             deps_s = deps_s.replacen("\\=", "=", 1);
         }
         // Static pattern rule: targets: tpat: deps
@@ -1128,7 +1133,7 @@ fn define_level(line: &str, prefix: char) -> (i32, bool) {
     }
     match first_word(line.trim()) {
         ("define", _) => (1, false),
-        ("endef", more) => (-1, !strip_comment(more).trim().is_empty()),
+        ("endef", more) => (-1, !strip_comment(more.to_string()).trim().is_empty()),
         _ => (0, false),
     }
 }
@@ -1162,7 +1167,7 @@ mod tests {
 
     #[test]
     fn comments() {
-        assert_eq!(strip_comment("a # b"), "a ");
-        assert_eq!(strip_comment("a \\# b"), "a # b");
+        assert_eq!(strip_comment("a # b".into()), "a ");
+        assert_eq!(strip_comment("a \\# b".into()), "a # b");
     }
 }

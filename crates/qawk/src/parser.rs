@@ -1082,6 +1082,7 @@ impl Parser {
         }
         self.expect(Tok::LParen)?;
         let sg = std::mem::replace(&mut self.no_gt, false);
+        let looked = self.wants_cr;
         let r = (|| -> PR<Vec<Expr>> {
             let mut args: Vec<Expr> = Vec::new();
             self.opt_nl();
@@ -1142,6 +1143,10 @@ impl Parser {
             _ => None,
         };
         self.wants_cr |= matches!(sought, Some(Expr::Str(s)) if s.contains(&b'\r'));
+        // What only removes them does without: they are gone as part of the line end.
+        if matches!(b, Bi::Sub | Bi::Gsub | Bi::Gensub) && matches!(&args[1], Expr::Str(s) if s.is_empty()) {
+            self.wants_cr = looked;
+        }
         Ok(Expr::Builtin(b, args))
     }
 

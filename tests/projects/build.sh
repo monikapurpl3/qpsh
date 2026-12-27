@@ -121,7 +121,8 @@ number() {
     case $flags in -*) ;; *) flags=$(pkg-config --cflags --libs "$1") || return ;; esac
     case $CC in
         cl) cl -nologo -MD number.c $flags -Fenumber.exe ;;
-        clang*) $CC -fms-runtime-lib=dll number.c -o number.exe $flags ;;
+        # (the C runtime as a DLL, with CMake's options for that)
+        clang*) $CC -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -nostartfiles -nostdlib number.c -o number.exe $flags ;;
         *) $CC number.c -o number.exe $flags ;;
     esac && [ "$(PATH="$inst/bin:$PWD/.libs:$PATH" ./number)" = "$4" ] && echo "$1 works"
 }

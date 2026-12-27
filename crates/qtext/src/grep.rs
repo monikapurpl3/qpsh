@@ -166,6 +166,13 @@ struct Matcher {
     re: Regex,
     mode: Mode,
     eol: u8,
+    /// The CR of a CR LF is no part of a line, seen when the line is looked at.
+    trim: bool,
+}
+
+/// Where the text of the line `buf[ls..le]` ends.
+fn text_end(buf: &[u8], ls: usize, le: usize, trim: bool) -> usize {
+    if trim && le > ls && buf[le - 1] == b'\r' && buf.get(le) == Some(&b'\n') { le - 1 } else { le }
 }
 
 impl Matcher {
@@ -184,7 +191,7 @@ impl Matcher {
                 let mut n = 0u32;
                 loop {
                     let le = memchr(eol, &buf[p..end]).map_or(end, |i| p + i);
-                    if s.is_match(&buf[p..le]) {
+                    if s.is_match(&buf[p..text_end(buf, p, le, self.trim)]) {
                         return Some((p, le));
                     }
                     if le >= end {
@@ -206,7 +213,7 @@ impl Matcher {
                 loop {
                     let q = p + f.find(&buf[p..end])?;
                     let (ls, le) = line_at(q, p);
-                    if s.is_match(&buf[ls..le]) {
+                    if s.is_match(&buf[ls..text_end(buf, ls, le, self.trim)]) {
                         return Some((ls, le));
                     }
                     if le >= end {
@@ -243,6 +250,7 @@ struct Scan<'a> {
     name: &'a str,
     show_name: bool,
     binary: bool,
+    trim: bool,
     buf_off: u64,
     ln_pos: usize,
     lineno: u64,
@@ -318,7 +326,7 @@ impl Scan<'_> {
             self.printed = true;
             return Ok(());
         }
-        let line = &buf[ls..le];
+        let line = &buf[ls..text_end(buf, ls, le, self.trim)];
         self.prefix(buf, ls, abs, if sel { b':' } else { b'-' }, line.is_empty(), out)?;
         let colored = match &o.color {
             Some(c) if sel != o.invert => Some(if sel { &c.ms } else { &c.mc }),
@@ -365,7 +373,7 @@ impl Scan<'_> {
 
     fn print_only(&mut self, s: &mut Searcher, buf: &[u8], ls: usize, le: usize, sep: u8, out: &mut dyn Write) -> io::Result<()> {
         let o = self.o;
-        let line = &buf[ls..le];
+        let line = &buf[ls..text_end(buf, ls, le, self.trim)];
         let mut p = 0;
         while p <= line.len() {
             match s.find_at(line, p) {
@@ -479,7 +487,14 @@ impl Scan<'_> {
                     let stop = ms.min(end + 1);
                     let n = count(o.eol, &buf[p..stop.min(b)]) as u64;
                     let terminated = stop <= b && stop > p && buf[stop - 1] == o.eol;
-                    out.write_all(&buf[p..stop.min(b)])?;
+                    let part = &buf[p..stop.min(b)];
+                    if self.trim && qcore::crlf::find_crlf(part, 0).is_some() {
+                        let mut part = part.to_vec();
+                        let n = qcore::crlf::squeeze(&mut part);
+                        out.write_all(&part[..n])?;
+                    } else {
+                        out.write_all(part)?;
+                    }
                     let mut lines = n;
                     if !terminated {
                         out.write_all(&[o.eol])?;
@@ -541,6 +556,7 @@ fn grep_input(
         name,
         show_name,
         binary: false,
+        trim: m.trim,
         buf_off: 0,
         ln_pos: 0,
         lineno: 1,
@@ -555,7 +571,7 @@ fn grep_input(
     if o.max_count == Some(0) {
         return Ok(FileRes::default());
     }
-    let mut text = qcore::crlf::TextInput::new(o.text);
+    let mut text = qcore::crlf::TextInput::new(o.text && !m.trim);
     let mut filled = 0usize; // bytes in buf
     let mut start = 0usize; // first unprocessed byte
     let mut first = true;
@@ -576,8 +592,14 @@ fn grep_input(
         if n == 0 {
             eof = true;
         }
+        if eof {
+            // (Not a line end that was there before.)
+            buf[filled] = 0;
+        }
         if first && o.eol == b'\n' {
             first = false;
+            // A binary file stays as it is.
+            sc.trim &= memchr(0, &buf[..filled + n]).is_none();
             if o.bin != BinMode::Text && memchr(0, &buf[..filled + n]).is_some() {
                 if o.bin == BinMode::WithoutMatch {
                     return Ok(FileRes::default());
@@ -1459,7 +1481,8 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
     } else {
         Mode::Dfa
     };
-    let m = Matcher { re, mode, eol: o.eol };
+    let trim = o.text && o.eol == b'\n' && !matches!(mode, Mode::Dfa);
+    let m = Matcher { re, mode, eol: o.eol, trim };
 
     let recursive = o.dirs == Dirs::Recurse;
     let no_operands = operands.is_empty();

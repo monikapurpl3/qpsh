@@ -236,6 +236,14 @@ impl Parser {
     }
 
     /// Skip blanks, line continuations and comments (not newlines).
+    /// A line that goes on: the backslash and the newline are not there.
+    fn skip_joins(&mut self) {
+        while self.peek() == Some('\\') && self.peek_at(1) == Some('\n') {
+            self.bump();
+            self.bump();
+        }
+    }
+
     fn skip_blanks(&mut self) {
         loop {
             match self.peek() {
@@ -273,11 +281,21 @@ impl Parser {
 
     /// If a reserved word starts here (and is delimited), return it.
     fn peek_reserved(&self) -> Option<&'static str> {
+        self.reserved_here().map(|(w, _)| w)
+    }
+
+    /// The same, with its length in the text: a line can go on in the middle of a word or
+    /// right after it (`do\`).
+    fn reserved_here(&self) -> Option<(&'static str, usize)> {
         let mut i = self.pos;
         let mut s = String::new();
         while let Some(&c) = self.src.get(i) {
             if is_meta(c) {
                 break;
+            }
+            if c == '\\' && self.src.get(i + 1) == Some(&'\n') {
+                i += 2;
+                continue;
             }
             if !(c.is_ascii_alphabetic() || matches!(c, '{' | '}' | '!' | '[' | ']')) {
                 return None;
@@ -288,17 +306,18 @@ impl Parser {
                 return None;
             }
         }
-        RESERVED.iter().copied().find(|r| *r == s)
+        RESERVED.iter().copied().find(|r| *r == s).map(|w| (w, i - self.pos))
     }
 
     fn eat_reserved(&mut self, w: &str) -> bool {
-        if self.peek_reserved() == Some(w) {
-            for _ in 0..w.chars().count() {
-                self.bump();
+        match self.reserved_here() {
+            Some((r, n)) if r == w => {
+                for _ in 0..n {
+                    self.bump();
+                }
+                true
             }
-            true
-        } else {
-            false
+            _ => false,
         }
     }
 
@@ -2201,6 +2220,7 @@ impl Parser {
     fn read_braced_param(&mut self) -> PResult<ParamExp> {
         let mut length = false;
         let mut indirect = false;
+        self.skip_joins();
         if self.peek() == Some('#') {
             let n = self.peek_at(1);
             let transform = n == Some('@') && self.peek_at(2).is_some_and(|c| TRANSFORMS.contains(c)) && self.peek_at(3) == Some('}');
@@ -2238,6 +2258,7 @@ impl Parser {
             }
             _ => return self.err("bad substitution"),
         };
+        self.skip_joins();
         let mut index = None;
         if self.peek() == Some('[') {
             self.bump();

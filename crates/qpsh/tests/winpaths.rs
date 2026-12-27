@@ -318,6 +318,10 @@ fn crlf_is_a_line_end() {
         ("echo x | sed 'r c.txt' | tr '\\r' '~'", "x|one|two|"),
         ("sed -b 's/e$/E/' c.txt | tr '\\r' '~'", "one~|two~|"),
         ("sed 's/\\r$/!/' c.txt | tr '\\r' '~'", "one!|two!|"),
+        // (To remove one isn't to look for it.)
+        ("sed 's/\\r$//; s/e$/E/' c.txt | tr '\\r' '~'", "onE|two|"),
+        ("sed -n 's/\\r$//p' mixed.txt", "one|"),
+        ("awk '{sub(/\\r$/, \"\"); getline x; print $0 x}' c.txt | tr '\\r' '~'", "onetwo|"),
         ("sed 's/$/\\r/' c.txt | tr '\\r' '~'", "one~|two~|"),
         ("sed 's/one/1/' bin | tr '\\r\\0' '~0'", "01~|two~|"),
         ("grep 'e$' c.txt | tr '\\r' '~'", "one|"),

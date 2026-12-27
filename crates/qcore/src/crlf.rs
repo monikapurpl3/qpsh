@@ -73,25 +73,31 @@ pub fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
     // `b.len()`.
     unsafe {
         let cr = _mm256_set1_epi8(b'\r' as i8);
-        // Text without any CR, as nearly all is: 128 bytes at a time.
-        while i + 128 <= b.len() {
-            let p = b.as_ptr().add(i) as *const __m256i;
-            let eq = |k: usize| _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(k)), cr);
-            let (w, x, y, z) = (eq(0), eq(1), eq(2), eq(3));
-            let any = _mm256_or_si256(_mm256_or_si256(w, x), _mm256_or_si256(y, z));
-            if _mm256_testz_si256(any, any) == 0 {
-                for (k, v) in [w, x, y, z].into_iter().enumerate() {
-                    let mut m = _mm256_movemask_epi8(v) as u32;
-                    while m != 0 {
-                        let at = i + 32 * k + m.trailing_zeros() as usize;
-                        if b.get(at + 1) == Some(&b'\n') {
-                            return Some(at);
-                        }
-                        m &= m - 1;
-                    }
+        let eq = |at: usize| _mm256_cmpeq_epi8(_mm256_loadu_si256(b.as_ptr().add(at) as *const __m256i), cr);
+        while i + 32 <= b.len() {
+            // Text without any CR, as nearly all is: 256 bytes at a time.
+            while i + 256 <= b.len() {
+                let (s, t) = (_mm256_or_si256(eq(i), eq(i + 32)), _mm256_or_si256(eq(i + 64), eq(i + 96)));
+                let (u, v) = (_mm256_or_si256(eq(i + 128), eq(i + 160)), _mm256_or_si256(eq(i + 192), eq(i + 224)));
+                let any = _mm256_or_si256(_mm256_or_si256(s, t), _mm256_or_si256(u, v));
+                if _mm256_testz_si256(any, any) == 0 {
+                    break;
                 }
+                i += 256;
             }
-            i += 128;
+            // Around one, or at the end.
+            let stop = (i + 256).min(b.len());
+            while i + 32 <= stop {
+                let mut m = _mm256_movemask_epi8(eq(i)) as u32;
+                while m != 0 {
+                    let at = i + m.trailing_zeros() as usize;
+                    if b.get(at + 1) == Some(&b'\n') {
+                        return Some(at);
+                    }
+                    m &= m - 1;
+                }
+                i += 32;
+            }
         }
     }
     (i..b.len().saturating_sub(1)).find(|&k| b[k] == b'\r' && b[k + 1] == b'\n')

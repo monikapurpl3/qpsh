@@ -60,7 +60,8 @@ to be had as source, have all of them: please update.
 * `jom`, an `nmake` with several jobs (`organic add jom`), gets Visual Studio's
   environment. `libtoolize` works when qpsh isn't installed.
 * `which` finds what qpsh loads when it is needed (`cl`, `nmake`, `msbuild`).
-* `tests/projects/build.sh` builds 15 projects from their release archives with
+* `bench/guard.py COMMAND` caps memory, processes and time of what it runs, for test suites.
+* `tests/projects/build.sh` builds 30 projects from their release archives with
   gcc, clang and `cl`: curl, OpenSSL, SQLite, libvpx, libxml2, Lua, xz...
 
 **Speed**
@@ -91,10 +92,14 @@ to be had as source, have all of them: please update.
 * make has more colour on a terminal: the program and the file it makes in each command, the `CC`
   of lines like `CC x.o`, errors, warnings, and the summary at the end. The text is what it was,
   and into a file or a pipe nothing changes. `NO_COLOR` or `QMAKE_COLOR=0` turns it off.
+* make passes GNU make's own test suite as far as GNU make 4.4.1 does on Windows: 1,330 checks
+  (`conformance/make.sh`). For that, lines are read by GNU's rules, from left to right: a rule, its
+  colon and its recipe can come from a variable, `#`, `;` and `:` inside `$(...)` are text, and
+  `ifeq (a, b )` counts the blank. Messages about mistakes are the same, too.
 * `.SECONDEXPANSION` for pattern rules, such as `obj/%.o: %.c | $$(@D)/.dir`. Only explicit and
   static pattern rules had it.
 * Options that a makefile gives itself: `MAKEFLAGS += -j8 --no-builtin-rules`. They were ignored.
-* `-I DIR` for included makefiles, `.WAIT`, prerequisites such as `-lz`, `.EXTRA_PREREQS`,
+* `-I DIR` for included makefiles, `-L`, short forms of options (`--no-print`), `.WAIT`, prerequisites such as `-lz`, `.EXTRA_PREREQS`,
   `private` variables, `.NOTINTERMEDIATE`, `.POSIX`, `$(.VARIABLES)` and `$(.DEFAULT_GOAL)`.
 * `$(MAKEFLAGS)` begins with a space when there are no one-letter options, as in GNU make: with
   `--no-print-directory`, makefiles that look for `n` in it took that for a dry run.
@@ -105,7 +110,7 @@ to be had as source, have all of them: please update.
 **Tools**
 
 * `sed`, `grep` and `awk` take CR LF for a line end, as in MSYS2, so `$` matches at the end of what
-  Windows programs write. A pattern with `\r` in it still finds one; `sed -b`, `grep -U` and awk's
+  Windows programs write. A pattern that looks for `\r` still finds one; `sed -b`, `grep -U` and awk's
   `BINMODE=3` leave the text as it is, and `sed -i` keeps the line ends a file has.
 * `dd`, compared with GNU's on about 110 cases.
 * `getopt`, with which many scripts take their options apart. 4,000 random calls give the
@@ -143,6 +148,7 @@ to be had as source, have all of them: please update.
 * A `configure` script that was the first to need Visual Studio's environment lost a variable while
   that was loaded, and could stop with hundreds of "command not found".
 * `basename NAME -SUFFIX` took the suffix for options.
+* The shell knows a keyword that a line goes on right after (`do\`, `then\`), as in libpng's makefile.
 * Regular expressions with `^` in only one of several alternatives, such as
   `^b|z`, could match a `b` in the middle of a line: in `sed` addresses, awk's
   `~` and `[[ =~ ]]`. **This gave wrong output**, so check results of 0.2.0 and

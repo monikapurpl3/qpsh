@@ -4136,3 +4136,60 @@ differ
 abc
 def
 [exit 0]
+
+=== lines-that-go-on-after-a-keyword
+--- script
+for e in 1 2; do\
+ echo "$e"; done\
+ | cat
+if true; then\
+ echo a; else\
+ echo b; fi\
+ && echo c
+{\
+ echo d; }\
+ | cat
+wh\
+ile read -r x; do echo "$x"; bre\
+ak; done <<< e
+case x in\
+ x) echo f;; esac\
+ ; echo g
+f\
+unc() { echo h; }; fu\
+nc
+a=1; [\
+ "$a" = 1 ] && echo i
+[[\
+ $a == 1\
+ ]] && echo j
+echo k >\
+/dev/null; ((a++))\
+; echo $a "n\
+o" $(\
+echo p) ${a\
+}
+!\
+ false && echo q
+if ! \
+false; then echo r;\
+fi
+esac=1; echo do\
+ne s
+--- expect
+1
+2
+a
+c
+d
+e
+f
+g
+h
+i
+j
+2 no p 2
+q
+r
+done s
+[exit 0]

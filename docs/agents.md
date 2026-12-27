@@ -93,6 +93,10 @@ status 127. `set -e`, `set -u`, `set -o pipefail` and traps all work.
 * The file system is case-insensitive. Quote paths that contain spaces
   (`"C:/Program Files/…"`).
 * `$(…)` removes the CR from CRLF output of native programs.
+* `sed`, `grep` and `awk` take CR LF for a line end, as MSYS2's do: `$` matches at the end of
+  what Windows programs write. A pattern that looks for `\r` still finds one, `sed -i` keeps
+  the line ends a file has (`sed -i 's/\r$//'` turns them into LF), and `sed -b`, `grep -U` or `awk -v BINMODE=3` leave all as it is.
+  `cut`, `sort`, `head` and the rest keep the CR.
 * `$PATH` is a `;`-separated list of Windows paths with forward slashes
   (`C:/Windows/System32;…`), and `PATH_SEPARATOR` is `;`. Native programs
   get the usual Windows form.
