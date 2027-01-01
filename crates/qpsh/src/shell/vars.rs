@@ -44,6 +44,11 @@ impl Value {
     }
 }
 
+/// Which place of its hash tables bash puts a key in (FNV-1), before it is cut to their size.
+pub fn bash_hash(s: &str) -> u64 {
+    s.bytes().fold(2166136261u32, |h, b| h.wrapping_mul(16777619) ^ b as u32) as u64
+}
+
 /// An associative array's entries in bash's order. bash keeps them in a
 /// hash table (FNV-1 hash, 1024 buckets, four times as many once there
 /// are twice as many entries) and lists them bucket by bucket; scripts
@@ -53,17 +58,10 @@ pub fn assoc_order(m: &BTreeMap<String, String>) -> Vec<(&String, &String)> {
     while m.len() as u64 >= nb * 2 {
         nb *= 4;
     }
-    let fnv1 = |s: &str| -> u64 {
-        let mut h: u32 = 2166136261;
-        for b in s.bytes() {
-            h = h.wrapping_mul(16777619) ^ b as u32;
-        }
-        h as u64
-    };
     // (bucket, position) pairs sorted: small and cache-friendly; keys keep
     // their order within a bucket.
     let entries: Vec<(&String, &String)> = m.iter().collect();
-    let mut order: Vec<(u32, u32)> = entries.iter().enumerate().map(|(i, (k, _))| ((fnv1(k) & (nb - 1)) as u32, i as u32)).collect();
+    let mut order: Vec<(u32, u32)> = entries.iter().enumerate().map(|(i, (k, _))| ((bash_hash(k) & (nb - 1)) as u32, i as u32)).collect();
     order.sort_unstable();
     order.into_iter().map(|(_, i)| entries[i as usize]).collect()
 }

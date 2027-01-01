@@ -769,7 +769,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
             for (disp, fs) in &cur {
                 // zero dirs
                 next.push((disp.clone(), fs.clone()));
-                walk_dirs(disp, fs, opts.dotglob, &mut next);
+                walk_dirs(disp, fs, opts.dotglob, last, &mut next);
             }
             cur = next;
             continue;
@@ -825,8 +825,8 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
         .filter(|(d, _)| !d.is_empty())
         .map(|(d, _)| if trailing_slash && !d.ends_with('/') { format!("{d}/") } else { d })
         .collect();
+    // (What two `**` lead to in several ways is there several times, as in bash.)
     out.sort();
-    out.dedup();
     out
 }
 
@@ -840,7 +840,8 @@ fn join_disp(disp: &str, name: &str) -> String {
     }
 }
 
-fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBuf)>) {
+/// Directories below `fs`. `links`: links to some, too, but not what is in them.
+fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, links: bool, out: &mut Vec<(String, PathBuf)>) {
     let rd = match std::fs::read_dir(fs) {
         Ok(r) => r,
         Err(_) => return,
@@ -855,7 +856,9 @@ fn walk_dirs(disp: &str, fs: &Path, dotglob: bool, out: &mut Vec<(String, PathBu
                 let d = join_disp(disp, &name);
                 let p = e.path();
                 out.push((d.clone(), p.clone()));
-                walk_dirs(&d, &p, dotglob, out);
+                walk_dirs(&d, &p, dotglob, links, out);
+            } else if links && t.is_symlink() && e.path().is_dir() {
+                out.push((join_disp(disp, &name), e.path()));
             }
         }
     }

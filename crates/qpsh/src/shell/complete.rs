@@ -241,7 +241,8 @@ pub fn b_complete(sh: &mut Shell, argv: &[String]) -> R {
         let mut st = 0;
         if names.is_empty() {
             let mut keys: Vec<&String> = sh.compspecs.keys().collect();
-            keys.sort();
+            // (As they come in bash's hash table of 512 places.)
+            keys.sort_by_key(|k| (super::vars::bash_hash(k) & 511, *k));
             for k in keys {
                 s.push_str(&sh.compspecs[k].print(k));
             }
