@@ -98,6 +98,13 @@ pub(crate) fn find_program(env: &[(String, String)], name: &str) -> Option<PathB
     crate::prefix::split_list(getenv(env, "PATH")?).iter().map(|d| native(d).join(&file)).find(|p| qcore::is_file(p))
 }
 
+/// A program of LLVM's: its installer doesn't add it to PATH unless told to,
+/// and the shell finds it all the same.
+pub(crate) fn find_llvm(env: &[(String, String)], name: &str) -> Option<PathBuf> {
+    let installed = || Some(Path::new(getenv(env, "ProgramFiles")?).join("LLVM/bin").join(format!("{name}.exe"))).filter(|p| qcore::is_file(p));
+    find_program(env, name).or_else(installed)
+}
+
 /// The family of a compiler as `CC` names it: `gcc`, `ccache clang-cl`,
 /// `zig cc -target x86_64-windows-msvc`, `C:/llvm-mingw/bin/clang.exe`.
 pub fn of_compiler(cc: &str, env: &[(String, String)]) -> Option<Family> {

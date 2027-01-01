@@ -12,8 +12,8 @@ others on 2026-12-21, all against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.3% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 91.1% (25 scripts pass) |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.4% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 91.8% (26 scripts pass) |
 | random scripts, `bench/fuzz.py shell` (8,000 of them) | same output and status as bash | — | 99.7% |
 | [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 468 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |

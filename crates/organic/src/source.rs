@@ -726,7 +726,7 @@ fn compile(b: &mut Build, src: &Path, name: &str, version: &str) -> Result<(), S
     let mut last = String::new();
     // What cl can't compile (C11's atomics, arrays of a variable length)
     // clang-cl often can, for the same libraries.
-    let clang_cl = b.family == Family::Msvc && b.setup.contains("CC='cl'") && toolchain::find_program(b.ctx.env, "clang-cl").is_some();
+    let clang_cl = b.family == Family::Msvc && b.setup.contains("CC='cl'") && toolchain::find_llvm(b.ctx.env, "clang-cl").is_some();
     for ((how, dir), again) in ways.iter().flat_map(|w| [(w, false), (w, true)]) {
         let clang = clang_cl && matches!(how, How::Cmake | How::Meson);
         let old_c = b.family.mingw() && again && std::fs::read(b.log()).is_ok_and(|t| needs_older_c(&String::from_utf8_lossy(&t)));
@@ -886,7 +886,7 @@ fn finish(b: &Build, name: &str, version: &str) -> Result<(), String> {
     // What clang made may need its own functions, which cl's users lack.
     let mut builtins = "";
     if b.family == Family::Msvc && files.iter().filter(|f| ext(f, ".lib").is_some()).any(|f| std::fs::read(inst.join(f)).is_ok_and(|d| needs_builtins(&d))) {
-        let lib = toolchain::find_program(b.ctx.env, "clang").and_then(|c| std::fs::read_dir(c.parent()?.parent()?.join("lib").join("clang")).ok()?.flatten().map(|e| e.path().join("lib").join("windows").join(format!("{BUILTINS}.lib"))).find(|f| f.is_file()));
+        let lib = toolchain::find_llvm(b.ctx.env, "clang").and_then(|c| std::fs::read_dir(c.parent()?.parent()?.join("lib").join("clang")).ok()?.flatten().map(|e| e.path().join("lib").join("windows").join(format!("{BUILTINS}.lib"))).find(|f| f.is_file()));
         if let Some(lib) = lib {
             let to = inst.join("lib").join(format!("{BUILTINS}.lib"));
             std::fs::copy(&lib, &to).map_err(|e| io(&to, e))?;
