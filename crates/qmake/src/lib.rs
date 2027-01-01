@@ -335,6 +335,9 @@ Options:\n\
   -i, --ignore-errors         Ignore errors from recipes.\n\
   -j [N], --jobs[=N]          Allow N jobs at once; all CPUs with no arg.\n\
   -k, --keep-going            Keep going when some targets can't be made.\n\
+                              (On a terminal make goes on by itself with the files\n\
+                              that don't need what failed; -S or QMAKE_KEEP_GOING=0:\n\
+                              stop at the first error.)\n\
   -n, --just-print, --dry-run Don't actually run any recipe; just print them.\n\
   -o FILE, --old-file=FILE    Consider FILE to be very old.\n\
   -O[TYPE], --output-sync[=TYPE]  Synchronize output of parallel jobs.\n\
@@ -423,8 +426,8 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
                 "directory" => cli.dirs.push(take(&mut i)?),
                 "jobs" => cli.jobs = Some(val.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0)),
                 "jobserver-auth" | "jobserver-fds" => cli.jobserver_auth = val.clone(),
-                "keep-going" => opts.keep_going = true,
-                "no-keep-going" | "stop" => opts.keep_going = false,
+                "keep-going" => (opts.keep_going, opts.stop) = (true, false),
+                "no-keep-going" | "stop" => (opts.keep_going, opts.stop) = (false, true),
                 "just-print" | "dry-run" | "recon" => opts.dry_run = true,
                 "silent" | "quiet" => opts.silent = true,
                 "no-silent" => opts.silent = false,
@@ -519,8 +522,8 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
                     opts.output_sync = rest != "none";
                     break;
                 }
-                'k' => opts.keep_going = true,
-                'S' => opts.keep_going = false,
+                'k' => (opts.keep_going, opts.stop) = (true, false),
+                'S' => (opts.keep_going, opts.stop) = (false, true),
                 'n' => opts.dry_run = true,
                 's' => opts.silent = true,
                 'i' => opts.ignore_errors = true,
@@ -624,6 +627,7 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         any_extra: false,
         call_args: 0,
         not_parallel: false,
+        carry_on: false,
         oneshell: false,
         export_all: false,
         delete_on_error: false,
@@ -683,6 +687,7 @@ struct Env<'a> {
     prog: &'a str,
     make_cmd: &'a str,
     progress: bool,
+    carry_on: bool,
     /// Its stdout is a terminal, for which there may be colours.
     colors: bool,
 }
@@ -839,6 +844,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     }
     let cwd = PathBuf::from(qcore::normalize(&qcore::display_path(&cwd)));
     let progress = cli.progress.or_else(|| getenv("QMAKE_PROGRESS").map(|v| v != "0")).unwrap_or(ctx.stdout_tty) && !opts.silent && !opts.question;
+    let carry_on = getenv("QMAKE_KEEP_GOING").map(|v| v != "0").unwrap_or(ctx.stdout_tty) && !opts.keep_going && !opts.stop && !opts.question && !opts.touch && !opts.dry_run;
 
     let colors = !getenv("NO_COLOR").is_some_and(|v| !v.is_empty()) && !getenv("QMAKE_COLOR").is_some_and(|v| v == "0");
     let host: Arc<dyn MakeHost> = if colors && ctx.host.is_tty(2) { Arc::new(Painted(host)) } else { host };
@@ -850,7 +856,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     };
     let wanted = AtomicBool::new(print_dir(&opts, &cli, level));
     let entering = Arc::new(Announced { host: host.clone(), line: dir_msg("Entering"), wanted, done: AtomicBool::new(false), lock: Mutex::new(()) });
-    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: entering.clone(), entering: entering.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress, colors };
+    let e = Env { cli: &cli, mf: &mf, opts, js, env: &env, cwd: cwd.clone(), host: entering.clone(), entering: entering.clone(), cfg, level, prog: &prog, make_cmd: &make_cmd, progress, carry_on, colors };
     let st = run(&e);
     if entering.done.load(Ordering::Acquire) {
         host.write_out(dir_msg("Leaving").as_bytes());
@@ -981,6 +987,7 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
         simple(&mut m, "\u{1}jobserver", j.name.clone(), Origin::Automatic);
     }
     m.colors = e.colors;
+    m.carry_on = e.carry_on;
     simple(&mut m, "\u{1}progress", if e.progress { "1".into() } else { "0".into() }, Origin::Automatic);
     for a in e.mf.assigns.iter().chain(e.cli.assigns.iter()) {
         if let Some((name, op, value)) = parse::find_assign(a) {

@@ -312,6 +312,46 @@ pub fn which(env: &[(String, String)], name: &str) -> Option<String> {
     None
 }
 
+/// What failed so far in a make that goes on after errors without `-k`
+/// ([`Make::carry_on`]). GNU make stops at the first one, since a makefile may count on
+/// that: `release: test upload` must not upload what failed its tests. Files are
+/// another matter: what can be made without the one that failed is no worse for it.
+#[derive(Default)]
+struct Errors {
+    /// The rules whose recipes failed (makefile, line). One rule for several targets
+    /// (`$(SUBDIRS): ; $(MAKE) -C $@`) makes things that are alike.
+    rules: Vec<(Arc<str>, usize)>,
+    /// What failed wasn't only files: then only targets of the same rule are made.
+    strict: bool,
+    /// So many failed one after the other.
+    row: usize,
+    /// How many recipes had started at the first one.
+    started: usize,
+}
+
+/// More errors in a row than this have one reason, which the first of them says best.
+const ERRORS_IN_A_ROW: usize = 5;
+
+impl Errors {
+    /// Whether the recipe of `n` may still run.
+    fn allow(&self, g: &Graph, n: &Node) -> bool {
+        let same = n.recipe.as_ref().is_some_and(|r| self.rules.iter().any(|(f, l)| *l == r.line && *f == r.file));
+        (same || !self.strict && makes_a_file(g, n)) && !n.waits.iter().any(|&w| g.nodes[w].failed)
+    }
+}
+
+/// Whether a target is a file that its recipe makes, as far as the makefile tells, and not
+/// something to do that nobody put into `.PHONY`: `install: app`.
+fn makes_a_file(g: &Graph, n: &Node) -> bool {
+    let Some(r) = n.recipe.as_ref().filter(|r| !n.phony && !r.lines.iter().any(|l| calls_make(l))) else { return false };
+    let named = |l: &String| {
+        ["$@", "$(@", "${@"].iter().any(|v| l.contains(v)) || l.match_indices("-o ").any(|(i, _)| l[i + 3..].trim_start().strip_prefix(n.name.as_str()).is_some_and(|a| a.is_empty() || a.starts_with([' ', '\t'])))
+    };
+    // (`%.o: %.c ; $(CC) -c $<`)
+    let typed = || std::path::Path::new(&n.name).extension().is_some() && n.deps.iter().any(|&d| !g.nodes[d].phony);
+    r.lines.iter().any(named) || typed()
+}
+
 /// Whether a recipe line starts a sub-make, as written.
 fn calls_make(line: &str) -> bool {
     line.contains("$(MAKE)") || line.contains("${MAKE}")
@@ -1110,10 +1150,10 @@ impl Make {
                 break;
             }
             self.pos = (recipe.file.clone(), recipe.line + i);
-            let is_sub = calls_make(raw);
+            let makes = calls_make(raw);
             // The prefixes of a line count for all that it expands to.
             let marks = &raw[..raw.len() - raw.trim_start_matches(['@', '-', '+', ' ', '\t']).len()];
-            let (silent_all, ignore_all, is_sub) = (silent_all || marks.contains('@'), ignore_all || marks.contains('-'), is_sub || marks.contains('+'));
+            let (silent_all, ignore_all, is_sub) = (silent_all || marks.contains('@'), ignore_all || marks.contains('-'), makes || marks.contains('+'));
             let text = if raw.contains("\\\n") { self.expand(&joined_in_refs(raw)) } else { self.expand(raw) };
             // A line may expand to several (canned recipes with newlines).
             for piece in split_recipe_lines(&text) {
@@ -1135,7 +1175,7 @@ impl Make {
                 if s.trim().is_empty() {
                     continue;
                 }
-                out.push(Line { text: s.to_string(), silent, ignore, force, makes: calls_make(raw), lineno: recipe.line + i });
+                out.push(Line { text: s.to_string(), silent, ignore, force, makes, lineno: recipe.line + i });
             }
         }
         self.pos = pos;
@@ -1196,6 +1236,10 @@ impl Make {
         set(&mut map, &mut idx, "MFLAGS", mflags(&mf));
         set(&mut map, &mut idx, "MAKEFLAGS", mf);
         set(&mut map, &mut idx, "MAKELEVEL", (self.level + 1).to_string());
+        // (A make in a recipe may write to no terminal: with --log, or `| tee`.)
+        if self.carry_on || self.opts.stop {
+            set(&mut map, &mut idx, "QMAKE_KEEP_GOING", if self.carry_on { "1" } else { "0" }.to_string());
+        }
         map
     }
 
@@ -1387,6 +1431,8 @@ impl Make {
         let mut counted = Default::default();
         // Missing makefiles whose `include` line was shown.
         let mut shown: Vec<usize> = Vec::new();
+        let mut errors: Option<Errors> = None;
+        let may_carry_on = self.carry_on && !self.opts.keep_going && !self.opts.stop && !self.not_parallel && !quiet_goals;
 
         loop {
             if qcore::interrupted() && !interrupted {
@@ -1415,9 +1461,14 @@ impl Make {
                     if !g.nodes[id].optional {
                         self.show_include(g, goals, id, quiet_goals, &mut shown);
                         let msg = self.missing_error(&g.nodes[id].name, g.nodes[id].missing.as_deref().unwrap_or_default());
-                        crate::report(self, &msg, !self.opts.keep_going);
+                        let on = may_carry_on && {
+                            let e = errors.get_or_insert_with(|| Errors { started, ..Default::default() });
+                            e.row += 1;
+                            e.row < ERRORS_IN_A_ROW
+                        };
+                        crate::report(self, &msg, !self.opts.keep_going && !on);
                         status = 2;
-                        if !self.opts.keep_going && !quiet_goals {
+                        if !self.opts.keep_going && !quiet_goals && !on {
                             if running > 0 {
                                 self.err("*** Waiting for unfinished jobs....");
                             }
@@ -1432,7 +1483,7 @@ impl Make {
                 if dep_failed || g.nodes[id].failed {
                     ready.remove(&(o, id));
                     g.nodes[id].failed = true;
-                    if goals.contains(&id) && self.opts.keep_going && !g.nodes[id].optional {
+                    if goals.contains(&id) && (self.opts.keep_going || errors.is_some()) && !g.nodes[id].optional {
                         self.err(&format!("Target '{}' not remade because of errors.", g.nodes[id].name));
                     }
                     self.complete(g, id, &mut ready);
@@ -1508,6 +1559,11 @@ impl Make {
                 if work.is_empty() {
                     ready.remove(&(o, id));
                     self.complete(g, id, &mut ready);
+                    continue;
+                }
+                if errors.as_ref().is_some_and(|e| !e.allow(g, &g.nodes[id])) {
+                    // (As if it needed what failed.)
+                    g.nodes[id].failed = true;
                     continue;
                 }
                 if !self.opts.question && !self.opts.touch && self.materialize(g, id, &mut ready) {
@@ -1721,6 +1777,9 @@ impl Make {
                     if r.status == 0 {
                         self.check_peers(n, was);
                         g.nodes[id].rebuilt = true;
+                        if let Some(e) = &mut errors {
+                            e.row = 0;
+                        }
                         // Rebuilt targets live under their own name (GNU without GPATH).
                         if g.nodes[id].file != g.nodes[id].name {
                             let nm = g.nodes[id].name.clone();
@@ -1774,7 +1833,19 @@ impl Make {
                             status = if is_int { killed.map_or(130, |n| 128 + n as i32) } else { 2 };
                         }
                         g.nodes[id].failed = true;
-                        if !self.opts.keep_going && !quiet_goals || is_int {
+                        // (A program that isn't there would fail everywhere.)
+                        let on = may_carry_on && !is_int && !stop && r.status != 127 && {
+                            let file = makes_a_file(g, &g.nodes[id]);
+                            let e = errors.get_or_insert_with(|| Errors { started, ..Default::default() });
+                            e.strict |= !file;
+                            e.rules.extend(g.nodes[id].recipe.as_ref().map(|r| (r.file.clone(), r.line)));
+                            e.row += 1;
+                            if e.row == ERRORS_IN_A_ROW {
+                                self.err(&format!("*** {ERRORS_IN_A_ROW} errors in a row.  Stop."));
+                            }
+                            e.row < ERRORS_IN_A_ROW
+                        };
+                        if !self.opts.keep_going && !quiet_goals && !on || is_int {
                             if running > 0 && !stop {
                                 self.err("*** Waiting for unfinished jobs....");
                             }
@@ -1833,6 +1904,10 @@ impl Make {
                 format!("{} {}\n", paint(&format!("{prefix}: {} failed: {}{more}", if failed_targets.len() == 1 { "target" } else { "targets" }, f.join(", ")), "1;31"), paint(&format!("({started} recipes run in {secs:.2}s)"), "2"))
             };
             self.host.write_err(msg.as_bytes());
+            if let Some(n) = errors.as_ref().map(|e| started - e.started).filter(|n| *n > 0) {
+                let what = if n == 1 { "recipe that doesn't" } else { "recipes that don't" };
+                self.host.write_err(format!("{}\n", paint(&format!("{prefix}: went on with {n} more {what} need it; the next make does the rest"), "2")).as_bytes());
+            }
         }
         if interrupted {
             status = 130;

@@ -224,3 +224,52 @@ fn writes_a_log() {
     assert!(page.contains("Failed with status 2") && page.contains("class=\"e\">make: *** [Makefile:7: bad] Error 3</span>"), "{page}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// On a terminal (here: QMAKE_KEEP_GOING=1) make goes on after an error with the files
+/// that don't need what failed, and with nothing that isn't a file.
+#[test]
+fn goes_on_after_an_error() {
+    let dir = std::env::temp_dir().join(format!("qpsh-make-on-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // `cc FILE` fails for a file with "oops" in it.
+    let rules = "cc = @echo cc $<; ! grep -q oops $< && touch $@\n%.o: %.c\n\t$(cc)\n";
+    let run = |makefile: &str, files: &[(&str, &str)], args: &str, on: &str| {
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            if !f.file_name().to_string_lossy().ends_with(".o") || !files.is_empty() {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        for (n, t) in files {
+            std::fs::write(dir.join(n), t).unwrap();
+        }
+        std::fs::write(dir.join("Makefile"), format!("{makefile}{rules}")).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", &format!("make {args} 2>&1")]).current_dir(&dir).env_remove("MAKEFLAGS").env_remove("MAKELEVEL").env("QMAKE_PROGRESS", "0").env("QMAKE_KEEP_GOING", on).output().unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        String::from_utf8_lossy(&o.stdout).replace('\r', "")
+    };
+    let src = [("a.c", "ok"), ("b.c", "oops"), ("c.c", "ok"), ("d.c", "ok"), ("good.txt", "x")];
+    let app = "all: app test install\napp: a.o b.o c.o\n\t@echo link; touch $@\ntest: d.o\n\t@echo tested\ninstall: good.txt\n\t@echo installed\n";
+    // GNU make's way, also where -S asks for it.
+    let stops = "cc a.c\ncc b.c\nmake: *** [Makefile:10: b.o] Error 1\n";
+    assert_eq!(run(app, &src, "", "0"), stops);
+    assert_eq!(run(app, &src, "-S", "1"), stops);
+    // `test` and `install` may count on what failed, whoever forgot to say so.
+    let on = run(app, &src, "", "1");
+    assert_eq!(on, format!("{stops}cc c.c\ncc d.c\nmake: Target 'all' not remade because of errors.\n"));
+    // What is there is not made again; what failed is.
+    let again = std::process::Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", "echo ok >b.c; make"]).current_dir(&dir).env("QMAKE_PROGRESS", "0").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&again.stdout).replace('\r', ""), "cc b.c\nlink\ntested\ninstalled\n");
+    // After something that isn't a file: only what the same rule makes.
+    let phony = ".PHONY: release one two\nrelease: one two a.o\none two:\n\t@echo $@; test $@ = two\n";
+    assert_eq!(run(phony, &src, "", "1"), "one\nmake: *** [Makefile:4: one] Error 1\ntwo\nmake: Target 'release' not remade because of errors.\n");
+    // One reason for all of them: not two hundred times.
+    let many: Vec<(String, String)> = (0..9).map(|i| (format!("m{i}.c"), "oops".to_string())).collect();
+    let many: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let out = run("all: $(patsubst %.c,%.o,$(wildcard m*.c))\n", &many, "", "1");
+    assert_eq!((out.matches("cc m").count(), out.ends_with("make: *** 5 errors in a row.  Stop.\n")), (5, true), "{out}");
+    // A file that nothing can make is an error like others.
+    let out = run("all: a.o gone.o c.o\ngone.o: gone.c\n", &src, "", "1");
+    assert!(out.contains("No rule to make target 'gone.c', needed by 'gone.o'.\n") && out.contains("cc c.c\n"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

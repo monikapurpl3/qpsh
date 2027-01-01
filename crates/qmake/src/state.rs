@@ -97,6 +97,8 @@ pub struct PatternRule {
 pub struct Opts {
     pub jobs: usize,
     pub keep_going: bool,
+    /// `-S`: stop at the first error, also where make would go on by itself.
+    pub stop: bool,
     pub dry_run: bool,
     pub silent: bool,
     pub ignore_errors: bool,
@@ -173,6 +175,8 @@ pub struct Make {
     /// How many `$(N)` the calls around this one have, $(0) among them.
     pub call_args: usize,
     pub not_parallel: bool,
+    /// Without `-k`: after an error go on with the files that can still be made.
+    pub carry_on: bool,
     pub oneshell: bool,
     pub export_all: bool,
     pub delete_on_error: bool,
