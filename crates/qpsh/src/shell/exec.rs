@@ -4438,6 +4438,24 @@ impl Shell {
     }
 
     /// Run an external file (native program or script) and wait.
+    /// The same for a build tool that started the linker itself: what it would
+    /// still do, by its dry run, has the command that failed.
+    fn build_hint(&self, path: &Path, argv: &[String]) -> Option<String> {
+        let (argv, dir) = crate::runtimes::dry_run(path, argv, &self.cwd)?;
+        let mut sub = self.subshell();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        sub.cwd = dir.clone();
+        sub.fds.set(0, Some(Fd::Null));
+        sub.fds.set(1, Some(Fd::Buffer(out.clone())));
+        sub.fds.set(2, Some(Fd::Null));
+        sub.set("QMAKE_HINTS", "0").ok()?;
+        let Resolved::External(program) = sub.resolve(&argv[0]) else { return None };
+        sub.run_external(&program, &argv);
+        let t = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        let lib = self.get_str("LIB");
+        t.lines().flat_map(crate::runtimes::commands).find_map(|c| crate::runtimes::hint(&c, &dir, &lib))
+    }
+
     pub fn run_external(&mut self, path: &Path, argv: &[String]) -> i32 {
         let set = |name: &str, value: &str| Assign { raw: None, name: name.into(), index: None, append: false, value: AssignValue::Scalar(Word::lit(value)) };
         if crate::envimport::keeps_gcc(self, argv) {
@@ -4473,6 +4491,9 @@ impl Shell {
         if crate::envimport::meson_wants_lld(self, argv) {
             return self.with_temp_assigns(&[set("CC_LD", "lld"), set("CXX_LD", "lld")], |sh| Ok(sh.run_external(path, argv))).unwrap_or(1);
         }
+        if let Some(p) = crate::envimport::path_with_pkg_config(self, argv) {
+            return self.with_temp_assigns(&[set("PATH", &p)], |sh| Ok(sh.run_external(path, argv))).unwrap_or(1);
+        }
         // A mode stored by chmod without any x bit: not runnable, as on
         // Unix (files without a stored mode run as Windows allows).
         if qcore::lxmeta::get_mode(path).is_some_and(|m| m & 0o111 == 0) {
@@ -4481,7 +4502,15 @@ impl Shell {
         }
         match lookup::classify_file(path) {
             lookup::FileKind::Native => match self.spawn_external(path, argv) {
-                Ok(child) => self.wait_program(&child, &argv[0], Some(path)),
+                Ok(child) => {
+                    let st = self.wait_program(&child, &argv[0], Some(path));
+                    if st != 0 && !qcore::interrupted() && self.get("QMAKE_HINTS").as_deref() != Some("0") {
+                        if let Some(h) = crate::runtimes::hint(argv, &self.cwd, &self.get_str("LIB")).or_else(|| self.build_hint(path, argv)) {
+                            let _ = writeln!(self.stderr(), "qpsh: hint: {h}");
+                        }
+                    }
+                    st
+                }
                 Err(e) => match (e.raw_os_error(), lookup::classify_content(path)) {
                     (Some(193 | 216), lookup::FileKind::Script(Some(i))) => self.run_script_file(path, argv, Some(i)),
                     _ => self.spawn_error(&argv[0], &e),

@@ -27,11 +27,19 @@
 * A package that conda-forge goes on with under another name (`vulkan-headers`, last built in 2023, is
   `libvulkan-headers` now) is taken under that one.
 * gcc works when Meson or another program starts it and a library brought MinGW DLLs with the names of gcc's own.
+* A library ready-made by ConanCenter is a DLL where there is one: that goes with every C runtime.
+* Meson, CMake and ninja find a `pkg-config` also when `qpsh.exe` isn't installed but only a file somewhere.
 * `pkg-config` writes the path of a library with `/`: CMake stopped at the `\U` of `C:\Users`.
 
 * [40 projects](https://github.com/monikapurpl3/qpsh/wiki/Projects) are built after every change, ten more than before: cairo,
   harfbuzz, libarchive, libgit2, libsndfile, and five programs with many libraries: KeePassXC, mpv, OpenTTD,
   qBittorrent and Tenacity, the last with Steinberg's ASIO.
+
+**When linking fails**
+
+* If a library is for another C runtime than the program (`cl -MD` and `-MT`), or made with gcc for a program that isn't,
+  qpsh says which one after the linker's errors, and the `organic` command that gets one that fits. That works for
+  what qpsh starts and for `ninja`, `cmake --build`, `nmake` and other makes. `QMAKE_HINTS=0` turns it off.
 
 **make**
 

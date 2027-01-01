@@ -515,6 +515,33 @@ pub fn meson_wants_lld(sh: &mut Shell, argv: &[String]) -> bool {
     crate::shell::lookup::find_in_path(sh, &cc).is_some_and(|p| qcore::is_file(&p.with_file_name("lld-link.exe")))
 }
 
+/// PATH for a build tool that will look for a pkg-config itself, if there is none
+/// on it: a qpsh.exe that isn't installed has no such file next to it. It gets a
+/// link to this program under that name, in a folder of its own at the end.
+pub fn path_with_pkg_config(sh: &mut Shell, argv: &[String]) -> Option<String> {
+    let tool = |a: &String| {
+        let b = a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase();
+        matches!(b.trim_end_matches(".exe"), "cmake" | "ninja") || b.starts_with("meson")
+    };
+    if !argv.iter().take(3).any(tool) || sh.get("PKG_CONFIG").is_some_and(|v| !v.is_empty()) || ["pkg-config", "pkgconf"].iter().any(|n| crate::shell::lookup::find_in_path(sh, n).is_some()) {
+        return None;
+    }
+    let me = std::env::current_exe().ok()?;
+    let dir = if qcore::is_file(&me.with_file_name("pkg-config.exe")) { me.parent()?.to_path_buf() } else { organic::bin_dir() };
+    let file = dir.join("pkg-config.exe");
+    let of = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    if of(&file).is_none_or(|f| Some(f) != of(&me)) && !file.parent().is_some_and(|d| me.parent() == Some(d)) {
+        std::fs::create_dir_all(&dir).ok()?;
+        let part = dir.join(format!("pkg-config.{}", std::process::id()));
+        std::fs::hard_link(&me, &part).or_else(|_| std::fs::copy(&me, &part).map(|_| ())).ok()?;
+        // (One that runs stays: it does as well.)
+        if std::fs::rename(&part, &file).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    qcore::is_file(&file).then(|| format!("{};{}", sh.get_str("PATH").trim_end_matches(';'), qcore::display_path(&dir)))
+}
+
 struct Opts {
     quiet: bool,
     refresh: bool,

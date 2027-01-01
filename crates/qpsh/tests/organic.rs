@@ -629,3 +629,22 @@ fn installed_libraries_are_used() {
     run(&new, "organic remove madeup");
     assert!(!run(&new, "echo \"$CMAKE_PREFIX_PATH\"").contains(&at));
 }
+
+/// A qpsh.exe that isn't installed has no pkg-config.exe next to it: ninja, CMake
+/// and Meson get one all the same. (Windows' where.exe plays ninja and looks for it.)
+#[test]
+fn build_tools_get_a_pkg_config() {
+    let root = tmp("organic-pkg-config");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(system.join("where.exe"), bin.join("ninja.exe")).unwrap();
+    let run = |s: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", s]).current_dir(&root).env("PATH", format!("{};{}", bin.display(), system.display())).env("ORGANIC_HOME", root.join("home")).env("QPSH_AUTO_ENV", "0").env_remove("PKG_CONFIG").output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)).replace("\r\n", "\n").replace('\\', "/")
+    };
+    let made = slash(&root.join("home/bin/pkg-config.exe"));
+    assert_eq!(run("ninja pkg-config; echo \"$PATH\" | grep -c home"), format!("{made}\n0\n"));
+    assert_eq!(run("\"$(ninja pkg-config)\" --atleast-pkgconfig-version 0.9; echo $?"), "0\n");
+    assert_eq!(run("PKG_CONFIG=x ninja pkg-config 2> /dev/null; echo $?"), "1\n");
+}
