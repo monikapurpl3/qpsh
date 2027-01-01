@@ -213,6 +213,12 @@ fn without_ignore(data: &[u8]) -> Option<Vec<u8>> {
     (out.len() != t.len()).then(|| out.into_bytes())
 }
 
+/// An environment's folder as it is written into a file: in text with `/`, as
+/// conda does, since a `\` is an escape in many of them (qt.conf, CMake's).
+fn in_text(prefix: &str, binary: bool) -> String {
+    if binary { prefix.to_string() } else { prefix.replace('\\', "/") }
+}
+
 /// Prefix-placeholder replacement for one file.
 pub(crate) fn replace_prefix(data: &[u8], placeholder: &str, prefix: &str, binary: bool) -> Option<Vec<u8>> {
     let mut out = data.to_vec();
@@ -412,7 +418,7 @@ impl Env {
             match &e.placeholder {
                 Some(ph) => {
                     let data = std::fs::read(&src).map_err(|x| format!("{}: {x}", src.display()))?;
-                    let out = match replace_prefix(&data, ph, &prefix_str, e.binary) {
+                    let out = match replace_prefix(&data, ph, &in_text(&prefix_str, e.binary), e.binary) {
                         Some(o) => o,
                         None => {
                             // Debug databases keep the build path; harmless.
@@ -687,8 +693,8 @@ mod tests {
     fn prefix_replacement() {
         let ph = "D:\\bld\\pkg_h_env";
         let t = b"prefix=D:/bld/pkg_h_env/Library\nx=D:\\bld\\pkg_h_env\\bin\n";
-        let out = replace_prefix(t, ph, "C:\\proj\\.organic\\env", false).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "prefix=C:/proj/.organic/env/Library\nx=C:\\proj\\.organic\\env\\bin\n");
+        let out = replace_prefix(t, ph, &in_text("C:\\proj\\.organic\\env", false), false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "prefix=C:/proj/.organic/env/Library\nx=C:/proj/.organic/env\\bin\n");
         let s = b"#!/bin/sh\nprefix=\"/d/bld/gettext-split_178/_h_env/Library\"\nx=/d/bld/gettext-split_178/_h_env/y\n";
         assert_eq!(unix_prefix(s, r"C:\p\env").unwrap(), b"#!/bin/sh\nprefix=\"C:/p/env/Library\"\nx=C:/p/env/y\n");
         assert_eq!(unix_prefix(b"#!/bin/sh\necho /_h_env\n", "C:/p"), None);
