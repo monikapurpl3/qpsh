@@ -254,13 +254,22 @@ pub fn kits(env: &[(String, String)], family: Family) -> Vec<Kit> {
     });
     let mut found = found.into_inner().unwrap();
     found.sort_by_key(|(i, _)| *i);
+    let gcc = crate::toolchain::find_program(env, "gcc");
     let mut out: Vec<Kit> = Vec::new();
     for k in found.into_iter().flat_map(|(_, v)| v) {
-        if !out.iter().any(|o| same(&o.root, &k.root)) {
+        if !out.iter().any(|o| same(&o.root, &k.root)) && !of_another_gcc(&k.root, gcc.as_deref()) {
             out.push(k);
         }
     }
     out
+}
+
+/// Is this the folder of a gcc that isn't the one in use (Strawberry Perl's)? Its
+/// libraries are its own: made for its C and C++ runtime, and a build would find the
+/// others that it has in there as well.
+fn of_another_gcc(root: &Path, gcc: Option<&Path>) -> bool {
+    let bin = root.join("bin");
+    qcore::is_file(&bin.join("gcc.exe")) && !gcc.and_then(Path::parent).is_some_and(|d| same(d, &bin))
 }
 
 fn same(a: &Path, b: &Path) -> bool {

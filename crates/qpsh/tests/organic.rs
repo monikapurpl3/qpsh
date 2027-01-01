@@ -628,6 +628,11 @@ fn installed_libraries_are_used() {
     assert!(out.contains(&format!("organic: MadeUp 1.4.2 is installed in {at}: using it, although this project asks for 1.9 or newer\n")), "{out}");
     run(&new, "organic remove madeup");
     assert!(!run(&new, "echo \"$CMAKE_PREFIX_PATH\"").contains(&at));
+    // What a gcc brings along (Strawberry Perl's) is for that one, not for others.
+    std::fs::create_dir_all(sdk.join("bin")).unwrap();
+    std::fs::write(sdk.join("bin/gcc.exe"), "").unwrap();
+    let out = run(&new, "organic add madeup");
+    assert!(!out.contains("is installed in"), "{out}");
 }
 
 /// A qpsh.exe that isn't installed has no pkg-config.exe next to it: ninja, CMake
