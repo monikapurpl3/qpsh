@@ -12,10 +12,12 @@ mod home;
 pub mod install;
 pub mod net;
 pub mod onpc;
+mod page;
 pub mod pc;
 pub mod plan;
 pub mod prefix;
 pub mod project;
+pub mod report;
 pub mod scan;
 pub mod source;
 pub mod sources;
@@ -70,6 +72,18 @@ Usage: organic [COMMAND]
                        commands that set PATH, INCLUDE, LIB, PKG_CONFIG_PATH,
                        CMAKE_PREFIX_PATH, C_INCLUDE_PATH,
                        CPLUS_INCLUDE_PATH and LIBRARY_PATH for other shells
+  organic tree [NAME...]
+                       this project's packages and what each needs
+  organic report FILE  the same with sources, checksums and licences, for
+                       people or programs, as FILE's name says:
+                         .html           a page with a drawing of who needs whom
+                         .cdx.json       CycloneDX 1.6   (SBOMs: lists of what
+                         .spdx.json      SPDX 2.3         a program is made of)
+                         .json .dot .mmd JSON, Graphviz, Mermaid
+                       (--html, --cyclonedx, --spdx, --json, --dot or --mermaid
+                       say it too, and without FILE it goes to the terminal)
+                       --name NAME     what to call the project in it
+      -g, --global     the global environment instead (tree, report)
   organic pkg-config ARGS...
                        same as pkg-config
 
@@ -323,6 +337,8 @@ fn organic_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         "search" => search(&args[2..], ctx),
         "scan" => scan_cmd(&args[2..], ctx),
         "info" | "show" => info(&args[2..], ctx),
+        "tree" => report_cmd(true, &args[2..], ctx),
+        "report" | "sbom" => report_cmd(false, &args[2..], ctx),
         "toolchain" => toolchain_cmd(&args[2..], ctx),
         "allow" | "deny" => trust_cmd(cmd, &args[2..], ctx),
         "clean" => clean(ctx),
@@ -1462,6 +1478,102 @@ fn scan_cmd(args: &[String], ctx: &mut qcore::Ctx) -> i32 {
             })
             .collect();
         return manage_asking("add", &args, ask, ctx);
+    }
+    0
+}
+
+/// The formats of `organic report`: option, end of a file's name.
+const FORMATS: &[(&str, &str)] = &[("html", ".html"), ("html", ".htm"), ("cyclonedx", ".cdx.json"), ("cyclonedx", "bom.json"), ("spdx", ".spdx.json"), ("json", ".json"), ("dot", ".dot"), ("dot", ".gv"), ("mermaid", ".mmd"), ("mermaid", ".mermaid")];
+
+fn report_cmd(tree: bool, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
+    let cmd = if tree { "tree" } else { "report" };
+    let (mut format, mut names, mut project_name, mut global) = (None, Vec::new(), None, false);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "-g" | "--global" => global = true,
+            "-h" | "--help" => {
+                let _ = ctx.stdout.write_all(HELP.as_bytes());
+                return 0;
+            }
+            "--name" if !tree => project_name = rest.next().cloned(),
+            a if !tree && a.strip_prefix("--name=").is_some() => project_name = a.strip_prefix("--name=").map(str::to_string),
+            a if !tree && a.strip_prefix("--").is_some_and(|o| FORMATS.iter().any(|f| f.0 == o)) => format = FORMATS.iter().find(|f| a.ends_with(f.0) && a.len() == f.0.len() + 2).map(|f| f.0),
+            a if a.starts_with('-') && a != "-" => {
+                let _ = writeln!(ctx.stderr, "organic: {cmd}: unknown option {a} (see `organic help`)");
+                return 2;
+            }
+            _ => names.push(a.clone()),
+        }
+    }
+    let file = if tree { None } else { names.first().filter(|f| *f != "-") };
+    if !tree && names.len() > 1 {
+        let _ = writeln!(ctx.stderr, "organic: report: one file, please: {}", names.join(" "));
+        return 2;
+    }
+    let format = format.or_else(|| file.and_then(|f| FORMATS.iter().find(|x| f.to_ascii_lowercase().ends_with(x.1)).map(|x| x.0)));
+    if !tree && format.is_none() {
+        let _ = writeln!(ctx.stderr, "organic: report: as what? Name a file that ends in .html, .cdx.json, .spdx.json, .json, .dot or .mmd, for example `organic report sbom.cdx.json`.");
+        return 2;
+    }
+    let p = project::find(ctx.cwd, global, None);
+    // Its own libraries, not those that this PC has for all projects.
+    let (own, others): (Vec<Prefix>, Vec<Prefix>) = detect(ctx.cwd, ctx.env).into_iter().partition(|x| match &x.kind {
+        Kind::Conda | Kind::VcpkgClassic | Kind::Explicit => false,
+        Kind::Installed { .. } => !global,
+        _ => x.root.starts_with(&p.root),
+    });
+    for x in untrusted(ctx.cwd, ctx.env) {
+        let _ = writeln!(ctx.stderr, "organic: leaving out {} ({UNTRUSTED})", rel(&x.root, ctx.cwd));
+    }
+    for x in others.iter().filter(|x| !tree && x.kind != Kind::Global) {
+        let _ = writeln!(ctx.stderr, "organic: leaving out {} ({}): it isn't this project's own", rel(&x.root, ctx.cwd), x.source);
+    }
+    let mut r = report::read(&p, &own);
+    if let Some(n) = project_name {
+        r.project = n;
+    }
+    if r.libs.is_empty() && r.missing.is_empty() {
+        let _ = writeln!(ctx.stderr, "organic: {cmd}: no libraries are installed for {} (`organic add` does that)", rel(&p.root, ctx.cwd));
+        return 1;
+    }
+    if !r.missing.is_empty() {
+        let _ = writeln!(ctx.stderr, "organic: {cmd}: not installed here, so without what they need: {} (`organic sync` gets them)", r.missing.join(", "));
+    }
+    if tree {
+        let mut only = Vec::new();
+        for n in &names {
+            match r.libs.iter().position(|l| l.name.eq_ignore_ascii_case(n)) {
+                Some(i) => only.push(i),
+                None => {
+                    let _ = writeln!(ctx.stderr, "organic: tree: {n} isn't one of this project's packages");
+                    return 1;
+                }
+            }
+        }
+        let _ = ctx.stdout.write_all(r.tree(&only).as_bytes());
+        return 0;
+    }
+    // (The same file for the same libraries, where a build sets this.)
+    let now = getenv(ctx.env, "SOURCE_DATE_EPOCH").and_then(|v| v.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    let text = match format {
+        Some("html") => page::page(&r),
+        Some("cyclonedx") => r.cyclonedx(now),
+        Some("spdx") => r.spdx(now),
+        Some("dot") => r.dot(),
+        Some("mermaid") => r.mermaid(),
+        _ => r.json(),
+    };
+    let done = match file {
+        Some(f) => std::fs::write(qcore::resolve(ctx.cwd, f), text),
+        None => ctx.stdout.write_all(text.as_bytes()),
+    };
+    if let Err(e) = done {
+        let _ = writeln!(ctx.stderr, "organic: {}: {}", file.map_or("standard output", |f| f), qcore::strerror(&e));
+        return 1;
+    }
+    if let Some(f) = file {
+        let _ = writeln!(ctx.stderr, "organic: {} packages in {f}", r.libs.len());
     }
     0
 }

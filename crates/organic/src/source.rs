@@ -163,7 +163,7 @@ pub fn owner(file: &Path) -> Option<String> {
     })
 }
 
-fn files_of(root: &Path, name: &str) -> Vec<String> {
+pub(crate) fn files_of(root: &Path, name: &str) -> Vec<String> {
     std::fs::read_to_string(root.join(PACKAGES).join(name)).map(|t| t.lines().skip(1).map(|l| l.to_string()).collect()).unwrap_or_default()
 }
 
