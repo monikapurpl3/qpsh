@@ -85,7 +85,8 @@ impl Prefix {
         match self.root.parent() {
             Some(env) if conda_like && self.root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Library")) => {
                 let lib = &self.root;
-                [env.to_path_buf(), lib.join("mingw-w64/bin"), lib.join("usr/bin"), lib.join("bin"), env.join("Scripts"), env.join("bin")].into_iter().filter(|p| p.fast_dir()).collect()
+                // (lib/qt6/bin: Qt's tools under their usual names.)
+                [env.to_path_buf(), lib.join("mingw-w64/bin"), lib.join("usr/bin"), lib.join("bin"), lib.join("lib/qt6/bin"), env.join("Scripts"), env.join("bin")].into_iter().filter(|p| p.fast_dir()).collect()
             }
             _ => self.existing(&["bin"]),
         }

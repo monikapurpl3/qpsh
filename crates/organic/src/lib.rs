@@ -759,8 +759,8 @@ impl Here {
         let least = asked.or_else(|| scan.least_of(&[own.clone(), spec.name.clone()]).map(|v| v.to_string()));
         let at = qcore::display_path(&kit.root);
         let shown = if version.is_empty() { own.clone() } else { format!("{own} {version}") };
-        // `1.3.*` or `==1.2` wants a certain one.
-        if !spec.version_text.is_empty() && spec.version_text != "*" && !spec.version_text.starts_with(">=") {
+        // `1.3.*`, `==1.2` or `<2`: only if it is one of those.
+        if !spec.version_text.starts_with(">=") && !spec.version.ok(&conda::Version::parse(&version)) {
             return None;
         }
         let spec_text = if spec.version_text.is_empty() { "*".to_string() } else { spec.version_text.clone() };

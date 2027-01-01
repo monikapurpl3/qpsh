@@ -820,6 +820,27 @@ fn needs_builtins(lib: &[u8]) -> bool {
 }
 
 /// What an install needs to be of use from pkg-config and MSVC.
+/// A library's CMake file whose options for the programs that use it are cl's
+/// (`INTERFACE_COMPILE_OPTIONS "/EHsc"`): clang takes those for files, so they
+/// are left out for compilers with gcc's options.
+fn for_clang(t: &str) -> Option<String> {
+    const KEY: &str = "INTERFACE_COMPILE_OPTIONS \"";
+    let mut changed = false;
+    let mut out = String::with_capacity(t.len() + 400);
+    for l in t.split_inclusive('\n') {
+        let Some((i, end)) = l.find(KEY).map(|i| i + KEY.len()).and_then(|i| Some((i, i + l[i..].find('"')?))) else {
+            out.push_str(l);
+            continue;
+        };
+        let options: Vec<String> = l[i..end].split(';').map(|o| if o.starts_with('/') { format!("$<$<NOT:${{organic_gnu}}>:{o}>") } else { o.to_string() }).collect();
+        let options = options.join(";");
+        changed |= options != l[i..end];
+        out.push_str(&format!("{}{options}{}", &l[..i], &l[end..]));
+    }
+    let head = "set(organic_gnu 0)\nif(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL \"GNU\" OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL \"GNU\")\n  set(organic_gnu 1)\nendif()\n";
+    changed.then(|| format!("{head}{out}"))
+}
+
 /// Does this archive use the C++ library of gcc or clang?
 fn needs_cxx(data: &[u8]) -> bool {
     [&b"__gxx_personality_"[..], b"_ZSt", b"_ZNSt", b"_ZNKSt"].iter().any(|n| data.windows(n.len()).any(|w| w == *n))
@@ -860,6 +881,14 @@ fn finish(b: &Build, name: &str, version: &str) -> Result<(), String> {
             let Ok(t) = std::fs::read_to_string(&p) else { continue };
             let new = t.replace("__declspec(dllimport)", "").replace("__declspec( dllimport )", "").replace("__attribute__((dllimport))", "");
             if new != t {
+                std::fs::write(&p, new).map_err(|e| io(&p, e))?;
+            }
+        }
+    }
+    if b.family == Family::Msvc {
+        for f in files.iter().filter(|f| ext(f, ".cmake").is_some()) {
+            let p = inst.join(f);
+            if let Some(new) = std::fs::read_to_string(&p).ok().and_then(|t| for_clang(&t)) {
                 std::fs::write(&p, new).map_err(|e| io(&p, e))?;
             }
         }
@@ -1171,6 +1200,14 @@ pub fn update(ctx: &mut qcore::Ctx, name: &str, spec: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_of_cl_for_clang() {
+        let t = "set_target_properties(x PROPERTIES\n  INTERFACE_COMPILE_OPTIONS \"/EHsc;-DA;$<$<CONFIG:Debug>:/Zi>\"\n  INTERFACE_LINK_LIBRARIES \"/x\"\n)\n";
+        let new = for_clang(t).unwrap();
+        assert!(new.ends_with("  INTERFACE_COMPILE_OPTIONS \"$<$<NOT:${organic_gnu}>:/EHsc>;-DA;$<$<CONFIG:Debug>:/Zi>\"\n  INTERFACE_LINK_LIBRARIES \"/x\"\n)\n") && new.starts_with("set(organic_gnu 0)\n"), "{new}");
+        assert_eq!((for_clang("INTERFACE_COMPILE_OPTIONS \"-DA\"\n"), for_clang("x\n")), (None, None));
+    }
 
     #[test]
     fn archives_with_cxx() {
