@@ -1768,8 +1768,8 @@ struct Set<'a> {
 
 impl Set<'_> {
     /// No option of `declare` counts.
-    fn only_local(&self) -> bool {
-        self.local && self.nref.is_none() && self.uncase.is_none() && !(self.arr || self.assoc || self.int || self.ro || self.exp || self.lower || self.upper || self.unexp || self.unro || self.unint || self.unarr)
+    fn no_options(&self) -> bool {
+        self.nref.is_none() && self.uncase.is_none() && !(self.arr || self.assoc || self.int || self.ro || self.exp || self.lower || self.upper || self.unexp || self.unro || self.unint || self.unarr)
     }
 
     fn attributes(&self, v: &mut Var) {
@@ -1785,11 +1785,13 @@ impl Set<'_> {
 
 /// One `NAME`, `NAME=VALUE` or `NAME[KEY]=VALUE` of a `declare`.
 fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
-    // `local x` and `local x=y`, and nothing that asks for more.
-    if set.only_local() && !sh.namerefs {
+    // `local x`, `local x=y` and `declare x=y`, and nothing that asks for more.
+    if set.no_options() && !sh.namerefs {
         let (name, val) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
-        if is_name(name) && !val.is_some_and(|v| v.starts_with('(')) {
-            make_local(sh, name, set.inherit)?;
+        if is_name(name) && !val.is_some_and(|v| v.starts_with('(')) && (set.local || val.is_some() && sh.temps.is_empty()) {
+            if set.local {
+                make_local(sh, name, set.inherit)?;
+            }
             return val.map_or(Ok(()), |v| sh.set(name, v));
         }
     }
