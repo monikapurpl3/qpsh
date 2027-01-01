@@ -93,7 +93,7 @@ builds in, for example portaudio[asio].
 
 Libraries that are installed on this PC already (Qt, Boost, an SDK) are used
 as they are, unless the project asks for a newer version; --conda gets them
-from conda-forge.
+from conda-forge, and ORGANIC_INSTALLED=0 in the environment always does.
 
 A library that neither of them has comes from ConanCenter, else from its own
 source, whose address and checksum xmake's repository, Homebrew and Debian
@@ -470,7 +470,7 @@ fn manage_asking(cmd: &str, args: &[String], ask: plan::Ask, ctx: &mut qcore::Ct
             let had_here: Vec<String> = if p.global { Vec::new() } else { onpc::used(&dot).into_iter().map(|(n, _)| n).collect() };
             let mut old = m.clone();
             old.hide(&had_here);
-            let mut here = Here { kits: None, off: p.global || force.is_some(), family: toolchain::family_from(&p.root, &project::with_env_bin(&p, env.clone())).0, least: None };
+            let mut here = Here { kits: None, off: p.global || force.is_some() || getenv(&env, "ORGANIC_INSTALLED") == Some("0"), family: toolchain::family_from(&p.root, &project::with_env_bin(&p, env.clone())).0, least: None };
             let mut new_here: Vec<String> = Vec::new();
             let mut find = Finder { chan: conda::Channel::new(&m.channel, refresh), conda: None, vcpkg: None, others: None, needs: Vec::new(), guessed, from: HashMap::new(), typed: HashMap::new(), needed_by: HashMap::new(), or_vcpkg: HashMap::new() };
             // More places for those that may not build.
@@ -1091,9 +1091,6 @@ impl Finder {
     /// more than that library: what it needs, which conda-forge has ready-made
     /// (returned as text).
     fn own_source(&mut self, ctx: &qcore::Ctx, p: &project::Project, names: &[String]) -> Option<(Vec<sources::Found>, String)> {
-        if toolchain::family_from(&p.root, &project::with_env_bin(p, ctx.env.to_vec())).0.mingw() {
-            return None;
-        }
         let (needs, home) = sources::port(names.last()?);
         let twice: Vec<String> = needs.into_iter().filter(|n| matches!(self.known(n, ctx.env), Some((_, scan::Source::CondaForge)))).collect();
         if twice.is_empty() {

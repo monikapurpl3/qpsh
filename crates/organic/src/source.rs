@@ -435,9 +435,11 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
             (cc, cxx)
         }
         None if family.mingw() => return Err(format!("{} isn't on PATH, and it has to build {name}{}", family.compiler(), if family == Family::Gnu { ": `organic add gcc gxx` installs one" } else { "" })),
+        // (Also for clang and icx, which link what cl made: most projects mean cl's
+        // options when they say Windows.)
+        None if toolchain::have_msvc() => ("cl".into(), "cl".into()),
         None => match chosen {
             Some(cc) => (cc.clone(), get("CXX").unwrap_or(cc)),
-            None if toolchain::have_msvc() => ("cl".into(), "cl".into()),
             None => ("clang".into(), "clang++".into()),
         },
     };
@@ -818,6 +820,11 @@ fn needs_builtins(lib: &[u8]) -> bool {
 }
 
 /// What an install needs to be of use from pkg-config and MSVC.
+/// Does this archive use the C++ library of gcc or clang?
+fn needs_cxx(data: &[u8]) -> bool {
+    [&b"__gxx_personality_"[..], b"_ZSt", b"_ZNSt", b"_ZNKSt"].iter().any(|n| data.windows(n.len()).any(|w| w == *n))
+}
+
 fn finish(b: &Build, name: &str, version: &str) -> Result<(), String> {
     let inst = b.inst();
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", show(p));
@@ -874,6 +881,12 @@ fn finish(b: &Build, name: &str, version: &str) -> Result<(), String> {
         let mut t = if all_shared { t } else { static_pc(&t) };
         if b.family == Family::Msvc {
             t = without_unix_libraries(&t, &|n| find(n).is_some());
+        }
+        // A C program can't know that the archive has C++ in it.
+        let cxx = if b.family == Family::Gnu { "stdc++" } else { "c++" };
+        let has_cxx = |f: &String| std::fs::read(inst.join(f)).is_ok_and(|d| needs_cxx(&d));
+        if b.family.mingw() && !all_shared && !t.contains("-lstdc++") && !t.contains("-lc++") && named.iter().filter_map(|(_, f)| f.as_ref()).any(has_cxx) {
+            t = t.lines().map(|l| if l.starts_with("Libs:") { format!("{l} -l{cxx}\n") } else { format!("{l}\n") }).collect();
         }
         if !builtins.is_empty() {
             t = t.lines().map(|l| if l.starts_with("Libs:") { format!("{l} -l{builtins}\n") } else { format!("{l}\n") }).collect();
@@ -965,7 +978,9 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
     let script = |std: Option<&str>| {
         let ready = if msvc { format!("{install} -s compiler.version=194 -s compiler.cppstd={} --build=never || ", std.unwrap_or("17")) } else { String::new() };
         let std = std.map(|s| format!(" -s compiler.cppstd={s}")).unwrap_or_default();
-        format!("export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {ready}{install}{std} --build=missing; }}", sq(&show(&home)))
+        // (With CC=clang Conan would take clang's settings, for which nothing is ready-made.)
+        let plain = if msvc { "unset CC CXX\n" } else { "" };
+        format!("{plain}export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {ready}{install}{std} --build=missing; }}", sq(&show(&home)))
     };
     if let Err(e) = b.run(&script(None)) {
         // It says which C++ it is for, if the usual one is too old.
@@ -1156,6 +1171,12 @@ pub fn update(ctx: &mut qcore::Ctx, name: &str, spec: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archives_with_cxx() {
+        assert!(needs_cxx(b"\0_ZNSt6vectorIiE\0") && needs_cxx(b"x__gxx_personality_seh0"));
+        assert!(!needs_cxx(b"!<arch>\nprintf\0_Znothing\0"));
+    }
 
     #[test]
     fn what_conan_says_of_the_standard() {

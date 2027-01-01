@@ -252,8 +252,8 @@ pkg-config --cflags --libs libpng zlib
   names (`C:/PROGRA~1`), so `$(pkg-config --libs x)` needs no quoting.
 * Libraries that are installed on the PC already (Qt, Boost, an SDK, with CMake
   or pkg-config files) are used as they are: `organic add` says so, and
-  `.organic/installed` has the folders. `--conda` gets them from conda-forge
-  instead. If the project asks for a newer version, organic gets one.
+  `.organic/installed` has the folders. `--conda`, or `ORGANIC_INSTALLED=0` in
+  the environment, gets them from conda-forge instead. If the project asks for a newer version, organic gets one.
 * A library conda-forge doesn't have (fdk-aac, for example) goes in
   the `[vcpkg]` section of `organic.toml`, if vcpkg is installed (Visual
   Studio's copy counts). vcpkg builds it from source into
