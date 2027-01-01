@@ -96,11 +96,11 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
 * When a release is published, `.github/workflows/history.yml` writes the wiki page "Version history"
   from `CHANGELOG.md` (`packaging/history.sh`). The first paragraph of a version there is its line in the
   page's table.
-* `.github/workflows/projects.yml` builds the 30 projects of
+* `.github/workflows/projects.yml` builds the 40 projects of
   `tests/projects/build.sh` on GitHub after each push and writes the wiki page "Projects".
 * The real-world checks need network access and take a few minutes:
   `qpsh examples/build-ffmpeg.sh msvc` (also `clang` and `gcc`), and
-  `qpsh tests/projects/build.sh gcc` (also `clang` and `cl`), which builds 30
+  `qpsh tests/projects/build.sh gcc` (also `clang` and `cl`), which builds 40
   projects such as curl, OpenSSL, SQLite and libvpx from their releases.
 
 ## How to change things

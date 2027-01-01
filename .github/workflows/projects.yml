@@ -42,6 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         compiler: [gcc, clang, cl]
+        part: [others, programs]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,7 +51,7 @@ jobs:
         with:
           name: qpsh
           path: bin
-      - name: Build the projects with ${{ matrix.compiler }}
+      - name: Build the projects with ${{ matrix.compiler }} (${{ matrix.part }})
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -63,22 +64,22 @@ jobs:
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:USERPROFILE\.qpsh\bin"
             $qpsh = "$env:USERPROFILE\.qpsh\bin\qpsh.exe"
           }
-          & $qpsh tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} | Tee-Object results-${{ matrix.compiler }}.txt
+          & $qpsh tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} ${{ matrix.part }} | Tee-Object results-${{ matrix.compiler }}-${{ matrix.part }}.txt
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: results-${{ matrix.compiler }}
-          path: results-${{ matrix.compiler }}.txt
+          name: results-${{ matrix.compiler }}-${{ matrix.part }}
+          path: results-${{ matrix.compiler }}-${{ matrix.part }}.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: logs-${{ matrix.compiler }}
+          name: logs-${{ matrix.compiler }}-${{ matrix.part }}
           path: ${{ runner.temp }}/projects/*.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: toolbuilds-${{ matrix.compiler }}
+          name: toolbuilds-${{ matrix.compiler }}-${{ matrix.part }}
           path: ~/.qpsh/b/*/log.txt
           if-no-files-found: ignore
 

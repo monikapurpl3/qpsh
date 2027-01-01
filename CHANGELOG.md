@@ -9,6 +9,36 @@
   installed with `organic add -g`, or a project you allowed, wasn't known in your terminal, and
   the other way round. What is in the old place moves along by itself, both copies if there are two.
 
+**organic uses what is there**
+
+* Libraries that are installed on the PC already are used as they are: Qt, Boost, Intel's oneAPI, an SDK, anything
+  that has CMake or pkg-config files. organic has no list of them. It looks where environment variables and
+  installed programs point to, in Program Files and in the folders at the top of the system drive. If the project's
+  build files ask for a newer version, it says so and gets that one. With `--conda`, or `ORGANIC_INSTALLED=0` in the
+  environment, they come from conda-forge.
+* Less is built on your PC. What ConanCenter has ready-made comes before what vcpkg would build. If vcpkg would
+  also build libraries that conda-forge has ready-made, only the missing library is built, from its own source.
+* In a project that comes with a `vcpkg.json`, `organic add` leaves that file as it is and makes an `organic.toml`.
+  Before, vcpkg built all of the project's libraries. It still does if it was used there before, or with `--vcpkg`.
+* `organic add 'portaudio[asio]'` asks vcpkg for a library with an optional part, as vcpkg writes it.
+* `organic scan` reads `vcpkg.json` and versions such as `find_package(Boost 1.76)`, and leaves out copies of vcpkg,
+  programs, and parts of Windows that a project looks for.
+* A library that is newer than Visual Studio's copy of vcpkg is found, and one that Conan says needs a newer C++ is built with it.
+* A package that conda-forge goes on with under another name (`vulkan-headers`, last built in 2023, is
+  `libvulkan-headers` now) is taken under that one.
+* gcc works when Meson or another program starts it and a library brought MinGW DLLs with the names of gcc's own.
+* `pkg-config` writes the path of a library with `/`: CMake stopped at the `\U` of `C:\Users`.
+
+* [40 projects](https://github.com/monikapurpl3/qpsh/wiki/Projects) are built after every change, ten more than before: cairo,
+  harfbuzz, libarchive, libgit2, libsndfile, and five programs with many libraries: KeePassXC, mpv, OpenTTD,
+  qBittorrent and Tenacity, the last with Steinberg's ASIO.
+
+**make**
+
+* `make --log` writes all that is shown to `make.log` as well (`--log=FILE` to another file), and also the commands
+  that don't show (`@`, `-s`), those of makes inside it, and how it ended.
+* Qt's own `qmake` finds Microsoft's compiler without a developer prompt.
+
 **At the prompt**
 
 * A `!` in a heredoc is only a `!`, as in bash. `cat <<'PY'` with a Python script in it ended with
@@ -36,6 +66,14 @@
   the elements of arrays and for `${a[i]=x}`.
 * A function can't hide a global read-only variable. `x=1 declare x` keeps to the function. After
   `unset x`, a function's own x is still its own. `local X` without a value doesn't hide an exported X from programs.
+* A command in the background reads the pipe or file that was given to the commands around it: `echo x | { cat & wait; }`.
+* `RANDOM=42` starts the same numbers as in bash, `SECONDS=0` the clock. `$BASH_SUBSHELL` is there. `declare -p` shows them.
+* `folder/**` of a folder that doesn't exist matches nothing. It became `folder/`. `**/a/**` no longer makes up names.
+* `< <(...)` takes a tenth of the time or less, and `wait` notices the end of a command at once instead of up to 2 ms later.
+* An alias may end in a comment or be nothing else. `[ -p <(...) ]` is true. `exec` of a missing command leaves the script
+  running with `shopt -s execfail`.
+* With `shopt -s extdebug`, the `DEBUG` trap decides whether a command runs, and `BASH_ARGV` has the arguments. `IGNOREEOF` and
+  `ulimit -n NUMBER` are kept.
 * `declare` alone lists variables and functions, like `set`. `hash -p`, `-d` and `-t` work.
 * `conformance/scripts.py` compares each script of bash's tests with what real bash prints.
 

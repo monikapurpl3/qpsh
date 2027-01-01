@@ -125,6 +125,8 @@ EOF
   touch src/file7.c.in
   make -s -f gen.mk
   make -s -f gen.mk clean
+  make -s --log=made.log -f gen.mk V=1.$1 -j8
+  make -s -f gen.mk clean
 }
 
 # ------------------------------------------------------------ text tools
@@ -213,7 +215,9 @@ bash_work() {
     eval "k=\$((i * 2 % 7 << 1 | (i > 5 ? 1 : 0)))"
     : {1..5}{a,b} src/file1[0-9]*.in ~ "${k:=1}" $'\t'
     trap 'k=1' INT; trap - INT
+    while read -r k; do :; done < <(printf '%s\n' a b); : & wait $!; k=$((RANDOM % 7))
   done
+  shopt -s globstar; for i in 1 2 3; do : **/*.in src/**; done; shopt -u globstar; echo x > >(cat > /dev/null); wait
   printf 'f() { local a=$1; ((a > 0)) && f $((a - 1)); return 0; }\nf 30\nV=(1 2 3)\n' > lib.sh
   for i in 1 2 3 4 5 6 7 8 9 10; do . ./lib.sh; done
   shopt -s extglob; for k in src/*; do case $k in src/@(file|x)+([0-9]).c.in) i=${k##*/} ;; esac; done; shopt -u extglob

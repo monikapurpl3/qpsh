@@ -14,7 +14,7 @@ $ ./configure && make -j32
 ```
 
 * **Builds real projects** as their own instructions say, with gcc, clang or Visual
-  Studio's `cl`: curl, OpenSSL, SQLite, libvpx, FFmpeg...
+  Studio's `cl`: curl, OpenSSL, SQLite, FFmpeg, qBittorrent, Tenacity...
   [The table](https://github.com/monikapurpl3/qpsh/wiki/Projects) is made anew with
   every change.
 * **No setup.** Run `cl`, clang, gcc or Intel's compilers, and their
