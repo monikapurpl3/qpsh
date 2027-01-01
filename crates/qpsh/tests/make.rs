@@ -212,5 +212,15 @@ fn writes_a_log() {
     let (_, text, end) = log("other.txt");
     assert_eq!((text.as_str(), end.as_str()), ("exit 3\nmake: *** [Makefile:7: bad] Error 3", "# make ended with status 2"));
     assert_eq!(run("--log=no/such/folder").1, Some(2));
+    // As a page: the log is next to it, and it has the recipes of the make inside too.
+    assert_eq!(run("--log=build.html"), (plain, Some(0)));
+    assert_eq!(log("build.log").0, "# make --log=build.html");
+    let page = std::fs::read_to_string(dir.join("build.html")).unwrap();
+    for part in ["<h1>make --log=build.html</h1>", "Finished", ">x</a>", "<span id=\"L", "class=\"c\">echo three</span>", "<b>1</b><span>recipe</span>"] {
+        assert!(page.contains(part), "{part} is missing in:\n{page}");
+    }
+    assert_eq!(run("--log=build.html bad").1, Some(2));
+    let page = std::fs::read_to_string(dir.join("build.html")).unwrap();
+    assert!(page.contains("Failed with status 2") && page.contains("class=\"e\">make: *** [Makefile:7: bad] Error 3</span>"), "{page}");
     let _ = std::fs::remove_dir_all(&dir);
 }

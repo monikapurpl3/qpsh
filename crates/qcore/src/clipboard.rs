@@ -170,7 +170,7 @@ impl Drop for Writer {
     }
 }
 
-fn base64(d: &[u8]) -> String {
+pub(crate) fn base64(d: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(d.len().div_ceil(3) * 4);
     for c in d.chunks(3) {

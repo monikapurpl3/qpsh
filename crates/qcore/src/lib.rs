@@ -19,6 +19,7 @@ pub mod glob;
 pub mod gzip;
 pub mod hash;
 pub mod lxmeta;
+pub mod page;
 pub mod stream;
 pub mod term;
 pub mod tz;

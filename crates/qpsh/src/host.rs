@@ -430,6 +430,23 @@ struct MakeLog {
     path: std::path::PathBuf,
     /// Everything; else only the commands that don't show.
     all: bool,
+    notes: std::sync::OnceLock<Arc<Notes>>,
+}
+
+/// What `make --log=FILE.html` remembers of the recipes, of makes inside this one too.
+struct Notes {
+    log: std::path::PathBuf,
+    start: std::time::Instant,
+    ran: Mutex<Vec<qmake::Ran>>,
+}
+
+/// Those of the makes that run now: one that a recipe starts finds its log here.
+static NOTES: Mutex<Vec<std::sync::Weak<Notes>>> = Mutex::new(Vec::new());
+
+fn open_notes() -> std::sync::MutexGuard<'static, Vec<std::sync::Weak<Notes>>> {
+    let mut all = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|n| n.strong_count() > 0);
+    all
 }
 
 impl MakeLog {
@@ -576,8 +593,38 @@ impl qmake::MakeHost for QMakeHost {
         }
         // (Opened for appending: makes inside this one write to it too.)
         let f = std::fs::OpenOptions::new().append(true).create(true).open(file)?;
-        let _ = self.log.set(Arc::new(MakeLog { file: Mutex::new(f), path: file.to_path_buf(), all }));
+        let notes = std::sync::OnceLock::new();
+        if !all {
+            if let Some(n) = open_notes().iter().filter_map(|n| n.upgrade()).find(|n| organic::prefix::same_path(&n.log, file)) {
+                let _ = notes.set(n);
+            }
+        }
+        let _ = self.log.set(Arc::new(MakeLog { file: Mutex::new(f), path: file.to_path_buf(), all, notes }));
         Ok(())
+    }
+
+    fn start_notes(&self) {
+        let Some(l) = self.log.get() else { return };
+        let n = Arc::new(Notes { log: l.path.clone(), start: std::time::Instant::now(), ran: Mutex::new(Vec::new()) });
+        open_notes().push(Arc::downgrade(&n));
+        let _ = l.notes.set(n);
+    }
+
+    fn noting(&self) -> Option<(u64, f64)> {
+        let l = self.log.get()?;
+        let n = l.notes.get()?;
+        let size = l.file.lock().unwrap_or_else(|e| e.into_inner()).metadata().map_or(0, |m| m.len());
+        Some((size, n.start.elapsed().as_secs_f64()))
+    }
+
+    fn note(&self, ran: qmake::Ran) {
+        if let Some(n) = self.log.get().and_then(|l| l.notes.get()) {
+            n.ran.lock().unwrap_or_else(|e| e.into_inner()).push(ran);
+        }
+    }
+
+    fn notes(&self) -> Vec<qmake::Ran> {
+        self.log.get().and_then(|l| l.notes.get()).map(|n| std::mem::take(&mut *n.ran.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default()
     }
 
     fn log(&self, data: &[u8]) {

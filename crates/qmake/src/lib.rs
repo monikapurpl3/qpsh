@@ -13,8 +13,10 @@ mod expand;
 mod jobserver;
 mod paint;
 mod parse;
+mod report;
 mod state;
 
+pub use report::Ran;
 use state::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +59,18 @@ pub trait MakeHost: Send + Sync {
     }
     /// Something for that file alone.
     fn log(&self, _data: &[u8]) {}
+    /// Remember what runs from now on, for the page that is made from the log
+    /// ([`report`]): `note` is for makes inside this one as well.
+    fn start_notes(&self) {}
+    /// How long the log is now, and the seconds since `start_notes`, if that was called.
+    fn noting(&self) -> Option<(u64, f64)> {
+        None
+    }
+    fn note(&self, _ran: Ran) {}
+    /// All that was noted.
+    fn notes(&self) -> Vec<Ran> {
+        Vec::new()
+    }
     /// Running with administrator rights?
     fn is_admin(&self) -> bool {
         false
@@ -85,6 +99,12 @@ impl MakeHost for Painted {
     }
     fn log(&self, data: &[u8]) {
         self.0.log(data);
+    }
+    fn noting(&self) -> Option<(u64, f64)> {
+        self.0.noting()
+    }
+    fn note(&self, ran: Ran) {
+        self.0.note(ran);
     }
 }
 
@@ -133,6 +153,12 @@ impl MakeHost for Announced {
     }
     fn log(&self, data: &[u8]) {
         self.host.log(data);
+    }
+    fn noting(&self) -> Option<(u64, f64)> {
+        self.host.noting()
+    }
+    fn note(&self, ran: Ran) {
+        self.host.note(ran);
     }
 }
 
@@ -325,6 +351,8 @@ Options:\n\
   (NO_COLOR or QMAKE_COLOR=0: without colours)\n\
   --log[=FILE]                Write everything to FILE (make.log) as well, with the\n\
                               commands that don't show (@, -s) and the result.\n\
+                              With FILE.html also a page with the errors, the times\n\
+                              and the log, made from FILE.log at the end.\n\
   --progress / --no-progress  [n/total] counters and summary (default: on a terminal;\n\
                               QMAKE_PROGRESS=0/1 in the environment also works).\n\
 \n\
@@ -730,13 +758,21 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     let outer = getenv("QMAKE_LOG").filter(|v| !v.is_empty());
     let started = std::time::Instant::now();
     let logging = outer.is_none() && cli.log.is_some();
+    let mut page: Option<(PathBuf, PathBuf)> = None;
     if let Some(f) = outer.as_ref().or(cli.log.as_ref()) {
-        let file = qcore::resolve(ctx.cwd, f);
+        let mut file = qcore::resolve(ctx.cwd, f);
+        if logging && file.extension().is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")) {
+            let log = file.with_extension("log");
+            page = Some((std::mem::replace(&mut file, log.clone()), log));
+        }
         if let Err(e) = host.start_log(&file, logging) {
             say_err(&format!("{}: {}", qcore::display_path(&file), qcore::strerror(&e)));
             return 2;
         }
         if logging {
+            if page.is_some() {
+                host.start_notes();
+            }
             host.log(format!("# {} {}\n# in {}\n", prog, args[1.min(args.len())..].join(" "), qcore::display_path(ctx.cwd)).as_bytes());
         }
     }
@@ -820,7 +856,18 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
         host.write_out(dir_msg("Leaving").as_bytes());
     }
     if logging {
-        host.log(format!("# {prog} ended with status {st} after {:.1} s\n", started.elapsed().as_secs_f64()).as_bytes());
+        let secs = started.elapsed().as_secs_f64();
+        host.log(format!("# {prog} ended with status {st} after {secs:.1} s\n").as_bytes());
+        if let Some((page, log)) = page {
+            let command = format!("{prog} {}", args[1.min(args.len())..].join(" "));
+            let made = std::fs::read(&log).and_then(|t| {
+                let log = String::from_utf8_lossy(&t);
+                std::fs::write(&page, report::page(&report::About { command, dir: qcore::display_path(&cwd), status: st, secs, log: &log, ran: host.notes() }))
+            });
+            if let Err(e) = made {
+                host.write_err(format!("{pfx}: {}: {}\n", qcore::display_path(&page), qcore::strerror(&e)).as_bytes());
+            }
+        }
     }
     st
 }

@@ -4,7 +4,7 @@
 use crate::ar;
 use crate::jobserver::{self, JobServer};
 use crate::state::*;
-use crate::{MakeHost, RunRequest};
+use crate::{MakeHost, Ran, RunRequest};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -128,6 +128,8 @@ struct Line {
     silent: bool,
     ignore: bool,
     force: bool,
+    /// It has `$(MAKE)` in it.
+    makes: bool,
     lineno: usize,
 }
 
@@ -174,6 +176,23 @@ impl Job {
 /// turned into a failed recipe: other jobs go on, as when a recipe's
 /// process crashes under GNU make.
 fn run_job_contained(host: &dyn MakeHost, job: Job) -> JobResult {
+    let Some((at, from)) = host.noting() else { return run_job_caught(host, job) };
+    let mut ran = Ran {
+        target: job.target.clone(),
+        dir: qcore::display_path(&job.cwd),
+        commands: job.lines.iter().map(|l| l.text.clone()).collect(),
+        from,
+        at,
+        recursive: job.lines.iter().any(|l| l.makes),
+        ..Ran::default()
+    };
+    let r = run_job_caught(host, job);
+    (ran.status, ran.to) = (r.status, host.noting().map_or(from, |n| n.1));
+    host.note(ran);
+    r
+}
+
+fn run_job_caught(host: &dyn MakeHost, job: Job) -> JobResult {
     let (line, command) = job.lines.first().map(|l| (l.lineno, l.text.clone())).unwrap_or_default();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(host, job))).unwrap_or_else(|_| JobResult {
         status: 70,
@@ -1116,7 +1135,7 @@ impl Make {
                 if s.trim().is_empty() {
                     continue;
                 }
-                out.push(Line { text: s.to_string(), silent, ignore, force, lineno: recipe.line + i });
+                out.push(Line { text: s.to_string(), silent, ignore, force, makes: calls_make(raw), lineno: recipe.line + i });
             }
         }
         self.pos = pos;
