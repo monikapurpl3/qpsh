@@ -265,7 +265,9 @@ b_tenacity_gcc() { return 77; } # Visual Studio's generator means cl
 b_tenacity_clang() { return 77; }
 t_tenacity() {
     local exe=$(find b -iname 'tenacity.exe' | head -1)
-    mkdir -p "${exe%/*}/Portable Settings" && timeout 60 "$exe" --version | grep 'v1.3.5'
+    mkdir -p "${exe%/*}/Portable Settings"
+    # (Else it asks in a window whether project files are to open with it, before it does anything else.)
+    echo WantAssociateFiles=0 >"${exe%/*}/Portable Settings/tenacity.cfg" && timeout 60 "$exe" --version | grep 'v1.3.5'
 }
 
 b_vim() { cd src && make -f Make_ming.mak -j"$jobs" CC="$CC" CXX="$CXX" GUI=no OLE=no && t_vim; }
