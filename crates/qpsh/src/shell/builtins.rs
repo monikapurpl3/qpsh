@@ -1767,6 +1767,11 @@ struct Set<'a> {
 }
 
 impl Set<'_> {
+    /// No option of `declare` counts.
+    fn only_local(&self) -> bool {
+        self.local && self.nref.is_none() && self.uncase.is_none() && !(self.arr || self.assoc || self.int || self.ro || self.exp || self.lower || self.upper || self.unexp || self.unro || self.unint || self.unarr)
+    }
+
     fn attributes(&self, v: &mut Var) {
         v.integer = (v.integer || self.int) && !self.unint;
         if self.lower || self.upper {
@@ -1780,6 +1785,14 @@ impl Set<'_> {
 
 /// One `NAME`, `NAME=VALUE` or `NAME[KEY]=VALUE` of a `declare`.
 fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
+    // `local x` and `local x=y`, and nothing that asks for more.
+    if set.only_local() && !sh.namerefs {
+        let (name, val) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
+        if is_name(name) && !val.is_some_and(|v| v.starts_with('(')) {
+            make_local(sh, name, set.inherit)?;
+            return val.map_or(Ok(()), |v| sh.set(name, v));
+        }
+    }
     let (n, val) = split_decl(a);
     let (name, sub) = sh.split_element(&n).map_or((n.as_str(), None), |(b, k)| (b, Some(k)));
     if !is_name(name) {
@@ -1971,12 +1984,12 @@ fn declare_ref(sh: &mut Shell, set: &Set, name: &str, val: Option<(bool, String)
 }
 
 /// Make `name` local to the function that runs, unless it is.
-fn make_local(sh: &mut Shell, name: &str, inherit: bool) -> Result<(), String> {
+pub(super) fn make_local(sh: &mut Shell, name: &str, inherit: bool) -> Result<(), String> {
     let own = |f: &Vec<(String, Option<Var>)>| f.iter().any(|(k, _)| k == name);
     if sh.locals.last().is_none_or(own) {
         return Ok(());
     }
-    let inherit = inherit || sh.vars.get("\u{1}shopt_localvar_inherit").is_some_and(|v| v.value.as_ref().and_then(|v| v.scalar()) == Some("1"));
+    let inherit = inherit || sh.opts.localvar_inherit;
     // (Moved, where nothing of it is needed here: it may be a large array.)
     let mut old = if inherit { sh.vars.get(name).cloned() } else { Arc::make_mut(&mut sh.vars).remove(name) };
     // A function's own can be hidden, but not a global one.
@@ -2208,6 +2221,7 @@ fn shopt_field<'a>(o: &'a mut super::exec::Opts, name: &str) -> Option<&'a mut b
         "extglob" => &mut o.extglob,
         "xpg_echo" => &mut o.xpg_echo,
         "extdebug" => &mut o.extdebug,
+        "localvar_inherit" => &mut o.localvar_inherit,
         _ => return None,
     })
 }

@@ -4706,3 +4706,46 @@ in
 after 2
 cond
 [exit 0]
+
+=== local-the-short-way
+--- script
+HOME=/home/x
+a=(o p q); x='1 2'; r=ro
+f() { local a=("${a[@]}" x); declare -p a; local a=(z); declare -p a; }; f; declare -p a
+g() { local a=($x "$x" '*' ~ {1,2} $'t\tb' "" 'q"q'); declare -p a; echo "$_"; }; g
+h() { declare a=(1) b=("${a[@]}" 2) c=$x d; declare -p a b c; echo ${d-unset}; }; h; declare -p b 2>&1 | sed 's/.*: b/b/'
+i() { local a=([3]=x y) b; declare -p a; local b=5; local b; echo "$b"; }; i
+j() { local a; a=(1 2); local a=x; declare -p a; local a='(7 8)'; declare -p a; }; j
+k() { local PATH=/nowhere; echo "$PATH"; local PATH; echo "$PATH"; }; k; [ "$PATH" != /nowhere ] && echo back
+readonly r; l() { local r=(1); echo "l $?"; }; l 2>/dev/null; echo "after $?"
+m() { local a=($(echo one two; exit 3)); echo "$? ${#a[@]}"; local y=$(exit 4); echo $?; }; m
+n() { local n=(1 2); n2; echo "${n[*]}"; }; n2() { n+=(3); }; n
+set -a; o() { local z=(1); local w=1; declare -p z w; }; o; set +a
+p() { local a=(${nope[@]} $nope); declare -p a; }; p
+--- expect
+declare -a a=([0]="o" [1]="p" [2]="q" [3]="x")
+declare -a a=([0]="z")
+declare -a a=([0]="o" [1]="p" [2]="q")
+declare -a a=([0]="1" [1]="2" [2]="1 2" [3]="*" [4]="/home/x" [5]="1" [6]="2" [7]=$'t\tb' [8]="" [9]="q\"q")
+a
+declare -a a=([0]="1")
+declare -a b=([0]="1" [1]="2")
+declare -- c="1 2"
+unset
+b: not found
+declare -a a=([3]="x" [4]="y")
+5
+declare -a a=([0]="x" [1]="2")
+declare -a a=([0]="7" [1]="8")
+/nowhere
+/nowhere
+back
+l 1
+after 0
+0 2
+0
+1 2 3
+declare -a z=([0]="1")
+declare -x w="1"
+declare -a a=()
+[exit 0]

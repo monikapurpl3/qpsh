@@ -51,6 +51,7 @@ pub struct Opts {
     pub monitor: bool,
     pub ignoreeof: bool,
     pub extdebug: bool,
+    pub localvar_inherit: bool,
     pub posix: bool,
     /// How the shell was started, for $-: 'c' (-c) or 's' (stdin).
     pub invoked: Option<char>,
@@ -89,6 +90,7 @@ impl Default for Opts {
             monitor: false,
             ignoreeof: false,
             extdebug: false,
+            localvar_inherit: false,
             posix: false,
             invoked: None,
             emacs: true,
@@ -3675,11 +3677,18 @@ impl Shell {
         // (One array with nothing behind it that may use it: all at once.)
         let is_array = |w: &Word| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)));
         let simple = words.iter().skip(options).skip_while(|w| !is_array(w)).skip(1).all(|w| w.as_plain().is_some());
+        let quick = options == 1 && assigns.is_empty() && redirs.is_empty() && self.only_local(&words[0]);
+        if quick && words.len() == 2 && self.local_array(&words[1])? {
+            return Ok(0);
+        }
         if words.len() > options + 1 && redirs.is_empty() && !simple {
             let (options, names) = words.split_at(options);
             let (mut st, mut others) = (0, options.to_vec());
             for w in names {
                 if is_array(w) {
+                    if quick && self.local_array(w)? {
+                        continue;
+                    }
                     let one: Vec<Word> = options.iter().chain([w]).cloned().collect();
                     st = st.max(self.run_simple(assigns, &one, redirs, line)?);
                 } else {
@@ -3807,6 +3816,50 @@ impl Shell {
             }
         }
         Ok(st)
+    }
+
+    /// Is this command `local` (or `declare` in a function), with nothing set that
+    /// asks for more than making a variable?
+    fn only_local(&self, cmd: &Word) -> bool {
+        let o = &self.opts;
+        !self.locals.is_empty()
+            && !(o.xtrace || o.allexport || o.localvar_inherit || self.namerefs)
+            && self.temps.is_empty()
+            && matches!(&cmd.parts[..], [WordPart::Lit(c)] if matches!(c.as_str(), "local" | "declare" | "typeset") && !self.funcs.contains_key(c.as_str()))
+    }
+
+    /// `local a=(x "$y")` the short way, which most of them can go: a new local
+    /// variable, and only words in it. False if it isn't one of those; nothing
+    /// was done then.
+    fn local_array(&mut self, w: &Word) -> Result<bool, Ctl> {
+        let [WordPart::Lit(head), WordPart::ArrayLit(elems)] = &w.parts[..] else { return Ok(false) };
+        let Some(name) = head.strip_suffix('=').filter(|n| super::parser::is_name(n)) else { return Ok(false) };
+        let taken = self.locals.last().is_none_or(|f| f.iter().any(|(n, _)| n == name)) || self.vars.get(name).is_some_and(|v| v.readonly);
+        if taken || elems.iter().any(|e| e.key.is_some()) {
+            return Ok(false);
+        }
+        // (The words may use the variable of that name outside.)
+        let mut list = std::collections::BTreeMap::new();
+        for e in elems {
+            if let [WordPart::Lit(s)] = &e.value.parts[..] {
+                if !s.contains(['*', '?', '[', '{', '~']) {
+                    list.insert(list.len() as i64, s.clone());
+                    continue;
+                }
+            }
+            for s in self.expand_words(std::slice::from_ref(&e.value))? {
+                list.insert(list.len() as i64, s);
+            }
+        }
+        if super::builtins::make_local(self, name, false).is_err() {
+            return Ok(false);
+        }
+        if let Some(v) = Arc::make_mut(&mut self.vars).get_mut(name) {
+            v.value = Some(Value::Arr(list));
+        }
+        self.last_arg.clear();
+        self.last_arg.push_str(name);
+        Ok(true)
     }
 
     /// The words in `(...)` as what they stand for.
