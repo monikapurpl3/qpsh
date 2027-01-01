@@ -203,6 +203,8 @@ organic search png                  # what exists, and where
 organic add zlib libpng "openssl>=3"
 organic                             # which library prefixes are active here
 pkg-config --cflags --libs libpng zlib
+organic tree                        # what is installed here and what it needs
+organic report sbom.cdx.json        # an SBOM; also .spdx.json, .json, .html, .dot, .mmd
 ```
 
 * `organic scan [DIR]` reads the build files (CMakeLists.txt and
@@ -300,7 +302,11 @@ pkg-config --cflags --libs libpng zlib
   leave out the dates and every member is made again.
 * `make --log` writes all output to `make.log` too, with the commands that are
   silent and the result (`--log=FILE` names another file): handy to search
-  a long build afterwards.
+  a long build afterwards. `--log=FILE.html` also makes a page for people from it:
+  errors, times and the log.
+* On a terminal, or with `QMAKE_KEEP_GOING=1`, make doesn't stop at a file that
+  fails: it goes on with the files that don't need it, and only with files. In your
+  pipes it stops at the first error, as GNU make does; `-k` goes on with everything.
 * Output in pipes and logs is plain. make's `[n/total]` and the line that
   shows where a quiet `./configure` is appear only on a terminal;
   `QMAKE_PROGRESS=0` or `1` overrides the first.

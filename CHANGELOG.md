@@ -29,6 +29,9 @@
 * gcc works when Meson or another program starts it and a library brought MinGW DLLs with the names of gcc's own.
 * A library ready-made by ConanCenter is a DLL where there is one: that goes with every C runtime.
 * Meson, CMake and ninja find a `pkg-config` also when `qpsh.exe` isn't installed but only a file somewhere.
+* So they do next to Strawberry Perl, whose `pkg-config.bat` Meson refuses.
+* `organic tree` shows what each of the project's packages needs. `organic report` writes it to a file with sources, checksums and
+  licences: as a page with a drawing, as an SBOM (CycloneDX or SPDX), as JSON, or as a graph for Graphviz or Mermaid.
 * `pkg-config` writes the path of a library with `/`: CMake stopped at the `\U` of `C:\Users`.
 
 * [40 projects](https://github.com/monikapurpl3/qpsh/wiki/Projects) are built after every change, ten more than before: cairo,
@@ -50,6 +53,11 @@
 
 * `make --log` writes all that is shown to `make.log` as well (`--log=FILE` to another file), and also the commands
   that don't show (`@`, `-s`), those of makes inside it, and how it ended.
+* `make --log=build.html` makes a page from the log when everything is over: errors, warnings, when each recipe ran, which took
+  longest, and the log itself.
+* When a file can't be made, make on a terminal goes on with the files that don't need it, and the next `make` does the
+  rest. Only files: after a failed `test`, nothing is installed or uploaded. `make -S` stops at the first error, as make still does in
+  scripts and pipes. `make -k` is as it was.
 * Qt's own `qmake` finds Microsoft's compiler without a developer prompt.
 
 **At the prompt**
