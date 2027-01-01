@@ -24,6 +24,7 @@ mod osc;
 mod shell;
 mod status;
 mod sys;
+mod typed;
 mod zigcc;
 
 use shell::exec::{Ctl, Shell};

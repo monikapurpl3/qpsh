@@ -3753,7 +3753,10 @@ impl Shell {
                         }
                         // (Keys and values of an associative one stay whole.)
                         None if is_assoc => items.push((None, vec![self.expand_word_str(&el.value).map_err(|c| self.assign_err(c))?], false)),
-                        None => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|c| self.assign_err(c))?, false)),
+                        None => match el.value.parts.as_slice() {
+                            [WordPart::Quoted(s)] => items.push((None, vec![s.clone()], false)),
+                            _ => items.push((None, self.expand_words(std::slice::from_ref(&el.value)).map_err(|c| self.assign_err(c))?, false)),
+                        },
                     }
                 }
                 if !a.append {
@@ -3889,6 +3892,9 @@ impl Shell {
                     sh.error(format!("{name}: No such file or directory"));
                 } else {
                     sh.error(format!("{name}: command not found"));
+                    if let Some(h) = crate::typed::hint(name).filter(|_| sh.fds.get(2).is_some_and(|f| f.is_console()) || sh.opts.invoked == Some('c')) {
+                        let _ = writeln!(sh.stderr(), "qpsh: {h}");
+                    }
                 }
                 Ok(127)
             }),
@@ -4333,7 +4339,33 @@ impl Shell {
     fn wait_program(&mut self, child: &sys::Child, name: &str, exe: Option<&Path>) -> i32 {
         use qcore::signals;
         let before = signals::CONSOLE.count();
-        let code = if !signals::can_be_killed() {
+        // MSBuild gives its compilers up to 5 seconds to stop. A second Ctrl-C
+        // ends them at once. (Not for others: in Python or Node, two are normal.)
+        let builder = exe.and_then(|e| e.file_stem()).is_some_and(|n| ["cmake", "msbuild", "devenv"].iter().any(|b| n.eq_ignore_ascii_case(b)));
+        let code = if builder && !signals::can_be_killed() {
+            let mut told = None;
+            loop {
+                if let Some(c) = child.wait_timeout(50) {
+                    break c;
+                }
+                match signals::CONSOLE.count() - before {
+                    0 => {}
+                    1 => {
+                        let since = told.get_or_insert_with(|| Some(std::time::Instant::now()));
+                        if since.is_some_and(|t| t.elapsed().as_millis() > 1000) {
+                            *since = None;
+                            if self.fds.get(2).is_some_and(|f| f.is_console()) {
+                                let _ = writeln!(self.stderr(), "qpsh: {name} is still stopping what it runs; Ctrl-C again ends it at once");
+                            }
+                        }
+                    }
+                    _ => {
+                        child.end_tree();
+                        break child.wait();
+                    }
+                }
+            }
+        } else if !signals::can_be_killed() {
             child.wait()
         } else {
             // Poll so `kill` can stop the program with the job.
@@ -4467,12 +4499,19 @@ impl Shell {
         let mut line = String::with_capacity(256);
         let app = path.to_string_lossy().replace('/', "\\");
         sys::quote_arg(&mut line, &app, false);
+        // Windows' own tools (findstr, more, fc...) take the slashes in
+        // C:/Users/x for options. And what wsl runs has Linux' paths.
+        let own = app.to_ascii_lowercase().rsplit_once('\\').filter(|(d, _)| d.ends_with("\\system32")).map(|(_, n)| n.to_string());
+        let linux = matches!(own.as_deref(), Some("wsl.exe" | "bash.exe"));
         for a in &argv[1..] {
             line.push(' ');
-            if conv {
+            if conv && !linux {
                 // (MSYS2's programs would take NUL for a file's name.)
                 let theirs = a.ends_with("/dev/null") && crate::dlls::is_cygwin(path);
-                if let Some(t) = lookup::convert_arg(a).filter(|_| !theirs) {
+                if let Some(mut t) = lookup::convert_arg(a).filter(|_| !theirs) {
+                    if own.is_some() && !t.starts_with('/') {
+                        t = t.replace('/', "\\");
+                    }
                     sys::quote_arg(&mut line, &t, false);
                     continue;
                 }

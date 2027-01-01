@@ -1112,6 +1112,64 @@ impl Child {
         unsafe { TerminateProcess(raw(&self.handle), 128 + n) };
     }
 
+    /// End it and all it has started, which may have started others.
+    pub fn end_tree(&self) {
+        // PROCESSENTRY32W: the id is its third member, the parent's the seventh.
+        #[repr(C)]
+        struct Entry {
+            size: u32,
+            usage: u32,
+            pid: u32,
+            heap: usize,
+            module: u32,
+            threads: u32,
+            parent: u32,
+            priority: i32,
+            flags: u32,
+            exe: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+            fn Process32FirstW(h: HANDLE, e: *mut Entry) -> i32;
+            fn Process32NextW(h: HANDLE, e: *mut Entry) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+        }
+        const TH32CS_SNAPPROCESS: u32 = 2;
+        const PROCESS_TERMINATE: u32 = 1;
+        let mut all: Vec<(u32, u32)> = Vec::new();
+        // SAFETY: a zeroed entry with its size, and handles that are closed here.
+        unsafe {
+            let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if h as isize != -1 {
+                let h = OwnedHandle::from_raw_handle(h as _);
+                let mut e: Entry = std::mem::zeroed();
+                e.size = std::mem::size_of::<Entry>() as u32;
+                let mut more = Process32FirstW(raw(&h), &mut e);
+                while more != 0 {
+                    all.push((e.pid, e.parent));
+                    more = Process32NextW(raw(&h), &mut e);
+                }
+            }
+            let mut tree = vec![self.pid];
+            let mut i = 0;
+            while i < tree.len() {
+                let p = tree[i];
+                tree.extend(all.iter().filter(|(c, parent)| *parent == p && *c != p).map(|(c, _)| *c).collect::<Vec<_>>().into_iter().filter(|c| !tree.contains(c)).collect::<Vec<_>>());
+                i += 1;
+            }
+            // (The process itself first, so that it starts no others.)
+            self.terminate(2);
+            for p in &tree[1..] {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, *p);
+                if !h.is_null() {
+                    let h = OwnedHandle::from_raw_handle(h as _);
+                    TerminateProcess(raw(&h), 130);
+                }
+            }
+        }
+    }
+
     /// Send a signal: SIGINT and SIGQUIT are the console's Ctrl-Break,
     /// which programs can handle and which reaches the ones started in
     /// their own group (background jobs); others end the program.

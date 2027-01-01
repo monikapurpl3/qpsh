@@ -70,6 +70,19 @@ fn run(name: &str, times: &[f64], script: &str) -> String {
     format!("{s}[exit {st}]\n")
 }
 
+/// A build that doesn't stop: the second Ctrl-C ends it, with all it runs.
+#[test]
+fn twice_ends_a_build() {
+    let script = "cp \"$SH\" msbuild.exe\n./msbuild.exe -c 'trap \"\" INT; echo started; cp \"$SH\" cl.exe; ./cl.exe -c \"trap \\\"\\\" INT; sleep 20; echo no\"'\necho after\n";
+    let out = run("build-slow", &[2.0, 2.8], script);
+    assert_eq!(out, "started\n[exit 130]\n");
+    std::thread::sleep(Duration::from_millis(300));
+    let d = std::env::temp_dir().join("qpsh-interrupt-tests").join("build-slow");
+    for f in ["msbuild.exe", "cl.exe"] {
+        assert!(std::fs::remove_file(d.join(f)).is_ok(), "{f} still runs");
+    }
+}
+
 #[test]
 fn interrupt_cases() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/interrupt_cases.txt");

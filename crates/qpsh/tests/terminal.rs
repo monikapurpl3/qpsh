@@ -476,6 +476,50 @@ fn organic_asks() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// A `!` in a heredoc is no history, as in bash, and a program of Windows
+/// finds the file that was written to /tmp.
+#[test]
+fn heredocs_keep_their_text() {
+    if redrawn() {
+        return;
+    }
+    let d = temp("heredoc");
+    let tmp = d.join("tmp").display().to_string();
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("PS2", "> "), ("QPSH_OSC", "0"), ("QPSH_TMP", &tmp)]);
+    t.send("", "$ ");
+    t.send("cat > /tmp/patch.py <<'PY'\r", "> ");
+    t.send("if !GetFileSizeEx(x) and !read_u32: say('it''s', \"!!\")\r", "> ");
+    t.send("PY\r", "$ ");
+    let s = t.send("findstr.exe GetFile /tmp/patch.py | cat -A; echo \"=$?\"\r", "=0");
+    assert!(s.contains("if !GetFileSizeEx(x) and !read_u32: say('it''s', \"!!\")$\r\n"), "{s:?}");
+    assert!(d.join("tmp/patch.py").is_file());
+    let s = t.send("echo ${!PS1*} !cat:0\r", "PS1 cat\r\n");
+    assert!(!s.contains("not found"), "{s:?}");
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Paths and variables as PowerShell has them, at the prompt.
+#[test]
+fn words_from_windows() {
+    if redrawn() {
+        return;
+    }
+    let d = temp("windows-words");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let w = d.display().to_string().replace('/', "\\");
+    let mut t = Terminal::start(&d, &[("PS1", "$ "), ("QPSH_OSC", "0")]);
+    t.send("", "$ ");
+    let s = t.send(&format!("cd {w}\\sub && echo \"<${{PWD##*/}}>\"\r"), "<sub>");
+    assert!(!s.contains("No such file"), "{s:?}");
+    t.send("$env:FOO = \"bar\"; echo \"<$env:FOO>\"\r", "<bar>");
+    t.send("Get-ChildItem\r", "here it is ls\r\n");
+    t.send("history | tail -n 3 | head -n 1 | cut -c8-16\r", "\n$env:FOO \r\n");
+    drop(t);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// The same for a perl that a script needs, whatever its input and output are.
 #[test]
 fn perl_is_asked_for() {

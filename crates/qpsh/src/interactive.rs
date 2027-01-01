@@ -73,6 +73,7 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
         let mut first = true;
         let colors = if sh.get("NO_COLOR").is_some_and(|v| !v.is_empty()) || sh.get("TERM").as_deref() == Some("dumb") { None } else { highlight::Colors::new(&sh.get("QPSH_HIGHLIGHT").unwrap_or_default()) };
         let programs = colors.as_ref().map(|_| highlight::Programs::of(&sh.get("PATH").unwrap_or_default()));
+        let mut heredocs = Vec::new();
         let complete = loop {
             let p = if first { prompt.clone() } else { expand_prompt(sh, &sh.get("PS2").unwrap_or_else(|| "> ".into())) };
             ed.colors = colors.clone().map(|c| {
@@ -98,7 +99,10 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
                     parser.interactive = true;
                     match parser.parse_program() {
                         Err(e) if e.incomplete => continue,
-                        _ => break Some(src),
+                        _ => {
+                            heredocs = parser.heredocs;
+                            break Some(src);
+                        }
                     }
                 }
                 Ok(ReadResult::Interrupted) => {
@@ -131,7 +135,7 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
         }
         if sh.opts.histexpand {
             let hist = global().history.lock().unwrap().clone();
-            match crate::shell::histexp::expand(&src, &hist, &mut last_subst) {
+            match crate::shell::histexp::expand(&src, &heredocs, &hist, &mut last_subst) {
                 Ok(Expanded::Unchanged) => {}
                 Ok(Expanded::Line { text, print_only }) => {
                     // bash shows the expanded command before running it.
@@ -150,6 +154,17 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
             }
         }
         add_history(ed, histfile.as_deref(), &src);
+        // (The history has it as it was typed. Another look for heredocs, which
+        // an event from it can have moved.)
+        if src.contains('\\') || src.contains("$env:") {
+            let mut parser = Parser::new(&src, 1);
+            let _ = parser.parse_program();
+            let spelled = |n: &str| sh.vars.keys().find(|k| k.eq_ignore_ascii_case(n)).cloned().unwrap_or(n.into());
+            let env = sh.is_set("env");
+            if let Some(s) = crate::typed::from_windows(&src, &parser.heredocs, &sh.cwd, spelled).filter(|_| !env) {
+                src = s;
+            }
+        }
         ed.before = osc.before_command(sh, &src);
         if let Some(ps0) = sh.get("PS0").filter(|s| !s.is_empty()) {
             ed.before.push_str(&expand_prompt(sh, &ps0));

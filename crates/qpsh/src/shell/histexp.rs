@@ -114,8 +114,9 @@ fn parse_subst(cur: &mut Cursor, d: char) -> (String, String) {
 
 /// Expand history references in `line`. `hist` is the history so far
 /// (oldest first), not including `line`. `last_subst` keeps the previous
-/// `s/old/new/` for `:&` and `^old^new`.
-pub fn expand(line: &str, hist: &[String], last_subst: &mut Option<(String, String)>) -> Result<Expanded, String> {
+/// `s/old/new/` for `:&` and `^old^new`. `heredocs`: where their texts are
+/// ([`super::parser::Parser::heredocs`]); a `!` in them is only a `!`.
+pub fn expand(line: &str, heredocs: &[(usize, usize)], hist: &[String], last_subst: &mut Option<(String, String)>) -> Result<Expanded, String> {
     let c: Vec<char> = line.chars().collect();
     if !c.contains(&'!') && c.first() != Some(&'^') {
         return Ok(Expanded::Unchanged);
@@ -137,7 +138,19 @@ pub fn expand(line: &str, hist: &[String], last_subst: &mut Option<(String, Stri
     let mut squote = false;
     let mut dquote = false;
     while i < c.len() {
+        if let Some(&(_, end)) = heredocs.iter().find(|(s, e)| (*s..*e).contains(&i)) {
+            out.extend(&c[i..end]);
+            i = end;
+            continue;
+        }
         let ch = c[i];
+        // A comment.
+        if ch == '#' && !squote && !dquote && (i == 0 || c[i - 1].is_whitespace() || ";&|(".contains(c[i - 1])) {
+            let end = c[i..].iter().position(|&x| x == '\n').map_or(c.len(), |n| i + n);
+            out.extend(&c[i..end]);
+            i = end;
+            continue;
+        }
         if ch == '\\' && !squote && i + 1 < c.len() {
             // A backslash protects the next character (`!` included) and
             // stays in the line for the parser to remove.
@@ -157,7 +170,10 @@ pub fn expand(line: &str, hist: &[String], last_subst: &mut Option<(String, Stri
             continue;
         }
         let next = c.get(i + 1).copied();
-        if next.is_none() || next.is_some_and(|n| n.is_whitespace() || n == '=' || n == '(' || (dquote && n == '"')) {
+        // $!, ${!name}, [!a-z]
+        let before = |s: &str| out.ends_with(s);
+        let other = before("$") || before("${") || before("[") && c[i..].iter().take_while(|x| !x.is_whitespace()).any(|&x| x == ']');
+        if other || next.is_none_or(|n| n.is_whitespace() || "=(;|)<>".contains(n) || (dquote && n == '"')) {
             out.push('!');
             i += 1;
             continue;
@@ -377,7 +393,7 @@ mod tests {
     fn x(line: &str, h: &[&str]) -> Result<String, String> {
         let h: Vec<String> = h.iter().map(|s| s.to_string()).collect();
         let mut ls = None;
-        match expand(line, &h, &mut ls)? {
+        match expand(line, &[], &h, &mut ls)? {
             Expanded::Unchanged => Ok(format!("={line}")),
             Expanded::Line { text, .. } => Ok(text),
         }
@@ -404,6 +420,17 @@ mod tests {
         assert!(x("!nope", &h).unwrap_err().contains("event not found"));
     }
 
+    /// As bash has it: nothing in a heredoc, all around it.
+    #[test]
+    fn not_in_heredocs() {
+        let src = "cat <<'PY' > !$; echo !!\nif !GetFileSizeEx(x): print('it''s', \"!!\")\nPY\ncat <<E; echo !!\n!a 'b\nE\necho !$";
+        let mut p = super::super::parser::Parser::new(src, 1);
+        p.parse_program().unwrap();
+        let hist = ["echo hi".to_string()];
+        let Expanded::Line { text, .. } = expand(src, &p.heredocs, &hist, &mut None).unwrap() else { panic!() };
+        assert_eq!(text, "cat <<'PY' > hi; echo echo hi\nif !GetFileSizeEx(x): print('it''s', \"!!\")\nPY\ncat <<E; echo echo hi\n!a 'b\nE\necho hi");
+    }
+
     #[test]
     fn quoting_and_literals() {
         let h = ["echo hi"];
@@ -413,6 +440,10 @@ mod tests {
         assert_eq!(x("echo \\! !!", &h).unwrap(), "echo \\! echo hi");
         assert_eq!(x("[ ! -f x ]", &h).unwrap(), "=[ ! -f x ]");
         assert_eq!(x("a!= b; x=!", &h).unwrap(), "=a!= b; x=!");
+        for l in ["echo ${!v} $!x a[!b]", "foo # !nothere", "ls !(a|b); echo !; echo", "awk '!x[$0]++' f"] {
+            assert_eq!(x(l, &h).unwrap(), format!("={l}"));
+        }
+        assert_eq!(x("echo a#!!", &h).unwrap(), "echo a#echo hi");
         assert_eq!(words("a|b && c 'd e'"), ["a", "|", "b", "&&", "c", "'d e'"]);
     }
 }

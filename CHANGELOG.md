@@ -9,6 +9,18 @@
   installed with `organic add -g`, or a project you allowed, wasn't known in your terminal, and
   the other way round. What is in the old place moves along by itself, both copies if there are two.
 
+**At the prompt**
+
+* A `!` in a heredoc is only a `!`, as in bash. `cat <<'PY'` with a Python script in it ended with
+  `event not found`, and the file it was for wasn't written. Nor is history looked for in comments, `${!name}`,
+  `$!x` and `[!a-z]`.
+* Paths without quotes as they are written elsewhere on Windows work at the prompt when their folder exists:
+  `cd C:\Users\me`, `.\configure`. So do `$env:NAME` and `$env:NAME = "x"`. Commands of PowerShell are still
+  not there, but the message says what they are called here. In scripts all of this is as in bash.
+* A second Ctrl-C ends MSBuild at once, which otherwise waits up to 5 seconds for its compilers.
+* `findstr`, `more`, `fc` and the other tools in Windows' System32 get `/tmp/x` and `/c/x` with backslashes: they took the
+  slashes for options. `wsl` gets such paths as they are.
+
 **The shell, closer to bash**
 
 * `local a=("${a[@]}" x)` starts from the array outside, instead of an empty one, and in

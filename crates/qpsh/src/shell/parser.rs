@@ -87,6 +87,8 @@ pub struct Parser {
     heredoc_nl: Option<usize>,
     /// Where parsing resumes after that newline (end of the last body).
     heredoc_resume: Option<usize>,
+    /// Where the texts of heredocs are, each with its last line.
+    pub heredocs: Vec<(usize, usize)>,
     /// Command substitutions around this place.
     comsubs: u32,
     /// (line, text), for the shell to show.
@@ -118,6 +120,7 @@ impl Parser {
             alias_next: None,
             heredoc_nl: None,
             heredoc_resume: None,
+            heredocs: Vec::new(),
             interactive: false,
             depth: 0,
         }
@@ -1641,6 +1644,7 @@ impl Parser {
             self.warnings.push((last, format!("here-document at line {} delimited by end-of-file (wanted `{delim}')", self.line)));
         }
         self.heredoc_resume = Some(i);
+        self.heredocs.push((start, i));
         let raw = if self.raw_words > 0 { Some(Arc::new(body.clone())) } else { None };
         if quoted {
             return Ok(Word { raw, parts: vec![WordPart::Quoted(body)] });
