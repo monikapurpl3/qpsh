@@ -3676,19 +3676,36 @@ impl Shell {
         let options = words.iter().skip(1).take_while(|w| w.as_plain().is_some_and(|p| p.starts_with(['-', '+']))).count() + 1;
         // (One array with nothing behind it that may use it: all at once.)
         let is_array = |w: &Word| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)));
-        let simple = words.iter().skip(options).skip_while(|w| !is_array(w)).skip(1).all(|w| w.as_plain().is_some());
         let quick = options == 1 && assigns.is_empty() && redirs.is_empty() && self.only_local(&words[0]);
-        if quick && words.len() == 2 && self.local_array(&words[1])? {
-            return Ok(0);
+        if quick {
+            // (The command's own status is of the names that are no arrays.)
+            let (mut st, mut argv) = (0, vec![words[0].as_plain().unwrap_or_default()]);
+            for w in &words[1..] {
+                if !is_array(w) {
+                    argv.extend(self.expand_words(std::slice::from_ref(w))?);
+                } else if !self.local_array(w)? {
+                    st = st.max(self.decl_arrays(assigns, &[words[0].clone(), w.clone()], redirs, line)?);
+                }
+            }
+            if argv.len() > 1 {
+                st = st.max(super::builtins::declare_impl(self, &argv, true)?);
+                self.last_arg = argv.pop().unwrap_or_default();
+            }
+            return Ok(st);
         }
+        self.decl_arrays(assigns, words, redirs, line)
+    }
+
+    /// The same with all that `declare` can do.
+    fn decl_arrays(&mut self, assigns: &[Assign], words: &[Word], redirs: &[Redir], line: u32) -> R {
+        let options = words.iter().skip(1).take_while(|w| w.as_plain().is_some_and(|p| p.starts_with(['-', '+']))).count() + 1;
+        let is_array = |w: &Word| w.parts.iter().any(|p| matches!(p, WordPart::ArrayLit(_)));
+        let simple = words.iter().skip(options).skip_while(|w| !is_array(w)).skip(1).all(|w| w.as_plain().is_some());
         if words.len() > options + 1 && redirs.is_empty() && !simple {
             let (options, names) = words.split_at(options);
             let (mut st, mut others) = (0, options.to_vec());
             for w in names {
                 if is_array(w) {
-                    if quick && self.local_array(w)? {
-                        continue;
-                    }
                     let one: Vec<Word> = options.iter().chain([w]).cloned().collect();
                     st = st.max(self.run_simple(assigns, &one, redirs, line)?);
                 } else {

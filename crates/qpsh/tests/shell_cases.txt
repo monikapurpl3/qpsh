@@ -4722,6 +4722,10 @@ m() { local a=($(echo one two; exit 3)); echo "$? ${#a[@]}"; local y=$(exit 4); 
 n() { local n=(1 2); n2; echo "${n[*]}"; }; n2() { n+=(3); }; n
 set -a; o() { local z=(1); local w=1; declare -p z w; }; o; set +a
 p() { local a=(${nope[@]} $nope); declare -p a; }; p
+q() { local a=$1 b c=(1 2 "$1") d=${c[1]-none} e=("${c[@]}"); declare -p a b c d e; }; q 'x y'
+s() { local a=(1) $2 b=$1; declare -p a b; }; s 1 2>&1 | sed 's/.*: local/local/'; s 1 zz
+t() { local 1x=(1) a=(2) 2>/dev/null; echo "t $?"; declare -p a; }; t
+u() { local a=(1) 2y=3 b=4 2>/dev/null; echo "u $?"; declare -p a b; }; u
 --- expect
 declare -a a=([0]="o" [1]="p" [2]="q" [3]="x")
 declare -a a=([0]="z")
@@ -4748,4 +4752,15 @@ after 0
 declare -a z=([0]="1")
 declare -x w="1"
 declare -a a=()
-[exit 0]
+declare -- a="x y"
+declare -- b
+declare -a c=([0]="1" [1]="2" [2]="x y")
+declare -- d="2"
+declare -a e=([0]="1" [1]="2" [2]="x y")
+declare -a a=([0]="1")
+declare -- b="1"
+declare -a a=([0]="1")
+declare -- b="1"
+case.sh: line 16: syntax error near unexpected token `('
+case.sh: line 16: `t() { local 1x=(1) a=(2) 2>/dev/null; echo "t $?"; declare -p a; }; t'
+[exit 2]

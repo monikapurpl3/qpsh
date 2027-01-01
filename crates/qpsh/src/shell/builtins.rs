@@ -1540,7 +1540,7 @@ fn b_declare(sh: &mut Shell, argv: &[String]) -> R {
     declare_impl(sh, argv, local)
 }
 
-fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
+pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
     let (mut arr, mut assoc, mut int, mut ro, mut exp, mut lower, mut upper, mut print, mut funcs, mut fnames) =
         (false, false, false, false, false, false, false, false, false, false);
     let mut unexp = false;
