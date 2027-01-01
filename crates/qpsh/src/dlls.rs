@@ -84,6 +84,12 @@ pub fn is_cygwin(program: &Path) -> bool {
     is
 }
 
+/// Was it built with Microsoft's compiler (and its C runtime as a DLL)?
+pub fn is_msvc(program: &Path) -> bool {
+    let runtime = |n: &(String, Vec<String>)| n.0.to_ascii_lowercase().starts_with("vcruntime");
+    std::fs::read(program).ok().and_then(|f| image(&f)).is_some_and(|i| i.needs.iter().any(runtime))
+}
+
 /// What keeps `program` from starting with these folders on PATH: a DLL
 /// that isn't there, or one that lacks a function, and who needs it.
 pub fn problem(program: &Path, path: &[String]) -> Option<String> {
