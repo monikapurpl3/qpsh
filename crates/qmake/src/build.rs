@@ -210,6 +210,8 @@ fn run_job(host: &dyn MakeHost, job: Job) -> JobResult {
             s.push_str(&if job.colors { crate::paint::command(&text) } else { text.clone() });
             s.push('\n');
             emit(host, &mut out, s.as_bytes(), job.sync);
+        } else if !text.trim().is_empty() && !job.nothing(&text) {
+            host.log(format!("{text}\n").as_bytes());
         }
         if job.dry && !force {
             continue;

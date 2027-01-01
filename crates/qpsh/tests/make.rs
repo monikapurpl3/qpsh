@@ -175,3 +175,42 @@ fn make_cases() {
     }
     assert!(failed.is_empty(), "{} make cases failed: {}", failed.len(), failed.join(" "));
 }
+
+/// `make --log`: the screen shows what it always does, and the file has that,
+/// the commands that don't show, and how it ended.
+#[test]
+fn writes_a_log() {
+    let dir = std::env::temp_dir().join(format!("qpsh-make-log-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("Makefile"), "all:\n\t@echo one; echo two >&2\n\techo three\n\t@printf '\\033[31mred\\033[0m\\n'\n\t@env -u MAKELEVEL $(MAKE) -C sub --no-print-directory\nbad:\n\t@exit 3\n").unwrap();
+    std::fs::write(dir.join("sub/Makefile"), "x:\n\t@echo inside\n").unwrap();
+    let run = |args: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", &format!("make {args} 2>&1")]).current_dir(&dir).env_remove("MAKEFLAGS").env_remove("MAKELEVEL").env("QMAKE_PROGRESS", "0").output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).replace('\r', ""), o.status.code())
+    };
+    let log = |name: &str| {
+        let t = std::fs::read_to_string(dir.join(name)).unwrap();
+        let mut lines: Vec<String> = t.lines().map(str::to_string).collect();
+        let last = lines.pop().unwrap();
+        assert!(lines[1].starts_with("# in ") && last.ends_with(" s"), "{t}");
+        (lines[0].clone(), lines[2..].join("\n"), last.split(" after").next().unwrap().to_string())
+    };
+    let (plain, _) = run("");
+    assert_eq!(plain, "one\ntwo\necho three\nthree\n\x1b[31mred\x1b[0m\ninside\n");
+    assert_eq!(run("--log"), (plain.clone(), Some(0)));
+    let (head, text, end) = log("make.log");
+    assert_eq!((head.as_str(), end.as_str()), ("# make --log", "# make ended with status 0"));
+    // (A command that doesn't show is there before what it writes.)
+    let want = ["echo one; echo two >&2", "one", "two", "echo three", "three", "red", "echo inside", "inside"];
+    let mut rest = text.lines();
+    for w in want {
+        assert!(rest.any(|l| l == w), "{w} is missing or out of order in:\n{text}");
+    }
+    // The next one starts the file again.
+    assert_eq!(run("--log=other.txt bad").1, Some(2));
+    assert_eq!(run("--log=other.txt bad").1, Some(2));
+    let (_, text, end) = log("other.txt");
+    assert_eq!((text.as_str(), end.as_str()), ("exit 3\nmake: *** [Makefile:7: bad] Error 3", "# make ended with status 2"));
+    assert_eq!(run("--log=no/such/folder").1, Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

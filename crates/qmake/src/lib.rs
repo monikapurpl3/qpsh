@@ -49,6 +49,14 @@ pub trait MakeHost: Send + Sync {
     /// Write to make's stdout / stderr (thread-safe, unbuffered).
     fn write_out(&self, data: &[u8]);
     fn write_err(&self, data: &[u8]);
+    /// `--log`: write all that comes from now on to this file as well. Without
+    /// `all` only what [`MakeHost::log`] gets: make runs inside another one,
+    /// which has the rest already.
+    fn start_log(&self, _file: &Path, _all: bool) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    /// Something for that file alone.
+    fn log(&self, _data: &[u8]) {}
     /// Running with administrator rights?
     fn is_admin(&self) -> bool {
         false
@@ -74,6 +82,9 @@ impl MakeHost for Painted {
     }
     fn is_admin(&self) -> bool {
         self.0.is_admin()
+    }
+    fn log(&self, data: &[u8]) {
+        self.0.log(data);
     }
 }
 
@@ -119,6 +130,9 @@ impl MakeHost for Announced {
     }
     fn is_admin(&self) -> bool {
         self.host.is_admin()
+    }
+    fn log(&self, data: &[u8]) {
+        self.host.log(data);
     }
 }
 
@@ -280,6 +294,7 @@ struct Cli {
     progress: Option<bool>,
     version: bool,
     help: bool,
+    log: Option<String>,
 }
 
 fn help_text(prog: &str) -> String {
@@ -308,6 +323,8 @@ Options:\n\
   -W FILE, --what-if=FILE     Consider FILE to be infinitely new.\n\
   --warn-undefined-variables  Warn when an undefined variable is referenced.\n\
   (NO_COLOR or QMAKE_COLOR=0: without colours)\n\
+  --log[=FILE]                Write everything to FILE (make.log) as well, with the\n\
+                              commands that don't show (@, -s) and the result.\n\
   --progress / --no-progress  [n/total] counters and summary (default: on a terminal;\n\
                               QMAKE_PROGRESS=0/1 in the environment also works).\n\
 \n\
@@ -335,7 +352,7 @@ fn full_option(name: &str) -> Result<&str, String> {
 }
 
 fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<Cli, String> {
-    let mut cli = Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false };
+    let mut cli = Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false, log: None };
     let mut i = 0;
     let mut only_assigns = false;
     let need = |i: &mut usize, opt: &str| -> Result<String, String> {
@@ -408,6 +425,8 @@ fn parse_cli(args: &[String], opts: &mut Opts, from_makeflags: bool) -> Result<C
                 "load-average" | "max-load" | "shuffle" | "no-shuffle" => {}
                 "version" => cli.version = true,
                 "help" => cli.help = true,
+                // (Only ours.)
+                "log" if !from_makeflags => cli.log = Some(val.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| "make.log".into())),
                 "progress" => cli.progress = Some(true),
                 "no-progress" => cli.progress = Some(false),
                 _ => {
@@ -693,7 +712,7 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     let mf_words = getenv("MAKEFLAGS").map(|s| split_makeflags(&s)).unwrap_or_default();
     let mf = match parse_cli(&mf_words, &mut opts, true) {
         Ok(c) => c,
-        Err(_) => Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false },
+        Err(_) => Cli { makefiles: vec![], dirs: vec![], jobs: None, jobserver_auth: None, goals: vec![], assigns: vec![], evals: vec![], progress: None, version: false, help: false, log: None },
     };
     let mut cli = match parse_cli(&args[1.min(args.len())..], &mut opts, false) {
         Ok(c) => c,
@@ -706,6 +725,20 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     if cli.help {
         host.write_out(help_text(&prog).as_bytes());
         return 0;
+    }
+    // --log; QMAKE_LOG says that this make runs inside one that has a log.
+    let outer = getenv("QMAKE_LOG").filter(|v| !v.is_empty());
+    let started = std::time::Instant::now();
+    let logging = outer.is_none() && cli.log.is_some();
+    if let Some(f) = outer.as_ref().or(cli.log.as_ref()) {
+        let file = qcore::resolve(ctx.cwd, f);
+        if let Err(e) = host.start_log(&file, logging) {
+            say_err(&format!("{}: {}", qcore::display_path(&file), qcore::strerror(&e)));
+            return 2;
+        }
+        if logging {
+            host.log(format!("# {} {}\n# in {}\n", prog, args[1.min(args.len())..].join(" "), qcore::display_path(ctx.cwd)).as_bytes());
+        }
     }
     // `-f -`: like GNU make, copy standard input to a temporary makefile
     // (its name shows in messages and MAKEFILE_LIST), removed at the end.
@@ -785,6 +818,9 @@ pub fn main(args: &[String], ctx: &mut qcore::Ctx, host: Arc<dyn MakeHost>, cfg:
     let st = run(&e);
     if entering.done.load(Ordering::Acquire) {
         host.write_out(dir_msg("Leaving").as_bytes());
+    }
+    if logging {
+        host.log(format!("# {prog} ended with status {st} after {:.1} s\n", started.elapsed().as_secs_f64()).as_bytes());
     }
     st
 }

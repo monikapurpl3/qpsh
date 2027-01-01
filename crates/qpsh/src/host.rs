@@ -419,8 +419,96 @@ pub(crate) fn apply_shellflags(sh: &mut Shell, flags: &str) {
 
 pub struct QMakeHost {
     fds: FdTable,
+    log: std::sync::OnceLock<Arc<MakeLog>>,
     /// Worker processes for QMAKE_ISOLATE=1.
     workers: crate::makeworker::PoolUse,
+}
+
+/// The file of `make --log`.
+struct MakeLog {
+    file: Mutex<std::fs::File>,
+    path: std::path::PathBuf,
+    /// Everything; else only the commands that don't show.
+    all: bool,
+}
+
+impl MakeLog {
+    fn write(&self, data: &[u8]) {
+        let _ = self.file.lock().unwrap_or_else(|e| e.into_inner()).write_all(&without_colors(data));
+    }
+}
+
+/// Text without the sequences that colour it (`ESC [ 1 m`) or set a title.
+fn without_colors(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !data.contains(&0x1b) {
+        return data.into();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] != 0x1b {
+            out.push(data[i]);
+            i += 1;
+            continue;
+        }
+        let rest = &data[i + 1..];
+        i += 1 + match rest.first() {
+            Some(b'[') => rest.iter().skip(1).position(|c| (0x40..0x7f).contains(c)).map_or(rest.len(), |n| n + 2),
+            Some(b']') => rest.iter().position(|&c| c == 7 || c == 0x1b).map_or(rest.len(), |n| n + if rest[n] == 7 { 1 } else { 2 }),
+            Some(_) => 1,
+            None => 0,
+        };
+    }
+    out.into()
+}
+
+/// A recipe's output on its way to where it goes and to the log: what it
+/// writes to comes here, and a thread passes it on.
+struct Tee(Vec<(std::thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicU64>)>);
+
+impl Tee {
+    fn start(fds: &mut FdTable, log: &Arc<MakeLog>) -> Tee {
+        let (out, err) = (fds.get(1).cloned(), fds.get(2).cloned());
+        let one = matches!((&out, &err), (Some(a), Some(b)) if a.same(b));
+        let mut threads = Vec::new();
+        for (n, to) in [(1, out), (2, err)] {
+            if n == 2 && one {
+                let first = fds.get(1).cloned();
+                fds.set(2, first);
+                break;
+            }
+            let (Some(to), Ok((r, w))) = (to, sys::pipe(1 << 16)) else { continue };
+            fds.set(n, Some(Fd::from_handle(w)));
+            let (log, seen) = (log.clone(), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            let count = seen.clone();
+            let h = std::thread::spawn(move || {
+                let mut r = std::fs::File::from(r);
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = std::io::Read::read(&mut r, &mut buf) {
+                    let _ = FdWriter::new(Some(&to)).write_all(&buf[..n]);
+                    log.write(&buf[..n]);
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            threads.push((h, seen));
+        }
+        Tee(threads)
+    }
+
+    /// Wait for the rest of it. What a recipe left running in the background may
+    /// still have the other end: that isn't waited for.
+    fn finish(self) {
+        for (h, seen) in self.0 {
+            let end = std::os::windows::io::AsHandle::as_handle(&h).try_clone_to_owned().ok();
+            let (mut last, mut quiet) = (0, 0);
+            while !h.is_finished() && quiet < 50 {
+                sys::wait_end(end.as_slice(), 5, false);
+                let now = seen.load(std::sync::atomic::Ordering::Relaxed);
+                quiet = if now == last { quiet + 1 } else { 0 };
+                last = now;
+            }
+        }
+    }
 }
 
 impl QMakeHost {
@@ -482,7 +570,29 @@ impl qmake::MakeHost for QMakeHost {
         crate::doas::is_elevated()
     }
 
+    fn start_log(&self, file: &Path, all: bool) -> std::io::Result<()> {
+        if all {
+            std::fs::File::create(file)?;
+        }
+        // (Opened for appending: makes inside this one write to it too.)
+        let f = std::fs::OpenOptions::new().append(true).create(true).open(file)?;
+        let _ = self.log.set(Arc::new(MakeLog { file: Mutex::new(f), path: file.to_path_buf(), all }));
+        Ok(())
+    }
+
+    fn log(&self, data: &[u8]) {
+        if let Some(l) = self.log.get() {
+            l.write(data);
+        }
+    }
+
     fn run(&self, req: qmake::RunRequest<'_>) -> i32 {
+        // (A make in the recipe has to know of the log.)
+        let with_log = self.log.get().map(|l| req.env.iter().cloned().chain([("QMAKE_LOG".to_string(), qcore::display_path(&l.path))]).collect::<Vec<_>>());
+        let req = match &with_log {
+            Some(env) => qmake::RunRequest { env, ..req },
+            None => req,
+        };
         match req.capture {
             Some(cap) => {
                 let buf = Arc::new(Mutex::new(Vec::new()));
@@ -495,10 +605,15 @@ impl qmake::MakeHost for QMakeHost {
             }
             None => {
                 let mut fds = self.fds.clone();
+                let tee = self.log.get().filter(|l| l.all).map(|l| Tee::start(&mut fds, l));
                 if let Some(first) = req.first.filter(|f| !f.lock().unwrap().is_empty()) {
                     fds.announce(first);
                 }
-                self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, fds)
+                let st = self.run_in(req.script, req.cwd, req.env, req.shell, req.shellflags, fds);
+                if let Some(t) = tee {
+                    t.finish();
+                }
+                st
             }
         }
     }
@@ -517,10 +632,16 @@ impl qmake::MakeHost for QMakeHost {
 
     fn write_out(&self, data: &[u8]) {
         let _ = FdWriter::new(self.fds.get(1)).write_all(data);
+        if let Some(l) = self.log.get().filter(|l| l.all) {
+            l.write(data);
+        }
     }
 
     fn write_err(&self, data: &[u8]) {
         let _ = FdWriter::new(self.fds.get(2)).write_all(data);
+        if let Some(l) = self.log.get().filter(|l| l.all) {
+            l.write(data);
+        }
     }
 }
 
@@ -564,7 +685,7 @@ pub fn run_make(sh: &mut Shell, argv: &[String]) -> i32 {
 }
 
 fn run_make_in(sh: &mut Shell, argv: &[String]) -> i32 {
-    let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone(), workers: crate::makeworker::PoolUse::new() });
+    let host: Arc<dyn qmake::MakeHost> = Arc::new(QMakeHost { fds: sh.fds.clone(), log: Default::default(), workers: crate::makeworker::PoolUse::new() });
     let cfg = make_config(sh);
     with_ctx(sh, "make", argv, |a, ctx| qmake::main(a, ctx, host.clone(), &cfg))
 }
