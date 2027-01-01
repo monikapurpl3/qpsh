@@ -263,6 +263,8 @@ pub struct RunOpts {
     pub signal: u32,
     /// Send SIGKILL this long after `signal`.
     pub kill_after: Option<std::time::Duration>,
+    /// When time is up, leave alone what the command has started (`--foreground`).
+    pub only_it: bool,
     /// Set by `run`: the last signal sent because time was up, else 0.
     pub sent: std::cell::Cell<u32>,
 }

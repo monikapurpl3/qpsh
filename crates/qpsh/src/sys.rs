@@ -988,13 +988,15 @@ pub struct Child {
     pub end: Option<OwnedHandle>,
     /// The job it runs in, for a program that may `exec` (SpawnReq::execs).
     pub job: Option<OwnedHandle>,
+    /// It has a process group of its own (SpawnReq::new_group).
+    pub group: bool,
     /// What it became by that, known once it has ended.
     pub next: std::sync::OnceLock<Option<Box<Child>>>,
 }
 
 impl Child {
     pub fn new(handle: OwnedHandle, pid: u32) -> Child {
-        Child { handle, pid, end: None, job: None, next: std::sync::OnceLock::new() }
+        Child { handle, pid, end: None, job: None, group: false, next: std::sync::OnceLock::new() }
     }
 
     /// `exec` in a Windows program (Perl's, from the C library) starts the
@@ -1181,14 +1183,39 @@ impl Child {
         }
     }
 
-    /// Send a signal: SIGINT and SIGQUIT are the console's Ctrl-Break,
-    /// which programs can handle and which reaches the ones started in
-    /// their own group (background jobs); others end the program.
+    /// Send a signal: SIGINT and SIGQUIT are the console's Ctrl-Break, which programs can
+    /// handle, for one with a group of its own (background jobs). For others it would
+    /// reach all that have this console, us too. Everything else ends the program.
     pub fn signal(&self, n: u32) {
         const CTRL_BREAK_EVENT: u32 = 1;
-        if !matches!(n, 2 | 3) || unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) } == 0 {
+        if !matches!(n, 2 | 3) || !self.group || unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) } == 0 {
             self.terminate(n);
         }
+    }
+}
+
+/// The programs that a command with a time limit starts, and what they start, also when
+/// the one in between has ended: a job object. (See [`qcore::signals::Group`].)
+pub struct Programs(OwnedHandle);
+
+// SAFETY: a handle, used for calls that any thread may make.
+unsafe impl Send for Programs {}
+// SAFETY: as above.
+unsafe impl Sync for Programs {}
+
+impl Programs {
+    pub fn new() -> Option<Programs> {
+        new_job().map(Programs)
+    }
+
+    /// End them all, as signal `n` would.
+    pub fn end(&self, n: u32) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(job: HANDLE, code: u32) -> BOOL;
+        }
+        // SAFETY: a job of ours.
+        unsafe { TerminateJobObject(raw(&self.0), 128 + n) };
     }
 }
 
@@ -1316,8 +1343,8 @@ pub struct SpawnReq<'a> {
     pub execs: bool,
 }
 
-/// A job for a program that may `exec`. Programs in it can leave it.
-fn exec_job() -> Option<OwnedHandle> {
+/// A job object. Programs in it can leave it.
+fn new_job() -> Option<OwnedHandle> {
     const EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const LIMIT_BREAKAWAY_OK: u64 = 0x800;
     // JOBOBJECT_EXTENDED_LIMIT_INFORMATION; LimitFlags is at offset 16.
@@ -1385,12 +1412,17 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
     {
         return Err(last_err());
     }
-    let job = if req.execs { exec_job() } else { None };
-    let jobs = job.as_ref().map(raw);
-    if let Some(j) = &jobs {
+    let job = if req.execs { new_job() } else { None };
+    // Those of `timeout` around it, the outermost first.
+    let group = qcore::signals::group();
+    let around = std::iter::successors(group.as_deref(), |g| g.outer.as_deref());
+    let mut jobs: Vec<HANDLE> = around.filter_map(|g| g.programs.downcast_ref::<Programs>()).map(|p| raw(&p.0)).collect();
+    jobs.reverse();
+    jobs.extend(job.as_ref().map(raw));
+    if !jobs.is_empty() {
         const JOB_LIST: usize = 0x0002_000D;
         // SAFETY: `jobs` outlives the list.
-        unsafe { UpdateProcThreadAttribute(attrs, 0, JOB_LIST, (j as *const HANDLE).cast(), std::mem::size_of::<HANDLE>(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        unsafe { UpdateProcThreadAttribute(attrs, 0, JOB_LIST, jobs.as_ptr().cast(), std::mem::size_of_val(&jobs[..]), std::ptr::null_mut(), std::ptr::null_mut()) };
     }
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -1431,7 +1463,7 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
         return Err(e);
     }
     unsafe { CloseHandle(pi.hThread) };
-    Ok(Child { job, ..Child::new(unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pi.dwProcessId) })
+    Ok(Child { job, group: req.new_group, ..Child::new(unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) }, pi.dwProcessId) })
 }
 
 /// Build a UTF-16 environment block from (key, value) pairs.

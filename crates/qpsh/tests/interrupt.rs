@@ -113,3 +113,26 @@ fn interrupt_cases() {
     unsafe { AttachConsole(u32::MAX) };
     assert_eq!(bad, 0, "{bad} cases differ");
 }
+
+/// `timeout` ends all that its command has started, as GNU's does: in the background, by a
+/// process that is gone by then, in this process or in others.
+#[test]
+fn timeout_ends_them_all() {
+    let d = std::env::temp_dir().join(format!("qpsh-timeout-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let script = r#"
+export loop='while :; do echo x; sleep 0.05; done'
+timeout 0.7 "$BASH" -c '"$BASH" -c "$loop" >>a & ("$BASH" -c "$loop" >>b &); eval "$loop" >>c & wait'; echo $?
+timeout 0.7 sh -c '"$BASH" -c "$loop" >>d & eval "$loop" >>e & "$BASH" -c "$loop" >>f'; echo $?
+timeout 5 timeout 0.7 sh -c '"$BASH" -c "$loop" >>g & eval "$loop" >>h'; echo $?
+timeout -s INT 0.3 "$BASH" -c 'sleep 9'; echo $?
+timeout -s INT 0.3 sh -c '"$BASH" -c "sleep 9"'; echo $?
+sleep 0.2; before=$(wc -c ?); sleep 0.5; [ "$before" = "$(wc -c ?)" ] && echo quiet
+set -- $(wc -c < a) $(wc -c < b) $(wc -c < c) $(wc -c < d) $(wc -c < e) $(wc -c < f) $(wc -c < g) $(wc -c < h)
+for n; do [ "$n" -gt 2 ] && printf 'ran '; done; echo
+"#;
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", script]).current_dir(&d).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    assert_eq!(out, format!("{}quiet\n{}\n", "124\n".repeat(5), "ran ".repeat(8)));
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -561,8 +561,35 @@ pub fn kill(args: &[String], ctx: &mut Ctx) -> i32 {
     status
 }
 
+/// Letters of `ps` that are written together (`-eo pid,args`, `axo pid`, `-fp 1`) without
+/// the last one, which has a value: that gets a word of its own.
+fn ps_words(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut value = false;
+    for (n, a) in args.iter().enumerate() {
+        let letters = a.strip_prefix('-').unwrap_or(a);
+        let at = letters.find(['o', 'p', 'C']).filter(|k| letters[..*k].bytes().all(|c| c.is_ascii_alphabetic()));
+        match at {
+            _ if n == 0 || value || letters.starts_with('-') => value = false,
+            Some(k) => {
+                if k > 0 {
+                    out.push(a[..a.len() - letters.len() + k].to_string());
+                }
+                out.push(format!("-{}", &letters[k..]));
+                value = letters.len() == k + 1;
+                continue;
+            }
+            None => {}
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
 /// `ps [-e|-A|aux] [-f] [-p PID[,PID]] [-o FIELDS] [--no-headers]`
 pub fn ps(args: &[String], ctx: &mut Ctx) -> i32 {
+    let args = &ps_words(args);
+    let mut all = false;
     let mut full = false;
     let mut bsd = false;
     let mut headers = true;
@@ -625,7 +652,8 @@ pub fn ps(args: &[String], ctx: &mut Ctx) -> i32 {
             _ if a.starts_with('-') => {
                 for c in a[1..].chars() {
                     match c {
-                        'e' | 'A' | 'a' | 'x' | 'N' => {}
+                        'e' | 'A' => all = true,
+                        'a' | 'x' | 'N' => {}
                         'f' | 'l' | 'F' => full = true,
                         'w' | 'H' | 'j' | 'L' | 'T' | 'M' | 'y' => {}
                         _ => {
@@ -650,6 +678,11 @@ pub fn ps(args: &[String], ctx: &mut Ctx) -> i32 {
             }
         }
         i += 1;
+    }
+    if all {
+        // (Every process, and these too.)
+        pids.clear();
+        names.clear();
     }
     if fields.is_empty() {
         let f: &[&str] = if bsd {
@@ -918,7 +951,7 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
         lo("verbose", HasArg::No, 'v'),
     ];
     let mut g = Getopt::new(args, "+k:s:pfv", L);
-    let (mut preserve, mut verbose) = (false, false);
+    let (mut preserve, mut verbose, mut only_it) = (false, false, false);
     let mut sig = 15;
     let mut kill_after = None;
     while let Some(r) = g.next() {
@@ -939,7 +972,8 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
             }
             Ok(('p', _)) => preserve = true,
             Ok(('v', _)) => verbose = true,
-            Ok((HELP, _)) => return common::help(ctx.stdout, "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\nStart COMMAND, and kill it if still running after DURATION.\n\n      --preserve-status  exit with the same status as COMMAND, even when the command times out\n      --foreground       (accepted for compatibility)\n  -k, --kill-after=DURATION  also send KILL if COMMAND is still running\n                           this long after the initial signal was sent\n  -s, --signal=SIGNAL    the signal to send on timeout (default TERM)\n  -v, --verbose          diagnose to stderr any signal sent upon timeout\n\nIf the command times out, and --preserve-status is not set, then exit with status 124,\nor 137 if it was sent KILL.\n"),
+            Ok(('f', _)) => only_it = true,
+            Ok((HELP, _)) => return common::help(ctx.stdout, "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\nStart COMMAND, and kill it if still running after DURATION.\n\n      --preserve-status  exit with the same status as COMMAND, even when the command times out\n      --foreground       don't end what COMMAND has started, only COMMAND\n  -k, --kill-after=DURATION  also send KILL if COMMAND is still running\n                           this long after the initial signal was sent\n  -s, --signal=SIGNAL    the signal to send on timeout (default TERM)\n  -v, --verbose          diagnose to stderr any signal sent upon timeout\n\nIf the command times out, and --preserve-status is not set, then exit with status 124,\nor 137 if it was sent KILL.\n"),
             Ok((VERSION_OPT, _)) => return common::version(ctx.stdout, "timeout"),
             Ok(_) => {}
             Err(e) => {
@@ -959,7 +993,7 @@ pub fn timeout(args: &[String], ctx: &mut Ctx) -> i32 {
         return 125;
     };
     let _ = ctx.stdout.flush();
-    let opts = qcore::RunOpts { timeout: if secs == 0.0 { None } else { to_duration(secs) }, signal: sig as u32, kill_after, ..Default::default() };
+    let opts = qcore::RunOpts { timeout: if secs == 0.0 { None } else { to_duration(secs) }, signal: sig as u32, kill_after, only_it, ..Default::default() };
     let st = ctx.host.run(&ops[1..], &opts);
     let sent = opts.sent.get() as i32;
     if sent == 0 {
@@ -1263,6 +1297,21 @@ pub fn printenv(args: &[String], ctx: &mut Ctx) -> i32 {
 mod tests {
     use super::*;
     use crate::common::testing::{RecHost, run, run_full};
+
+    #[test]
+    fn ps_options_together() {
+        let words = |a: &[&str]| ps_words(&std::iter::once("ps").chain(a.iter().copied()).map(str::to_string).collect::<Vec<_>>())[1..].join(" ");
+        assert_eq!(words(&["-eo", "pid=,args="]), "-e -o pid=,args=");
+        assert_eq!(words(&["-eopid="]), "-e -opid=");
+        assert_eq!(words(&["axo", "comm"]), "ax -o comm");
+        assert_eq!(words(&["-fp", "12", "-C", "cmd"]), "-f -p 12 -C cmd");
+        assert_eq!(words(&["-ef"]), "-ef");
+        assert_eq!(words(&["aux", "--no-headers", "--pid=3"]), "aux --no-headers --pid=3");
+        let me = std::process::id().to_string();
+        assert_eq!(run(ps, &["ps", "-o", "pid=", "-p", &me], b"").1.trim(), me);
+        let all = run(ps, &["ps", "-eo", "pid,args"], b"");
+        assert!(all.0 == 0 && all.1.lines().count() > 5, "{}", all.1);
+    }
 
     #[test]
     fn info_applets() {

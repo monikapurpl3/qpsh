@@ -32,11 +32,18 @@
 * So they do next to Strawberry Perl, whose `pkg-config.bat` Meson refuses.
 * `organic tree` shows what each of the project's packages needs. `organic report` writes it to a file with sources, checksums and
   licences: as a page with a drawing, as an SBOM (CycloneDX or SPDX), as JSON, or as a graph for Graphviz or Mermaid.
+  Licences of libraries that organic builds itself are noted when it builds them.
 * `pkg-config` writes the path of a library with `/`: CMake stopped at the `\U` of `C:\Users`.
 
 * [40 projects](https://github.com/monikapurpl3/qpsh/wiki/Projects) are built after every change, ten more than before: cairo,
   harfbuzz, libarchive, libgit2, libsndfile, and five programs with many libraries: KeePassXC, mpv, OpenTTD,
   qBittorrent and Tenacity, the last with Steinberg's ASIO.
+
+**Commands**
+
+* When time is up, `timeout` ends everything that its command has started, as GNU's does: programs in the background
+  and those whose parent is gone went on before. `timeout -s INT` no longer ends the script that it is in.
+* `ps` takes options written together: `ps -eo pid,args`, `ps axo comm`.
 
 **Programs that can't start**
 

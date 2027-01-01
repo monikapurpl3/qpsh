@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub const INT: u32 = 2;
 pub const KILL: u32 = 9;
@@ -57,6 +57,45 @@ pub struct View {
     /// Set when a shell this thread runs should stop its command: one flag
     /// for each, the innermost last.
     wake: Vec<Arc<AtomicBool>>,
+    group: Option<Arc<Group>>,
+}
+
+/// All that a command with a time limit starts, which ends with it when time is up.
+pub struct Group {
+    /// Background jobs in this process.
+    jobs: Mutex<Vec<Weak<Signal>>>,
+    /// Programs: the shell's own way to hold them.
+    pub programs: Box<dyn std::any::Any + Send + Sync>,
+    pub outer: Option<Arc<Group>>,
+}
+
+impl Group {
+    pub fn new(programs: Box<dyn std::any::Any + Send + Sync>) -> Arc<Group> {
+        Arc::new(Group { jobs: Mutex::new(Vec::new()), programs, outer: group() })
+    }
+
+    fn add(&self, job: &Arc<Signal>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|j| j.strong_count() > 0);
+        jobs.push(Arc::downgrade(job));
+        drop(jobs);
+        if let Some(o) = &self.outer {
+            o.add(job);
+        }
+    }
+
+    /// Send the jobs a signal.
+    pub fn raise(&self, n: u32) {
+        let jobs: Vec<_> = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+        for j in jobs {
+            j.raise(n);
+        }
+    }
+}
+
+/// The group that this thread works in, if it has a time limit.
+pub fn group() -> Option<Arc<Group>> {
+    GROUP.with(|g| g.borrow().clone())
 }
 
 /// The plain part of a thread's view, looked at before every command.
@@ -77,6 +116,7 @@ thread_local! {
     static NOW: Now = const { Now { seen: Cell::new(UNSET), killable: Cell::new(false), ignore: Cell::new(false), off: Cell::new(false), job_seen: Cell::new(0) } };
     static JOB: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
     static WAKE: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
+    static GROUP: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
 }
 
 impl Now {
@@ -207,6 +247,7 @@ pub fn view() -> View {
         job: JOB.with(|j| j.borrow().clone()),
         job_seen: n.job_seen.get(),
         wake: WAKE.with(|w| w.borrow().clone()),
+        group: group(),
     })
 }
 
@@ -219,6 +260,7 @@ pub fn set_view(v: View) {
     });
     JOB.with(|j| *j.borrow_mut() = v.job);
     WAKE.with(|w| *w.borrow_mut() = v.wake);
+    GROUP.with(|g| *g.borrow_mut() = v.group);
     set_killable();
 }
 
@@ -227,6 +269,9 @@ impl View {
     /// control it is a process group of its own, which Ctrl-C at the
     /// console doesn't reach; without, it ignores SIGINT (bash).
     pub fn background(self, job: Arc<Signal>, job_control: bool) -> View {
+        if let Some(g) = &self.group {
+            g.add(&job);
+        }
         View { ignore_int: self.ignore_int || !job_control, console_off: self.console_off || job_control, job: Some(job), job_seen: 0, wake: Vec::new(), ..self }
     }
     /// The view of a process substitution: Ctrl-C reaches it, and `kill $!`
@@ -234,9 +279,18 @@ impl View {
     pub fn beside(self, job: Arc<Signal>) -> View {
         let (job, job_seen) = match self.job {
             Some(j) => (j, self.job_seen),
-            None => (job, 0),
+            None => {
+                if let Some(g) = &self.group {
+                    g.add(&job);
+                }
+                (job, 0)
+            }
         };
         View { job: Some(job), job_seen, wake: Vec::new(), ..self }
+    }
+    /// The view of what ends with this group.
+    pub fn within(self, group: Option<Arc<Group>>) -> View {
+        View { group: group.or(self.group), ..self }
     }
     /// The view of a command with a time limit, which `job` stops. In a
     /// background job SIGINT reaches it that way only (as with timeout,

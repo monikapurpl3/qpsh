@@ -93,22 +93,23 @@ pub fn with_ctx(sh: &mut Shell, canon: &str, argv: &[String], body: impl FnOnce(
 
 /// Wait for a command with a time limit and send it `sig` when time is up,
 /// then KILL if it has to be. A signal for the waiting tool itself goes on to
-/// the command; then the error is its number.
-fn limited<T>(t: Duration, sig: u32, opts: &qcore::RunOpts, wait: impl Fn(Duration) -> Option<T>, send: impl Fn(u32)) -> Result<T, u32> {
+/// the command; then the error is its number. `apart`: Ctrl-C doesn't reach it by itself.
+fn limited<T>(t: Duration, sig: u32, opts: &qcore::RunOpts, apart: bool, wait: impl Fn(Duration) -> Option<T>, send: impl Fn(u32)) -> Result<T, u32> {
     const SLICE: Duration = Duration::from_millis(20);
     let mut passed_on = None;
     let mut watch = |t: Option<Duration>| {
         let end = t.map(|t| Instant::now() + t);
         loop {
             let left = end.map_or(SLICE, |e| e.saturating_duration_since(Instant::now()));
-            let slice = if qcore::signals::can_be_killed() || end.is_none() { left.min(SLICE) } else { left };
+            let slice = if qcore::signals::can_be_killed() || end.is_none() || apart { left.min(SLICE) } else { left };
             if let Some(r) = wait(slice) {
                 return Some(r);
             }
             if end.is_some_and(|e| Instant::now() >= e) {
                 return None;
             }
-            if let (Some(n), None) = (qcore::signals::pending_kill(), passed_on) {
+            let sent = qcore::signals::pending_kill().or_else(|| (apart && qcore::signals::interrupted()).then_some(2));
+            if let (Some(n), None) = (sent, passed_on) {
                 send(n);
                 passed_on = Some(n);
             }
@@ -193,13 +194,34 @@ impl qcore::Host for AppletHost<'_> {
         if opts.stdin_null {
             s.fds.set(0, Some(Fd::Null));
         }
+        // All that it starts ends with it when time is up.
+        let group = opts.timeout.filter(|_| !opts.only_it).and_then(|_| Some(qcore::signals::Group::new(Box::new(sys::Programs::new()?))));
+        let end = |n: u32| {
+            if let Some(g) = &group {
+                g.raise(n);
+                // (Ctrl-Break has reached the program; those in the background ignore it.)
+                if let (Some(p), false) = (g.programs.downcast_ref::<sys::Programs>(), matches!(n, 2 | 3)) {
+                    p.end(n);
+                }
+            }
+        };
         if let Some(t) = opts.timeout {
             if let Resolved::External(p) = s.resolve(&argv[0]) {
                 if matches!(lookup::classify_file(&p), lookup::FileKind::Native) {
-                    let st = match s.spawn_external(&p, argv) {
+                    // SIGINT is Ctrl-Break, which goes to a process group.
+                    s.starts_job = matches!(sig, 2 | 3);
+                    let before = qcore::signals::view();
+                    qcore::signals::set_view(before.clone().within(group.clone()));
+                    let child = s.spawn_external(&p, argv);
+                    qcore::signals::set_view(before);
+                    let st = match child {
                         Ok(child) => {
                             let wait = |t: Duration| child.wait_timeout(t.as_millis().min(u32::MAX as u128 - 1) as u32);
-                            let code = limited(t, sig, opts, wait, |n| if n == qcore::signals::KILL { child.terminate(n) } else { child.signal(n) });
+                            let send = |n: u32| {
+                                if n == qcore::signals::KILL { child.terminate(n) } else { child.signal(n) }
+                                end(n);
+                            };
+                            let code = limited(t, sig, opts, child.group, wait, send);
                             code.map_or_else(|n| 128 + n as i32, |c| sys::map_exit_code(c).0)
                         }
                         Err(e) => {
@@ -218,7 +240,7 @@ impl qcore::Host for AppletHost<'_> {
             // run it on its own thread and cancel it when time is up (shell
             // loops and applets check the flag), as GNU timeout would kill it.
             let signal = Arc::new(qcore::signals::Signal::new());
-            let (view, argv2) = (qcore::signals::view().limited(signal.clone()), argv.to_vec());
+            let (view, argv2) = (qcore::signals::view().limited(signal.clone()).within(group.clone()), argv.to_vec());
             let (tx, rx) = std::sync::mpsc::channel();
             let h = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
                 qcore::signals::set_view(view);
@@ -235,7 +257,10 @@ impl qcore::Host for AppletHost<'_> {
                 // The thread panicked.
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(70),
             };
-            let st = limited(t, sig, opts, wait, |n| signal.raise(n));
+            let st = limited(t, sig, opts, false, wait, |n| {
+                signal.raise(n);
+                end(n);
+            });
             let _ = h.join();
             return st.unwrap_or_else(|n| 128 + n as i32);
         }
