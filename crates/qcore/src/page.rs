@@ -89,7 +89,9 @@ h1 { font-size: 26px; line-height: 1.25; font-weight: 600; margin: 0 0 4px; over
 h2 { font-size: 17px; font-weight: 600; margin: 0 0 4px; }
 p { margin: 0 0 12px; }
 .soft, footer { color: var(--soft); }
-.soft, footer, td, th { overflow-wrap: anywhere; }
+.soft, footer, .long { overflow-wrap: anywhere; }
+td { overflow-wrap: break-word; }
+th, .whole { white-space: nowrap; }
 footer { margin-top: 24px; font-size: 13px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-top: 18px; }
 .tiles { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }

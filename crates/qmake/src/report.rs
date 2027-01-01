@@ -243,13 +243,13 @@ fn when(h: &mut String, ran: &[&Ran], secs: f64, line_of: &dyn Fn(u64) -> usize,
 
     let most = took(longest[0]).max(1e-9);
     let dirs = ran.iter().any(|r| r.dir != ran[0].dir);
-    let _ = writeln!(h, "<section>\n<h2>{}</h2>\n<div class=\"scroll\"><table>\n<tr><th>Target</th>{}<th class=\"n\">Time</th><th style=\"width:34%\"></th></tr>", if ran.len() > SLOWEST { format!("The {SLOWEST} that took longest") } else { "How long each took".into() }, if dirs { "<th>In</th>" } else { "" });
+    let _ = writeln!(h, "<section>\n<h2>{}</h2>\n<div class=\"scroll\"><table>\n<tr><th>Target</th>{}<th class=\"n\">Time</th><th style=\"width:30%\"></th></tr>", if ran.len() > SLOWEST { format!("The {SLOWEST} that took longest") } else { "How long each took".into() }, if dirs { "<th>In</th>" } else { "" });
     for r in longest.iter().take(SLOWEST) {
         let n = line_of(r.at);
         linked.insert(n);
         let _ = writeln!(
             h,
-            "<tr><td><a href=\"#L{n}\"{}>{}</a></td>{}<td class=\"n\">{}</td><td><span class=\"bar\" style=\"width:{:.1}%\"></span></td></tr>",
+            "<tr><td class=\"long\"><a href=\"#L{n}\"{}>{}</a></td>{}<td class=\"n\">{}</td><td><span class=\"bar\" style=\"width:{:.1}%\"></span></td></tr>",
             if r.status == 0 { "" } else { " class=\"no\"" },
             escape(&r.target),
             if dirs { format!("<td class=\"soft\">{}</td>", escape(&r.dir)) } else { String::new() },
