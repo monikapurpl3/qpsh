@@ -9,10 +9,13 @@
 # one line: project, build system, compiler, ok, FAILED or skipped (when the
 # project isn't for that compiler), seconds. The log is in
 # FOLDER/PROJECT-COMPILER.log. Nothing here works around qpsh: a project that
-# needs a trick to build is a bug in qpsh.
+# needs a trick to build is a bug in qpsh. After $LIMIT seconds (an hour) a project
+# has failed, and its log says what was still running.
 
-work=$PWD/projects-work
+self=$(cd "$(dirname "$0")" && pwd)/${0##*/}
+work=$PWD/projects-work build=
 [ "$1" = -w ] && { work=$2; shift 2; }
+[ "$1" = -1 ] && { dir=$2 build=$3; shift 3; } # (one of them, in a process of its own: see below)
 compiler=${1:?a compiler: gcc, clang or cl}
 shift
 jobs=${JOBS:-$(nproc)}
@@ -270,6 +273,12 @@ b_vim_clang() { return 77; } # its makefile is for MinGW
 b_vim_cl() { cd src && nmake -f Make_mvc.mak GUI=no OLE=no && t_vim; }
 t_vim() { ./vim -Nu NONE -i NONE -es -c 'call writefile([string(6 * 7)], "t.txt")' -c 'qa!' </dev/null; grep 42 t.txt; }
 
+if [ -n "$build" ]; then
+    inst=$work/$dir/i
+    cd "$dir/src" && "$build"
+    exit
+fi
+limit=${LIMIT:-3600}
 failed=0
 while IFS='|' read -r name version system sha url; do
     [ -n "$name" ] || continue
@@ -288,9 +297,15 @@ while IFS='|' read -r name version system sha url; do
     start=$SECONDS
     build=b_${name//-/_}
     declare -F "${build}_$compiler" >/dev/null && build=${build}_$compiler
-    (inst=$work/$dir/i; cd "$dir/src" && "$build") >"$dir.log" 2>&1 </dev/null
-    case $? in
+    (sleep $((limit - 5)) && { ps -eo pid,ppid,args; echo; tasklist -v; } >"$dir.running") 2>/dev/null &
+    timeout -k 10 "$limit" "$BASH" "$self" -w "$work" -1 "$dir" "$build" "$compiler" >"$dir.log" 2>&1 </dev/null
+    status=$?
+    kill $! 2>/dev/null
+    case $status in
         0) result=ok ;;
+        124 | 137)
+            { echo "=== stopped after $limit s. Running at the end:"; cat "$dir.running"; } >>"$dir.log"
+            result=FAILED failed=1 ;;
         77) printf '%-14s %-8s %-14s %-6s skipped     -\n' "$name" "$version" "$system" "$compiler"; continue ;;
         *) result=FAILED failed=1 ;;
     esac
