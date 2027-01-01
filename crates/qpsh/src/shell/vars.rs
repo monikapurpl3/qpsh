@@ -102,13 +102,34 @@ pub struct Var {
     pub exported: bool,
     pub readonly: bool,
     pub integer: bool,
-    /// Some(true) = uppercase on assignment, Some(false) = lowercase.
-    pub case: Option<bool>,
+    /// What -u, -l or -c makes of each value.
+    pub case: Option<Case>,
     /// `declare -n`: the value names another variable (or `arr[i]`).
     pub nameref: bool,
     /// `declare -a x` without a value: an array, but still unset
     /// (declare -p shows no value).
     pub declared_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Upper,
+    Lower,
+    /// The first letter upper, the others lower (`declare -c`).
+    Capital,
+}
+
+impl Case {
+    pub fn apply(self, s: &str) -> String {
+        match self {
+            Case::Upper => qcore::upper(s),
+            Case::Lower => qcore::lower(s),
+            Case::Capital => {
+                let first = s.chars().next().map_or(0, char::len_utf8);
+                qcore::upper(&s[..first]) + &qcore::lower(&s[first..])
+            }
+        }
+    }
 }
 
 impl Var {

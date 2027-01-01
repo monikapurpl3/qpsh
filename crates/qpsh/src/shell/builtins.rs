@@ -4,7 +4,7 @@ use super::exec::{global, BuiltinFn, Ctl, Ref, Shell, R};
 use super::io::{read_record, Fd};
 use super::lookup::{self, Resolved};
 use super::parser::is_name;
-use super::vars::{Value, Var};
+use super::vars::{Case, Value, Var};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -407,6 +407,7 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
         args.extend(argv[3..].iter().cloned());
         let st = builtin_applet(sh, "printf", &args);
         sh.fds.set(1, saved);
+        let st = printf_counts(sh, st);
         let v = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
         if let Err(e) = sh.set_target(&var, v) {
             sh.error(from_builtin("printf", e));
@@ -414,7 +415,22 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
         }
         return Ok(st);
     }
-    Ok(builtin_applet(sh, "printf", argv))
+    let st = builtin_applet(sh, "printf", argv);
+    Ok(printf_counts(sh, st))
+}
+
+/// What `%n` counted, into its variables.
+fn printf_counts(sh: &mut Shell, st: i32) -> i32 {
+    let mut st = st;
+    for (name, n) in qutils::printf::take_counts() {
+        if !sh.valid_target(&name) {
+            sh.error(format!("printf: `{name}': not a valid identifier"));
+            st = 1;
+        } else if let Err(e) = sh.set_target(&name, n.to_string()) {
+            sh.error(e);
+        }
+    }
+    st
 }
 
 // ------------------------------------------------------------ cd / pwd / dirs
@@ -517,7 +533,18 @@ fn change_dir(sh: &mut Shell, target: &str, cd: &Cd) -> R {
     Ok(0)
 }
 
+/// In a restricted shell: says that `what` isn't allowed.
+fn restricted(sh: &Shell, what: &str) -> bool {
+    if sh.opts.restricted {
+        sh.error(format!("{what}: restricted"));
+    }
+    sh.opts.restricted
+}
+
 fn b_cd(sh: &mut Shell, argv: &[String]) -> R {
+    if restricted(sh, "cd") {
+        return Ok(1);
+    }
     if let Err(st) = check_opts(sh, argv, "LPe@", "cd [-L|[-P [-e]] [-@]] [dir]") {
         return Ok(st);
     }
@@ -1236,8 +1263,9 @@ pub fn attributes(v: &Var) -> String {
         ('n', v.nameref),
         ('r', v.readonly),
         ('x', v.exported),
-        ('l', v.case == Some(false)),
-        ('u', v.case == Some(true)),
+        ('c', v.case == Some(Case::Capital)),
+        ('l', v.case == Some(Case::Lower)),
+        ('u', v.case == Some(Case::Upper)),
     ];
     flags.extend(on.iter().filter(|(_, on)| *on).map(|(c, _)| *c));
     flags
@@ -1305,6 +1333,8 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
     }
     let mut unexport = false;
     let mut funcs = false;
+    // -a, or -A (true)
+    let mut arrays = None;
     let mut names = Vec::new();
     let mut opts_done = false;
     for a in &argv[1..] {
@@ -1317,6 +1347,7 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
                 match c {
                     'n' => unexport = true,
                     'f' => funcs = true,
+                    'a' | 'A' => arrays = Some(c == 'A'),
                     _ => {}
                 }
             }
@@ -1357,8 +1388,15 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
     for a in names {
         let (n, val) = split_decl(&a);
         trace_assignment(sh, &a);
+        if arrays.is_some() && val.is_some() && !unexport {
+            if let Err(e) = declare_array(sh, "export", arrays == Some(true), &a) {
+                sh.error(e);
+                st = 1;
+            }
+            continue;
+        }
         if let Err(e) = assign_decl(sh, &n, val) {
-            sh.error(format!("export: {e}"));
+            sh.error(if e.ends_with(": readonly variable") { e } else { format!("export: {e}") });
             st = 1;
             continue;
         }
@@ -1374,6 +1412,12 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
         }
     }
     Ok(st)
+}
+
+/// `readonly -a x='(1 2)'` and `export -A x=...`
+fn declare_array(sh: &mut Shell, cmd: &str, assoc: bool, a: &str) -> Result<(), String> {
+    let set = Set { cmd, arr: !assoc, assoc, ro: cmd == "readonly", exp: cmd == "export", ..Set::default() };
+    declare_one(sh, &set, a).map_err(|e| format!("{cmd}: {e}"))
 }
 
 /// `set -x` shows what export and readonly assign as well.
@@ -1428,6 +1472,13 @@ fn b_readonly(sh: &mut Shell, argv: &[String]) -> R {
             continue;
         }
         trace_assignment(sh, a);
+        if opts.contains(['a', 'A']) && val.is_some() {
+            if let Err(e) = declare_array(sh, "readonly", opts.contains('A'), a) {
+                sh.error(e);
+                st = 1;
+            }
+            continue;
+        }
         if let Err(e) = assign_decl(sh, &n, val) {
             if e.ends_with(": readonly variable") {
                 sh.error(e);
@@ -1541,14 +1592,14 @@ fn b_declare(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
-    let (mut arr, mut assoc, mut int, mut ro, mut exp, mut lower, mut upper, mut print, mut funcs, mut fnames) =
-        (false, false, false, false, false, false, false, false, false, false);
+    let (mut arr, mut assoc, mut int, mut ro, mut exp, mut print, mut funcs, mut fnames) =
+        (false, false, false, false, false, false, false, false);
     let mut unexp = false;
     let mut unro = false;
     let mut unint = false;
     let mut unarr = false;
     // +l / +u, -I, and -n / +n.
-    let (mut uncase, mut inherit) = (None, false);
+    let (mut case, mut uncase, mut inherit) = (None, None, false);
     let mut nref: Option<bool> = None;
     let mut names = Vec::new();
     let mut opts_done = false;
@@ -1581,9 +1632,19 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                         exp = on;
                         unexp = !on;
                     }
-                    'l' | 'u' if !on => uncase = Some(c == 'u'),
-                    'l' => lower = true,
-                    'u' => upper = true,
+                    'l' | 'u' | 'c' => {
+                        let which = match c {
+                            'l' => Case::Lower,
+                            'u' => Case::Upper,
+                            _ => Case::Capital,
+                        };
+                        // (Two of them cancel each other out.)
+                        match on {
+                            false => uncase = Some(which),
+                            true if case.is_some_and(|c| c != Some(which)) => case = Some(None),
+                            true => case = Some(Some(which)),
+                        }
+                    }
                     'I' => inherit = true,
                     'p' => print = true,
                     'f' => funcs = true,
@@ -1603,7 +1664,7 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
     }
     if funcs || fnames {
         // Only r, x, t, g go with -f.
-        for (on, c) in [(arr, 'a'), (assoc, 'A'), (int, 'i'), (lower, 'l'), (upper, 'u'), (nref == Some(true), 'n')] {
+        for (on, c) in [(arr, 'a'), (assoc, 'A'), (int, 'i'), (case == Some(Some(Case::Lower)), 'l'), (case == Some(Some(Case::Upper)), 'u'), (nref == Some(true), 'n')] {
             if on {
                 sh.error(format!("{}: -{c}: invalid option", argv[0]));
                 return Ok(2);
@@ -1700,8 +1761,7 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     && (!ro || v.readonly)
                     && (!int || v.integer)
                     && (nref != Some(true) || v.nameref)
-                    && (!lower || v.case == Some(false))
-                    && (!upper || v.case == Some(true))
+                    && case.flatten().is_none_or(|c| v.case == Some(c))
                 {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
@@ -1719,7 +1779,7 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
         return Ok(st);
     }
     let global = argv[1..].iter().take_while(|a| a.starts_with('-') || a.starts_with('+')).any(|a| a.starts_with('-') && a.contains('g'));
-    let set = Set { cmd: &argv[0], arr, assoc, int, ro, exp, lower, upper, unexp, unro, unint, unarr, uncase, inherit, nref, local };
+    let set = Set { cmd: &argv[0], arr, assoc, int, ro, exp, case, unexp, unro, unint, unarr, uncase, inherit, nref, local };
     let mut st = 0;
     for a in names {
         if local && a == "-" {
@@ -1746,6 +1806,7 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
 }
 
 /// What a `declare` is to do to each name.
+#[derive(Default)]
 struct Set<'a> {
     cmd: &'a str,
     arr: bool,
@@ -1753,13 +1814,13 @@ struct Set<'a> {
     int: bool,
     ro: bool,
     exp: bool,
-    lower: bool,
-    upper: bool,
+    /// -l, -u or -c; none of them if there were two.
+    case: Option<Option<Case>>,
     unexp: bool,
     unro: bool,
     unint: bool,
     unarr: bool,
-    uncase: Option<bool>,
+    uncase: Option<Case>,
     inherit: bool,
     /// -n / +n
     nref: Option<bool>,
@@ -1769,13 +1830,13 @@ struct Set<'a> {
 impl Set<'_> {
     /// No option of `declare` counts.
     fn no_options(&self) -> bool {
-        self.nref.is_none() && self.uncase.is_none() && !(self.arr || self.assoc || self.int || self.ro || self.exp || self.lower || self.upper || self.unexp || self.unro || self.unint || self.unarr)
+        self.nref.is_none() && self.uncase.is_none() && !(self.arr || self.assoc || self.int || self.ro || self.exp || self.case.is_some() || self.unexp || self.unro || self.unint || self.unarr)
     }
 
     fn attributes(&self, v: &mut Var) {
         v.integer = (v.integer || self.int) && !self.unint;
-        if self.lower || self.upper {
-            v.case = Some(self.upper);
+        if let Some(c) = self.case {
+            v.case = c;
         } else if self.uncase.is_some() && v.case == self.uncase {
             v.case = None;
         }
@@ -1892,7 +1953,10 @@ fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
         set.attributes(v);
     }
     if let Some((append, v)) = val {
-        let is_arr = matches!(sh.vars.get(base).and_then(|v| v.value.as_ref()), Some(Value::Arr(_) | Value::Assoc(_)));
+        let is_arr = match sh.vars.get(base).and_then(|v| v.value.as_ref()) {
+            Some(v) => matches!(v, Value::Arr(_) | Value::Assoc(_)),
+            None => set.cmd != "declare" && (set.arr || set.assoc),
+        };
         if is_arr && (sub.is_none() || set.arr) && v.starts_with('(') && v.ends_with(')') {
             // declare -a x='(a b)': a quoted value of an array that looks like
             // a compound assignment is one (bash).
@@ -2093,8 +2157,9 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
             let _ = if on { sh.set("IGNOREEOF", "10") } else { sh.unset_plain("IGNOREEOF") };
         }
         "posix" => sh.set_posix(on),
-        "emacs" => o.emacs = on,
-        "vi" => o.emacs = !on,
+        // (One of them, or neither: a script starts like that.)
+        "emacs" => (o.emacs, o.vi) = (on, o.vi && !on),
+        "vi" => (o.emacs, o.vi) = (o.emacs && !on, on),
         "hashall" | "h" => o.hashall = on,
         "errtrace" | "E" => o.errtrace = on,
         "functrace" | "T" => o.functrace = on,
@@ -2193,6 +2258,8 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
                         return Ok(out(sh, &s));
                     }
                 }
+            } else if c == 'r' && on {
+                sh.restrict();
             } else if !set_opt(sh, &c.to_string(), on) {
                 sh.error(format!("set: {}{c}: invalid option", if on { '-' } else { '+' }));
                 usage_line(sh, "set", "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]");
@@ -2253,6 +2320,9 @@ pub const SHOPT_ALL: &[(&str, bool)] = &[
 /// A shopt option's value: implemented ones from the shell, others from
 /// what the script set (or bash's default).
 fn shopt_get(sh: &mut Shell, name: &str) -> Option<bool> {
+    if name == "restricted_shell" {
+        return Some(sh.opts.restricted);
+    }
     if let Some(r) = shopt_ref(sh, name) {
         return Some(*r);
     }
@@ -2332,7 +2402,7 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
             format!("{n:<15}\t{}\n", if v { "on" } else { "off" })
         }
     };
-    if o_mode && mode.is_none() {
+    if o_mode && (mode.is_none() || names.is_empty()) {
         let list: Vec<String> = if names.is_empty() { SET_O_ALL.iter().map(|s| s.to_string()).collect() } else { names.clone() };
         let mut s = String::new();
         let mut st = 0;
@@ -2346,7 +2416,7 @@ fn b_shopt(sh: &mut Shell, argv: &[String]) -> R {
             if !v {
                 st = if names.is_empty() { st } else { 1 };
             }
-            if !quiet {
+            if !quiet && mode.is_none_or(|m| m == v) {
                 s.push_str(&line(n, v, true));
             }
         }
@@ -2534,6 +2604,9 @@ fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
     if argv.len() < 2 {
         return Ok(0);
     }
+    if restricted(sh, "exec") {
+        return Ok(1);
+    }
     let mut i = 1;
     let mut name = None;
     while i < argv.len() && argv[i].starts_with('-') {
@@ -2588,6 +2661,9 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
             return Ok(2);
         }
     };
+    if file.contains(['/', '\\']) && restricted(sh, &format!("{}: {file}", argv[0])) {
+        return Ok(1);
+    }
     let path = if file.contains('/') || file.contains('\\') || qcore::is_absolute(&file) {
         qcore::resolve(&sh.cwd, &file)
     } else {
@@ -3012,6 +3088,9 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
         vv |= a.contains('V');
         standard |= a.contains('p');
     }
+    if standard && restricted(sh, "command: -p") {
+        return Ok(1);
+    }
     if i >= argv.len() {
         return Ok(0);
     }
@@ -3111,6 +3190,16 @@ fn b_hash(sh: &mut Shell, argv: &[String]) -> R {
     if let Some(p) = opts.find(['p', 'd', 't']) {
         let mut names = argv[1..].iter().skip_while(|a| a.starts_with('-'));
         let path = if opts[p..].starts_with('p') { names.next() } else { None };
+        if let Some(p) = path.filter(|_| sh.opts.restricted) {
+            if p.contains(['/', '\\']) {
+                restricted(sh, &format!("hash: {p}"));
+                return Ok(1);
+            }
+            if lookup::find_in_path(sh, p).is_none() {
+                sh.error(format!("hash: {p}: not found"));
+                return Ok(1);
+            }
+        }
         let mut st = 0;
         for n in names {
             let known = sh.hashed.lock().unwrap().get(n).cloned();
@@ -3189,6 +3278,13 @@ fn b_getopts(sh: &mut Shell, argv: &[String]) -> R {
     Ok(r)
 }
 
+/// (A readonly OPTARG is an error that stops nothing.)
+fn optarg(sh: &mut Shell, v: String) {
+    if let Err(e) = sh.set("OPTARG", v) {
+        sh.error(e);
+    }
+}
+
 fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
     const USAGE: &str = "getopts optstring name [arg ...]";
     if let Err(st) = check_opts(sh, argv, "", USAGE) {
@@ -3242,9 +3338,11 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
     match pos {
         None => {
             if silent {
-                let _ = sh.set("OPTARG", c.to_string());
+                optarg(sh, c.to_string());
             } else {
-                sh.error_no_line(&format!("illegal option -- {c}"));
+                if sh.get("OPTERR").as_deref() != Some("0") {
+                    sh.error_no_line(&format!("illegal option -- {c}"));
+                }
                 let _ = sh.unset("OPTARG");
             }
             result_name = "?".into();
@@ -3254,14 +3352,14 @@ fn getopts_inner(sh: &mut Shell, argv: &[String]) -> R {
             if needs {
                 if !at_end {
                     let rest: String = arg[sh.getopts_sub..].iter().collect();
-                    let _ = sh.set("OPTARG", rest);
+                    optarg(sh, rest);
                     optind += 1;
                     sh.getopts_sub = 0;
                 } else if optind <= args.len() {
-                    let _ = sh.set("OPTARG", args[optind - 1].clone());
+                    optarg(sh, args[optind - 1].clone());
                     optind += 1;
                 } else if silent {
-                    let _ = sh.set("OPTARG", c.to_string());
+                    optarg(sh, c.to_string());
                     result_name = ":".into();
                 } else {
                     sh.error_no_line(&format!("option requires an argument -- {c}"));
@@ -3655,6 +3753,10 @@ fn b_enable(sh: &mut Shell, argv: &[String]) -> R {
         all.sort();
         let s: String = all.iter().map(|n| format!("enable {n}\n")).collect();
         return Ok(out(sh, &s));
+    }
+    // (To turn one off is all that a restricted shell can do.)
+    if !argv[1..].iter().any(|a| a.starts_with('-') && a.contains('n')) && restricted(sh, "enable") {
+        return Ok(1);
     }
     let mut st = 0;
     for n in names {

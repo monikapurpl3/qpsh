@@ -185,6 +185,8 @@ struct Args<'a> {
     env: &'a [(String, String)],
     /// The shell's own printf.
     bash: bool,
+    /// For `%n`: variable, characters so far.
+    counts: Vec<(String, usize)>,
 }
 
 impl Args<'_> {
@@ -241,6 +243,10 @@ enum Fault {
     Rest(String),
     /// More than 64 bits: the nearest value is used and printf doesn't fail.
     Range(String),
+    /// bash: `\x` without a digit.
+    Hex,
+    /// bash: `%(...)Z`
+    Time(char),
     /// `%y`
     Conversion(String),
     /// `%5` at the end of the format
@@ -262,6 +268,8 @@ impl Fault {
             Fault::Number(s) => format!("'{s}': expected a numeric value"),
             Fault::Rest(s) => format!("'{s}': value not completely converted"),
             Fault::Range(s) => format!("warning: {s}: Numerical result out of range"),
+            Fault::Hex => "missing hex digit for \\x".into(),
+            Fault::Time(c) => format!("warning: `{c}': invalid time format specification"),
             Fault::Conversion(s) if bash => format!("`{}': invalid format character", s.chars().next_back().unwrap_or('%')),
             Fault::NoConversion(s) if bash => format!("`{s}': missing format character"),
             Fault::Conversion(s) | Fault::NoConversion(s) => format!("{s}: invalid conversion specification"),
@@ -567,7 +575,31 @@ fn parse_flags(f: &[u8]) -> Spec {
     sp
 }
 
+/// How many `\x` in `s` have no digit after them.
+fn bare_hex(s: &[u8]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i + 1 < s.len() {
+        if s[i] == b'\\' {
+            n += (s[i + 1] == b'x' && !s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)) as usize;
+            i += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+thread_local! {
+    /// What the last `printf` of the shell found for its `%n`.
+    static COUNTS: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Variables and numbers for them, from the `%n` of the built-in printf that just ran.
+pub fn take_counts() -> Vec<(String, usize)> {
+    COUNTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
 fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
+    let first = out.len();
     let mut i = 0;
     while i < fmt.len() {
         let c = fmt[i];
@@ -581,6 +613,10 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             let (n, stop) = escape(fmt, i, EscMode::Format, out);
             if stop {
                 return true;
+            }
+            if a.bash && bare_hex(&fmt[i..n.max(i + 2).min(fmt.len())]) > 0 && !fmt.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+                a.mark(out.len());
+                a.errs.push(Fault::Hex);
             }
             i = n;
             continue;
@@ -616,6 +652,13 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             let text = text.as_bytes();
             pad(&spec, &text[..spec.prec.map_or(text.len(), |p| p.min(text.len()))], out);
             i = close_at + 2;
+            continue;
+        }
+        let j = i + fmt[i..].iter().take_while(|c| matches!(c, b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.')).count();
+        if let (true, Some(b'('), Some(k)) = (a.bash, fmt.get(j), fmt[j.min(fmt.len())..].iter().position(|c| *c == b')')) {
+            a.errs.push(Fault::Time(fmt.get(j + k + 1).map_or(' ', |c| *c as char)));
+            out.extend_from_slice(&fmt[start..=j]);
+            i = j + 1;
             continue;
         }
         while i < fmt.len() {
@@ -677,8 +720,20 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
                 };
                 pad(&sp, s, out);
             }
+            b'n' if a.bash => {
+                if let Some(name) = a.next().map(str::to_string) {
+                    a.counts.push((name, String::from_utf8_lossy(&out[first..]).chars().count()));
+                }
+            }
             b'b' => {
-                let (v, stop) = expand(a.next().unwrap_or("").as_bytes(), EscMode::B);
+                let arg = a.next().unwrap_or("").as_bytes();
+                let (v, stop) = expand(arg, EscMode::B);
+                let missing = bare_hex(arg);
+                if a.bash {
+                    for _ in 0..missing {
+                        a.errs.push(Fault::Hex);
+                    }
+                }
                 let v = match sp.prec {
                     Some(p) if p < v.len() => v[..p].to_vec(),
                     _ => v,
@@ -800,7 +855,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
 /// Format a single argument with a printf format (used by `seq -f`).
 pub(crate) fn format_one(fmt: &str, arg: &str) -> String {
     let v = [arg.to_string()];
-    let mut a = Args { v: &v, idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: &[], bash: true };
+    let mut a = Args { v: &v, idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: &[], bash: true, counts: Vec::new() };
     let mut out = Vec::new();
     format_once(fmt.as_bytes(), &mut a, &mut out);
     String::from_utf8_lossy(&out).into_owned()
@@ -830,7 +885,7 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
         common::usage_err(ctx.stderr, prog, "missing operand");
         return 1;
     };
-    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: ctx.env, bash: ctx.host.builtin_of().is_some() };
+    let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: ctx.env, bash: ctx.host.builtin_of().is_some(), counts: Vec::new() };
     let mut out = Vec::new();
     loop {
         let before = a.idx;
@@ -841,6 +896,9 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
         if qcore::interrupted() {
             return 130;
         }
+    }
+    if !a.counts.is_empty() {
+        COUNTS.with(|c| *c.borrow_mut() = std::mem::take(&mut a.counts));
     }
     let mut status = 0;
     let mut shown = 0;
@@ -856,7 +914,7 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
                 shown = nl + 1;
             }
             common::err(ctx.stderr, &prog, e.text(bash));
-            if !matches!(e, Fault::Range(_)) {
+            if !matches!(e, Fault::Range(_) | Fault::Hex | Fault::Time(_)) {
                 status = 1;
             }
         }

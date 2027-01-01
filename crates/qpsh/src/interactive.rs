@@ -33,7 +33,11 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
             crate::source_file(sh, &p);
         }
     }
+    if sh.opts.rbash {
+        sh.restrict();
+    }
     sh.opts.history = true;
+    sh.opts.emacs = !sh.opts.vi;
     let mut ed = match Editor::new() {
         Some(e) => e,
         None => return run_dumb(sh),

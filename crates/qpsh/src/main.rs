@@ -345,6 +345,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     let mut read_stdin = false;
     let mut force_interactive = false;
     let mut login = false;
+    let mut restricted = false;
     let mut norc = false;
     let mut rcfile: Option<String> = None;
     while i < argv.len() {
@@ -376,7 +377,8 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
                     i += 1;
                     rcfile = argv.get(i).cloned();
                 }
-                "debug" | "dump-strings" | "restricted" | "verbose" => {}
+                "restricted" => restricted = true,
+                "debug" | "dump-strings" | "verbose" => {}
                 _ => {
                     sh.error(format!("--{long}: invalid option"));
                     usage(&mut sh.stderr());
@@ -403,6 +405,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
                         let _ = shell::builtins::shopt_set(sh, n, on);
                     }
                 }
+                'r' if on => restricted = true,
                 'r' | 'D' | 'p' => {}
                 'o' => {
                     i += 1;
@@ -447,6 +450,11 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
                 source_file(sh, &p);
             }
         }
+    }
+    // (A prompt reads its settings first.)
+    sh.opts.rbash = restricted;
+    if restricted && (command.is_some() || !read_stdin && !rest.is_empty()) {
+        sh.restrict();
     }
     if let Some(cmd) = command {
         sh.script_name = sh.arg0.clone();
@@ -497,6 +505,9 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     let base = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]);
     sh.arg0 = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base).to_string();
     sh.script_name = sh.arg0.clone();
+    if restricted {
+        sh.restrict();
+    }
     sh.run_stdin()
 }
 

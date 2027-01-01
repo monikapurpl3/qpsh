@@ -56,6 +56,12 @@ pub struct Opts {
     /// How the shell was started, for $-: 'c' (-c) or 's' (stdin).
     pub invoked: Option<char>,
     pub emacs: bool,
+    pub vi: bool,
+    /// `set -r`: no other directory, PATH, files to write to, or commands with a path. (As in
+    /// bash this is no wall: a script that is started has no restrictions.)
+    pub restricted: bool,
+    /// Started like that.
+    pub rbash: bool,
     pub hashall: bool,
     pub histexpand: bool,
     /// Commands are noted for `history`.
@@ -95,7 +101,10 @@ impl Default for Opts {
             localvar_inherit: false,
             posix: false,
             invoked: None,
-            emacs: true,
+            emacs: false,
+            vi: false,
+            restricted: false,
+            rbash: false,
             hashall: true,
             histexpand: false,
             history: false,
@@ -1609,10 +1618,8 @@ impl Shell {
             if integer {
                 value = self.arith(&value)?.to_string();
             }
-            match case {
-                Some(true) => value = qcore::upper(&value),
-                Some(false) => value = qcore::lower(&value),
-                None => {}
+            if let Some(c) = case {
+                value = c.apply(&value);
             }
         }
         let vars = Arc::make_mut(&mut self.vars);
@@ -1656,7 +1663,7 @@ impl Shell {
     pub fn as_stored(&mut self, name: &str, value: String) -> Result<String, String> {
         match self.var(name).map(|v| (v.integer, v.case)) {
             Some((true, _)) => Ok(self.arith(&value)?.to_string()),
-            Some((_, Some(up))) => Ok(if up { qcore::upper(&value) } else { qcore::lower(&value) }),
+            Some((_, Some(c))) => Ok(c.apply(&value)),
             _ => Ok(value),
         }
     }
@@ -1849,6 +1856,14 @@ impl Shell {
         }
         // BASH_CMDS and BASH_ALIASES are the hash table and the aliases.
         if name == "BASH_CMDS" {
+            if self.opts.restricted {
+                if value.contains(['/', '\\']) {
+                    return Err(format!("{value}: restricted"));
+                }
+                if super::lookup::find_in_path(self, &value).is_none() {
+                    return Err(format!("{value}: not found"));
+                }
+            }
             self.hashed.lock().unwrap().insert(key.to_string(), PathBuf::from(value));
             return Ok(());
         }
@@ -1881,10 +1896,8 @@ impl Shell {
             value = (base + n).to_string();
             append = false;
         }
-        match self.vars.get(name).and_then(|v| v.case) {
-            Some(true) => value = qcore::upper(&value),
-            Some(false) => value = qcore::lower(&value),
-            None => {}
+        if let Some(c) = self.vars.get(name).and_then(|v| v.case) {
+            value = c.apply(&value);
         }
         let mut idx = if is_assoc || key.trim().is_empty() {
             0
@@ -2067,16 +2080,21 @@ impl Shell {
         // `bash -c`: "NAME: -c: line N: ..." for syntax errors.
         if !self.interactive && self.opts.invoked == Some('c') && !self.script_name.is_empty() && self.source_depth == 0 {
             let pre = format!("{}: -c: line {}", self.script_name, e.line);
-            let _ = writeln!(self.stderr(), "{pre}: {}", e.msg);
-            if !e.incomplete {
+            // (A message of two lines of its own: `for ((...))`.)
+            for m in e.msg.split('\u{1}') {
+                let _ = writeln!(self.stderr(), "{pre}: {m}");
+            }
+            if !e.incomplete && !e.msg.contains('\u{1}') {
                 if let Some(t) = src.lines().nth(e.line.saturating_sub(first_line) as usize) {
                     let _ = writeln!(self.stderr(), "{pre}: `{t}'");
                 }
             }
             return;
         }
-        self.error(&e.msg);
-        if !self.interactive && !e.incomplete && !self.script_name.is_empty() {
+        for m in e.msg.split('\u{1}') {
+            self.error(m);
+        }
+        if !self.interactive && !e.incomplete && !self.script_name.is_empty() && !e.msg.contains('\u{1}') {
             if let Some(t) = src.lines().nth(e.line.saturating_sub(first_line) as usize) {
                 self.error(format!("`{t}'"));
             }
@@ -3152,6 +3170,9 @@ impl Shell {
                 if t.is_empty() {
                     return Err(": No such file or directory".to_string());
                 }
+                if self.opts.restricted && !matches!(r.op, RedirOp::In) {
+                    return Err(format!("{t}: restricted: cannot redirect output"));
+                }
                 let f = match r.op {
                     RedirOp::In => self.open_target(&t, true, false, false, false, false)?,
                     RedirOp::Out | RedirOp::Clobber | RedirOp::OutErr => {
@@ -4100,7 +4121,20 @@ impl Shell {
     }
 
     /// Execute an expanded argv with prefix assignments and redirections.
+    /// `set -r`, which nothing takes back.
+    pub fn restrict(&mut self) {
+        self.opts.restricted = true;
+        for n in ["PATH", "SHELL", "HISTFILE", "ENV", "BASH_ENV"] {
+            let v = Arc::make_mut(&mut self.vars).entry(n.to_string()).or_insert(Var::none());
+            v.readonly = true;
+        }
+    }
+
     pub fn exec_argv(&mut self, argv: &[String], assigns: &[Assign], redirs: &[Redir]) -> R {
+        if self.opts.restricted && argv.first().is_some_and(|a| a.contains(['/', '\\'])) {
+            self.error(format!("{}: restricted: cannot specify `/' in command names", argv[0]));
+            return Ok(1);
+        }
         let name = argv[0].as_str();
         let resolved = self.resolve(name);
         // PATH=dir:$PATH cmd: cmd is looked up in that PATH.

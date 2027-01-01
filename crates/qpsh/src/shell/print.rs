@@ -556,11 +556,70 @@ fn cond(e: &CondExpr, prec: u8) -> String {
 /// as bash stores it), or rebuilt from its parts.
 pub fn word(w: &Word) -> String {
     if let Some(r) = &w.raw {
-        return normalize_ansi(r);
+        return normalize_ansi(&comsubs(r, &w.parts));
     }
     let mut s = String::new();
     parts(&w.parts, &mut s, false);
     s
+}
+
+/// The `$(...)` of a word's text as bash prints them: parsed and written anew. Those of
+/// several lines stay as they are written.
+fn comsubs(raw: &str, parts: &[WordPart]) -> String {
+    fn all<'a>(parts: &'a [WordPart], out: &mut Vec<&'a Node>) {
+        for p in parts {
+            match p {
+                WordPart::CmdSub(n) => out.push(n),
+                WordPart::DQuoted(p) => all(p, out),
+                _ => {}
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    all(parts, &mut nodes);
+    // (Backquotes give the same nodes and keep their text: then it can't be told which is which.)
+    if nodes.is_empty() || raw.contains(['`', '\n']) {
+        return raw.to_string();
+    }
+    let c: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let (mut i, mut k, mut quoted) = (0, 0, false);
+    while i < c.len() {
+        match c[i] {
+            '\\' => {
+                out.extend(&c[i..(i + 2).min(c.len())]);
+                i += 2;
+            }
+            '\'' if !quoted => {
+                let end = c[i + 1..].iter().position(|x| *x == '\'').map_or(c.len(), |p| i + p + 2);
+                out.extend(&c[i..end]);
+                i = end;
+            }
+            '$' if c.get(i + 1) == Some(&'(') => {
+                let Some(end) = super::history::close(&c, i + 1) else { return raw.to_string() };
+                let text: String = c[i + 2..end - 1].iter().collect();
+                if text.starts_with('(') && text.ends_with(')') {
+                    out.extend(&c[i..end]);
+                } else if text.trim_start().starts_with('<') {
+                    k += 1;
+                    out.extend(&c[i..end]);
+                } else {
+                    let Some(n) = nodes.get(k) else { return raw.to_string() };
+                    k += 1;
+                    let new = job(n);
+                    // (`$((` would be arithmetic.)
+                    out.push_str(&format!("$({}{new})", if new.starts_with('(') { " " } else { "" }));
+                }
+                i = end;
+            }
+            x => {
+                quoted ^= x == '"';
+                out.push(x);
+                i += 1;
+            }
+        }
+    }
+    if k == nodes.len() { out } else { raw.to_string() }
 }
 
 fn parts(ps: &[WordPart], s: &mut String, in_dq: bool) {

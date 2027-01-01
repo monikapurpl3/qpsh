@@ -802,6 +802,7 @@ impl Shell {
             (self.interactive, 'i'),
             (o.monitor, 'm'),
             (o.noexec, 'n'),
+            (o.restricted, 'r'),
             (o.nounset, 'u'),
             (o.verbose, 'v'),
             (o.xtrace, 'x'),
@@ -1556,8 +1557,8 @@ impl Shell {
             "ignoreeof" => o.ignoreeof,
             "posix" => o.posix,
             // On at a prompt; a script starts without it, as in bash.
-            "emacs" => o.emacs && self.interactive,
-            "vi" => !o.emacs && self.interactive,
+            "emacs" => o.emacs,
+            "vi" => o.vi,
             "hashall" => o.hashall,
             "histexpand" => o.histexpand,
             "interactive" => self.interactive,
@@ -1879,6 +1880,7 @@ fn expand_toks(toks: &[Tok], depth: u32) -> Vec<Vec<Tok>> {
                 let pre = &toks[..i];
                 let post = &toks[cl + 1..];
                 let mut alts: Vec<Vec<Tok>> = Vec::new();
+                let mut listed = true;
                 if !commas.is_empty() {
                     let mut st = i + 1;
                     for &c in &commas {
@@ -1887,12 +1889,17 @@ fn expand_toks(toks: &[Tok], depth: u32) -> Vec<Vec<Tok>> {
                     }
                     alts.push(toks[st..cl].to_vec());
                 } else if let Some(seq) = sequence(&toks[i + 1..cl]) {
+                    listed = false;
                     alts = seq.into_iter().map(|s| s.chars().map(Tok::C).collect()).collect();
                 } else {
                     i += 1;
                     continue;
                 }
                 let mut out = Vec::new();
+                // (An empty one among them stays a word.)
+                for a in alts.iter_mut().filter(|a| a.is_empty() && pre.is_empty() && post.is_empty() && !listed) {
+                    a.push(Tok::P(WordPart::Quoted(String::new())));
+                }
                 let posts = expand_toks(post, depth + 1);
                 for a in alts {
                     for ae in expand_toks(&a, depth + 1) {
@@ -1949,7 +1956,8 @@ fn sequence(toks: &[Tok]) -> Option<Vec<String>> {
         let mut v = Vec::new();
         let mut x = a;
         loop {
-            v.push(((x as u8) as char).to_string());
+            // (A backslash quotes the nothing after it, so nothing is left of it.)
+            v.push(if x == '\\' as i64 { String::new() } else { ((x as u8) as char).to_string() });
             if x == b {
                 break;
             }

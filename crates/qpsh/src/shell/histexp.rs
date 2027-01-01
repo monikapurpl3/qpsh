@@ -167,6 +167,8 @@ pub fn expand(line: &str, (extglob, posix): (bool, bool), heredocs: &[(usize, us
     let mut dquote = false;
     // `$(` in double quotes: single ones count there.
     let mut subs = 0;
+    // In $'...', where a backslash goes before a quote.
+    let mut ansi = false;
     while i < c.len() {
         if let Some(&(_, end)) = heredocs.iter().find(|(s, e)| (*s..*e).contains(&i)) {
             out.extend(&c[i..end]);
@@ -188,7 +190,7 @@ pub fn expand(line: &str, (extglob, posix): (bool, bool), heredocs: &[(usize, us
             i += run + 1;
             continue;
         }
-        if ch == '\\' && !squote && i + 1 < c.len() {
+        if ch == '\\' && (!squote || ansi) && i + 1 < c.len() {
             // A backslash protects the next character (`!` included) and
             // stays in the line for the parser to remove.
             out.push(ch);
@@ -201,6 +203,7 @@ pub fn expand(line: &str, (extglob, posix): (bool, bool), heredocs: &[(usize, us
         }
         if ch == '\'' && (!dquote || subs > 0) {
             squote = !squote;
+            ansi = squote && out.ends_with('$');
         } else if ch == '"' && !squote {
             dquote = !dquote;
         }

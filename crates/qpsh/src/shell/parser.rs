@@ -729,15 +729,17 @@ impl Parser {
             }
             let parts: Vec<&str> = split_arith_for(&text);
             if parts.len() != 3 {
-                return self.err("syntax error: bad for loop expression");
+                // (Two lines of bash's, where others have the line of the script.)
+                let what = if parts.len() < 3 { "arithmetic expression required" } else { "`;' unexpected" };
+                return Err(ParseError { msg: format!("syntax error: {what}\u{1}syntax error: `(({text}))'"), line: self.line, incomplete: false, recover: false });
             }
             let mut init = Parser::parse_arith_word(parts[0], line)?;
             let mut cond = Parser::parse_arith_word(parts[1], line)?;
             let mut step = Parser::parse_arith_word(parts[2], line)?;
             if self.raw_words > 0 {
-                init.raw = Some(Arc::new(parts[0].trim().to_string()));
-                cond.raw = Some(Arc::new(parts[1].trim().to_string()));
-                step.raw = Some(Arc::new(parts[2].trim().to_string()));
+                // (Blanks at the end stay when it is printed.)
+                let raw = |s: &str| Some(Arc::new(s.trim_start().to_string()));
+                (init.raw, cond.raw, step.raw) = (raw(parts[0]), raw(parts[1]), raw(parts[2]));
             }
             self.skip_blanks();
             if self.peek() == Some(';') {

@@ -305,7 +305,7 @@ fn word_end(c: &[char], mut i: usize) -> Option<usize> {
 }
 
 /// Past the `)` of the `(` at `i`.
-fn close(c: &[char], i: usize) -> Option<usize> {
+pub(super) fn close(c: &[char], i: usize) -> Option<usize> {
     let mut depth = 0;
     let mut i = i;
     while i < c.len() {
