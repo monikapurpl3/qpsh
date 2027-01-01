@@ -582,3 +582,50 @@ fn organic_moves_to_the_home_folder() {
     assert_eq!(run(used, None), format!("hello\n{new}/global/env/Library/bin/greet\nused\n"));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A library that is installed on the PC is used where it is, and said to be
+/// older when the project asks for a newer one.
+#[test]
+fn installed_libraries_are_used() {
+    let root = tmp("organic-installed");
+    let sdk = root.join("some sdk");
+    for (f, t) in [
+        ("include/madeup.h", "#define MADEUP 104\n"),
+        ("lib/madeup.lib", ""),
+        ("lib/cmake/MadeUp/MadeUpConfig.cmake", ""),
+        ("lib/cmake/MadeUp/MadeUpConfigVersion.cmake", "set(PACKAGE_VERSION \"1.4.2\")\n"),
+    ] {
+        std::fs::create_dir_all(sdk.join(f).parent().unwrap()).unwrap();
+        std::fs::write(sdk.join(f), t).unwrap();
+    }
+    // (No index can be had: this needs none.)
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("vcpkg-ports.txt"), "zlib").unwrap();
+    let project = |name: &str, least: &str| {
+        let p = root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("CMakeLists.txt"), format!("set(least {least})\nfind_package(MadeUp ${{least}} REQUIRED)\n")).unwrap();
+        std::fs::write(p.join("organic.toml"), "[organic]\nchannel = \"https://nowhere.invalid/ch\"\n").unwrap();
+        p
+    };
+    let run = |dir: &Path, s: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_qpsh"));
+        for v in ["PKG_CONFIG_PATH", "CMAKE_PREFIX_PATH", "CONDA_PREFIX", "VCPKG_ROOT", "ORGANIC_PREFIX", "INCLUDE", "LIB", "CXX", "ORGANIC_TOOLCHAIN", "ORGANIC_BLOCKED"] {
+            c.env_remove(v);
+        }
+        let out = c.args(["-c", s]).current_dir(dir).env("CC", "cl").env("ORGANIC_HOME", &home).env("MADEUP_ROOT", &sdk).output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)).replace("\r\n", "\n")
+    };
+    let at = slash(&sdk);
+    let (new, old) = (project("new", "1.2"), project("old", "1.9"));
+    let out = run(&new, "organic add madeup");
+    assert!(out.contains(&format!("organic: MadeUp 1.4.2 is installed in {at}: using it (--conda gets one from conda-forge)\n")), "{out}");
+    let out = run(&new, "echo \"$CMAKE_PREFIX_PATH\"; echo \"$INCLUDE\"; organic");
+    assert!(out.contains(&at) && out.contains(&format!("installed madeup       {at}  (on this PC, active)\n")), "{out}");
+    // Older than it should be, and nobody has another: a word, and on it goes.
+    let out = run(&old, "organic add madeup");
+    assert!(out.contains(&format!("organic: MadeUp 1.4.2 is installed in {at}: using it, although this project asks for 1.9 or newer\n")), "{out}");
+    run(&new, "organic remove madeup");
+    assert!(!run(&new, "echo \"$CMAKE_PREFIX_PATH\"").contains(&at));
+}

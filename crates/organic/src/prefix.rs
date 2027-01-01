@@ -40,6 +40,9 @@ pub enum Kind {
     Global,
     /// What organic built itself (`[source]` in organic.toml).
     Source,
+    /// Installed on this PC by somebody else ([`crate::onpc`]): where its
+    /// headers and libraries are.
+    Installed { include: String, lib: String },
 }
 
 impl Kind {
@@ -53,6 +56,7 @@ impl Kind {
             Kind::Organic => "organic",
             Kind::Global => "organic (global)",
             Kind::Source => "organic (source)",
+            Kind::Installed { .. } => "installed",
         }
     }
 }
@@ -87,13 +91,33 @@ impl Prefix {
         }
     }
     pub fn include_dirs(&self) -> Vec<PathBuf> {
-        self.existing(&["include"])
+        match &self.kind {
+            Kind::Installed { include, .. } => vec![if include.is_empty() { self.root.clone() } else { self.root.join(include) }],
+            _ => self.existing(&["include"]),
+        }
     }
     pub fn lib_dirs(&self) -> Vec<PathBuf> {
-        self.existing(&["lib"])
+        match &self.kind {
+            Kind::Installed { lib, .. } => self.existing(&[lib]),
+            _ => self.existing(&["lib"]),
+        }
     }
     pub fn pkgconfig_dirs(&self) -> Vec<PathBuf> {
-        self.existing(&["lib/pkgconfig", "share/pkgconfig"])
+        match &self.kind {
+            Kind::Installed { lib, .. } => self.existing(&[&format!("{lib}/pkgconfig"), "share/pkgconfig"]),
+            _ => self.existing(&["lib/pkgconfig", "share/pkgconfig"]),
+        }
+    }
+    /// Folders for CMAKE_PREFIX_PATH. CMake looks into lib/cmake by itself, not
+    /// into lib64-msvc-14.3/cmake.
+    fn cmake_dirs(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.root.clone()];
+        if let Kind::Installed { lib, .. } = &self.kind {
+            if lib != "lib" {
+                v.extend(self.existing(&[&format!("{lib}/cmake")]));
+            }
+        }
+        v
     }
     pub fn label(&self) -> String {
         if self.detail.is_empty() { self.kind.name().to_string() } else { format!("{} {}", self.kind.name(), self.detail) }
@@ -160,7 +184,7 @@ fn mtime(p: &Path) -> std::time::SystemTime {
 
 /// `vcpkg_installed` directories of a manifest project: next to vcpkg.json,
 /// or in a build directory (`build/`, `out/build/<preset>/`, ...).
-fn manifest_installed_dirs(project: &Path) -> Vec<PathBuf> {
+pub(crate) fn manifest_installed_dirs(project: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     let direct = project.join("vcpkg_installed");
     if direct.fast_dir() {
@@ -270,8 +294,11 @@ fn detect_with(cwd: &Path, env: &[(String, String)], cached: bool) -> (Vec<Prefi
             project.extend(own_prefixes(&dir.join(".organic"), Kind::Organic, &qcore::display_path(&dir), env, family));
         }
         for p in project {
-            // (VCPKG_INSTALLED_DIR may name a folder of the user's.)
-            if !p.root.starts_with(&dir) || crate::trust::trusted(&crate::trust::deciding(&p.root, &dir)) {
+            // (VCPKG_INSTALLED_DIR may name a folder of the user's. A list of
+            // what is installed is only good if organic wrote it here.)
+            let listed = matches!(p.kind, Kind::Installed { .. });
+            let of = if listed { dir.join(".organic") } else { p.root.clone() };
+            if !listed && !p.root.starts_with(&dir) || crate::trust::trusted(&crate::trust::deciding(&of, &dir)) {
                 push(p);
             } else {
                 blocked.push(p);
@@ -305,7 +332,8 @@ fn own_prefixes(dir: &Path, kind: Kind, source: &str, env: &[(String, String)], 
     // Last: Conan brings libraries that the others may have too.
     let root = dir.join(family.source_dir());
     let sources = root.fast_dir().then(|| Prefix { kind: Kind::Source, root, detail: String::new(), source: source.to_string() });
-    own.into_iter().chain(conda).chain(msvc).chain(sources).collect()
+    let installed = crate::onpc::used(dir).into_iter().map(|(name, k)| Prefix { kind: Kind::Installed { include: k.include, lib: k.lib }, root: k.root, detail: name, source: source.to_string() });
+    own.into_iter().chain(conda).chain(msvc).chain(sources).chain(installed).collect()
 }
 
 /// The prefixes that don't depend on the directory: the active conda
@@ -568,7 +596,7 @@ pub fn entries(prefixes: &[Prefix]) -> Vec<(&'static str, Vec<String>)> {
                     "LIB" | "LIBRARY_PATH" => p.lib_dirs(),
                     "PKG_CONFIG_PATH" => p.pkgconfig_dirs(),
                     "ACLOCAL_PATH" => p.existing(&["share/aclocal"]),
-                    _ => vec![p.root.clone()],
+                    _ => p.cmake_dirs(),
                 };
                 list.extend(dirs.iter().map(|d| fmt(d, v.backslashes)));
             }
@@ -610,7 +638,13 @@ pub fn prepend(current: Option<&str>, add: &[String]) -> (String, Vec<String>) {
         all = add.to_vec();
         cur.retain(|c| !keep.contains(&norm_entry(c)));
     }
+    // DLLs for conda-forge's MinGW programs come last: a gcc of the user's has some
+    // of the same names, and its parts would load these if another program than
+    // qpsh starts them.
+    let only_dlls = |d: &String| norm_entry(d).ends_with("/library/mingw-w64/bin") && !Path::new(d).join("gcc.exe").is_file();
+    let (last, mut all): (Vec<String>, Vec<String>) = all.into_iter().partition(only_dlls);
     all.extend(cur);
+    all.extend(last);
     (all.join(";"), added)
 }
 
@@ -632,6 +666,9 @@ mod tests {
         let (v, added) = prepend(Some("C:\\x;C:\\y"), &["C:/y".into(), "D:\\z".into()]);
         assert_eq!(v, "D:\\z;C:\\x;C:\\y");
         assert_eq!(added, vec!["D:\\z"]);
+        let (w, more) = prepend(Some("C:/gcc/bin"), &["C:/p/.organic/env".into(), "C:/p/.organic/env/Library/mingw-w64/bin".into(), "C:/p/.organic/env/Library/bin".into()]);
+        assert_eq!(w, "C:/p/.organic/env;C:/p/.organic/env/Library/bin;C:/gcc/bin;C:/p/.organic/env/Library/mingw-w64/bin");
+        assert_eq!((more.len(), remove(&w, &more)), (3, "C:/gcc/bin".to_string()));
         assert_eq!(remove(&v, &added), "C:\\x;C:\\y");
         // Another compiler's libraries of the same project go.
         let (gnu, env, msvc) = ("C:/p/.organic/vcpkg-gnu/i", "C:/p/.organic/env/i", "C:/p/.organic/vcpkg/i");

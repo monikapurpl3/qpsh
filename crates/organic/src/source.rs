@@ -217,6 +217,8 @@ struct Build<'a, 'b> {
     path: Vec<PathBuf>,
     /// The source has a configure script or a makefile and nothing else.
     unix: bool,
+    /// vcpkg can build it as well, if its own source is for Unix only.
+    elsewhere: bool,
 }
 
 impl Build<'_, '_> {
@@ -444,7 +446,7 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
     let mut prefixes: Vec<String> = crate::detect(&p.root, &env).iter().map(|x| show(&x.root)).collect();
     prefixes.dedup();
     let setup = format!("unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS DESTDIR MAKEFLAGS\nexport QPSH_AUTO_PERL=1 {}={} ORGANIC_PREFIX={} CC={} CXX={}\ncommand -v \"${{CC%% *}}\" >/dev/null || {{ echo \"$CC: not found\"; exit 1; }}", toolchain::VAR, family.name(), sq(&prefixes.join(";")), sq(&cc), sq(&cxx));
-    Ok(Build { ctx, family, work, setup, path, unix: false })
+    Ok(Build { ctx, family, work, setup, path, unix: false, elsewhere: false })
 }
 
 /// Get the source into `s` of the work folder, once. Returns its folder and
@@ -694,6 +696,9 @@ fn compile(b: &mut Build, src: &Path, name: &str, version: &str) -> Result<(), S
         return Err("it has no CMakeLists.txt, meson.build, configure or Makefile".into());
     }
     b.unix = ways.iter().all(|(how, _)| !matches!(how, How::Cmake | How::Meson));
+    if b.unix && b.elsewhere && b.family == Family::Msvc {
+        return Err("its own build files are for Unix".into());
+    }
     let mut last = String::new();
     // What cl can't compile (C11's atomics, arrays of a variable length)
     // clang-cl often can, for the same libraries.
@@ -935,6 +940,13 @@ fn static_pc(t: &str) -> String {
 
 /// ConanCenter's package and all it needs, by Conan itself: ready-made for
 /// MSVC where it has that, else built by its recipe.
+/// `Current cppstd (14) is lower than the required C++ standard (20).`
+fn needed_std(log: &str) -> Option<String> {
+    let rest = &log[log.rfind("lower than the required C++ standard (")? + "lower than the required C++ standard (".len()..];
+    let std = rest.split(')').next()?;
+    (std.len() == 2 && std.bytes().all(|c| c.is_ascii_digit())).then(|| std.to_string())
+}
+
 fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
     if reference.is_empty() || !reference.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._+-#".contains(&c)) {
         return Err(format!("{reference}: not a Conan package"));
@@ -949,7 +961,18 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
     let profile = format!("organic-{}", b.family.name());
     let compilers = if b.family.mingw() { " -c \"tools.build:compiler_executables={'c':'$CC','cpp':'$CXX'}\"" } else { "" };
     let install = format!("conan install --requires={} -of b -g PkgConfigDeps -g CMakeDeps --deployer=full_deploy -pr:a {profile} -s build_type=Release -c tools.cmake.cmaketoolchain:generator=Ninja{compilers}", sq(reference));
-    b.run(&format!("export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {}{install} --build=missing; }}", sq(&show(&home)), if b.family == Family::Msvc { format!("{install} -s compiler.version=194 -s compiler.cppstd=17 --build=never || ") } else { String::new() }))?;
+    let msvc = b.family == Family::Msvc;
+    let script = |std: Option<&str>| {
+        let ready = if msvc { format!("{install} -s compiler.version=194 -s compiler.cppstd={} --build=never || ", std.unwrap_or("17")) } else { String::new() };
+        let std = std.map(|s| format!(" -s compiler.cppstd={s}")).unwrap_or_default();
+        format!("export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {ready}{install}{std} --build=missing; }}", sq(&show(&home)))
+    };
+    if let Err(e) = b.run(&script(None)) {
+        // It says which C++ it is for, if the usual one is too old.
+        let log = std::fs::read_to_string(b.log()).unwrap_or_default();
+        let std = needed_std(&log).ok_or(e)?;
+        b.run(&script(Some(&std)))?;
+    }
     let (out, inst) = (b.work.join("b"), b.inst());
     // Each package has a folder of its own: all of them into one.
     let deploy = out.join("full_deploy");
@@ -1038,7 +1061,8 @@ pub fn todo(ctx: &qcore::Ctx, p: &Project, m: &Manifest) -> Vec<(String, String)
 /// Make the prefix hold exactly the `[source]` libraries. `others` has more
 /// places for a library, for when the first doesn't build. Returns those
 /// that couldn't be built, and why.
-pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMap<String, Vec<Found>>) -> Result<Vec<(String, String)>, String> {
+/// `ports`: what vcpkg calls those that it could build too.
+pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMap<String, Vec<Found>>, ports: &HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
     if m.source.is_empty() {
         for dir in Family::ALL.iter().map(|f| p.source_dir(*f)).filter(|d| d.exists()) {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", show(&dir)))?;
@@ -1071,6 +1095,7 @@ pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMa
         for (i, spec) in specs.iter().enumerate() {
             let t0 = std::time::Instant::now();
             let mut b = start(ctx, p, family, &name)?;
+            b.elsewhere = ports.contains_key(&name);
             if i > 0 {
                 b.say(&format!("{name}: {why}; trying {spec}"));
             }
@@ -1131,6 +1156,12 @@ pub fn update(ctx: &mut qcore::Ctx, name: &str, spec: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_conan_says_of_the_standard() {
+        assert_eq!(needed_std("ERROR: x\nbotan/3.14.1: Invalid: Current cppstd (14) is lower than the required C++ standard (20).\n").as_deref(), Some("20"));
+        assert_eq!((needed_std("ERROR: other"), needed_std("lower than the required C++ standard (20 -s x)")), (None, None));
+    }
 
     #[test]
     fn specs() {

@@ -250,6 +250,10 @@ pkg-config --cflags --libs libpng zlib
 * pkg-config also finds conda packages that ship no `.pc` file (lame,
   zimg, bzip2, snappy), and writes paths that contain spaces as short
   names (`C:/PROGRA~1`), so `$(pkg-config --libs x)` needs no quoting.
+* Libraries that are installed on the PC already (Qt, Boost, an SDK, with CMake
+  or pkg-config files) are used as they are: `organic add` says so, and
+  `.organic/installed` has the folders. `--conda` gets them from conda-forge
+  instead. If the project asks for a newer version, organic gets one.
 * A library conda-forge doesn't have (fdk-aac, for example) goes in
   the `[vcpkg]` section of `organic.toml`, if vcpkg is installed (Visual
   Studio's copy counts). vcpkg builds it from source into
@@ -257,8 +261,12 @@ pkg-config --cflags --libs libpng zlib
   like the rest. `organic add --vcpkg NAME` chooses vcpkg on purpose.
   The vcpkg baseline is recorded in `organic.lock`, so `organic sync`
   builds the same versions; `organic update` moves to vcpkg's newest.
-* In a project with `vcpkg.json`, `organic add` uses vcpkg alone. In a
-  project with `pixi.toml`, it uses pixi.
+* `organic add 'portaudio[asio]'` asks vcpkg for a library with an optional
+  part, written as vcpkg does.
+* In a project with `vcpkg.json`, `organic add` uses vcpkg alone if vcpkg
+  was used there before (`vcpkg_installed`) or with `--vcpkg`. Otherwise it
+  leaves that file as it is and makes an `organic.toml`, so that only what
+  isn't ready-made is built. In a project with `pixi.toml`, it uses pixi.
 * A library that is in neither is looked for in the project's own build
   files (FetchContent, Meson wraps), in ConanCenter, and in the lists of
   xmake, Homebrew and Debian, which name each project's source and its
@@ -290,6 +298,9 @@ pkg-config --cflags --libs libpng zlib
   share the job limit. Archive members (`lib.a(x.o)`) work, also with `-j`;
   with your own `ARFLAGS` include `U` (`rvU`), or MinGW's and LLVM's `ar`
   leave out the dates and every member is made again.
+* `make --log` writes all output to `make.log` too, with the commands that are
+  silent and the result (`--log=FILE` names another file): handy to search
+  a long build afterwards.
 * Output in pipes and logs is plain. make's `[n/total]` and the line that
   shows where a quiet `./configure` is appear only on a terminal;
   `QMAKE_PROGRESS=0` or `1` overrides the first.

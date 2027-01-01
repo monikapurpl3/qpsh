@@ -442,6 +442,14 @@ impl Frag {
     }
 }
 
+/// A library by its path (`C:\x\z.lib`) with `/`: CMake takes what follows a `\` for an escape.
+fn slashes(w: &str) -> String {
+    match w.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => w.replace('\\', "/"),
+        _ => w.to_string(),
+    }
+}
+
 pub fn fragments(s: &str) -> Vec<Frag> {
     let words = split_words(s);
     let mut out = Vec::new();
@@ -464,10 +472,10 @@ pub fn fragments(s: &str) -> Vec<Frag> {
             out.push(Frag { kind, data });
         } else if matches!(w.as_str(), "-isystem" | "-idirafter" | "-include" | "-framework" | "-Xlinker") && i + 1 < words.len() {
             // Flag with a separate argument: keep the pair together.
-            out.push(Frag { kind: 0, data: format!("{w} {}", quote(&words[i + 1])) });
+            out.push(Frag { kind: 0, data: format!("{w} {}", quote(&slashes(&words[i + 1]))) });
             i += 1;
         } else {
-            out.push(Frag { kind: 0, data: w.clone() });
+            out.push(Frag { kind: 0, data: slashes(w) });
         }
         i += 1;
     }
@@ -1220,6 +1228,8 @@ mod tests {
         let f = fragments("-L C:\\lib -lfoo -pthread");
         assert_eq!(f[0], Frag { kind: b'L', data: "C:/lib".into() });
         assert_eq!(f[1].render(true), "foo.lib");
+        let by_path = fragments(r"C:\x\env/Library/lib/z.lib -isystem C:\y -DA=\\b");
+        assert_eq!(by_path.iter().map(|f| f.data.as_str()).collect::<Vec<_>>(), ["C:/x/env/Library/lib/z.lib", "-isystem C:/y", "A=\\b"]);
         assert_eq!(f[0].render(true), "/libpath:C:/lib");
         assert_eq!(quote("-IC:/Program Files/x"), "-IC:/Program\\ Files/x");
     }

@@ -105,6 +105,65 @@ fn conan_list() -> Result<String, String> {
     })
 }
 
+/// Whether ConanCenter has this version ready-made for MSVC (and so for clang and
+/// Intel's compiler): then `conan install` only downloads it.
+/// `versions` is ConanCenter's list ([`Indexes::conan_list`]): made for another
+/// OpenSSL than the newest, a package is no good, as OpenSSL would be built.
+pub fn ready_made(f: &Found, versions: &[(String, String)]) -> bool {
+    let Some(r) = f.spec.strip_prefix("conan:").filter(|r| r.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._+-".contains(&c))) else { return false };
+    let list = weekly(&format!("conan-{}.txt", r.replace('/', "-")), &format!("https://center2.conan.io/v2/conans/{r}/_/_/search"), &|t| Ok(binaries(&parse_json(t)?).join("\n")));
+    // One line for each package, with what it was made for: `openssl/3.2.Z`.
+    let newest = |need: &str| {
+        let Some((name, v)) = need.split_once('/') else { return true };
+        let part = |v: &str, i: usize| v.split('.').nth(i).unwrap_or("").to_string();
+        let fixed = v.split('.').take_while(|p| !matches!(*p, "Y" | "Z")).count();
+        let same = versions.iter().find(|(n, _)| n == name).and_then(|(_, all)| all.split(' ').find(|a| part(a, 0) == part(v, 0)));
+        same.is_some_and(|a| (0..fixed).all(|i| part(a, i) == part(v, i)))
+    };
+    list.is_ok_and(|t| t.lines().filter_map(|l| l.strip_prefix("package ")).any(|needs| needs.split(' ').filter(|n| !n.is_empty()).all(newest)))
+}
+
+/// In ConanCenter's list of a version's packages: a release library for
+/// MSVC that is static and uses the C runtime's DLL, as conda-forge's do, or
+/// one that is only headers.
+fn binaries(list: &Value) -> Vec<String> {
+    let Value::Obj(all) = list else { return Vec::new() };
+    let fits = |p: &Value| {
+        let of = |part: &str, k: &str| p.get(part).map(|s| s.s(k).to_string()).unwrap_or_default();
+        let is = |k: &str, v: &[&str]| v.contains(&of("settings", k).as_str());
+        is("os", &["", "Windows"]) && is("arch", &["", "x86_64"]) && is("build_type", &["", "Release"]) && is("compiler", &["", "msvc"])
+            && is("compiler.version", &["", "192", "193", "194"]) && is("compiler.runtime", &["", "dynamic"]) && of("options", "shared") != "True"
+    };
+    let needs = |p: &Value| p.s("content").split("[requires]").nth(1).unwrap_or("").lines().skip(1).take_while(|l| !l.starts_with('[')).map(|l| l.trim().to_string()).collect::<Vec<_>>().join(" ");
+    let mut out: Vec<String> = all.iter().filter(|(_, p)| fits(p)).map(|(_, p)| format!("package {}", needs(p))).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `github.com/OWNER/NAME` in an address, in lower case.
+fn repository(url: &str) -> Option<String> {
+    let at = url.find("github.com/")?;
+    let mut f = url[at..].split('/');
+    let (host, owner, name) = (f.next()?, f.next()?, f.next()?);
+    let name = name.split(['#', '?']).next()?.trim_end_matches(".git");
+    (!owner.is_empty() && !name.is_empty()).then(|| format!("{host}/{owner}/{name}").to_ascii_lowercase())
+}
+
+/// What a port of vcpkg needs, by its own account, and where its source is.
+pub fn port(port: &str) -> (Vec<String>, String) {
+    if !port.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Default::default();
+    }
+    let base = format!("https://raw.githubusercontent.com/microsoft/vcpkg/HEAD/ports/{port}");
+    let t = weekly(&format!("vcpkg-{port}.json"), &format!("{base}/vcpkg.json"), &|t| parse_json(t).map(|_| t.to_string())).unwrap_or_default();
+    // `REPO OWNER/NAME`, for vcpkg_from_github.
+    let build = weekly(&format!("vcpkg-{port}.cmake"), &format!("{base}/portfile.cmake"), &|t| Ok(t.to_string())).unwrap_or_default();
+    let repo = build.split("vcpkg_from_github").nth(1).and_then(|t| t.split_whitespace().skip_while(|w| *w != "REPO").nth(1)).map(|r| format!("https://github.com/{r}"));
+    let home = parse_json(&t).map(|j| j.s("homepage").to_string()).unwrap_or_default();
+    (crate::scan::vcpkg_manifest(&t), repo.unwrap_or(home))
+}
+
 fn xmake_list() -> Result<String, String> {
     weekly("xmake.txt", "https://api.github.com/repos/xmake-io/xmake-repo/git/trees/HEAD?recursive=1", &|t| {
         let v = parse_json(t)?;
@@ -116,7 +175,8 @@ fn xmake_list() -> Result<String, String> {
 /// Programs that Homebrew's formulas need for a build.
 fn build_tool(n: &str) -> bool {
     let n = n.split('@').next().unwrap_or(n);
-    matches!(n, "pkgconf" | "pkg-config" | "cmake" | "ninja" | "meson" | "autoconf" | "automake" | "autoconf-archive" | "libtool" | "gettext" | "gobject-introspection" | "python" | "python-setuptools" | "bison" | "flex" | "texinfo" | "vala" | "sphinx-doc" | "doxygen" | "docbook" | "docbook-xsl" | "pandoc" | "asciidoctor" | "asciidoc" | "help2man" | "coreutils" | "gnu-sed" | "llvm" | "lld" | "swig" | "intltool" | "itstool" | "make" | "scdoc" | "xmlto" | "nasm" | "yasm" | "bash" | "perl" | "gcc" | "gawk" | "m4" | "util-macros" | "googletest" | "curl" | "git" | "gperf" | "re2c" | "ragel" | "graphviz")
+    // (Python is for bindings to the library, and for its tests.)
+    n.contains("python") || matches!(n, "pkgconf" | "pkg-config" | "cmake" | "ninja" | "meson" | "autoconf" | "automake" | "autoconf-archive" | "libtool" | "gettext" | "gobject-introspection" | "python" | "python-setuptools" | "bison" | "flex" | "texinfo" | "vala" | "sphinx-doc" | "doxygen" | "docbook" | "docbook-xsl" | "pandoc" | "asciidoctor" | "asciidoc" | "help2man" | "coreutils" | "gnu-sed" | "llvm" | "lld" | "swig" | "intltool" | "itstool" | "make" | "scdoc" | "xmlto" | "nasm" | "yasm" | "bash" | "perl" | "gcc" | "gawk" | "m4" | "util-macros" | "googletest" | "curl" | "git" | "gperf" | "re2c" | "ragel" | "graphviz")
 }
 
 /// Homebrew's formulas in C, C++ or assembler.
@@ -186,7 +246,19 @@ impl Indexes {
 
     fn brew(&self, f: &[String]) -> Found {
         let name = f[0].split(',').next().unwrap_or("").to_string();
-        Found { place: Place::Homebrew, name, version: f[1].clone(), spec: f[2].clone(), license: f[3].clone(), about: f[4].clone(), needs: f[5].split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect() }
+        Found { place: Place::Homebrew, name, version: f[1].clone(), spec: f[2].clone(), license: f[3].clone(), about: f[4].clone(), needs: f[5].split(',').filter(|s| !s.is_empty() && !build_tool(s)).map(|s| s.to_string()).collect() }
+    }
+
+    /// The library whose source is in the repository at `url`, whatever it is
+    /// called.
+    pub fn of_repository(&self, url: &str) -> Option<Found> {
+        let r = repository(url)?;
+        self.brew.iter().find(|f| f.get(2).and_then(|s| repository(s)).is_some_and(|b| b == r)).map(|f| self.brew(f))
+    }
+
+    /// ConanCenter's packages with their newest versions, the newest first.
+    pub fn conan_list(&self) -> &[(String, String)] {
+        &self.conan
     }
 
     /// The newest version of each of ConanCenter's packages.
@@ -363,6 +435,17 @@ mod tests {
             assert_eq!(norm(a), norm(b), "{a} {b}");
         }
         assert!(norm("libx") != norm("xx") && norm("sigc++") != norm("sigc"));
+    }
+
+    /// What ConanCenter and vcpkg say about a package.
+    #[test]
+    fn ready_made_and_ports() {
+        let p = |os: &str, v: &str, shared: &str, needs: &str| format!(r#"{{"settings": {{"os": "{os}", "arch": "x86_64", "compiler": "msvc", "compiler.version": "{v}", "compiler.runtime": "dynamic", "build_type": "Release"}}, "options": {{"shared": "{shared}"}}, "content": "[settings]\nos=x\n[requires]\n{needs}[options]\n"}}"#);
+        let all = format!(r#"{{"a": {}, "b": {}, "c": {}, "d": {}}}"#, p("Linux", "194", "False", ""), p("Windows", "194", "True", ""), p("Windows", "193", "False", "openssl/3.2.Z\\nzlib/1.3.1\\n"), p("Windows", "195", "False", ""));
+        assert_eq!(binaries(&parse_json(&all).unwrap()), ["package openssl/3.2.Z zlib/1.3.1"]);
+        assert_eq!(binaries(&parse_json(r#"{"x": {"settings": {}, "content": ""}}"#).unwrap()), ["package "]);
+        assert_eq!(repository("https://github.com/Arvidn/libtorrent/releases/download/x.tar.gz").as_deref(), Some("github.com/arvidn/libtorrent"));
+        assert_eq!((repository("https://github.com/a/b.git#tag=1").as_deref(), repository("https://e.org/a")), (Some("github.com/a/b"), None));
     }
 
     #[test]

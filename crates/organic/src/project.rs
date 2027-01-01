@@ -99,6 +99,9 @@ pub struct Manifest {
     pub toolchain: Option<String>,
     /// Entries whose names can't be those of a library.
     pub wrong: Vec<String>,
+    /// Those that this project takes from what is installed on this PC
+    /// ([`Manifest::hide`]).
+    pub here: Vec<String>,
     text: String,
 }
 
@@ -106,6 +109,23 @@ pub struct Manifest {
 /// settings and of scripts.
 pub fn is_name(n: &str) -> bool {
     n.len() <= 128 && n.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-_.".contains(&c)) && !n.contains("..") && !n.ends_with('.')
+}
+
+/// `name[one,two]`, vcpkg's way to ask for optional parts of a library: the
+/// name and the parts (`[one,two]`, which is also their text in organic.toml).
+pub fn with_features(n: &str) -> Option<(&str, &str)> {
+    let (name, rest) = n.split_at(n.find('[')?);
+    let parts = rest.strip_prefix('[')?.strip_suffix(']')?;
+    let ok = |f: &str| !f.is_empty() && f.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    (is_name(name) && parts.split(',').all(ok)).then_some((name, rest))
+}
+
+/// A port in vcpkg.json; `v` is what organic.toml says for it.
+fn port_json(name: &str, v: &str) -> String {
+    match with_features(&format!("{name}{v}")) {
+        Some((_, f)) => format!("{{ \"name\": \"{name}\", \"features\": [\"{}\"] }}", f.trim_matches(['[', ']']).replace(',', "\", \"")),
+        None => format!("\"{name}\""),
+    }
 }
 
 pub const DEPS: &str = "dependencies";
@@ -123,7 +143,7 @@ fn unquote(v: &str) -> String {
 impl Manifest {
     pub fn read(path: &Path) -> Manifest {
         let text = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
-        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), source: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, wrong: Vec::new(), text: text.clone() };
+        let mut m = Manifest { deps: Vec::new(), vcpkg: Vec::new(), source: Vec::new(), channel: DEFAULT_CHANNEL.into(), toolchain: None, wrong: Vec::new(), here: Vec::new(), text: text.clone() };
         let mut section = String::new();
         for line in text.lines() {
             let t = line.trim();
@@ -150,6 +170,18 @@ impl Manifest {
             }
         }
         m
+    }
+
+    /// Nothing is to be got for these: they are installed on this PC
+    /// ([`crate::onpc`]). The file still lists them, for other PCs.
+    pub fn hide(&mut self, names: &[String]) {
+        for l in [&mut self.deps, &mut self.vcpkg, &mut self.source] {
+            l.retain(|(n, _)| !names.contains(n));
+        }
+        self.here.extend(names.iter().cloned());
+        if self.text.trim().is_empty() {
+            self.text = Manifest::new_text();
+        }
     }
 
     fn new_text() -> String {
@@ -395,7 +427,11 @@ pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd:
     let lock_path = p.lock();
     let hash = m.hash();
     let lock = read_lock(&lock_path);
+    // A lock file for all of them, where this PC has some already: it stays as
+    // it is, and those aren't installed.
+    let whole = (!m.here.is_empty() && o.update.is_none()).then(|| Manifest::read(&p.root.join(MANIFEST)).hash()).filter(|h| lock.as_ref().is_some_and(|(l, pins)| l == h && !pins.is_empty()));
     let pins: Vec<Pin> = match (&lock, &o.update) {
+        (Some((_, pins)), _) if whole.is_some() => pins.iter().filter(|x| !m.here.contains(&x.name)).cloned().collect(),
         // An up-to-date lock is installed as it is.
         (Some((h, pins)), None) if *h == hash && !pins.is_empty() => pins.clone(),
         _ if m.deps.is_empty() => Vec::new(),
@@ -449,7 +485,9 @@ pub fn conda_sync(p: &Project, m: &Manifest, env_vars: &[(String, String)], cwd:
         let dot = p.root.join(".organic");
         let _ = std::fs::write(dot.join(".gitignore"), "# organic's environment: rebuilt from organic.lock by `organic sync`\n*\n");
     }
-    write_lock(&lock_path, &hash, &pins)?;
+    if whole.is_none() {
+        write_lock(&lock_path, &hash, &pins)?;
+    }
     let total: u64 = pins.iter().map(|x| x.size).sum();
     let secs = t0.elapsed().as_secs_f64();
     let where_ = display(&p.env_dir(), cwd);
@@ -942,7 +980,7 @@ fn vcpkg_steps(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool, as
         }
         _ => {}
     }
-    let deps: Vec<String> = m.vcpkg.iter().map(|(n, _)| n).chain(replaced.iter().map(|(_, port)| port)).map(|n| format!("    \"{n}\"")).collect();
+    let deps: Vec<String> = m.vcpkg.iter().map(|(n, v)| port_json(n, v)).chain(replaced.iter().map(|(_, port)| port_json(port, "*"))).map(|n| format!("    {n}")).collect();
     std::fs::write(&man, format!("{{\n  \"dependencies\": [\n{}\n  ]\n}}\n", deps.join(",\n"))).map_err(|e| e.to_string())?;
     if update {
         let env = vcpkg_env(ctx, &exe);
@@ -968,7 +1006,20 @@ fn vcpkg_steps(ctx: &mut qcore::Ctx, p: &Project, m: &Manifest, update: bool, as
     }
     let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| format!("PATH={} ", sq(v))).unwrap_or_default();
     let cmd = format!("cd {} && {path}VCPKG_ROOT={} {} install --dry-run --x-wait-for-lock {} 2>&1", sq(&qcore::display_path(&dir)), sq(&root), sq(&exe_s), opts.iter().map(|o| sq(o)).collect::<Vec<_>>().join(" "));
-    let (asked, needed) = dry_run(ctx, &cmd)?;
+    let (asked, needed) = match dry_run(ctx, &cmd) {
+        // vcpkg's newest list has it: the copy in Visual Studio starts with an older one.
+        Err(e) if !update && e.contains(NO_PORT) && e.split_once(':').is_some_and(|(port, _)| crate::scan::vcpkg_ports(ctx.env).iter().any(|n| n == port)) => {
+            if ask.is_some() {
+                let _ = writeln!(ctx.stderr, "organic: {} is newer than the vcpkg release this project uses: moving it to the newest", e.split(':').next().unwrap_or(""));
+            }
+            let env = vcpkg_env(ctx, &exe);
+            if run_env(ctx, &[exe_s.clone(), "x-update-baseline".into()], &dir, Some(env)) != 0 {
+                return Err(e);
+            }
+            dry_run(ctx, &cmd)?
+        }
+        r => r?,
+    };
     let Some((ask, agreed)) = ask else { return Ok(Some((asked, needed))) };
     if asked.iter().chain(&needed).any(|n| !agreed.contains(n)) {
         may_build(ctx, ask, (asked.clone(), needed.clone()))?;
@@ -1066,6 +1117,17 @@ mod tests {
         assert_eq!(lock_baseline(&p.lock()), None);
         assert!(is_name("libstdc++") && is_name("_openmp_mutex") && !is_name("..") && !is_name("a\\b") && !is_name("-x") && !is_name("a\"b") && !is_name(""));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn optional_parts_of_a_port() {
+        assert_eq!(with_features("portaudio[asio]"), Some(("portaudio", "[asio]")));
+        assert_eq!(with_features("ffmpeg[x264,opus]"), Some(("ffmpeg", "[x264,opus]")));
+        for n in ["portaudio", "a[]", "a[b,]", "numpy[version='>=1']", "a[b\"]", "[a]", "a[b]c"] {
+            assert_eq!(with_features(n), None, "{n}");
+        }
+        assert_eq!(port_json("ffmpeg", "[x264,opus]"), r#"{ "name": "ffmpeg", "features": ["x264", "opus"] }"#);
+        assert_eq!((port_json("zlib", "*"), port_json("zlib", "[\"]")), ("\"zlib\"".to_string(), "\"zlib\"".to_string()));
     }
 
     #[test]

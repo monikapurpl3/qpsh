@@ -67,7 +67,14 @@ fn least_versions(t: &str, out: &mut Vec<(String, String)>) {
     for (i, _) in t.match_indices(">=") {
         let line = t[..i].rfind('\n').map_or(0, |n| n + 1);
         let before = t[line..i].trim_end_matches([' ', '\t', '\'', '"', '[']);
-        let before = before.strip_suffix("version:").unwrap_or(before).trim_end_matches([' ', '\t', '\'', '"', ',']);
+        // `dependency('foo', required: false, version: '>= 1.2')`, on one line or several.
+        let call = before.trim_end().strip_suffix("version:").and_then(|_| {
+            let from = t[..line].rmatch_indices('\n').nth(5).map_or(0, |(n, _)| n);
+            let call = &t[from..i];
+            let args = &call[call.rfind("dependency(")? + "dependency(".len()..];
+            args.trim_start().strip_prefix(['\'', '"'])?.split(['\'', '"']).next()
+        });
+        let before = call.unwrap_or(before);
         let name = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || "-_.+".contains(c))).next().unwrap_or("");
         let after = t[i + 2..].trim_start_matches([' ', '\t']);
         let version = &after[..after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(after.len())];
@@ -75,6 +82,16 @@ fn least_versions(t: &str, out: &mut Vec<(String, String)>) {
             out.push((name.to_string(), version.to_string()));
         }
     }
+}
+
+/// `1.2` of `1.2`, `1.2...3` and `${oldest}`, which `set(oldest 1.2)` gave.
+fn cmake_version(w: &str, set: &HashMap<String, Option<String>>) -> Option<String> {
+    let w = w.split("...").next()?;
+    let w = match w.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+        Some(v) => set.get(v)?.as_deref()?,
+        None => w,
+    };
+    (w.starts_with(|c: char| c.is_ascii_digit()) && w.bytes().all(|c| c.is_ascii_digit() || c == b'.')).then(|| w.to_string())
 }
 
 // ------------------------------------------------------------ files
@@ -104,7 +121,8 @@ pub fn build_files(root: &Path) -> Vec<PathBuf> {
             let path = e.path();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                if depth < 6 && !skip_dir(&name) {
+                // (A copy of vcpkg has thousands of libraries' files.)
+                if depth < 6 && !skip_dir(&name) && !path.join(".vcpkg-root").exists() {
                     stack.push((path, depth + 1));
                 }
                 continue;
@@ -142,7 +160,11 @@ pub fn scan(root: &Path) -> Scan {
     // CMake Find modules shipped with the project say which pkg-config
     // modules and libraries stand behind find_package(Name).
     let mut find_modules: HashMap<String, Vec<String>> = HashMap::new();
+    // Those that look for a program, a feature of the compiler or a part of Windows.
+    let mut not_libraries: HashSet<String> = HashSet::new();
     let mut cmake_options: HashSet<String> = HashSet::new();
+    // Versions in variables; None for one that is set to several.
+    let mut cmake_set: HashMap<String, Option<String>> = HashMap::new();
     let mut texts: Vec<(PathBuf, String)> = Vec::new();
     for f in &files {
         let Ok(b) = std::fs::read(f) else { continue };
@@ -155,9 +177,16 @@ pub fn scan(root: &Path) -> Scan {
                         cmake_options.insert(o.clone());
                     }
                 }
+                if let ("set", [name, value, ..]) = (c.name.as_str(), &c.args[..]) {
+                    if let Some(v) = cmake_version(value, &HashMap::new()) {
+                        cmake_set.entry(name.clone()).and_modify(|old| *old = old.take().filter(|o| *o == v)).or_insert(Some(v));
+                    }
+                }
             }
             if let Some(m) = l.strip_prefix("find").and_then(|m| m.strip_suffix(".cmake")) {
                 let mut names = Vec::new();
+                // Does it look for a library at all, and for one that isn't part of Windows?
+                let (mut looks, mut ours) = (0, 0);
                 let mut conds: Vec<Vec<String>> = Vec::new();
                 for c in cmake_commands(&t) {
                     match c.name.as_str() {
@@ -171,10 +200,33 @@ pub fn scan(root: &Path) -> Scan {
                         continue;
                     }
                     match c.name.as_str() {
-                        "pkg_check_modules" | "pkg_search_module" => names.extend(pkg_modules(&c.args)),
-                        "find_library" => names.extend(find_library_names(&c.args)),
+                        "pkg_check_modules" | "pkg_search_module" => {
+                            looks += 1;
+                            ours += 1;
+                            names.extend(pkg_modules(&c.args));
+                        }
+                        "find_library" => {
+                            looks += 1;
+                            let any = find_library_names(&c.args);
+                            // `NAMES pcsclite WinSCard`: on Windows it's the second.
+                            if !any.iter().any(|n| windows_system_lib(n)) {
+                                ours += 1;
+                                names.extend(any);
+                            }
+                        }
+                        "find_path" => {
+                            looks += 1;
+                            ours += !c.args.iter().skip(1).any(|a| system_header(a)) as usize;
+                        }
+                        "find_package" if c.args.first().is_some_and(|a| !a.eq_ignore_ascii_case("pkgconfig")) => {
+                            looks += 1;
+                            ours += 1;
+                        }
                         _ => {}
                     }
+                }
+                if looks == 0 || ours == 0 {
+                    not_libraries.insert(m.to_string());
                 }
                 find_modules.insert(m.to_string(), names);
                 continue;
@@ -182,13 +234,14 @@ pub fn scan(root: &Path) -> Scan {
         }
         texts.push((f.clone(), t));
     }
+    let find_modules = FindModules { names: find_modules, not_libraries };
     for (f, t) in &texts {
         let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
         let l = f.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         least_versions(t, &mut s.least);
         let before = s.wants.len() + s.tools.len();
         if l == "cmakelists.txt" || l.ends_with(".cmake") {
-            scan_cmake(&rel, t, &find_modules, &cmake_options, &mut s);
+            scan_cmake(&rel, t, &find_modules, &cmake_options, &cmake_set, &mut s);
         } else if l == "meson.build" {
             scan_meson(&rel, t, &mut s);
         } else if l == "configure.ac" || l == "configure.in" {
@@ -202,11 +255,42 @@ pub fn scan(root: &Path) -> Scan {
             s.files.push(f.clone());
         }
     }
+    if let Ok(t) = std::fs::read_to_string(root.join("vcpkg.json")) {
+        let names = vcpkg_manifest(&t);
+        if !names.is_empty() {
+            s.files.push(root.join("vcpkg.json"));
+        }
+        s.wants.extend(names.into_iter().map(|n| want(Kind::Pkg, vec![n], Some(true), None, "vcpkg.json".into(), "vcpkg.json", 1)));
+    }
     s.tools.sort();
     s.tools.dedup();
     s.declared.sort();
     s.declared.dedup_by(|a, b| a.0 == b.0);
     s
+}
+
+/// What a project's vcpkg.json asks for on Windows.
+pub fn vcpkg_manifest(t: &str) -> Vec<String> {
+    let Ok(j) = crate::value::parse_json(t) else { return Vec::new() };
+    let here = |platform: &str| {
+        // `!windows`, `linux | osx`, `windows & !arm`...
+        platform.split('|').any(|any| {
+            any.split(['&', ',']).all(|p| {
+                let p = p.trim().trim_matches(['(', ')', ' ']);
+                match p.strip_prefix('!') {
+                    Some(p) => !matches!(p.trim(), "windows" | "x64" | "native"),
+                    None => matches!(p, "" | "windows" | "x64" | "native" | "mingw" | "static" | "staticcrt"),
+                }
+            })
+        })
+    };
+    let deps = j.get("dependencies").map(|d| d.arr()).unwrap_or_default();
+    deps.iter()
+        .filter(|d| here(d.s("platform")))
+        .filter_map(|d| d.str().map(|s| s.to_string()).or_else(|| Some(d.s("name").to_string())))
+        // (Helpers for vcpkg's own builds.)
+        .filter(|n| !n.is_empty() && !n.starts_with("vcpkg-"))
+        .collect()
 }
 
 fn want(kind: Kind, names: Vec<String>, required: Option<bool>, option: Option<String>, asked: String, file: &str, line: usize) -> Want {
@@ -424,7 +508,15 @@ fn not_for_windows(cond: &[String]) -> bool {
     neg_win || unix_only || unix || c.contains("Darwin") || c.contains("\"Linux\"") || c.contains(" Linux")
 }
 
-fn scan_cmake(file: &str, t: &str, find_modules: &HashMap<String, Vec<String>>, options: &HashSet<String>, s: &mut Scan) {
+/// The CMake Find modules that a project has itself, by their names in lower case.
+#[derive(Default)]
+struct FindModules {
+    /// What stands behind them: pkg-config modules and libraries.
+    names: HashMap<String, Vec<String>>,
+    not_libraries: HashSet<String>,
+}
+
+fn scan_cmake(file: &str, t: &str, find_modules: &FindModules, options: &HashSet<String>, set: &HashMap<String, Option<String>>, s: &mut Scan) {
     // The stack of enclosing if() conditions.
     let mut conds: Vec<Vec<String>> = Vec::new();
     let mut functions = 0usize;
@@ -473,10 +565,16 @@ fn scan_cmake(file: &str, t: &str, find_modules: &HashMap<String, Vec<String>>, 
                     Some(false) => continue,
                     None => {}
                 }
+                if let Some(v) = c.args.get(1).and_then(|a| cmake_version(a, set)) {
+                    s.least.push((name.clone(), v));
+                }
                 let req = c.args.iter().any(|a| a == "REQUIRED");
                 let required = Some(req && !conditional);
                 let mut names = vec![name.clone()];
-                if let Some(extra) = find_modules.get(&name.to_ascii_lowercase()) {
+                if find_modules.not_libraries.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Some(extra) = find_modules.names.get(&name.to_ascii_lowercase()) {
                     names.extend(extra.iter().cloned());
                 }
                 s.wants.push(want(Kind::Cmake, names, required, option, format!("find_package({name})"), file, c.line));
@@ -1185,7 +1283,7 @@ fn windows_system_lib(l: &str) -> bool {
     let l = l.trim_end_matches(".lib");
     matches!(
         l,
-        "dwrite" | "d2d1" | "usp10" | "gdiplus" | "dsound" | "mf" | "mfreadwrite" | "ksuser" | "dxva2" | "evr" | "uxtheme" | "windowscodecs" | "kernel32" | "user32" | "gdi32" | "advapi32" | "shell32" | "ole32" | "oleaut32" | "uuid" | "ws2_32" | "wsock32" | "winmm" | "comdlg32" | "comctl32" | "crypt32" | "bcrypt" | "ncrypt" | "secur32" | "iphlpapi" | "psapi" | "dbghelp" | "shlwapi" | "version" | "winspool" | "userenv" | "ntdll" | "dwmapi" | "d3d9" | "d3d11" | "d3d12" | "dxgi" | "dxguid" | "d3dcompiler" | "mfplat" | "mfuuid" | "strmiids" | "opengl32" | "glu32" | "setupapi" | "hid" | "imm32" | "normaliz" | "wldap32" | "rpcrt4" | "mswsock" | "netapi32" | "mpr" | "wininet" | "winhttp" | "urlmon" | "vfw32" | "avrt" | "propsys" | "runtimeobject" | "synchronization" | "pathcch" | "mincore" | "onecore" | "ucrt" | "msvcrt" | "vcruntime" | "legacy_stdio_definitions"
+        "dwrite" | "d2d1" | "usp10" | "gdiplus" | "dsound" | "mf" | "mfreadwrite" | "ksuser" | "dxva2" | "evr" | "uxtheme" | "windowscodecs" | "kernel32" | "user32" | "gdi32" | "advapi32" | "shell32" | "ole32" | "oleaut32" | "uuid" | "ws2_32" | "wsock32" | "winmm" | "comdlg32" | "comctl32" | "crypt32" | "bcrypt" | "ncrypt" | "secur32" | "iphlpapi" | "psapi" | "dbghelp" | "shlwapi" | "version" | "winspool" | "userenv" | "ntdll" | "dwmapi" | "d3d9" | "d3d11" | "d3d12" | "dxgi" | "dxguid" | "d3dcompiler" | "mfplat" | "mfuuid" | "strmiids" | "opengl32" | "glu32" | "setupapi" | "hid" | "imm32" | "normaliz" | "wldap32" | "rpcrt4" | "mswsock" | "netapi32" | "mpr" | "wininet" | "winhttp" | "urlmon" | "vfw32" | "avrt" | "propsys" | "runtimeobject" | "synchronization" | "pathcch" | "mincore" | "onecore" | "ucrt" | "msvcrt" | "vcruntime" | "legacy_stdio_definitions" | "winscard" | "windowsapp" | "shcore" | "xaudio2"
     )
 }
 
@@ -1196,7 +1294,7 @@ fn system_header(h: &str) -> bool {
         return true;
     }
     const STD: &[&str] = &[
-        "assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h", "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "stdnoreturn.h", "string.h", "tgmath.h", "threads.h", "time.h", "uchar.h", "wchar.h", "wctype.h", "memory.h", "strings.h", "unistd.h", "fcntl.h", "dirent.h", "dlfcn.h", "pthread.h", "poll.h", "pwd.h", "grp.h", "termios.h", "sched.h", "semaphore.h", "spawn.h", "syslog.h", "utime.h", "netdb.h", "ifaddrs.h", "langinfo.h", "libgen.h", "fnmatch.h", "glob.h", "regex.h", "search.h", "malloc.h", "alloca.h", "io.h", "direct.h", "process.h", "conio.h", "windows.h", "winsock2.h", "ws2tcpip.h", "wincrypt.h", "bcrypt.h", "shlobj.h", "intrin.h", "immintrin.h", "emmintrin.h", "xmmintrin.h", "arm_neon.h", "cpuid.h", "x86intrin.h", "endian.h", "byteswap.h", "features.h", "getopt.h", "iconv.h", "libintl.h", "locale.h", "nl_types.h", "utmp.h", "utmpx.h", "paths.h", "err.h", "sysexits.h", "ucontext.h", "execinfo.h", "valgrind/valgrind.h", "linux/fs.h", "mntent.h", "attr/xattr.h", "acl/libacl.h", "copyfile.h", "membership.h", "wincon.h", "winioctl.h", "objbase.h", "tchar.h", "share.h", "crtdbg.h",
+        "winscard.h", "assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h", "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "stdnoreturn.h", "string.h", "tgmath.h", "threads.h", "time.h", "uchar.h", "wchar.h", "wctype.h", "memory.h", "strings.h", "unistd.h", "fcntl.h", "dirent.h", "dlfcn.h", "pthread.h", "poll.h", "pwd.h", "grp.h", "termios.h", "sched.h", "semaphore.h", "spawn.h", "syslog.h", "utime.h", "netdb.h", "ifaddrs.h", "langinfo.h", "libgen.h", "fnmatch.h", "glob.h", "regex.h", "search.h", "malloc.h", "alloca.h", "io.h", "direct.h", "process.h", "conio.h", "windows.h", "winsock2.h", "ws2tcpip.h", "wincrypt.h", "bcrypt.h", "shlobj.h", "intrin.h", "immintrin.h", "emmintrin.h", "xmmintrin.h", "arm_neon.h", "cpuid.h", "x86intrin.h", "endian.h", "byteswap.h", "features.h", "getopt.h", "iconv.h", "libintl.h", "locale.h", "nl_types.h", "utmp.h", "utmpx.h", "paths.h", "err.h", "sysexits.h", "ucontext.h", "execinfo.h", "valgrind/valgrind.h", "linux/fs.h", "mntent.h", "attr/xattr.h", "acl/libacl.h", "copyfile.h", "membership.h", "wincon.h", "winioctl.h", "objbase.h", "tchar.h", "share.h", "crtdbg.h",
     ];
     STD.contains(&h.as_str())
 }
@@ -1296,6 +1394,8 @@ fn alias(n: &str) -> Option<(&'static str, &'static str)> {
         "pcre2posix" | "pcre2-posix" | "libpcre2-posix" => ("pcre2", "pcre2"),
         "pcreposix" | "libpcreposix" => ("pcre", "pcre"),
         "bsdxml" => ("expat", "expat"),
+        "qt5" => ("qt-main", "qt5-base"),
+        "libtorrent-rasterbar" | "libtorrentrasterbar" => ("libtorrent-rasterbar", "libtorrent"),
         "whisper" | "whisper-cpp" | "whisper.cpp" => ("whisper.cpp", "whisper-cpp"),
         _ => return None,
     })
@@ -1320,6 +1420,15 @@ pub fn vcpkg_name(conda: &str) -> String {
     [&n[..], base, short].iter().find_map(|k| alias(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| base.to_string())
 }
 
+/// Do a library's own name (of its CMake package or pkg-config module) and the
+/// name that somebody asks for mean the same?
+pub fn same_library(own: &str, asked: &str) -> bool {
+    use crate::sources::norm;
+    let (o, a) = (own.to_ascii_lowercase(), asked.to_ascii_lowercase());
+    let known = |n: &str| alias(n).is_some_and(|(c, v)| c == a || v == a);
+    norm(&o) == norm(&a) || known(&o) || candidates(&o).iter().take(3).any(|c| *c == a || *c == a.trim_end_matches("-main").trim_end_matches("-devel").trim_end_matches("-dev"))
+}
+
 /// Names to try for `n` as a package, most likely first.
 fn candidates(n: &str) -> Vec<String> {
     let n = n.to_ascii_lowercase();
@@ -1331,6 +1440,8 @@ fn candidates(n: &str) -> Vec<String> {
         }
     };
     push(n.clone());
+    // The libraries of something big (qt6-main).
+    push(format!("{n}-main"));
     let base = n.strip_prefix("lib").unwrap_or(&n).to_string();
     push(format!("lib{base}"));
     push(base.clone());
@@ -1552,7 +1663,10 @@ pub fn have(cwd: &Path, env: &[(String, String)]) -> Have {
         }
     }
     for p in crate::prefix::detect(cwd, env) {
-        let lib = p.root.join("lib");
+        if let crate::Kind::Installed { lib, .. } = &p.kind {
+            h.cmake.extend(crate::onpc::names_in(&p.root, lib).into_iter().map(|(n, _)| n.to_ascii_lowercase()));
+        }
+        let lib = p.lib_dirs().into_iter().next().unwrap_or(p.root.join("lib"));
         if let Ok(rd) = std::fs::read_dir(&lib) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_ascii_lowercase();
@@ -1748,9 +1862,9 @@ mod tests {
     #[test]
     fn oldest_versions() {
         let mut v = Vec::new();
-        least_versions("require_pkg_config libsvtjpegxs \"SvtJpegxs >= 0.10.0\" x.h\npkg_check_modules(F REQUIRED fdk-aac>=2.0)\ndependency('glib-2.0', version: '>= 2.40')\nif(A VERSION_GREATER 3)\ntest $# >= 1\n", &mut v);
+        least_versions("require_pkg_config libsvtjpegxs \"SvtJpegxs >= 0.10.0\" x.h\npkg_check_modules(F REQUIRED fdk-aac>=2.0)\ndependency('glib-2.0', version: '>= 2.40')\ndependency('cairo', required: false,\n  version: ['>= 1.10'])\nif(A VERSION_GREATER 3)\ntest $# >= 1\n", &mut v);
         let v: Vec<String> = v.iter().map(|(n, v)| format!("{n} {v}")).collect();
-        assert_eq!(v, ["SvtJpegxs 0.10.0", "fdk-aac 2.0", "glib-2.0 2.40"]);
+        assert_eq!(v, ["SvtJpegxs 0.10.0", "fdk-aac 2.0", "glib-2.0 2.40", "cairo 1.10"]);
         let s = Scan { least: vec![("SvtJpegxs".into(), "0.10.0".into()), ("svt-jpegxs".into(), "0.9".into())], ..empty() };
         assert_eq!(s.least_of(&["libsvtjpegxs".into()]), Some("0.10.0"));
     }
@@ -1777,7 +1891,7 @@ find_package(Bar CONFIG)
 "#;
         let mut s = empty();
         let opts: HashSet<String> = ["WITH_X".to_string()].into_iter().collect();
-        scan_cmake("CMakeLists.txt", t, &HashMap::new(), &opts, &mut s);
+        scan_cmake("CMakeLists.txt", t, &FindModules::default(), &opts, &HashMap::new(), &mut s);
         assert_eq!(find(&s, "ZLIB").unwrap().required, Some(true));
         let x = find(&s, "X").unwrap();
         assert_eq!((x.required, x.option.as_deref()), (Some(false), Some("WITH_X")));
@@ -1810,7 +1924,7 @@ CPMAddPackage("gh:nlohmann/json@3.11.3")
 CPMAddPackage(NAME cxxopts GITHUB_REPOSITORY jarro2783/cxxopts VERSION 2.2.1 OPTIONS "A YES")
 "#);
         let mut s = empty();
-        scan_cmake("CMakeLists.txt", &t, &HashMap::new(), &HashSet::new(), &mut s);
+        scan_cmake("CMakeLists.txt", &t, &FindModules::default(), &HashSet::new(), &HashMap::new(), &mut s);
         let got: Vec<(&str, &str)> = s.declared.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         assert_eq!(got, [
             ("googletest", &format!("https://github.com/google/googletest/archive/v1.15.2.zip#sha256={sum}")[..]),
@@ -1917,6 +2031,43 @@ enabled frei0r            && require_headers "frei0r.h"
         assert!(find(&s, "png").is_some() && find(&s, "z").is_some() && find(&s, "sdl2").is_some());
         assert!(find(&s, "m").is_none() && find(&s, "ws2_32").is_none());
         assert_eq!(find(&s, "foo").unwrap().required, Some(false));
+    }
+
+    /// `find_package(Name 1.2)`, also with the version in a variable of another file.
+    #[test]
+    fn versions_for_cmake() {
+        let d = std::env::temp_dir().join(format!("organic-scan-versions-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("cmake")).unwrap();
+        std::fs::write(d.join("CMakeLists.txt"), "set(minA 1.76)\nset(minB 3.0.2)\nset(twice 1)\nset(twice 2)\nset(text abc)\ninclude(cmake/Check.cmake)\n").unwrap();
+        std::fs::write(d.join("cmake/Check.cmake"), "find_package(Aa ${minA} REQUIRED)\nfind_package(Bb ${minB}...4)\nfind_package(Cc 1.2...<2 CONFIG)\nfind_package(Dd ${twice})\nfind_package(Ee ${text})\nfind_package(Ff REQUIRED)\nif(APPLE)\n  find_package(Gg 9)\nendif()\nfind_package(Editbin REQUIRED)\nfind_package(Cards)\nfind_package(Hh)\n").unwrap();
+        // One finds a program, one a part of Windows, one a library.
+        std::fs::write(d.join("cmake/FindEditbin.cmake"), "find_program(E editbin.exe)\n").unwrap();
+        std::fs::write(d.join("cmake/FindCards.cmake"), "find_path(I winscard.h HINTS /usr)\nfind_library(L NAMES pcsclite WinSCard HINTS x)\n").unwrap();
+        std::fs::write(d.join("cmake/FindHh.cmake"), "find_path(I hh.h)\nfind_library(C crypt32)\nfind_library(L NAMES hh libhh)\n").unwrap();
+        let s = scan(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        let least: Vec<String> = s.least.iter().map(|(n, v)| format!("{n} {v}")).collect();
+        assert_eq!(least, ["Aa 1.76", "Bb 3.0.2", "Cc 1.2"]);
+        let names: Vec<&str> = s.wants.iter().map(|w| w.names[0].as_str()).collect();
+        assert_eq!(names, ["Aa", "Bb", "Cc", "Dd", "Ee", "Ff", "Hh"]);
+    }
+
+    /// What a project says in vcpkg.json, but not what is in a copy of vcpkg.
+    #[test]
+    fn manifests_and_copies_of_vcpkg() {
+        let d = std::env::temp_dir().join(format!("organic-scan-vcpkg-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("vcpkg/ports/x")).unwrap();
+        std::fs::write(d.join("vcpkg/.vcpkg-root"), "").unwrap();
+        std::fs::write(d.join("vcpkg/ports/x/CMakeLists.txt"), "find_package(NoSuch REQUIRED)").unwrap();
+        std::fs::write(d.join("CMakeLists.txt"), "find_package(Qt6 REQUIRED COMPONENTS Core)\nfind_package(ZLIB REQUIRED)").unwrap();
+        std::fs::write(d.join("vcpkg.json"), r#"{"dependencies": ["soxr", {"name": "lilv", "platform": "!windows"}, {"name": "wxwidgets", "features": []}, {"name": "a", "platform": "linux | osx"}, {"name": "b", "platform": "windows & !uwp"}, {"name": "vcpkg-cmake", "host": true}]}"#).unwrap();
+        let s = scan(&d);
+        let names: Vec<&str> = s.wants.iter().map(|w| w.names[0].as_str()).collect();
+        assert_eq!(names, ["Qt6", "ZLIB", "soxr", "wxwidgets", "b"]);
+        let conda = ["qt-main", "qt6-main", "soxr", "zlib"].map(String::from);
+        let r = |n: &str| resolve(&want(Kind::Cmake, vec![n.into()], None, None, String::new(), "", 0), &conda, &["libtorrent".into(), "qtbase".into()], &HashSet::new()).map(|x| x.0);
+        assert_eq!([r("Qt6"), r("Qt5"), r("LibtorrentRasterbar")], [Some("qt6-main".into()), Some("qt-main".into()), Some("libtorrent".into())]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
