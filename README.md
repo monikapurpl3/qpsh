@@ -56,7 +56,7 @@ doas make me a sandwich   # this may not actually work on your machine
 
 `--install` puts the commands into `%USERPROFILE%\.qpsh\bin` and prints how to
 add that folder to your `PATH`. It needs 64-bit Windows and a processor with AVX2 (Intel
-since 2013, AMD since 2015). The program isn't signed yet, so Windows may warn about it.
+since 2013, AMD since 2015). The program isn't signed, so Windows may warn about it.
 [Installing](https://github.com/monikapurpl3/qpsh/wiki/Installing) has the rest: checking
 the download, Windows Terminal, removing qpsh, and building it yourself.
 
@@ -79,9 +79,9 @@ the download, Windows Terminal, removing qpsh, and building it yourself.
 
   This project was made in love and hatred towards MSYS2 and POSIX ❤️‍🩹
 
-## Code signing policy
+## Releases
 
-[How releases are built and signed](docs/code-signing.md), who approves them, and when
+[How they are built](docs/code-signing.md), how to check that, why they aren't signed, and when
 qpsh goes online.
 
 ## License

@@ -1,11 +1,15 @@
-# Code signing policy
+# How releases are built, and signing
 
-**Releases of qpsh aren't signed yet.** The plan is free code signing provided by
-[SignPath.io](https://about.signpath.io), certificate by [SignPath
-Foundation](https://signpath.org). This page says what will hold then, and what
-holds already.
+**Releases of qpsh aren't signed.** A certificate that Windows trusts costs money every year.
+[SignPath Foundation](https://signpath.org) signs open source for free, but only projects that
+are better known than qpsh is now (we asked in December 2026), so we'll ask again some day.
 
-## What is signed
+What you can check today: `SHA256SUMS` has the checksum of each release, and
+`gh attestation verify FILE --repo monikapurpl3/qpsh` shows that GitHub built it, from which
+commit and with which workflow. Or [build it
+yourself](https://github.com/monikapurpl3/qpsh/wiki/Installing#building-it-yourself).
+
+## What would be signed
 
 * Only `qpsh.exe`, and only one that GitHub built from this repository, with
   [`release.yml`](../.github/workflows/release.yml). Nobody's own build is signed.
@@ -14,20 +18,15 @@ holds already.
 * It contains the C sources of zstd and liblzma, unchanged, and no other foreign code
   but Rust's standard library. `THIRD-PARTY.txt` in each release has their licences.
 
-Until then, `SHA256SUMS` has the checksum of each release, and
-`gh attestation verify FILE --repo monikapurpl3/qpsh` shows the commit and the
-workflow that made it.
-
 ## Who
 
 | | |
 |---|---|
 | Committers and reviewers | [monikapurpl3](https://github.com/monikapurpl3) |
-| Approvers of a signature | [monikapurpl3](https://github.com/monikapurpl3) |
+| Who publishes a release | [monikapurpl3](https://github.com/monikapurpl3) |
 
 Changes from anyone else come as pull requests and are reviewed before they are merged.
-Each release is approved by hand before it's signed. Both accounts, on GitHub and on
-SignPath, have to use multi-factor authentication.
+GitHub makes each release as a draft; it's tried out as a new user would, and published by hand.
 
 ## Privacy
 
@@ -50,6 +49,5 @@ qpsh sends no usage data to anyone.
 
 ## Something wrong?
 
-If a signed file isn't what this page says, please open an
-[issue](https://github.com/monikapurpl3/qpsh/issues), or write to SignPath:
-support@signpath.io.
+If a download isn't what this page says, please open an
+[issue](https://github.com/monikapurpl3/qpsh/issues).
