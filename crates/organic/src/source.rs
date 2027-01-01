@@ -280,6 +280,10 @@ struct Build<'a, 'b> {
     /// Commands that set the environment, for the start of each script.
     setup: String,
     path: Vec<PathBuf>,
+    /// The environment, for finding programs: PATH without the folders of gccs that aren't
+    /// the one in use. CMake looks for libraries next to every folder of PATH, and those
+    /// have some of their own (Strawberry Perl's).
+    env: Vec<(String, String)>,
     /// The source has a configure script or a makefile and nothing else.
     unix: bool,
     /// vcpkg can build it as well, if its own source is for Unix only.
@@ -343,7 +347,7 @@ impl Build<'_, '_> {
     /// A program for the build: from PATH, else from conda-forge into a
     /// folder of organic's. It ends up on the script's PATH.
     fn tool(&mut self, name: &str) -> Result<PathBuf, String> {
-        if let Some(p) = toolchain::find_program(self.ctx.env, name) {
+        if let Some(p) = toolchain::find_program(&self.env, name) {
             return Ok(p);
         }
         let bin = tool(self.ctx, name, name)?;
@@ -515,7 +519,25 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
     let mut prefixes: Vec<String> = crate::detect(&p.root, &env).iter().map(|x| show(&x.root)).collect();
     prefixes.dedup();
     let setup = format!("unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS DESTDIR MAKEFLAGS\nexport QPSH_AUTO_PERL=1 {}={} ORGANIC_PREFIX={} CC={} CXX={}\ncommand -v \"${{CC%% *}}\" >/dev/null || {{ echo \"$CC: not found\"; exit 1; }}", toolchain::VAR, family.name(), sq(&prefixes.join(";")), sq(&cc), sq(&cxx));
-    Ok(Build { ctx, family, work, setup, path, unix: false, elsewhere: false, license: String::new() })
+    let (env, others) = without_other_gccs(env);
+    let drop: String = others.iter().map(|d| format!("PATH=\";$PATH;\"; PATH=${{PATH//\";\"{0}\";\"/;}}; PATH=${{PATH#;}}; PATH=${{PATH%;}}\n", sq(d))).collect();
+    let setup = drop + &setup;
+    Ok(Build { ctx, family, work, setup, path, env, unix: false, elsewhere: false, license: String::new() })
+}
+
+/// `env` without the folders in PATH that have a gcc after the first one; those, as they
+/// are written there.
+fn without_other_gccs(env: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<String>) {
+    let Some(i) = env.iter().rposition(|(k, _)| k.eq_ignore_ascii_case("PATH")) else { return (env, Vec::new()) };
+    let mut env = env;
+    let first = toolchain::find_program(&env, "gcc").and_then(|g| g.parent().map(show));
+    let (mut kept, mut others) = (Vec::new(), Vec::new());
+    for d in env[i].1.split(';') {
+        let other = qcore::is_file(&Path::new(d).join("gcc.exe")) && !first.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(show(Path::new(d)).trim_end_matches('/')));
+        if other { &mut others } else { &mut kept }.push(d.to_string());
+    }
+    env[i].1 = kept.join(";");
+    (env, others)
 }
 
 /// Get the source into `s` of the work folder, once. Returns its folder and
@@ -719,7 +741,7 @@ fn build_script(how: How, dir: &Path, b: &mut Build) -> Result<String, String> {
         }
         How::Meson => {
             b.tool("ninja")?;
-            let meson = if toolchain::find_program(b.ctx.env, "meson").is_some() { "meson".to_string() } else { format!("env {} meson", b.uv()?) };
+            let meson = if toolchain::find_program(&b.env, "meson").is_some() { "meson".to_string() } else { format!("env {} meson", b.uv()?) };
             let text = ["meson.options", "meson_options.txt"].iter().find_map(|f| std::fs::read_to_string(dir.join(f)).ok()).unwrap_or_default();
             let opts: String = crate::scan::meson_options(&text).iter().filter(|(n, _)| extra(n)).filter_map(|(n, kind)| match kind.as_str() {
                 "boolean" => Some(format!(" -D{n}=false")),
@@ -1388,6 +1410,21 @@ mod tests {
         let w: Vec<How> = ways(&d).iter().map(|(h, _)| *h).collect();
         assert_eq!(w, [How::Meson, How::Configure, How::Make]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn gccs_on_path() {
+        let d = std::env::temp_dir().join(format!("organic-gccs-{}", std::process::id()));
+        for n in ["mine", "perls", "other"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        std::fs::write(d.join("mine/gcc.exe"), "").unwrap();
+        std::fs::write(d.join("perls/gcc.exe"), "").unwrap();
+        let at = |n: &str| d.join(n).to_string_lossy().into_owned();
+        let env = vec![("Path".to_string(), [at("other"), at("mine"), at("perls"), at("mine") + "\\"].join(";"))];
+        let (env, others) = without_other_gccs(env);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((env[0].1.as_str(), others), ([at("other"), at("mine"), at("mine") + "\\"].join(";").as_str(), vec![at("perls")]));
     }
 
     #[test]

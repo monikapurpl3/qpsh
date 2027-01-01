@@ -1935,10 +1935,11 @@ fn sequence(toks: &[Tok]) -> Option<Vec<String>> {
         };
         let mut v = Vec::new();
         let mut x = a;
-        let n = ((a - b).abs() / step + 1).min(1_000_000);
+        // (Also from one end of the 64 bits to the other.)
+        let n = (a.abs_diff(b) / step.unsigned_abs().max(1)).min(999_999) + 1;
         for _ in 0..n {
             v.push(if width > 0 { format!("{:0width$}", x, width = width) } else { x.to_string() });
-            x += if a <= b { step } else { -step };
+            x = x.wrapping_add(if a <= b { step } else { step.wrapping_neg() });
         }
         return Some(v);
     }
