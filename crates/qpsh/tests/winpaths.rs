@@ -394,7 +394,7 @@ fn dlls_come_from_windows() {
     for n in ["winhttp.dll", "bcrypt.dll", "bcryptprimitives.dll", "advapi32.dll", "user32.dll", "version.dll"] {
         std::fs::write(d.join(n), "not a DLL").unwrap();
     }
-    let out = std::process::Command::new(d.join("qpsh.exe")).args(["-c", "echo $((6 * 7)); echo x | sha256sum; id -u; organic add https://127.0.0.1:9/x-1.tar.gz --yes; echo end"]).current_dir(&d).output().unwrap();
+    let out = std::process::Command::new(d.join("qpsh.exe")).args(["-c", "echo $((6 * 7)); echo x | sha256sum; id -u; organic add https://127.0.0.1:9/x-1.tar.gz --yes; echo end"]).current_dir(&d).env("ORGANIC_HOME", d.join("organic")).output().unwrap();
     // (bcrypt, advapi32 and winhttp are loaded for the last three.)
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.starts_with("42\n73cb3858") && said.ends_with("\nend\n"), "{said} {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
