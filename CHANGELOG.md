@@ -78,6 +78,9 @@
 * `RANDOM=42` starts the same numbers as in bash, `SECONDS=0` the clock. `$BASH_SUBSHELL` is there. `declare -p` shows them.
 * `folder/**` of a folder that doesn't exist matches nothing. It became `folder/`. `**/a/**` no longer makes up names.
 * `< <(...)` takes a tenth of the time or less, and `wait` notices the end of a command at once instead of up to 2 ms later.
+* Functions with `local` arrays take about half the time.
+* `fg` refuses jobs that were started without job control, instead of waiting for them. `jobs` shows the whole
+  command, and with `%1` only that job.
 * An alias may end in a comment or be nothing else. `[ -p <(...) ]` is true. `exec` of a missing command leaves the script
   running with `shopt -s execfail`.
 * With `shopt -s extdebug`, the `DEBUG` trap decides whether a command runs, and `BASH_ARGV` has the arguments. `IGNOREEOF` and
