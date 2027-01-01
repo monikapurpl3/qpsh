@@ -141,6 +141,28 @@ pub fn installed(root: &Path) -> Vec<(String, String)> {
     v
 }
 
+/// The library that a file in one of organic's folders belongs to.
+pub fn owner(file: &Path) -> Option<String> {
+    let listed = |dir: PathBuf, name: &dyn Fn(&str) -> Option<String>, line: &str| {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+            let n = name(&e.file_name().to_string_lossy())?;
+            std::fs::read_to_string(e.path()).ok().filter(|t| t.contains(line)).map(|_| n)
+        })
+    };
+    file.ancestors().skip(1).find_map(|root| {
+        let rel = show(file.strip_prefix(root).ok()?);
+        if root.join(PACKAGES).is_dir() {
+            return installed(root).into_iter().map(|(n, _)| n).find(|n| files_of(root, n).contains(&rel));
+        }
+        if root.join("conda-meta").is_dir() {
+            // zlib-1.3.2-h1_0.json
+            return listed(root.join("conda-meta"), &|f| Some(f.strip_suffix(".json")?.rsplitn(3, '-').nth(2)?.to_string()), &format!("\"{rel}\""));
+        }
+        // (fdk-aac_2.0.3_x64-windows.list)
+        listed(root.join("vcpkg").join("info"), &|f| Some(f.strip_suffix(".list")?.split('_').next()?.to_string()), &format!("{rel}\n"))
+    })
+}
+
 fn files_of(root: &Path, name: &str) -> Vec<String> {
     std::fs::read_to_string(root.join(PACKAGES).join(name)).map(|t| t.lines().skip(1).map(|l| l.to_string()).collect()).unwrap_or_default()
 }
@@ -1005,7 +1027,10 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
     let install = format!("conan install --requires={} -of b -g PkgConfigDeps -g CMakeDeps --deployer=full_deploy -pr:a {profile} -s build_type=Release -c tools.cmake.cmaketoolchain:generator=Ninja{compilers}", sq(reference));
     let msvc = b.family == Family::Msvc;
     let script = |std: Option<&str>| {
-        let ready = if msvc { format!("{install} -s compiler.version=194 -s compiler.cppstd={} --build=never || ", std.unwrap_or("17")) } else { String::new() };
+        // A DLL first: it goes with every C runtime, a static library only with
+        // programs that have theirs as a DLL too (FFmpeg hasn't).
+        let ready = |shared: &str| format!("{install} -s compiler.version=194 -s compiler.cppstd={} {shared}--build=never || ", std.unwrap_or("17"));
+        let ready = if msvc { ready("-o '*:shared=True' ") + &ready("") } else { String::new() };
         let std = std.map(|s| format!(" -s compiler.cppstd={s}")).unwrap_or_default();
         // (With CC=clang Conan would take clang's settings, for which nothing is ready-made.)
         let plain = if msvc { "unset CC CXX\n" } else { "" };

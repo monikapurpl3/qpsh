@@ -132,7 +132,7 @@ fn binaries(list: &Value) -> Vec<String> {
         let of = |part: &str, k: &str| p.get(part).map(|s| s.s(k).to_string()).unwrap_or_default();
         let is = |k: &str, v: &[&str]| v.contains(&of("settings", k).as_str());
         is("os", &["", "Windows"]) && is("arch", &["", "x86_64"]) && is("build_type", &["", "Release"]) && is("compiler", &["", "msvc"])
-            && is("compiler.version", &["", "192", "193", "194"]) && is("compiler.runtime", &["", "dynamic"]) && of("options", "shared") != "True"
+            && is("compiler.version", &["", "192", "193", "194"]) && is("compiler.runtime", &["", "dynamic"])
     };
     let needs = |p: &Value| p.s("content").split("[requires]").nth(1).unwrap_or("").lines().skip(1).take_while(|l| !l.starts_with('[')).map(|l| l.trim().to_string()).collect::<Vec<_>>().join(" ");
     let mut out: Vec<String> = all.iter().filter(|(_, p)| fits(p)).map(|(_, p)| format!("package {}", needs(p))).collect();
@@ -442,7 +442,7 @@ mod tests {
     fn ready_made_and_ports() {
         let p = |os: &str, v: &str, shared: &str, needs: &str| format!(r#"{{"settings": {{"os": "{os}", "arch": "x86_64", "compiler": "msvc", "compiler.version": "{v}", "compiler.runtime": "dynamic", "build_type": "Release"}}, "options": {{"shared": "{shared}"}}, "content": "[settings]\nos=x\n[requires]\n{needs}[options]\n"}}"#);
         let all = format!(r#"{{"a": {}, "b": {}, "c": {}, "d": {}}}"#, p("Linux", "194", "False", ""), p("Windows", "194", "True", ""), p("Windows", "193", "False", "openssl/3.2.Z\\nzlib/1.3.1\\n"), p("Windows", "195", "False", ""));
-        assert_eq!(binaries(&parse_json(&all).unwrap()), ["package openssl/3.2.Z zlib/1.3.1"]);
+        assert_eq!(binaries(&parse_json(&all).unwrap()), ["package ", "package openssl/3.2.Z zlib/1.3.1"]);
         assert_eq!(binaries(&parse_json(r#"{"x": {"settings": {}, "content": ""}}"#).unwrap()), ["package "]);
         assert_eq!(repository("https://github.com/Arvidn/libtorrent/releases/download/x.tar.gz").as_deref(), Some("github.com/arvidn/libtorrent"));
         assert_eq!((repository("https://github.com/a/b.git#tag=1").as_deref(), repository("https://e.org/a")), (Some("github.com/a/b"), None));

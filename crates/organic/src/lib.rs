@@ -23,6 +23,7 @@ pub mod toolchain;
 pub mod trust;
 pub mod value;
 
+pub use source::owner;
 pub use toolchain::{family_from, Family};
 pub use prefix::{activation, generation, detect, untrusted, entries, invalidate, prepend, remove, split_list, Activation, Kind, Prefix, DETECT_VARS};
 
@@ -805,6 +806,11 @@ struct Finder {
     needed_by: HashMap<String, String>,
     /// Built from their own source first, by vcpkg if that fails: its port.
     or_vcpkg: HashMap<String, String>,
+}
+
+/// Where qpsh puts programs under other names (see its envimport.rs).
+pub fn bin_dir() -> std::path::PathBuf {
+    conda::cache_root().join("bin")
 }
 
 const BUILD_FILES: &str = "this project's build files";
