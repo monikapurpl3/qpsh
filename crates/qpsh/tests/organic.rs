@@ -647,4 +647,9 @@ fn build_tools_get_a_pkg_config() {
     assert_eq!(run("ninja pkg-config; echo \"$PATH\" | grep -c home"), format!("{made}\n0\n"));
     assert_eq!(run("\"$(ninja pkg-config)\" --atleast-pkgconfig-version 0.9; echo $?"), "0\n");
     assert_eq!(run("PKG_CONFIG=x ninja pkg-config 2> /dev/null; echo $?"), "1\n");
+    // Somebody's own is left alone; Strawberry Perl's, which Meson refuses, comes after ours.
+    std::fs::write(bin.join("pkg-config.bat"), "@exit /b 1\n").unwrap();
+    assert_eq!(run("ninja pkg-config"), format!("{}\n", slash(&bin.join("pkg-config.bat"))));
+    std::fs::write(bin.join("perl.exe"), "").unwrap();
+    assert_eq!(run("ninja pkg-config"), format!("{made}\n{}\n", slash(&bin.join("pkg-config.bat"))));
 }
