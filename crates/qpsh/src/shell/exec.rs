@@ -207,6 +207,8 @@ pub struct Job {
     pub kind: JobKind,
     pub status: Option<i32>,
     pub reported: bool,
+    /// Started with job control (`set -m`, or at the prompt): `fg` takes no other.
+    pub controlled: bool,
 }
 
 impl Job {
@@ -3469,7 +3471,7 @@ impl Shell {
             // given to the commands around it is for it as well.)
             sub.fds.set(0, Some(Fd::Null));
         }
-        let cmdtext = node_summary(node);
+        let cmdtext = super::print::job(node);
         // Simple external command: spawn directly so $! is a real PID.
         if let Node::Simple { assigns, words, redirs, .. } = node {
             if assigns.is_empty() && !words.is_empty() {
@@ -3525,7 +3527,7 @@ impl Shell {
         let owner = PROCSUB | self.shell_id;
         let mut jobs = global().jobs.lock().unwrap();
         jobs.retain_mut(|j| j.owner != owner || j.poll().is_none());
-        jobs.push(Job { id: 0, pid, owner, cmd: String::new(), kind, status: None, reported: true });
+        jobs.push(Job { id: 0, pid, owner, cmd: String::new(), kind, status: None, reported: true, controlled: false });
         self.last_bg = Some(pid);
     }
 
@@ -3539,7 +3541,8 @@ impl Shell {
         if self.interactive {
             let _ = writeln!(self.stderr(), "[{id}] {pid}");
         }
-        jobs.push(Job { id, pid, owner, cmd, kind, status: None, reported: false });
+        let controlled = self.interactive || self.opts.monitor;
+        jobs.push(Job { id, pid, owner, cmd, kind, status: None, reported: false, controlled });
     }
 
     // ------------------------------------------------------------ simple commands
@@ -5194,13 +5197,5 @@ pub fn quote_for_trace(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
-fn node_summary(n: &Node) -> String {
-    match n {
-        Node::Simple { words, .. } => words.iter().map(|w| w.unquoted_text()).collect::<Vec<_>>().join(" "),
-        Node::Pipeline { cmds, .. } => cmds.iter().map(node_summary).collect::<Vec<_>>().join(" | "),
-        _ => "...".into(),
     }
 }

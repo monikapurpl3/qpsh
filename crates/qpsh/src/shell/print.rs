@@ -46,6 +46,11 @@ pub fn command_line(n: &Node) -> String {
         Node::Case { subject, .. } => return format!("case {} in ", word(subject)),
         _ => {}
     }
+    job(n)
+}
+
+/// All of a command, as `jobs` and `fg` show it.
+pub fn job(n: &Node) -> String {
     let mut p = Printer::default();
     p.skip = 1;
     p.command(n);

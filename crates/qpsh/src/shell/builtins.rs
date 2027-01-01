@@ -3493,12 +3493,26 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
 fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
     let pids_only = argv.iter().any(|a| a == "-p");
     let long = argv.iter().any(|a| a == "-l");
-    let mut s = String::new();
+    let (mut s, mut status) = (String::new(), 0);
+    // `jobs %1`: only these.
+    let mut only = Vec::new();
+    for a in argv[1..].iter().filter(|a| !a.starts_with('-')) {
+        match find_job(sh, a) {
+            Some(i) => only.push(i),
+            None => {
+                sh.error(format!("jobs: {a}: no such job"));
+                status = 1;
+            }
+        }
+    }
+    if status != 0 && only.is_empty() {
+        return Ok(1);
+    }
     {
         let mut jobs = global().jobs.lock().unwrap();
         let vis = visible_jobs(sh, &jobs);
         let n = vis.len();
-        for (i, &k) in vis.iter().enumerate() {
+        for (i, &k) in vis.iter().enumerate().filter(|(_, k)| only.is_empty() || only.contains(k)) {
             let j = &mut jobs[k];
             let st = j.poll();
             if pids_only {
@@ -3511,10 +3525,11 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
                 Some(0) => "Done".to_string(),
                 Some(c) => format!("Exit {c}"),
             };
+            let end = if st.is_none() { " &" } else { "" };
             if long {
-                s.push_str(&format!("[{}]{} {} {:<24}{}\n", j.id, mark, j.pid, state, j.cmd));
+                s.push_str(&format!("[{}]{} {} {:<24}{}{end}\n", j.id, mark, j.pid, state, j.cmd));
             } else {
-                s.push_str(&format!("[{}]{}  {:<24}{}\n", j.id, mark, state, j.cmd));
+                s.push_str(&format!("[{}]{}  {:<24}{}{end}\n", j.id, mark, state, j.cmd));
             }
             if st.is_some() {
                 j.reported = true;
@@ -3531,17 +3546,28 @@ fn b_jobs(sh: &mut Shell, argv: &[String]) -> R {
             _ => true,
         });
     }
-    Ok(out(sh, &s))
+    Ok(out(sh, &s).max(status))
+}
+
+/// The job that `fg` or `bg` is about, or what is wrong with it.
+fn controlled_job(sh: &Shell, argv: &[String]) -> Result<usize, String> {
+    let cmd = &argv[0];
+    let jobs = |f: &dyn Fn(&super::exec::Job) -> bool| global().jobs.lock().unwrap().iter().any(f);
+    // (Nor in a subshell, which has the jobs around it only to list them.)
+    if !sh.interactive && !sh.opts.monitor || sh.subshell > 0 && !jobs(&|j| j.owner == sh.shell_id) {
+        return Err(format!("{cmd}: no job control"));
+    }
+    let spec = argv.get(1).map_or("%%", |s| s.as_str());
+    let i = find_job(sh, spec).ok_or_else(|| format!("{cmd}: {}: no such job", if argv.len() > 1 { spec } else { "current" }))?;
+    match global().jobs.lock().unwrap().get(i) {
+        Some(j) if !j.controlled => Err(format!("{cmd}: job {} started without job control", j.id)),
+        _ => Ok(i),
+    }
 }
 
 fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
-    if !sh.interactive && !sh.opts.monitor {
-        sh.error("fg: no job control");
-        return Ok(1);
-    }
-    let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
-    match find_job(sh, &spec) {
-        Some(i) => {
+    match controlled_job(sh, argv) {
+        Ok(i) => {
             let (pid, cmd) = {
                 let jobs = global().jobs.lock().unwrap();
                 match jobs.get(i) {
@@ -3573,8 +3599,8 @@ fn b_fg(sh: &mut Shell, argv: &[String]) -> R {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        None => {
-            sh.error(format!("fg: {spec}: no such job"));
+        Err(e) => {
+            sh.error(e);
             Ok(1)
         }
     }
@@ -3648,13 +3674,8 @@ pub fn is_bash_builtin(n: &str) -> bool {
 }
 
 fn b_bg(sh: &mut Shell, argv: &[String]) -> R {
-    if !sh.interactive && !sh.opts.monitor {
-        sh.error("bg: no job control");
-        return Ok(1);
-    }
-    let spec = argv.get(1).cloned().unwrap_or_else(|| "%%".into());
-    if find_job(sh, &spec).is_none() {
-        sh.error(format!("bg: {spec}: no such job"));
+    if let Err(e) = controlled_job(sh, argv) {
+        sh.error(e);
         return Ok(1);
     }
     Ok(0)
