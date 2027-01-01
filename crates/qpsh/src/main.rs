@@ -40,10 +40,17 @@ fn main() {
     // them (/DELAYLOAD in build.rs): what lies next to qpsh.exe can be anybody's.
     unsafe extern "system" {
         fn SetDefaultDllDirectories(flags: u32) -> i32;
+        fn GetErrorMode() -> u32;
+        fn SetErrorMode(mode: u32) -> u32;
     }
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
     // SAFETY: a plain call.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // A program that lacks a DLL or crashes ends, and no window waits for a click that
+    // never comes in a script. Programs inherit this; as from MSYS2's shell.
+    const SEM_FAILCRITICALERRORS_NOGPFAULTERRORBOX: u32 = 3;
+    // SAFETY: plain calls.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS_NOGPFAULTERRORBOX) };
     std::panic::set_hook(Box::new(|info| {
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s.to_string()

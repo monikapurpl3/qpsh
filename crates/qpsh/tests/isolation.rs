@@ -88,3 +88,28 @@ fn isolated_recipes_contain_a_real_crash() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("[Makefile:3: a] Error 139") && text.contains("b built") && text.contains("recipe pid ") && out.status.code() == Some(2), "{text}");
 }
+
+unsafe extern "system" {
+    fn GetErrorMode() -> u32;
+    fn SetErrorMode(mode: u32) -> u32;
+}
+
+/// Programs that qpsh starts show no window when a DLL is missing or when they
+/// crash, whatever qpsh itself was started with. (This test plays that program too.)
+#[test]
+fn programs_show_no_error_windows() {
+    if std::env::var_os("QPSH_TEST_ERROR_MODE").is_some() {
+        println!("mode {}", unsafe { GetErrorMode() } & 3);
+        return;
+    }
+    let before = unsafe { SetErrorMode(0) };
+    let me = std::env::current_exe().unwrap().to_string_lossy().replace('\\', "/");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qpsh"))
+        .args(["-c", &format!("'{me}' --exact programs_show_no_error_windows --nocapture")])
+        .env("QPSH_TEST_ERROR_MODE", "1")
+        .output()
+        .unwrap();
+    unsafe { SetErrorMode(before) };
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("mode 3"), "{out}");
+}

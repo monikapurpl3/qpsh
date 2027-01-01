@@ -35,6 +35,11 @@
   harfbuzz, libarchive, libgit2, libsndfile, and five programs with many libraries: KeePassXC, mpv, OpenTTD,
   qBittorrent and Tenacity, the last with Steinberg's ASIO.
 
+**Programs that can't start**
+
+* A program that lacks a DLL, or crashes, shows no window any more that somebody has to click away: in a script, or on
+  a build server, it waited forever. qpsh says which DLL is missing, as before. MSYS2's shell does the same.
+
 **When linking fails**
 
 * If a library is for another C runtime than the program (`cl -MD` and `-MT`), or made with gcc for a program that isn't,
