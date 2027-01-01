@@ -33,6 +33,7 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
             crate::source_file(sh, &p);
         }
     }
+    sh.opts.history = true;
     let mut ed = match Editor::new() {
         Some(e) => e,
         None => return run_dumb(sh),
@@ -51,7 +52,7 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
     let histfile = sh.get("HISTFILE").filter(|s| !s.is_empty()).map(PathBuf::from);
     if let Some(h) = &histfile {
         ed.history = load_history(h);
-        *global().history.lock().unwrap() = ed.history.clone();
+        sh.history.lock().unwrap().set(ed.history.clone());
     }
     let mut last_subst: Option<(String, String)> = None;
     let mut last_status_line = 0u64;
@@ -134,14 +135,14 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
             continue;
         }
         if sh.opts.histexpand {
-            let hist = global().history.lock().unwrap().clone();
-            match crate::shell::histexp::expand(&src, &heredocs, &hist, &mut last_subst) {
+            let hist = sh.history.lock().unwrap().to_vec();
+            match crate::shell::histexp::expand(&src, (sh.opts.extglob, sh.opts.posix), &heredocs, &hist, &mut last_subst) {
                 Ok(Expanded::Unchanged) => {}
                 Ok(Expanded::Line { text, print_only }) => {
                     // bash shows the expanded command before running it.
                     let _ = writeln!(sh.stdout(), "{text}");
                     if print_only {
-                        add_history(ed, histfile.as_deref(), &text);
+                        add_history(sh, ed, histfile.as_deref(), &text);
                         continue;
                     }
                     src = text;
@@ -153,7 +154,7 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
                 }
             }
         }
-        add_history(ed, histfile.as_deref(), &src);
+        add_history(sh, ed, histfile.as_deref(), &src);
         // (The history has it as it was typed. Another look for heredocs, which
         // an event from it can have moved.)
         if src.contains('\\') || src.contains("$env:") {
@@ -173,13 +174,14 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
         qcore::signals::clear_console();
         let t0 = std::time::Instant::now();
         let mut r = sh.eval_contained(&src);
+        sh.history.lock().unwrap().own = false;
         // Ctrl-C during the last command, which ended without saying so
         // (`cat` at the console sees the end of its input).
         if r.is_ok() && qcore::interrupted() {
             r = sh.check_interrupt().and(r);
         }
         crate::shell::exec::flush_pending_io();
-        sync_history(ed, histfile.as_deref());
+        sync_history(sh, ed, histfile.as_deref());
         match r {
             Ok(s) => sh.status = s,
             Err(Ctl::Exit(s)) => {
@@ -284,13 +286,13 @@ fn load_history(p: &Path) -> Vec<String> {
 
 /// `fc`, `history -c/-d/-s` change the shared list: bring the editor's
 /// copy (and the history file, for added entries) up to date.
-fn sync_history(ed: &mut Editor, file: Option<&Path>) {
-    let g = global().history.lock().unwrap();
-    if *g == ed.history {
+fn sync_history(sh: &Shell, ed: &mut Editor, file: Option<&Path>) {
+    let g = sh.history.lock().unwrap();
+    if g[..] == ed.history[..] {
         return;
     }
     let added: Vec<String> = if g.len() > ed.history.len() && g[..ed.history.len()] == ed.history[..] { g[ed.history.len()..].to_vec() } else { Vec::new() };
-    ed.history = g.clone();
+    ed.history = g.to_vec();
     drop(g);
     if let Some(f) = file {
         if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
@@ -305,12 +307,17 @@ fn escape_hist(e: &str) -> String {
     e.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-fn add_history(ed: &mut Editor, file: Option<&Path>, line: &str) {
-    if line.starts_with(' ') || ed.history.last().is_some_and(|l| l == line) {
+fn add_history(sh: &Shell, ed: &mut Editor, file: Option<&Path>, line: &str) {
+    if !sh.opts.history || line.starts_with(' ') || ed.history.last().is_some_and(|l| l == line) {
         return;
     }
     ed.history.push(line.to_string());
-    global().history.lock().unwrap().push(line.to_string());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut h = sh.history.lock().unwrap();
+    h.push(line.to_string(), now);
+    // (`fc` and `history -s` are about the lines before the one that runs.)
+    h.own = true;
+    drop(h);
     if let Some(f) = file {
         if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = writeln!(fh, "{}", escape_hist(line));
@@ -406,7 +413,7 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             's' => literal(&mut out, sh.arg0.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe")),
             'v' | 'V' => out.push_str(env!("CARGO_PKG_VERSION")),
             'j' => out.push_str(&global().jobs.lock().unwrap().len().to_string()),
-            '!' | '#' => out.push_str(&(global().history.lock().unwrap().len() + 1).to_string()),
+            '!' | '#' => out.push_str(&(sh.history.lock().unwrap().len() + 1).to_string()),
             '?' => out.push_str(&sh.status.to_string()),
             'G' => {
                 if let Some(b) = git_branch(&sh.cwd) {

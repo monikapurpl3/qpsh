@@ -58,6 +58,8 @@ pub struct Opts {
     pub emacs: bool,
     pub hashall: bool,
     pub histexpand: bool,
+    /// Commands are noted for `history`.
+    pub history: bool,
     /// set -E: the ERR trap reaches functions and subshells.
     pub errtrace: bool,
     /// set -T: the RETURN (and DEBUG) trap reaches functions.
@@ -96,6 +98,7 @@ impl Default for Opts {
             emacs: true,
             hashall: true,
             histexpand: false,
+            history: false,
             errtrace: false,
             functrace: false,
             nullglob: false,
@@ -686,7 +689,6 @@ pub struct Global {
     pub exe: PathBuf,
     pub bin_dir: PathBuf,
     pub jobs: Mutex<Vec<Job>>,
-    pub history: Mutex<Vec<String>>,
     pub counter: AtomicU64,
     pub rand: Mutex<u64>,
     pub pid: u32,
@@ -723,7 +725,6 @@ pub fn global() -> &'static Global {
             exe,
             bin_dir,
             jobs: Mutex::new(Vec::new()),
-            history: Mutex::new(Vec::new()),
             counter: AtomicU64::new(1),
             rand: Mutex::new(seed | 1),
             pid: sys::pid(),
@@ -877,6 +878,8 @@ pub struct Shell {
     pub waited: std::collections::VecDeque<(u32, i32)>,
     /// The next program started is a background job.
     pub starts_job: bool,
+    /// What `history` shows. Subshells have the same one, other scripts their own.
+    pub history: Arc<Mutex<super::history::History>>,
     /// This subshell is a job that is one command (`bash x &`): a script it
     /// runs has the job's number as its $$.
     is_job: bool,
@@ -996,6 +999,7 @@ impl Shell {
             top_sig,
             bashpid: None,
             starts_job: false,
+            history: Default::default(),
             is_job: false,
             err_returned: false,
             as_builtin: false,
@@ -1114,6 +1118,7 @@ impl Shell {
             top_sig: Arc::new(TopSignal::default()),
             bashpid: None,
             starts_job: false,
+            history: Default::default(),
             is_job: false,
             err_returned: false,
             as_builtin: false,
@@ -1428,7 +1433,10 @@ impl Shell {
             "PIPESTATUS" => self.pipestatus.first()?.to_string(),
             "UID" | "EUID" => "1000".into(),
             "SHLVL" => "1".into(),
-            "HISTCMD" => g.history.lock().unwrap().len().to_string(),
+            "HISTCMD" => {
+                let h = self.history.lock().unwrap();
+                h.number(h.len().saturating_sub(h.own as usize)).to_string()
+            }
             _ => return None,
         })
     }
@@ -2454,6 +2462,12 @@ impl Shell {
             if self.run_top(&node) {
                 break;
             }
+            if self.opts.history && self.opts.invoked != Some('c') && !self.interactive && p.at_line() {
+                match self.run_noted(&p.rest(), p.line) {
+                    Some((rest, line)) => p = Parser::new(&rest, line),
+                    None => break,
+                }
+            }
         }
         self.end_script()
     }
@@ -2485,6 +2499,7 @@ impl Shell {
             }
         }
         self.run_exit_trap();
+        self.save_history();
         self.status
     }
 

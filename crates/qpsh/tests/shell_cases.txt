@@ -4924,3 +4924,407 @@ word
 a
 t
 [exit 0]
+
+=== history-in-scripts
+--- script
+HISTFILE=
+set -o history; history -c
+for i in 1 2; do
+  echo $i
+done
+if true
+then
+  echo "a
+b"
+fi
+case x in
+  x) echo x;;
+  y)
+    echo y
+    ;;
+esac
+f()
+{
+  echo f  # comment
+  # only a comment
+  echo g
+}
+cat <<E
+1
+E
+echo a \
+  b
+echo a &&
+echo b |
+cat
+(
+echo sub
+)
+# a comment
+echo after
+# one
+# two
+while false; do :; done; echo c; echo d
+x=(1
+2
+3)
+echo $(
+echo in
+)
+[[ a == a &&
+b == b ]]
+ echo blank
+echo dup
+echo dup
+  
+for x
+in 1
+do :
+done
+f2() {
+echo; }
+if false; then :
+elif true; then
+:
+else
+:
+fi
+until true
+do
+:
+done
+{
+echo grp
+}
+echo 'x
+y' z
+echo one; echo two;
+history
+echo HC $HISTCMD
+fc -l -3
+fc -ln -2
+fc -s HC=HX -3
+history -d 999; history -d x; history -z; history -a -w; history a; history 1 2; fc -z; fc -e; history -p '!-2' '!!:0' '!nope'
+echo $?
+history -s one two; history 2
+set -H
+echo !!
+echo '!!' "!!" \!\! 
+echo !no-such-1
+echo next !echo:1 !?dup? !$
+^next^NEXT
+echo x!y $((1!=2))
+cat <<E
+!!
+E
+echo !-3:p
+echo end
+--- expect
+1
+2
+a
+b
+x
+1
+a b
+a
+b
+sub
+after
+c
+d
+in
+blank
+dup
+dup
+grp
+x
+y z
+one
+two
+    1  for i in 1 2; do   echo $i; done
+    2  if true; then   echo "a
+b"; fi
+    3  case x in   x) echo x;;   y)     echo y;     ;; esac
+    4  f() {   echo f  # comment
+  echo g; }
+    5  cat <<E
+1
+E
+
+    6  echo a   b
+    7  echo a && echo b | cat
+    8  ( echo sub; )
+    9  # a comment
+   10  echo after
+   11  # one
+   12  # two
+   13  while false; do :; done; echo c; echo d
+   14  x=(1 2 3)
+   15  echo $(
+echo in
+)
+   16  [[ a == a && b == b ]]
+   17   echo blank
+   18  echo dup
+   19  echo dup
+   20    
+   21  for x in 1; do :; done
+   22  f2() { echo; }
+   23  if false; then :; elif true; then :; else :; fi
+   24  until true; do :; done
+   25  { echo grp; }
+   26  echo 'x
+y' z
+   27  echo one; echo two;
+   28  history
+HC 29
+27	 echo one; echo two;
+28	 history
+29	 echo HC $HISTCMD
+	 echo HC $HISTCMD
+	 fc -l -3
+echo HX $HISTCMD
+HX 32
+case.sh: line 78: history: 999: history position out of range
+case.sh: line 78: history: x: history position out of range
+case.sh: line 78: history: -z: invalid option
+history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]
+case.sh: line 78: history: cannot use more than one of -anrw
+case.sh: line 78: history: a: numeric argument required
+case.sh: line 78: history: too many arguments
+1
+   34  echo $?
+   35  one two
+echo set -H
+set -H
+echo '!!' "echo set -H" \!\! 
+!! echo set -H !!
+case.sh: line 84: !no: event not found
+echo next '!!' echo dup \!\!
+next !! echo dup !!
+echo NEXT '!!' echo dup \!\!
+NEXT !! echo dup !!
+case.sh: line 86: !y: event not found
+!!
+echo echo next '!!' echo dup \!\!
+end
+[exit 0]
+
+=== history-numbers
+--- script
+HISTFILE=
+t() { echo "== $*"; fc -l "$@" 2>&1 | tr '\n' '|'; echo; }
+set -o history
+history -c
+echo a >/dev/null
+echo b >/dev/null
+echo c >/dev/null
+echo d >/dev/null
+fc -l 9 8; fc -l 1 99; fc -l 99; fc -l 3 99; fc -l 99 2
+echo --
+fc -l 6; fc -l 7; fc -l 8; fc -l -99; fc -l 2 -99; fc -l 0; fc -l -0; fc -l -1; fc -l -1 0
+HISTSIZE=4
+echo e >/dev/null
+echo f >/dev/null
+echo g >/dev/null
+echo --
+fc -l 502 498
+fc -l 1
+fc -l 1 2
+fc -l 11
+fc -l 99 11
+fc -l 11 99
+fc -l 12 13
+fc -l 13
+fc -l -2
+fc -l -9 -1
+history -d 1-0xaf; history -d 0xaf; history -d x-2; history -d 1-; history -d -; history -d ''
+history
+--- expect
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+--
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+5	 fc -l 9 8; fc -l 1 99; fc -l 99; fc -l 3 99; fc -l 99 2
+6	 echo --
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+5	 fc -l 9 8; fc -l 1 99; fc -l 99; fc -l 3 99; fc -l 99 2
+6	 echo --
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+5	 fc -l 9 8; fc -l 1 99; fc -l 99; fc -l 3 99; fc -l 99 2
+6	 echo --
+1	 echo a >/dev/null
+2	 echo b >/dev/null
+3	 echo c >/dev/null
+4	 echo d >/dev/null
+5	 fc -l 9 8; fc -l 1 99; fc -l 99; fc -l 3 99; fc -l 99 2
+6	 echo --
+2	 echo b >/dev/null
+1	 echo a >/dev/null
+6	 echo --
+7	 fc -l 6; fc -l 7; fc -l 8; fc -l -99; fc -l 2 -99; fc -l 0; fc -l -0; fc -l -1; fc -l -1 0
+6	 echo --
+6	 echo --
+--
+9	 echo f >/dev/null
+10	 echo g >/dev/null
+11	 echo --
+10	 echo g >/dev/null
+11	 echo --
+12	 fc -l 502 498
+11	 echo --
+12	 fc -l 502 498
+13	 fc -l 1
+12	 fc -l 502 498
+13	 fc -l 1
+14	 fc -l 1 2
+13	 fc -l 1
+14	 fc -l 1 2
+15	 fc -l 11
+14	 fc -l 1 2
+15	 fc -l 11
+16	 fc -l 99 11
+15	 fc -l 11
+16	 fc -l 99 11
+17	 fc -l 11 99
+16	 fc -l 99 11
+17	 fc -l 11 99
+18	 fc -l 12 13
+18	 fc -l 12 13
+19	 fc -l 13
+18	 fc -l 12 13
+19	 fc -l 13
+20	 fc -l -2
+case.sh: line 27: history: 1-0xaf: history position out of range
+case.sh: line 27: history: 0xaf: history position out of range
+case.sh: line 27: history: x-2: history position out of range
+case.sh: line 27: history: 1-: history position out of range
+case.sh: line 27: history: -: history position out of range
+case.sh: line 27: history: : history position out of range
+   20  fc -l -2
+   21  fc -l -9 -1
+   22  history -d 1-0xaf; history -d 0xaf; history -d x-2; history -d 1-; history -d -; history -d ''
+   23  history
+[exit 0]
+
+=== history-expansion
+--- script
+HISTFILE=
+set -o history -H
+echo one
+echo "#!/one" !$
+echo a#!echo
+echo "#!echo"
+echo "a #!echo"
+echo "x!/one"
+echo "!"
+echo "a!" b
+echo "$(echo '!echo')"
+echo "$(echo "!echo" 'x!' )"
+echo "'!echo'"
+echo "'!'"
+echo `echo '!echo' !echo`
+echo !'x'
+echo !"x"
+echo $'!echo' $"!echo"
+echo ${x:-!echo} ${!x} ${#x}
+echo \\!echo
+echo a=!b
+echo !=x ! x !(a)
+echo x !{echo}y
+echo !echo! !echo?
+echo {!echo,b}
+echo !!x !!-1 !-1x
+echo a b.c d; echo !#:1 !#$
+echo !?one
+echo !?one?x
+echo !?nothing-like-it?
+echo !5 !0 !99
+echo one two three; echo !#:1-2 !#:3-9
+echo !:0 !:1-0
+echo !^ !:^ !* !:* !:2*
+echo !echo:s/one/two !:s/two/&&&/ !:&
+echo !-2:gs/o/0/:s/e/3/
+echo !#a!
+[[ a != b ]] && echo ne
+echo $((3!=4)) !$
+# !echo
+echo c # !echo
+echo !echo # x
+echo hi!; echo b!&& echo c!|cat
+echo "hi!"; (echo d!)
+echo e!>/dev/null
+shopt -s extglob
+echo !(a)
+echo x !(a)
+--- expect
+one
+case.sh: line 4: !/one: event not found
+echo a#echo one
+a#echo one
+echo "#echo a#echo one"
+#echo a#echo one
+echo "a #echo "#echo a#echo one""
+a #echo #echo a#echo one
+case.sh: line 7: !/one: event not found
+!
+a! b
+!echo
+case.sh: line 10: !echo": event not found
+case.sh: line 10: !echo': event not found
+case.sh: line 10: !': event not found
+case.sh: line 10: !echo`: event not found
+case.sh: line 10: !'x': event not found
+case.sh: line 10: !"x": event not found
+echo $'!echo' $"echo "$(echo '!echo')""
+!echo echo !echo
+case.sh: line 11: !echo}: event not found
+\!echo
+case.sh: line 12: !b: event not found
+case.sh: line 12: !: event not found
+case.sh: line 12: !{echo}y: event not found
+case.sh: line 12: !echo!: event not found
+case.sh: line 12: !echo,b}: event not found
+echo echo \\!echox echo \\!echo echo \\!echox
+echo \!echox echo \!echo echo \!echox
+echo a b.c d; echo a a
+a b.c d
+a a
+echo echo "a #echo "#echo a#echo one""
+echo a #echo #echo a#echo one
+echo echo echo "a #echo "#echo a#echo one""x
+echo echo a #echo #echo a#echo onex
+case.sh: line 16: !?nothing-like-it?: event not found
+case.sh: line 16: !0: event not found
+case.sh: line 16: :3-9: bad word specifier
+case.sh: line 16: :1-0: bad word specifier
+echo echo echo echo echo "a #echo "#echo a#echo one""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""x
+echo echo echo echo a #echo #echo a#echo onex echo echo a #echo #echo a#echo onex echo a #echo #echo a#echo onex
+echo echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""xtwo/&&&/ echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""x
+case.sh: line 17: syntax error near unexpected token `&'
+case.sh: line 17: `echo echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""xtwo/&&&/ echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""x'
+[exit 2]

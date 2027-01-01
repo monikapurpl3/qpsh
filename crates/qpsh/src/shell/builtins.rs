@@ -2099,7 +2099,8 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "errtrace" | "E" => o.errtrace = on,
         "functrace" | "T" => o.functrace = on,
         "histexpand" | "H" => o.histexpand = on,
-        "B" | "braceexpand" | "history" | "interactive-comments" => {}
+        "history" => sh.set_history(on),
+        "B" | "braceexpand" | "interactive-comments" => {}
         // Remembered so set -o and shopt -o report them.
         "notify" | "b" | "physical" | "P" | "privileged" | "p" | "keyword" | "k" | "onecmd" | "t" | "nolog" => {
             let long = match name {
@@ -4041,216 +4042,281 @@ fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
     }
 }
 
+const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
+
 fn b_history(sh: &mut Shell, argv: &[String]) -> R {
+    let (mut clear, mut push, mut print) = (false, false, false);
+    let (mut delete, mut files): (Option<String>, Vec<char>) = (None, Vec::new());
     let mut i = 1;
-    let mut count: Option<usize> = None;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "-c" => {
-                global().history.lock().unwrap().clear();
-                return Ok(0);
-            }
-            "-d" => {
-                i += 1;
-                let Some(spec) = argv.get(i) else {
-                    sh.error("history: -d: option requires an argument");
+    while let Some(a) = argv.get(i).filter(|a| a.len() > 1 && a.starts_with('-')) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        let mut letters = a[1..].chars();
+        while let Some(c) = letters.next() {
+            match c {
+                'c' => clear = true,
+                's' => push = true,
+                'p' => print = true,
+                'a' | 'n' | 'r' | 'w' => files.push(c),
+                'd' => {
+                    let rest: String = letters.by_ref().collect();
+                    if rest.is_empty() {
+                        let Some(v) = argv.get(i) else {
+                            sh.error("history: -d: option requires an argument");
+                            let _ = writeln!(sh.stderr(), "{HISTORY_USAGE}");
+                            return Ok(2);
+                        };
+                        delete = Some(v.clone());
+                        i += 1;
+                    } else {
+                        delete = Some(rest);
+                    }
+                }
+                c => {
+                    sh.error(format!("history: -{c}: invalid option"));
+                    let _ = writeln!(sh.stderr(), "{HISTORY_USAGE}");
                     return Ok(2);
-                };
-                let mut h = global().history.lock().unwrap();
-                let len = h.len() as i64;
-                let (a, b) = match spec.split_once('-').filter(|(x, _)| !x.is_empty()) {
-                    Some((x, y)) => (x.parse::<i64>().unwrap_or(0), y.parse::<i64>().unwrap_or(0)),
-                    None => {
-                        let n = spec.parse::<i64>().unwrap_or(0);
-                        (n, n)
-                    }
-                };
-                let fix = |n: i64| if n < 0 { len + n + 1 } else { n };
-                let (a, b) = (fix(a), fix(b));
-                if a < 1 || b > len || a > b {
-                    drop(h);
-                    sh.error(format!("history: {spec}: history position out of range"));
-                    return Ok(1);
                 }
-                h.drain((a - 1) as usize..b as usize);
-                return Ok(0);
-            }
-            "-s" => {
-                let line = argv[i + 1..].join(" ");
-                let mut h = global().history.lock().unwrap();
-                // With history on, bash replaces the `history -s` line itself.
-                if sh.interactive && h.last().is_some_and(|l| l.trim_start().starts_with("history")) {
-                    h.pop();
-                }
-                h.push(line);
-                return Ok(0);
-            }
-            "-w" | "-a" | "-r" | "-n" => {
-                let file = argv.get(i + 1).cloned().or_else(|| sh.get("HISTFILE")).unwrap_or_default();
-                if file.is_empty() {
-                    return Ok(1);
-                }
-                let p = qcore::resolve(&sh.cwd, &file);
-                if a == "-r" || a == "-n" {
-                    let lines = std::fs::read_to_string(&p).unwrap_or_default();
-                    let mut h = global().history.lock().unwrap();
-                    for l in lines.lines().filter(|l| !l.is_empty()) {
-                        h.push(l.replace("\\n", "\n").replace("\\\\", "\\"));
-                    }
-                } else {
-                    let h = global().history.lock().unwrap();
-                    let mut s = String::new();
-                    for e in h.iter() {
-                        s.push_str(&e.replace('\\', "\\\\").replace('\n', "\\n"));
-                        s.push('\n');
-                    }
-                    drop(h);
-                    if let Err(e) = std::fs::write(&p, s) {
-                        sh.error(format!("history: {file}: {}", qcore::strerror(&e)));
-                        return Ok(1);
-                    }
-                }
-                return Ok(0);
-            }
-            "-p" => {
-                let s: String = argv[i + 1..].iter().map(|a| format!("{a}\n")).collect();
-                return Ok(out(sh, &s));
-            }
-            s if s.parse::<usize>().is_ok() => count = s.parse().ok(),
-            "--" => {}
-            s => {
-                sh.error(format!("history: {s}: invalid option"));
-                let _ = writeln!(sh.stderr(), "history: usage: history [-c] [-d offset] [n] or history -awrn [filename] or history -ps arg [arg...]");
-                return Ok(2);
             }
         }
-        i += 1;
     }
-    let h = global().history.lock().unwrap();
-    let n = count.unwrap_or(h.len());
-    let start = h.len().saturating_sub(n);
+    let args = &argv[i.min(argv.len())..];
+    files.dedup();
+    if files.len() > 1 {
+        sh.error("history: cannot use more than one of -anrw");
+        return Ok(1);
+    }
+    if clear {
+        sh.history.lock().unwrap().clear();
+        if args.is_empty() && !push && !print && delete.is_none() && files.is_empty() {
+            return Ok(0);
+        }
+    }
+    // The line with `history -s` or `-p` isn't part of what it is about.
+    let without_own = |sh: &Shell| {
+        let mut h = sh.history.lock().unwrap();
+        if std::mem::take(&mut h.own) {
+            h.pop();
+        }
+    };
+    if push {
+        if !args.is_empty() {
+            without_own(sh);
+            sh.note(&args.join(" "));
+        }
+        return Ok(0);
+    }
+    if print {
+        if args.is_empty() {
+            return Ok(0);
+        }
+        without_own(sh);
+        let list = sh.history.lock().unwrap().to_vec();
+        let (mut s, mut st, mut subst) = (String::new(), 0, None);
+        for a in args {
+            match super::histexp::expand(a, (sh.opts.extglob, sh.opts.posix), &[], &list, &mut subst) {
+                Ok(super::histexp::Expanded::Unchanged) => s.push_str(a),
+                Ok(super::histexp::Expanded::Line { text, .. }) => s.push_str(&text),
+                Err(_) => {
+                    out(sh, &std::mem::take(&mut s));
+                    sh.error(format!("history: {a}: history expansion failed"));
+                    st = 1;
+                    continue;
+                }
+            }
+            s.push('\n');
+        }
+        out(sh, &s);
+        return Ok(st);
+    }
+    if let Some(d) = delete {
+        let mut h = sh.history.lock().unwrap();
+        let place = |v: &str| parse_int_literal(v).map(|n| if n < 0 { h.len() as i64 + n } else { h.at(n) }).filter(|n| (0..h.len() as i64).contains(n));
+        let (a, b) = match d.char_indices().skip(1).find(|(_, c)| *c == '-') {
+            Some((k, _)) => (&d[..k], &d[k + 1..]),
+            None => (&d[..], &d[..]),
+        };
+        let (from, to) = (place(a), place(b));
+        let (Some(from), Some(to)) = (from, to.filter(|t| from.is_none_or(|f| f <= *t))) else {
+            drop(h);
+            let numbers = parse_int_literal(a).is_some() && parse_int_literal(b).is_some();
+            sh.error(format!("history: {}: history position out of range", if !numbers { &d } else if from.is_none() { a } else { b }));
+            return Ok(1);
+        };
+        let (a, b) = (from, to);
+        h.remove(a as usize..b as usize + 1);
+        return Ok(0);
+    }
+    if let Some(&op) = files.first() {
+        let Some(file) = args.first().cloned().or_else(|| sh.get("HISTFILE")).filter(|f| !f.is_empty()) else { return Ok(1) };
+        let r = match op {
+            'r' => sh.read_history(&file, 0),
+            'n' => {
+                let known = sh.history.lock().unwrap().of_file;
+                sh.read_history(&file, known)
+            }
+            op => sh.write_history(&file, op == 'a'),
+        };
+        return match r {
+            Ok(()) => Ok(0),
+            Err(e) => {
+                sh.error(format!("history: {file}: {}", qcore::strerror(&e)));
+                Ok(1)
+            }
+        };
+    }
+    let count = match args.first() {
+        None => usize::MAX,
+        Some(a) => match parse_int_literal(a) {
+            Some(n) => n.unsigned_abs() as usize,
+            None => {
+                sh.error(format!("history: {a}: numeric argument required"));
+                return Ok(1);
+            }
+        },
+    };
+    if args.len() > 1 {
+        sh.error("history: too many arguments");
+        return Err(Ctl::CmdFail(1));
+    }
+    let format = sh.get("HISTTIMEFORMAT").filter(|f| !f.is_empty());
+    let env = if format.is_some() { sh.env_pairs().to_vec() } else { Vec::new() };
+    let zone = qutils::time::zone_from_env(&env);
+    let h = sh.history.lock().unwrap();
     let mut s = String::new();
-    for (i, l) in h.iter().enumerate().skip(start) {
-        s.push_str(&format!("{:5}  {}\n", i + 1, l));
+    for i in h.len().saturating_sub(count)..h.len() {
+        let time = match (&format, h.time(i)) {
+            (None, _) => String::new(),
+            (Some(_), 0) => "??".into(),
+            (Some(f), t) => qutils::time::strftime(f, &qutils::time::to_tm(t as i64, 0, &zone)),
+        };
+        s.push_str(&format!("{:5}  {time}{}\n", h.number(i), h[i]));
     }
     drop(h);
     Ok(out(sh, &s))
 }
 
-/// Resolve an `fc` event spec (number, negative offset or prefix) to an
-/// index into `h`.
-fn fc_event(h: &[String], spec: &str) -> Option<usize> {
-    if let Ok(n) = spec.parse::<i64>() {
-        let len = h.len() as i64;
-        let i = if n < 0 { len + n } else { n - 1 };
-        return (0..len).contains(&i).then_some(i as usize).or(if n > len { Some(h.len() - 1) } else { None });
-    }
-    h.iter().rposition(|l| l.starts_with(spec))
+fn parse_int_literal(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, digits) = s.strip_prefix('-').map_or((false, s.strip_prefix('+').unwrap_or(s)), |d| (true, d));
+    let n = digits.bytes().all(|c| c.is_ascii_digit()).then(|| digits.parse::<i64>().ok())??;
+    Some(if neg { -n } else { n })
 }
+
+const FC_USAGE: &str = "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]";
 
 /// `fc [-e ename] [-lnr] [first] [last]`, `fc -s [pat=rep] [command]`
 fn b_fc(sh: &mut Shell, argv: &[String]) -> R {
     let (mut list, mut nonum, mut rev, mut subst) = (false, false, false, false);
     let mut editor: Option<String> = None;
     let mut i = 1;
-    while i < argv.len() && argv[i].starts_with('-') && argv[i].len() > 1 && argv[i].parse::<i64>().is_err() {
-        let a = argv[i].clone();
+    while let Some(a) = argv.get(i).filter(|a| a.len() > 1 && a.starts_with('-') && !a.as_bytes()[1].is_ascii_digit()).cloned() {
+        i += 1;
         if a == "--" {
-            i += 1;
             break;
         }
-        for c in a[1..].chars() {
+        let mut letters = a[1..].chars();
+        while let Some(c) = letters.next() {
             match c {
                 'l' => list = true,
                 'n' => nonum = true,
                 'r' => rev = true,
                 's' => subst = true,
                 'e' => {
-                    i += 1;
-                    editor = argv.get(i).cloned();
+                    let rest: String = letters.by_ref().collect();
+                    if rest.is_empty() {
+                        let Some(v) = argv.get(i) else {
+                            sh.error("fc: -e: option requires an argument");
+                            let _ = writeln!(sh.stderr(), "{FC_USAGE}");
+                            return Ok(2);
+                        };
+                        editor = Some(v.clone());
+                        i += 1;
+                    } else {
+                        editor = Some(rest);
+                    }
                 }
                 _ => {
                     sh.error(format!("fc: -{c}: invalid option"));
-                    let _ = writeln!(sh.stderr(), "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]");
+                    let _ = writeln!(sh.stderr(), "{FC_USAGE}");
                     return Ok(2);
                 }
             }
         }
-        i += 1;
     }
     let rest = &argv[i.min(argv.len())..];
-    // The `fc` line itself is the newest entry: work on what came before.
-    let mut hist = global().history.lock().unwrap().clone();
-    if hist.last().is_some_and(|l| l.trim_start().starts_with("fc")) {
-        hist.pop();
-    }
-    if hist.is_empty() {
-        sh.error("fc: no command found");
-        return Ok(1);
-    }
-    if subst {
-        let (mut pats, mut spec) = (Vec::new(), None);
-        for r in rest {
-            match r.split_once('=') {
-                Some((a, b)) if spec.is_none() => pats.push((a.to_string(), b.to_string())),
-                _ => spec = Some(r.clone()),
+    // The `fc` line itself is the newest entry, if it was noted: this is about those before.
+    let (hist, own, gone) = {
+        let h = sh.history.lock().unwrap();
+        (h.to_vec(), h.own, h.number(0) as i64 - 1)
+    };
+    let count = (hist.len() - own as usize) as i64;
+    // The entry that a word means, or the message if there is none.
+    let (none, outside) = ("fc: no command found", "fc: history specification out of range");
+    let event = |spec: Option<&String>, oldest: bool| -> Result<usize, &str> {
+        let newest = count - 1;
+        let Some(s) = spec else { return (newest >= 0).then_some(newest as usize).ok_or(none) };
+        if let Some(n) = s.strip_prefix('-').unwrap_or(s).starts_with(|c: char| c.is_ascii_digit()).then(|| parse_int_literal(s)) {
+            let n = n.ok_or(none)?;
+            // In a list, a number that isn't there is the oldest or the newest.
+            if list && n > 0 && !(0..newest).contains(&(n - gone - 1)) && count > 0 {
+                return Ok(if oldest { 0 } else { newest as usize });
             }
+            return match n {
+                0 if s.starts_with('-') => (list && own).then_some(hist.len() - 1),
+                0 => (newest >= 0).then_some(newest as usize),
+                n if n < 0 => Some((count + n).max(0) as usize).filter(|_| count > 0),
+                n => (n - gone <= count + 1 && count > 0).then(|| (n - gone - 1).clamp(0, newest) as usize),
+            }
+            .ok_or(outside);
         }
-        let idx = match &spec {
-            Some(s) => fc_event(&hist, s),
-            None => Some(hist.len() - 1),
-        };
-        let Some(idx) = idx else {
+        hist[..count as usize].iter().rposition(|l| l.starts_with(s.as_str())).ok_or(none)
+    };
+    if subst || editor.as_deref() == Some("-") {
+        let pats = rest.iter().take_while(|r| r.contains('=')).count();
+        let Ok(idx) = event(rest.get(pats), false) else {
             sh.error("fc: no command found");
             return Ok(1);
         };
         let mut cmd = hist[idx].clone();
-        for (a, b) in pats {
-            if !a.is_empty() {
-                cmd = cmd.replace(&a, &b);
-            }
+        for (a, b) in rest[..pats].iter().filter_map(|r| r.split_once('=')).filter(|(a, _)| !a.is_empty()) {
+            cmd = cmd.replace(a, b);
         }
         let _ = writeln!(sh.stderr(), "{cmd}");
-        replace_fc_entry(&cmd);
+        replace_fc_entry(sh, &cmd);
         return sh.eval_string(&cmd);
     }
-    let default_first = if list { hist.len().saturating_sub(16) } else { hist.len() - 1 };
-    let first = match rest.first() {
-        Some(s) => match fc_event(&hist, s) {
-            Some(i) => i,
-            None => {
-                sh.error("fc: history specification out of range");
-                return Ok(1);
+    if hist.is_empty() {
+        return Ok(0);
+    }
+    let newest = (count - 1).max(0) as usize;
+    let (first, last) = match rest {
+        [] if list => ((newest + 1).saturating_sub(16), newest),
+        [] => (newest, newest),
+        [a, more @ ..] => {
+            let first = event(Some(a), true);
+            let last = match more.first() {
+                Some(b) => event(Some(b), false),
+                None if list => first.map(|f| newest.max(f)),
+                None => first,
+            };
+            match first.and_then(|f| Ok((f, last?))) {
+                Ok(range) => range,
+                Err(e) => {
+                    sh.error(e);
+                    return Ok(1);
+                }
             }
-        },
-        None => default_first,
+        }
     };
-    let last = match rest.get(1) {
-        Some(s) => match fc_event(&hist, s) {
-            Some(i) => i,
-            None => {
-                sh.error("fc: history specification out of range");
-                return Ok(1);
-            }
-        },
-        None if list => hist.len() - 1,
-        None => first,
-    };
-    let (lo, hi) = if first <= last { (first, last) } else { (last, first) };
-    let mut idxs: Vec<usize> = (lo..=hi).collect();
-    if rev != (first > last) {
+    let mut idxs: Vec<usize> = (first.min(last)..=first.max(last)).collect();
+    if rev || first > last {
         idxs.reverse();
     }
     if list {
-        let mut s = String::new();
-        for k in idxs {
-            if nonum {
-                s.push_str(&format!("\t {}\n", hist[k]));
-            } else {
-                s.push_str(&format!("{}\t {}\n", k + 1, hist[k]));
-            }
-        }
+        let s: String = idxs.iter().map(|&k| if nonum { format!("\t {}\n", hist[k]) } else { format!("{}\t {}\n", k as i64 + gone + 1, hist[k]) }).collect();
         return Ok(out(sh, &s));
     }
     // Edit the commands, then run what the editor saved.
@@ -4268,23 +4334,25 @@ fn b_fc(sh: &mut Shell, argv: &[String]) -> R {
     let cmds = std::fs::read_to_string(&tmp).unwrap_or_default();
     let _ = std::fs::remove_file(&tmp);
     if st != 0 || cmds.trim().is_empty() {
-        replace_fc_entry("");
+        replace_fc_entry(sh, "");
         return Ok(st);
     }
     let _ = write!(sh.stderr(), "{cmds}");
-    replace_fc_entry(cmds.trim_end());
+    replace_fc_entry(sh, cmds.trim_end());
     sh.eval_string(&cmds)
 }
 
-/// bash puts the commands `fc` ran into the history in place of the `fc`
-/// line itself.
-fn replace_fc_entry(cmd: &str) {
-    let mut h = global().history.lock().unwrap();
-    // Like bash, drop the newest entry unconditionally (it is the `fc`
-    // line when history is on).
-    h.pop();
-    if !cmd.is_empty() {
-        h.push(cmd.to_string());
+/// The commands that `fc` runs are in the history in place of its own line.
+fn replace_fc_entry(sh: &mut Shell, cmd: &str) {
+    {
+        let mut h = sh.history.lock().unwrap();
+        // (When nothing is noted, bash takes the last entry for that line all the same.)
+        if std::mem::take(&mut h.own) || !sh.opts.history {
+            h.pop();
+        }
+    }
+    if !cmd.is_empty() && sh.note(cmd) && sh.opts.history {
+        sh.history.lock().unwrap().own = true;
     }
 }
 

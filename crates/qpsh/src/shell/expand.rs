@@ -1563,7 +1563,7 @@ impl Shell {
             "interactive" => self.interactive,
             // Always on in qpsh.
             "braceexpand" | "interactive-comments" => true,
-            "history" => self.interactive,
+            "history" => o.history,
             "errtrace" => o.errtrace,
             "functrace" => o.functrace,
             // Accepted and remembered (set -o notify ...).

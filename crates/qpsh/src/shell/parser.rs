@@ -1554,6 +1554,16 @@ impl Parser {
         None
     }
 
+    /// The text that wasn't parsed yet.
+    pub fn rest(&self) -> String {
+        self.src[self.pos.min(self.src.len())..].iter().collect()
+    }
+
+    /// At the beginning of a line.
+    pub fn at_line(&self) -> bool {
+        self.pos == 0 || self.src.get(self.pos - 1) == Some(&'\n')
+    }
+
     /// After a recoverable syntax error: drop the rest of the line.
     pub fn skip_line(&mut self) {
         while let Some(c) = self.bump() {
