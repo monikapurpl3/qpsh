@@ -214,7 +214,10 @@ b_sdl3() { cmake_build -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF && number sdl3 '<S
 b_cairo() { need uv ninja libpng zlib freetype fontconfig pixman glib && uvx meson setup b --prefix="$inst" --buildtype release -Dtests=disabled -Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled -Dglib=enabled && ninja -C b && ninja -C b install && number cairo '<cairo.h>' 'cairo_version()' 11806; }
 b_cairo_clang() { return 77; } # its C++11 is too old for Visual Studio's headers, which cl doesn't mind
 b_harfbuzz() { need uv ninja freetype && uvx meson setup b --prefix="$inst" --buildtype release -Dfreetype=enabled -Dglib=disabled -Dcairo=disabled -Dicu=disabled -Dtests=disabled -Ddocs=disabled && ninja -C b && ninja -C b install && number harfbuzz '<hb.h>' 'hb_version_atleast(15, 2, 0)' 1; }
-b_libarchive() { need zlib bzip2 xz zstd lz4 libxml2 openssl && autotools_build --without-nettle --disable-static && t_libarchive; }
+b_libarchive() {
+    export ac_cv_header_regex_h=no # (some gccs for Windows have it without the library)
+    need zlib bzip2 xz zstd lz4 libxml2 openssl && autotools_build --without-nettle --disable-static && t_libarchive
+}
 b_libarchive_clang() { return 77; } # puts its manifest in twice then
 b_libarchive_cl() { need zlib bzip2 xz zstd lz4 libxml2 openssl && cmake_build -DENABLE_TEST=OFF && t_libarchive; }
 t_libarchive() { seq 10000 >t.txt && "$inst/bin/bsdtar" --zstd -cf t.tzst t.txt && "$inst/bin/bsdtar" -xOf t.tzst | cmp - t.txt; }
@@ -234,7 +237,7 @@ t_keepassxc() { # a database with a password, and its contents
     local cli=b/src/cli/keepassxc-cli
     printf 'secret\nsecret\n' | $cli db-create -p t.kdbx && printf 'secret\n' | $cli mkdir t.kdbx things && printf 'secret\n' | $cli ls t.kdbx | grep things
 }
-b_mpv_clang() { export CC_LD=lld-link WINDRES=llvm-rc && b_mpv; } # DOCS/compile-windows.md
+b_mpv_clang() { export CC_LD=lld-link CXX_LD=lld-link WINDRES=llvm-rc && b_mpv; } # DOCS/compile-windows.md
 b_mpv_cl() { return 77; } # its C isn't for cl, says the same
 b_mpv() { need uv ninja ffmpeg libass libplacebo && uvx meson setup b --prefix="$inst" --buildtype release -Dlua=disabled -Djavascript=disabled && ninja -C b && ./b/mpv --no-config --version | grep '^mpv v0.42'; }
 b_openttd() { need cmake ninja zlib liblzma-devel lzo libpng opusfile soxr && cmake -G Ninja -B b -DCMAKE_BUILD_TYPE=Release && ninja -C b && (cd b && ./openttd_test); }

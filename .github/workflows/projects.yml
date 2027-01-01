@@ -9,6 +9,10 @@ on:
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
+    inputs:
+      projects:
+        description: 'Only these projects (names with blanks between them); the wiki page stays as it is'
+        default: ''
 
 permissions:
   contents: read
@@ -16,7 +20,7 @@ permissions:
 # (One after another. The README's badge says "failing" for a run that a newer one
 # has cancelled.)
 concurrency:
-  group: projects-${{ github.ref }}
+  group: projects-${{ github.ref }}-${{ inputs.projects }}
   cancel-in-progress: false
 
 jobs:
@@ -42,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         compiler: [gcc, clang, cl]
-        part: [others, programs]
+        part: ${{ fromJSON(inputs.projects && '["some"]' || '["others", "programs"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +57,10 @@ jobs:
           path: bin
       - name: Build the projects with ${{ matrix.compiler }} (${{ matrix.part }})
         shell: pwsh
+        # (Less than the job has: the logs are uploaded after it.)
+        timeout-minutes: 150
+        env:
+          PROJECTS: ${{ inputs.projects || matrix.part }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $qpsh = 'bin/qpsh.exe'
@@ -64,7 +72,7 @@ jobs:
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:USERPROFILE\.qpsh\bin"
             $qpsh = "$env:USERPROFILE\.qpsh\bin\qpsh.exe"
           }
-          & $qpsh tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} ${{ matrix.part }} | Tee-Object results-${{ matrix.compiler }}-${{ matrix.part }}.txt
+          & $qpsh tests/projects/build.sh -w "$env:RUNNER_TEMP/projects" ${{ matrix.compiler }} @($env:PROJECTS -split ' ') | Tee-Object results-${{ matrix.compiler }}-${{ matrix.part }}.txt
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -85,7 +93,7 @@ jobs:
 
   table:
     needs: build
-    if: always() && needs.build.result != 'skipped' && needs.build.result != 'cancelled'
+    if: always() && !inputs.projects && needs.build.result != 'skipped' && needs.build.result != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
       contents: write
