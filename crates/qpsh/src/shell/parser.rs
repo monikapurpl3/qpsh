@@ -1077,6 +1077,11 @@ impl Parser {
                     // The command's first word: parse again, so an alias can
                     // give a keyword or `(`.
                     if words.is_empty() && assigns.is_empty() && redirs.is_empty() {
+                        // Nothing may be left of it: `alias x='# no'`.
+                        self.skip_blanks();
+                        if matches!(self.peek(), None | Some('\n')) {
+                            return Ok(Node::Simple { assigns, words, redirs, line });
+                        }
                         return self.parse_command();
                     }
                     continue;

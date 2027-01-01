@@ -50,6 +50,7 @@ pub struct Opts {
     pub pipefail: bool,
     pub monitor: bool,
     pub ignoreeof: bool,
+    pub extdebug: bool,
     pub posix: bool,
     /// How the shell was started, for $-: 'c' (-c) or 's' (stdin).
     pub invoked: Option<char>,
@@ -87,6 +88,7 @@ impl Default for Opts {
             pipefail: false,
             monitor: false,
             ignoreeof: false,
+            extdebug: false,
             posix: false,
             invoked: None,
             emacs: true,
@@ -122,6 +124,42 @@ pub struct Coproc {
     name: String,
     pid: u32,
     fds: [usize; 2],
+}
+
+/// $RANDOM after `RANDOM=seed`: bash's numbers for that seed, which are those of
+/// the "minimal standard" generator by Park and Miller, folded to 15 bits. The seed
+/// and the number that came last; nothing before one was given.
+#[derive(Default)]
+pub struct Random(AtomicU64);
+
+impl Clone for Random {
+    fn clone(&self) -> Random {
+        Random(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl Random {
+    const ON: u64 = 1 << 63;
+    fn seed(n: u32) -> Random {
+        Random(AtomicU64::new(Self::ON | u64::from(n)))
+    }
+    fn seeded(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & Self::ON != 0
+    }
+    fn next(&self) -> u32 {
+        let v = self.0.load(Ordering::Relaxed);
+        let (mut seed, last) = (v as u32, (v >> 32) as u32 & 0x7fff);
+        loop {
+            let s = i64::from(if seed == 0 { 123_459_876 } else { seed as i32 });
+            let t = 16807 * (s % 127_773) - 2836 * (s / 127_773);
+            seed = if t < 0 { t + 0x7fff_ffff } else { t } as u32;
+            let n = (seed >> 16 ^ seed & 0xffff) & 0x7fff;
+            if n != last {
+                self.0.store(Self::ON | u64::from(n) << 32 | u64::from(seed), Ordering::Relaxed);
+                return n;
+            }
+        }
+    }
 }
 
 /// `f() { local -n v=$1; }; f v`: the reference has the name of what it
@@ -202,6 +240,15 @@ impl Job {
         self.status
     }
 
+    /// Something to wait on until it ends ([`sys::wait_end`]).
+    pub fn ends(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::AsHandle;
+        match &self.kind {
+            _ if self.status.is_some() => None,
+            JobKind::Proc(c) => c.handle.as_handle().try_clone_to_owned().ok(),
+            JobKind::Thread(h, _) => h.as_ref()?.as_handle().try_clone_to_owned().ok(),
+        }
+    }
 }
 
 /// The script is over: `kill -0 $$` says so.
@@ -211,9 +258,10 @@ pub static OVER: AtomicBool = AtomicBool::new(false);
 /// are threads of this process and would end with it. Ctrl-C leaves.
 pub fn wait_background() {
     OVER.store(true, Ordering::SeqCst);
-    let running = || global().jobs.lock().unwrap().iter_mut().any(|j| matches!(j.kind, JobKind::Thread(..)) && j.poll().is_none());
-    while running() && !qcore::interrupted() {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    let running = || global().jobs.lock().unwrap().iter_mut().filter(|j| matches!(j.kind, JobKind::Thread(..))).find_map(|j| j.poll().is_none().then(|| j.ends()));
+    let mut ended = false;
+    while let Some(end) = running().filter(|_| !qcore::interrupted()) {
+        ended = sys::wait_end(end.as_slice(), 2, ended);
     }
 }
 
@@ -399,6 +447,8 @@ pub struct Frame {
     pub src: Arc<str>,
     pub line: u32,
     pub func: bool,
+    /// Its arguments, for BASH_ARGV, which is there with `shopt -s extdebug`.
+    pub args: Vec<String>,
 }
 
 /// `select`'s list in columns, as bash lays it out (with tabs).
@@ -551,9 +601,11 @@ impl Shell {
         };
         let funcs = self.stack_names();
         let empty = funcs.is_empty();
+        // The innermost first, and its last argument first.
+        let args: Vec<&[String]> = if self.opts.extdebug { self.frames.iter().rev().map(|f| &f.args[..]).chain([&[][..]]).collect() } else { Vec::new() };
         vec![
-            ("BASH_ARGC", arr(Vec::new(), false)),
-            ("BASH_ARGV", arr(Vec::new(), false)),
+            ("BASH_ARGC", arr(args.iter().map(|a| a.len().to_string()).collect(), false)),
+            ("BASH_ARGV", arr(args.iter().flat_map(|a| a.iter().rev().cloned()).collect(), false)),
             ("BASH_LINENO", arr(self.stack_lines().iter().map(|n| n.to_string()).collect(), false)),
             ("BASH_SOURCE", arr(self.stack_sources(), false)),
             ("DIRSTACK", arr(self.dirstack.iter().rev().map(|d| qcore::display_path(d)).collect(), false)),
@@ -725,6 +777,14 @@ pub struct Shell {
     pub func_depth: u32,
     pub source_depth: u32,
     pub subshell: u32,
+    /// What `BASH_SUBSHELL=n` adds to that.
+    level_set: i64,
+    /// The DEBUG trap said no to the command (`shopt -s extdebug`).
+    skip_command: bool,
+    /// The status the last trap's command ended with.
+    trap_status: i32,
+    /// `ulimit -n`: a number that scripts set and ask for; Windows has no such limit.
+    pub nofile: u32,
     pub interactive: bool,
     pub last_bg: Option<u32>,
     pub lineno: u32,
@@ -776,6 +836,16 @@ pub struct Shell {
     pub local_opts: Vec<(u32, Opts)>,
     /// Some variable is (or was) a nameref: variable accesses check.
     pub namerefs: bool,
+    random: Random,
+    /// `SECONDS=n`: when, and n.
+    seconds: Option<(Instant, i64)>,
+    /// Names such as RANDOM that were unset: ordinary ones since.
+    plain_names: Vec<String>,
+    /// Standard input is a pipe or file that was given to the commands that
+    /// run, not the script's.
+    own_stdin: bool,
+    /// The command about to run is a part of a pipeline that reads from it.
+    is_stage: bool,
     /// $BASH_COMMAND: the command running, kept only while a trap is set
     /// (nothing else reads it).
     pub cur_cmd: String,
@@ -831,6 +901,17 @@ pub struct Shell {
     /// (for `compopt`).
     pub compspecs: Arc<HashMap<String, super::complete::CompSpec>>,
     pub comp_cur: Option<u16>,
+}
+
+/// The command of `< <(...)` or `> >(...)`, and whether it reads what is written.
+fn procsub_target(r: &Redir) -> Option<(Arc<Node>, bool)> {
+    let [WordPart::ProcSub(node, out)] = &r.target.parts[..] else { return None };
+    (*out == !matches!(r.op, RedirOp::In) && !matches!(r.op, RedirOp::InOut)).then(|| (node.clone(), *out))
+}
+
+/// Do these redirections say what standard input is?
+fn gives_stdin(redirs: &[Redir]) -> bool {
+    redirs.iter().any(|r| matches!(r.op, RedirOp::In | RedirOp::InOut | RedirOp::DupIn | RedirOp::HereDoc | RedirOp::HereStr) && r.fd.unwrap_or(0) == 0 && r.fd_var.is_none())
 }
 
 impl Shell {
@@ -889,6 +970,15 @@ impl Shell {
             redir_failed: false,
             trace_pattern: false,
             namerefs: false,
+            random: Random::default(),
+            seconds: None,
+            plain_names: Vec::new(),
+            own_stdin: false,
+            is_stage: false,
+            level_set: 0,
+            skip_command: false,
+            trap_status: 0,
+            nofile: 8192,
             trace_depth: 0,
             coprocs: Vec::new(),
             trace_assign: false,
@@ -998,6 +1088,15 @@ impl Shell {
             redir_failed: false,
             trace_pattern: false,
             namerefs: false,
+            random: Random::default(),
+            seconds: None,
+            plain_names: Vec::new(),
+            own_stdin: false,
+            is_stage: false,
+            level_set: 0,
+            skip_command: false,
+            trap_status: 0,
+            nofile: 8192,
             trace_depth: 0,
             coprocs: Vec::new(),
             trace_assign: false,
@@ -1128,6 +1227,8 @@ impl Shell {
         s.started_jobs = false;
         s.shell_id = next_shell_id();
         s.bashpid = Some(Default::default());
+        // (Numbers of its own, whatever this one's RANDOM was set to.)
+        s.random = Random::default();
         s.is_job = false;
         s.subshell += 1;
         s.loop_depth = 0;
@@ -1279,9 +1380,13 @@ impl Shell {
         self.get(name).unwrap_or_default()
     }
 
-    fn dynamic(&self, name: &str) -> Option<String> {
+    pub(super) fn dynamic(&self, name: &str) -> Option<String> {
         let g = global();
+        if !self.plain_names.is_empty() && self.plain_names.iter().any(|n| n == name) {
+            return None;
+        }
         Some(match name {
+            "RANDOM" if self.random.seeded() => self.random.next().to_string(),
             "RANDOM" => {
                 let mut r = g.rand.lock().unwrap();
                 *r ^= *r << 13;
@@ -1294,7 +1399,11 @@ impl Shell {
                 qcore::hash::random(&mut b);
                 u32::from_le_bytes(b).to_string()
             }
-            "SECONDS" => g.start.elapsed().as_secs().to_string(),
+            "SECONDS" => match self.seconds {
+                Some((at, n)) => n.wrapping_add(at.elapsed().as_secs() as i64).to_string(),
+                None => g.start.elapsed().as_secs().to_string(),
+            },
+            "BASH_SUBSHELL" => (self.subshell as i64 + self.level_set).to_string(),
             "SHELLOPTS" => super::builtins::SET_O_ALL.iter().copied().filter(|o| self.option_on(o)).collect::<Vec<_>>().join(":"),
             "BASHOPTS" => super::builtins::shopts(self),
             "LINENO" => self.lineno.to_string(),
@@ -1470,6 +1579,16 @@ impl Shell {
         if name == "FUNCNAME" {
             return Ok(());
         }
+        // Some have a meaning of their own, until they are unset.
+        if matches!(name, "RANDOM" | "SRANDOM" | "SECONDS" | "LINENO" | "BASHPID" | "BASH_SUBSHELL" | "EPOCHSECONDS" | "EPOCHREALTIME" | "HISTCMD") && !self.vars.contains_key(name) && !self.plain_names.iter().any(|n| n == name) {
+            match name {
+                "RANDOM" => self.random = Random::seed(self.arith(&value)? as u32),
+                "SECONDS" => self.seconds = Some((Instant::now(), super::arith::decimal(value.trim()).unwrap_or(0))),
+                "BASH_SUBSHELL" => self.level_set = super::arith::decimal(value.trim()).unwrap_or(0) - self.subshell as i64,
+                _ => {}
+            }
+            return Ok(());
+        }
         if let Some(v) = self.vars.get(name) {
             if v.readonly {
                 return Err(format!("{name}: readonly variable"));
@@ -1512,6 +1631,7 @@ impl Shell {
         match name {
             "BASH_ARGV0" => self.arg0 = self.get_str("BASH_ARGV0"),
             "POSIXLY_CORRECT" => self.set_posix(true),
+            "IGNOREEOF" => self.opts.ignoreeof = true,
             "PATH" => lookup::path_changed(),
             "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
             _ => {}
@@ -1536,7 +1656,7 @@ impl Shell {
         }
         match self.vars.get(name) {
             Some(Var { value: Some(Value::Arr(_)), .. }) => self.set_elem(name, "0", value, true),
-            Some(v) if v.integer => {
+            v if v.is_some_and(|v| v.integer) || v.is_none() && matches!(name, "RANDOM" | "SECONDS") && self.dynamic(name).is_some() => {
                 let cur = self.get_str(name);
                 let n = self.arith(&value)? + if cur.is_empty() { 0 } else { self.arith(&cur)? };
                 self.set(name, n.to_string())
@@ -1690,11 +1810,15 @@ impl Shell {
             let exp = v.exported;
             Arc::make_mut(&mut self.vars).remove(name);
             match name {
+                "IGNOREEOF" => self.opts.ignoreeof = false,
                 "PATH" => lookup::path_changed(),
                 "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
                 _ => {}
             }
             self.touch_env(exp);
+        } else if matches!(name, "RANDOM" | "SRANDOM" | "SECONDS" | "LINENO" | "BASHPID" | "BASH_SUBSHELL" | "EPOCHSECONDS" | "EPOCHREALTIME" | "HISTCMD" | "BASH_COMMAND") && !self.plain_names.iter().any(|n| n == name) {
+            // An ordinary variable from now on.
+            self.plain_names.push(name.to_string());
         }
         Ok(())
     }
@@ -2142,6 +2266,12 @@ impl Shell {
             let r = self.run_trap(&t);
             self.in_debug_trap = false;
             r?;
+            if self.opts.extdebug && self.trap_status != 0 {
+                if self.trap_status == 2 && (self.func_depth > 0 || self.source_depth > 0) {
+                    return Err(Ctl::Return(2));
+                }
+                self.skip_command = true;
+            }
         }
         Ok(())
     }
@@ -2166,6 +2296,7 @@ impl Shell {
         let r = self.eval_string(cmd);
         self.trace_depth -= 1;
         self.in_trap = was;
+        self.trap_status = *r.as_ref().unwrap_or(&0);
         self.status = saved;
         self.cmdsub_status = sub_status;
         match r {
@@ -2385,6 +2516,9 @@ impl Shell {
             Node::Simple { assigns, words, redirs, line } => {
                 if (!self.traps.is_empty() || command_asked()) && !self.in_debug_trap {
                     self.before_command(n, *line)?;
+                    if std::mem::take(&mut self.skip_command) {
+                        return Ok(0);
+                    }
                 }
                 self.run_simple(assigns, words, redirs, *line)
             }
@@ -2421,17 +2555,21 @@ impl Shell {
                 }
                 Ok(st)
             }
-            Node::Subshell { body, redirs } => self.with_redirs(redirs, |sh| {
-                let mut sub = sh.subshell();
-                let ((st, died), handled) = qcore::signals::nested(|| {
-                    let r = sub.run(body);
-                    sub.finish(r)
-                });
-                drop(sub);
-                sh.status = st;
-                sh.after_child(handled, died)?;
-                sh.check_errexit(st)
-            }),
+            Node::Subshell { body, redirs } => {
+                let own = std::mem::take(&mut self.is_stage) || gives_stdin(redirs);
+                self.with_redirs(redirs, |sh| {
+                    let mut sub = sh.subshell();
+                    sub.own_stdin = own;
+                    let ((st, died), handled) = qcore::signals::nested(|| {
+                        let r = sub.run(body);
+                        sub.finish(r)
+                    });
+                    drop(sub);
+                    sh.status = st;
+                    sh.after_child(handled, died)?;
+                    sh.check_errexit(st)
+                })
+            }
             Node::Group { body, redirs } => self.with_redirs(redirs, |sh| sh.run(body)),
             Node::If { clauses, else_, redirs } => self.with_redirs(redirs, |sh| {
                 for (cond, body) in clauses {
@@ -2662,6 +2800,9 @@ impl Shell {
             }
             Node::Arith { line, .. } | Node::Cond { line, .. } if (!self.traps.is_empty() || command_asked()) && !self.in_debug_trap && !self.debug_done => {
                 self.before_command(n, *line)?;
+                if std::mem::take(&mut self.skip_command) {
+                    return Ok(0);
+                }
                 self.debug_done = true;
                 let r = self.run(n);
                 self.debug_done = false;
@@ -2773,7 +2914,14 @@ impl Shell {
     /// command for `set -e` and the ERR trap.
     pub fn with_redirs<F: FnOnce(&mut Shell) -> R>(&mut self, redirs: &[Redir], f: F) -> R {
         self.redir_failed = false;
-        let r = self.cmd_redirs(redirs, f);
+        let r = if gives_stdin(redirs) {
+            let before = std::mem::replace(&mut self.own_stdin, true);
+            let r = self.cmd_redirs(redirs, f);
+            self.own_stdin = before;
+            r
+        } else {
+            self.cmd_redirs(redirs, f)
+        };
         match r {
             Ok(st) if std::mem::take(&mut self.redir_failed) => self.check_errexit(st),
             r => r,
@@ -2964,6 +3112,16 @@ impl Shell {
                     return Err(format!("{}: ambiguous redirect", super::print::word(&r.target)));
                 }
             }
+            _ if procsub_target(r).is_some() => {
+                let Some((node, out)) = procsub_target(r) else { return Ok(()) };
+                let f = self.procsub_fd(node, out)?;
+                if matches!(r.op, RedirOp::OutErr | RedirOp::AppendErr) {
+                    self.fds.set(1, Some(f.clone()));
+                    self.fds.set(2, Some(f));
+                } else {
+                    self.fds.set(fd, Some(f));
+                }
+            }
             _ => {
                 // Expanded like a command word (splitting, braces, globs):
                 // it must give one file name (bash: "ambiguous redirect").
@@ -3150,6 +3308,8 @@ impl Shell {
             let mut sub = self.subshell();
             if let Some(pr) = prev_read.take() {
                 sub.fds.set(0, Some(pr));
+                sub.own_stdin = true;
+                sub.is_stage = matches!(cmd, Node::Subshell { .. });
             }
             if stderr_pipe.get(i).copied().unwrap_or(false) {
                 sub.fds.set(2, Some(wfd.clone()));
@@ -3175,13 +3335,19 @@ impl Shell {
         let saved0 = self.fds.get(0).cloned();
         self.fds.set(0, prev_read.take());
         let mut handled = None;
+        let is_stage = matches!(cmds[n - 1], Node::Subshell { .. });
         let last = if self.opts.lastpipe {
+            let before = std::mem::replace(&mut self.own_stdin, true);
+            self.is_stage = is_stage;
             self.suppress_errexit += 1;
             let r = self.run(&cmds[n - 1]);
             self.suppress_errexit -= 1;
+            self.own_stdin = before;
             r
         } else {
             let mut sub = self.subshell();
+            sub.own_stdin = true;
+            sub.is_stage = is_stage;
             let ((st, _), h) = qcore::signals::nested(|| {
                 let r = sub.run(&cmds[n - 1]);
                 sub.finish(r)
@@ -3296,7 +3462,9 @@ impl Shell {
         if let Some((r, w)) = ends {
             sub.fds.set(0, Some(r));
             sub.fds.set(1, Some(w));
-        } else if !self.interactive {
+        } else if !self.interactive && !self.own_stdin {
+            // It can't read what the script reads. (A pipe or a file that was
+            // given to the commands around it is for it as well.)
             sub.fds.set(0, Some(Fd::Null));
         }
         let cmdtext = node_summary(node);
@@ -3332,7 +3500,10 @@ impl Shell {
                 qcore::signals::set_view(view);
                 // `( ... ) &` is one subshell, not one in another.
                 let r = match &node {
-                    Node::Subshell { body, redirs } => sub.with_redirs(redirs, |s| s.run(body)),
+                    Node::Subshell { body, redirs } => {
+                        sub.own_stdin = false;
+                        sub.with_redirs(redirs, |s| s.run(body))
+                    }
                     n => sub.run(n),
                 };
                 let (st, _) = sub.finish(r);
@@ -4087,7 +4258,7 @@ impl Shell {
         self.func_depth += 1;
         self.locals.push(Vec::new());
         let (src, def_line) = self.func_src.get(name).cloned().unwrap_or_else(|| (self.cur_source.clone(), self.lineno));
-        self.frames.push(Frame { name: name.to_string(), src: src.clone(), line: self.lineno, func: true });
+        self.frames.push(Frame { name: name.to_string(), src: src.clone(), line: self.lineno, func: true, args: if self.opts.extdebug { argv[1..].to_vec() } else { Vec::new() } });
         let saved_src = std::mem::replace(&mut self.cur_source, src);
         // getopts' place inside a cluster (-xyz), kept for the caller when
         // the function makes OPTIND local (bash 4.4+).
@@ -4126,11 +4297,14 @@ impl Shell {
         }
         // Not when an exit or an error ends the function.
         if matches!(r, Ok(_) | Err(Ctl::Return(_))) {
-            if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty() && !self.in_return_trap).cloned() {
+            if let Some(t) = self.traps.get("RETURN").filter(|t| !t.is_empty() && !self.in_return_trap && !self.in_debug_trap).cloned() {
                 self.in_return_trap = true;
+                // ($LINENO is where the function begins.)
+                let line = std::mem::replace(&mut self.lineno, def_line);
                 if let Err(e) = self.run_trap(&t) {
                     r = Err(e);
                 }
+                self.lineno = line;
                 self.in_return_trap = false;
             }
         }

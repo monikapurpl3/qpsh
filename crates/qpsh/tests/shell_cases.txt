@@ -4294,3 +4294,415 @@ declare -a e=()
 some/where
 1
 [exit 0]
+
+=== stdin-of-background-commands
+--- script
+echo OUTER > outer
+cat > inside <<'END'
+echo DATA > d
+t() { printf '%s: ' "$1"; }
+t group-redir; { cat & wait; } < d; echo .
+t sub-redir; ( cat & wait ) < d; echo .
+t own-redir; cat < d & wait; echo .
+t pipe-group; echo DATA | { cat & wait; }; echo .
+t pipe-sub; echo DATA | ( cat & wait ); echo .
+t func-redir; f() { cat & wait; }; f < d; echo .
+t pipe-func; echo DATA | f; echo .
+t while-redir; while :; do cat & wait; break; done < d; echo .
+t sub-in-group; { ( cat & wait ); } < d; echo .
+t sub-nested; ( ( cat & wait ) ) < d; echo .
+t exec-redir; ( exec < d; cat & wait ); echo .
+t bg-group; { cat; } < d & wait; echo .
+t bg-in-bg; ( { cat & wait; } < d ) ; echo .
+t mid; echo DATA | ( cat & wait ) | cat; echo .
+t mid-group; echo DATA | { cat & wait; } | cat; echo .
+t dup; ( cat <&0 & wait ) < d; echo .
+t dup-group; { cat <&0 & wait; } < d; echo .
+t sub-sub-group; ( { cat & wait; } ) < d; echo .
+t cmdsub; x=$(cat & wait) < d; echo "$x."
+t pipe-bg; echo DATA | cat & wait; echo .
+t sub-func; ( f ) < d; echo .
+t heredoc-sub; ( cat & wait ) <<X
+DATA
+X
+echo .
+t sub-plain; ( cat & wait ); echo .
+rm -f d
+END
+"$BASH" ./inside < outer
+--- expect
+group-redir: DATA
+.
+sub-redir: DATA
+.
+own-redir: DATA
+.
+pipe-group: DATA
+.
+pipe-sub: DATA
+.
+func-redir: .
+pipe-func: DATA
+.
+while-redir: DATA
+.
+sub-in-group: .
+sub-nested: .
+exec-redir: .
+bg-group: DATA
+.
+bg-in-bg: DATA
+.
+mid: DATA
+.
+mid-group: DATA
+.
+dup: DATA
+.
+dup-group: DATA
+.
+sub-sub-group: DATA
+.
+cmdsub: .
+pipe-bg: DATA
+.
+sub-func: DATA
+.
+heredoc-sub: DATA
+.
+sub-plain: .
+[exit 0]
+
+=== variables-with-a-life-of-their-own
+--- script
+RANDOM=42; echo $RANDOM $RANDOM $RANDOM
+RANDOM=42; (RANDOM=42; echo $RANDOM); echo $RANDOM
+RANDOM=x; echo "x:$?"; RANDOM=0; echo $RANDOM $RANDOM
+RANDOM=5+3; echo $RANDOM; declare -p RANDOM | sed 's/=.*//'
+RANDOM=42; x=$(echo $RANDOM); y=$(echo $RANDOM); [ "$x" = "$y" ] && echo same-in-subst || echo differ
+unset RANDOM; echo "[$RANDOM]"; RANDOM=7; echo $RANDOM $RANDOM
+SECONDS=100; echo $SECONDS; SECONDS=-5; echo $SECONDS; SECONDS=abc; echo $SECONDS
+declare -p SECONDS
+unset SECONDS; echo "[$SECONDS]"; SECONDS=hi; echo $SECONDS
+echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL)); echo $(echo $BASH_SUBSHELL) 
+{ echo $BASH_SUBSHELL; } | cat; (BASH_SUBSHELL=7; echo $BASH_SUBSHELL); BASH_SUBSHELL=3; echo $BASH_SUBSHELL
+LINENO=100; echo $LINENO
+echo $LINENO
+unset LINENO; echo "[$LINENO]"; LINENO=abc; echo $LINENO
+BASHPID=1; echo "bp:$?"; [ "$BASHPID" = 1 ] && echo one || echo own
+EPOCHSECONDS=5; [ $EPOCHSECONDS -gt 1000 ] && echo now
+EPOCHREALTIME=5; [ ${EPOCHREALTIME%.*} -gt 1000 ] && echo now
+unset EPOCHSECONDS; echo "[$EPOCHSECONDS]"; EPOCHSECONDS=5; echo $EPOCHSECONDS
+s=text; echo "${s[@]:0:1}|${s[*]:1:1}|${s[0]:1:2}|${s:1:2}|${s[@]}|${s[@]: -1}|"
+a=(x y z); echo "${a[@]:0:1}|${a[@]:1}|${a[*]: -1}"
+n=1; b=(); b[n]=$((++n)); declare -p b n
+n=0; c[n++]=$n; c[n++]=$n; declare -p c n
+n=0; d=([n]=$((++n)) [n]=$((++n))); declare -p d
+i=0; (( e[i] = ++i )); declare -p e
+i=0; (( f[i++] = i )); declare -p f
+i=5; (( g[i] += ++i )); declare -p g; i=2; (( g[i] = i++ + 1 )); declare -p g
+( exec nosuch-cmd 2> /dev/null; echo not here ); echo "st $?"
+( shopt -s execfail; exec nosuch-cmd 2> /dev/null; echo "here $?" ); echo "st $?"
+( RANDOM=1; f() { local RANDOM=9; echo $RANDOM; }; f; echo $RANDOM )
+shopt -s execfail; exec nosuch-cmd 2>/dev/null; echo "main $?"
+f() { RANDOM=9; }; f; echo $RANDOM
+i=3; RANDOM=i+1; echo $RANDOM; SECONDS=i*10; echo $SECONDS; SECONDS+=5; echo $SECONDS
+RANDOM=42; for k in 1 2; do (echo $RANDOM); done | sort -u | wc -l
+BASH_SUBSHELL=5; (echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL)); echo $BASH_SUBSHELL
+local_test() { local SECONDS=5; echo $SECONDS; }; local_test
+declare RANDOM=42; echo $RANDOM
+: ${RANDOM:=5}; read RANDOM <<< 42; echo $RANDOM
+for RANDOM in 42; do echo $RANDOM; done
+unset -v SECONDS; declare -p SECONDS; SECONDS=q; declare -p SECONDS
+--- expect
+17772 26794 1435
+17772
+17772
+x:0
+20814 24386
+3386
+declare -i RANDOM
+differ
+[]
+7 7
+100
+-5
+0
+declare -i SECONDS="0"
+[]
+hi
+0
+1
+2
+1
+1
+7
+3
+12
+13
+[]
+abc
+bp:0
+own
+now
+now
+[]
+5
+t|e|ex|ex|text|t|
+x|y z|z
+declare -a b=([2]="2")
+declare -- n="2"
+declare -a c=([0]="0" [1]="1")
+declare -- n="2"
+declare -a d=([2]="2")
+declare -a e=([1]="1")
+declare -a f=([0]="0")
+declare -a g=([5]="6")
+declare -a g=([3]="3" [5]="6")
+st 127
+st 127
+9
+1
+main 127
+9
+i+1
+i*10
+i*105
+1
+6
+7
+5
+5
+42
+42
+42
+case.sh: line 39: declare: SECONDS: not found
+declare -- SECONDS="q"
+[exit 0]
+
+=== globstar-more
+--- script
+mkdir -p gt && cd gt && mkdir -p a/b/a x/a/y xx a/a/c && touch a/f a/b/a/g x/a/h z xx/a
+shopt -s globstar
+printf '%s\n' x*/** | sort -u | tr '\n' ' '; echo ': 1'
+printf '%s\n' **/b/** | sort -u | tr '\n' ' '; echo ': 2'
+printf '%s\n' ./**/a/** | sort -u | tr '\n' ' '; echo ': 3'
+printf '%s\n' a/b/** | sort -u | tr '\n' ' '; echo ': 4'
+printf '%s\n' **/a/ | sort -u | tr '\n' ' '; echo ': 5'
+printf '%s\n' */**/a | sort -u | tr '\n' ' '; echo ': 6'
+printf '%s\n' */a/** | sort -u | tr '\n' ' '; echo ': 7'
+printf '%s\n' a/**/a/** | sort -u | tr '\n' ' '; echo ': 8'
+printf '%s\n' nothere/** | sort -u | tr '\n' ' '; echo ': 9'
+printf '%s\n' z/** | sort -u | tr '\n' ' '; echo ': 10'
+printf '%s\n' **/nothere/** | sort -u | tr '\n' ' '; echo ': 11'
+printf '%s\n' ./** | sort -u | tr '\n' ' '; echo ': 12'
+printf '%s\n' **/a/**/a | sort -u | tr '\n' ' '; echo ': 14'
+printf '%s\n' a/b/**/** | sort -u | tr '\n' ' '; echo ': 16'
+shopt -s nullglob; echo 15: [xx/xx] z [z x[x]/a
+cd ..; rm -r gt
+--- expect
+x x/a x/a/h x/a/y xx xx/a : 1
+a/b a/b/a a/b/a/g : 2
+./a ./a/a ./a/a/c ./a/b ./a/b/a ./a/b/a/g ./a/f ./x/a ./x/a/h ./x/a/y : 3
+a/b/ a/b/a a/b/a/g : 4
+a/ a/a/ a/b/a/ x/a/ : 5
+a/a a/b/a x/a xx/a : 6
+a/a a/a/c x/a x/a/h x/a/y : 7
+a/a a/a/c a/b/a a/b/a/g : 8
+nothere/** : 9
+z/** : 10
+**/nothere/** : 11
+./ ./a ./a/a ./a/a/c ./a/b ./a/b/a ./a/b/a/g ./a/f ./x ./x/a ./x/a/h ./x/a/y ./xx ./xx/a ./z : 12
+a/a a/b/a : 14
+a/b a/b/a a/b/a/g : 16
+15: [xx/xx] z [z xx/a
+[exit 0]
+
+=== aliases-with-comments
+--- script
+shopt -s expand_aliases
+alias foo='echo # a comment'
+foo bar
+alias c='echo one
+echo two # tail'
+c
+alias e='echo a #b
+'
+e
+alias d='# nothing'
+d this is gone
+echo after
+alias w='while :; do echo in; break; done #'
+w x y
+alias long='for i in 1 2
+do echo $i # each
+done'
+long
+echo $(
+  echo hi # a ) paren in a comment
+  # it's another
+)
+echo $(case x in x) echo c;; esac)
+echo $(cat <<X
+text ) here
+X
+)
+echo "$(echo "a)b" # c )
+)"
+echo $(echo \# no comment)
+echo $(echo a#b)
+alias n=''
+n echo hi
+n
+echo x; alias q='# y'
+if true; then
+q z
+echo in-if
+fi
+--- expect
+
+one
+two
+a
+after
+in
+1
+2
+hi
+c
+text ) here
+a)b
+# no comment
+a#b
+hi
+x
+in-if
+[exit 0]
+
+=== process-substitution-redirected
+--- script
+while read -r l; do echo "got $l"; done < <(printf '%s\n' a b c)
+mapfile -t m < <(seq 5); echo "${#m[@]} ${m[4]}"
+{ echo one; echo two; } > >(sed 's/^/> /'); wait $!; echo "w $?"
+exec 5< <(echo five; exit 3); read -u5 x; echo "$x"; wait $!; echo "w $?"; exec 5<&-
+f() { cat; }; f < <(echo in f)
+cat < <(cat < <(echo nested))
+exec 6> >(tr a-z A-Z); echo upper >&6; exec 6>&-; wait $!
+head -1 < <(yes) ; echo "h $?"
+cat <(echo 1) <(echo 2) - < <(echo 3)
+{ echo both; echo err >&2; } &> >(sort); wait $!
+read a b < <(echo 1 2); echo $a-$b
+echo x | cat - <(echo y)
+[ -p <(:) ] && echo pipe; [ -e <(:) ] && echo there
+[ -f <(:) ] || echo nofile; [ -r <(:) ] && echo readable; [ -s <(:) ] || echo nosize
+diff <(echo a) <(echo a) && echo same
+cat < <(head -c 300000 /dev/zero | tr '\0' x) | wc -c
+--- expect
+got a
+got b
+got c
+5 5
+> one
+> two
+w 0
+five
+w 3
+in f
+nested
+UPPER
+y
+h 0
+1
+2
+3
+both
+err
+1-2
+x
+y
+pipe
+there
+nofile
+readable
+nosize
+same
+300000
+[exit 0]
+
+=== wait-more
+--- script
+(exit 3) & wait $!; echo "a $?"
+sleep 0.1 & sleep 0.2 & wait; echo "b $?"
+(sleep 0.3; exit 4) & (sleep 0.1; exit 5) & wait -n; echo "c $?"; wait -n; echo "d $?"; wait -n; echo "e $?"
+trap 'echo usr' USR1; (sleep 0.2; kill -USR1 $$) & sleep 1 & p=$!; wait $p; echo "f $(kill -l $?)"; wait $p; echo "g $?"
+bash -c 'exit 7' & wait $!; echo "h $?"
+bash -c 'exec bash -c "sleep 0.2; exit 8"' & wait $!; echo "i $?"
+wait 99999 2> /dev/null; echo "j $?"
+for i in 1 2 3; do (exit $i) & p[i]=$!; done; for i in 3 1 2; do wait ${p[i]}; echo "k $?"; done
+wait -n; echo "l $?"
+--- expect
+a 3
+b 0
+c 5
+d 4
+e 127
+usr
+f USR1
+g 0
+h 7
+i 8
+j 127
+k 3
+k 1
+k 2
+l 0
+[exit 0]
+
+=== debug-trap-decides
+--- script
+(set -T
+t() { echo "trap $LINENO ${FUNCNAME[1]}"; }
+trap 't' RETURN
+f() {
+  echo in
+  : x
+}
+f
+caller foo
+trap - RETURN) 2>&1
+shopt -s extdebug
+f() { echo "args: ${BASH_ARGV[*]} counts: ${BASH_ARGC[*]}"; g x y; }
+g() { echo "args: ${BASH_ARGV[*]} counts: ${BASH_ARGC[*]}"; }
+f 1 2 3
+declare -F f | cut -d" " -f1,2
+shopt -u extdebug; declare -F f
+IGNOREEOF=3; echo $IGNOREEOF; set -o | grep ignoreeof; unset IGNOREEOF; set -o | grep ignoreeof
+set -o ignoreeof; echo "[$IGNOREEOF]"; set +o ignoreeof; echo "[$IGNOREEOF]"
+trap 'echo "D: $BASH_COMMAND"' DEBUG; true; x=1; trap - DEBUG
+shopt -s extdebug; trap '[[ $BASH_COMMAND != echo\ no* ]]' DEBUG; echo no 1; echo "st $?"; echo ran; echo no 2 && echo and; trap - DEBUG
+h() { trap '[[ $BASH_COMMAND != echo\ ret* ]] || (exit 2)' DEBUG; echo in; echo ret; echo never; }; set -T; h; echo "after $?"; trap - DEBUG; set +T
+trap '[[ $BASH_COMMAND != *skipped* ]]' DEBUG; (( skipped = 5 )); [[ skipped ]] && echo cond; echo "[$skipped]"; trap - DEBUG; shopt -u extdebug
+--- expect
+in
+trap 2 f
+case.sh: line 9: caller: foo: invalid number
+caller: usage: caller [expr]
+args: 3 2 1 counts: 3 0
+args: y x 3 2 1 counts: 2 3 0
+f 12
+f
+3
+ignoreeof      	on
+ignoreeof      	off
+[10]
+[]
+D: true
+D: x=1
+D: trap - DEBUG
+st 0
+ran
+and
+in
+after 2
+cond
+[exit 0]

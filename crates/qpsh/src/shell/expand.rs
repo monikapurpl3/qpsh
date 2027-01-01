@@ -697,6 +697,15 @@ impl Shell {
                 let n = self.arith(&i).unwrap_or(0) as usize;
                 return Ok((ps.get(n).cloned().into_iter().collect(), false));
             }
+            if self.opts.extdebug && matches!(name, "BASH_ARGV" | "BASH_ARGC") {
+                let v = self.special_arrays().into_iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.value);
+                let Some(Value::Arr(m)) = v else { return Ok((Vec::new(), false)) };
+                if all {
+                    return Ok((m.into_values().collect(), i == "@"));
+                }
+                let n = self.arith(&i).unwrap_or(0);
+                return Ok((m.get(&n).cloned().into_iter().collect(), false));
+            }
             if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO") {
                 // One element: no whole array (${FUNCNAME[0]} in every call).
                 if let Ok(n) = i.trim().parse::<usize>() {
@@ -932,6 +941,10 @@ impl Shell {
             multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
         }
         multi |= self.ref_to_all(pe);
+        // ${s[@]:0:1} of a text that is no array: its letters.
+        if multi && matches!(pe.op, ParamOp::Substr(..)) && pe.index.is_some() && matches!(self.var(&pe.name).and_then(|v| v.value.as_ref()), Some(Value::Str(_))) {
+            multi = false;
+        }
         // set -u: an operator other than those for unset variables needs one.
         if self.opts.nounset && !set && !multi && !matches!(pe.op, ParamOp::Default(..) | ParamOp::Alt(..) | ParamOp::Assign(..) | ParamOp::Error(..)) {
             let what = match &pe.index {
@@ -1327,6 +1340,21 @@ impl Shell {
         };
         let (mine, theirs) = if out { (w, r) } else { (r, w) };
         std::thread::spawn(move || crate::sys::serve_procsub(pool, mine, !out));
+        self.start_procsub(node, theirs, out);
+        Ok(name.replace('\\', "/"))
+    }
+
+    /// `< <(...)` and `> >(...)`: nobody needs a name for the pipe.
+    pub(super) fn procsub_fd(&mut self, node: Arc<Node>, out: bool) -> Result<super::io::Fd, String> {
+        let (r, w) = crate::sys::pipe(65536).map_err(|e| format!("process substitution: {e}"))?;
+        let (mine, theirs) = if out { (w, r) } else { (r, w) };
+        self.start_procsub(node, theirs, out);
+        Ok(super::io::Fd::from_handle(mine))
+    }
+
+    /// The command of a process substitution, with `theirs` as its output (its
+    /// input if `out`).
+    fn start_procsub(&mut self, node: Arc<Node>, theirs: std::os::windows::io::OwnedHandle, out: bool) {
         let mut sub = self.subshell();
         sub.trace_depth += 1;
         let signal = Arc::new(qcore::signals::Signal::new());
@@ -1351,7 +1379,6 @@ impl Shell {
         if let Ok(h) = job {
             self.add_procsub(pid, super::exec::JobKind::Thread(Some(h), signal));
         }
-        Ok(name.replace('\\', "/"))
     }
 
     // ------------------------------------------------------------ [[ ]]

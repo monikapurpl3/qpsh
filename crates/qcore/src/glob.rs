@@ -67,6 +67,8 @@ pub fn has_glob_meta(s: &str) -> bool {
             '*' | '?' => return true,
             '[' => open = true,
             ']' if open => return true,
+            // Each name of a path is a pattern of its own: `[a/b]` is none.
+            '/' => open = false,
             _ => {}
         }
     }
@@ -739,6 +741,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
     let trailing_slash = rest.ends_with('/');
     let mut comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
     // `**/**` is `**`.
+    let twice = comps.ends_with(&["**", "**"]);
     if opts.globstar {
         comps.dedup_by(|a, b| *a == "**" && *b == "**");
     }
@@ -748,12 +751,15 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
         let last = idx + 1 == comps.len();
         let mut next: Vec<(String, PathBuf)> = Vec::new();
         if opts.globstar && *comp == "**" {
+            // (A name that was only put together so far may not exist.)
+            cur.retain(|(_, fs)| fs.is_dir());
+            let named = !twice && comps[..idx].iter().all(|c| !has_glob_meta_ext(c, opts.extglob));
             if last && !trailing_slash {
                 // `**` at the end: every file and directory below, and the
-                // directory itself as `dir/` (bash).
+                // directory itself, as `dir/` if the pattern names it (bash).
                 for (disp, fs) in &cur {
                     if !disp.is_empty() {
-                        next.push((if disp.ends_with('/') { disp.clone() } else { format!("{disp}/") }, fs.clone()));
+                        next.push((if !named || disp.ends_with('/') { disp.clone() } else { format!("{disp}/") }, fs.clone()));
                     }
                     walk_all(disp, fs, opts.dotglob, &mut next);
                 }
@@ -774,7 +780,7 @@ pub fn glob_with(cwd: &Path, pattern: &str, opts: GlobOpts) -> Vec<String> {
                 let p = crate::join_name(fs, &lit);
                 let d = join_disp(disp, &lit);
                 if last {
-                    if std::fs::symlink_metadata(&p).is_ok() {
+                    if if trailing_slash { p.is_dir() } else { std::fs::symlink_metadata(&p).is_ok() } {
                         next.push((d, p));
                     }
                 } else {

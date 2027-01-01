@@ -968,6 +968,17 @@ pub fn install_ctrl_handler() {
 
 // ---------------------------------------------------------------- processes
 
+/// Wait until one of these processes or threads ends, at most `ms` milliseconds.
+/// `again`: one of them had ended the last time, and that wasn't all there
+/// was to wait for (a program that became another one): only time passes.
+pub fn wait_end(ends: &[OwnedHandle], ms: u32, again: bool) -> bool {
+    if ends.is_empty() || again {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        return false;
+    }
+    wait_any(&ends.iter().take(64).map(raw).collect::<Vec<_>>(), ms).is_some()
+}
+
 /// A spawned child process.
 pub struct Child {
     pub handle: OwnedHandle,

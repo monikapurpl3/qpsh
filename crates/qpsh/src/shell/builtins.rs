@@ -1658,7 +1658,10 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                     (true, true) => "-frx",
                 };
                 if fnames && !names.is_empty() {
-                    s.push_str(&format!("{k}\n"));
+                    match sh.func_src.get(&k).filter(|_| sh.opts.extdebug) {
+                        Some((file, line)) => s.push_str(&format!("{k} {line} {file}\n")),
+                        None => s.push_str(&format!("{k}\n")),
+                    }
                 } else if fnames {
                     s.push_str(&format!("declare {flags} {k}\n"));
                 } else if let Some(t) = sh.func_listing(&k) {
@@ -1702,6 +1705,10 @@ fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
                 {
                     s.push_str(&print_var_decl(k, v, "declare"));
                 }
+            } else if let Some(v) = sh.dynamic(k).filter(|_| DYNAMIC.contains(&k.as_str())) {
+                // (RANDOM and others, which have a value when asked.)
+                let int = matches!(k.as_str(), "RANDOM" | "SRANDOM" | "SECONDS" | "BASHPID" | "HISTCMD");
+                s.push_str(&print_var_decl(k, &Var { integer: int, ..Var::new(v) }, "declare"));
             } else if print && !names.is_empty() {
                 out(sh, &std::mem::take(&mut s));
                 sh.error(format!("{}: {k}: not found", argv[0]));
@@ -1827,6 +1834,11 @@ fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
     let base = base.as_str();
     if set.local {
         make_local(sh, base, set.inherit)?;
+    } else if let (Some((append, v)), None) = (&val, &sub) {
+        // (`declare RANDOM=42` is `RANDOM=42`.)
+        if !set.arr && !set.assoc && !sh.vars.contains_key(base) && DYNAMIC.contains(&base) && sh.dynamic(base).is_some() {
+            return if *append { sh.append(base, v.clone()) } else { sh.set(base, v.clone()) };
+        }
     }
     let kind = sh.vars.get(base).and_then(|v| v.value.as_ref()).map(|v| match v {
         Value::Arr(_) => 'a',
@@ -2061,7 +2073,10 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "noexec" | "n" => o.noexec = on && !sh.interactive,
         "pipefail" => o.pipefail = on,
         "monitor" | "m" => o.monitor = on,
-        "ignoreeof" => o.ignoreeof = on,
+        "ignoreeof" => {
+            o.ignoreeof = on;
+            let _ = if on { sh.set("IGNOREEOF", "10") } else { sh.unset_plain("IGNOREEOF") };
+        }
         "posix" => sh.set_posix(on),
         "emacs" => o.emacs = on,
         "vi" => o.emacs = !on,
@@ -2192,6 +2207,7 @@ fn shopt_field<'a>(o: &'a mut super::exec::Opts, name: &str) -> Option<&'a mut b
         "lastpipe" => &mut o.lastpipe,
         "extglob" => &mut o.extglob,
         "xpg_echo" => &mut o.xpg_echo,
+        "extdebug" => &mut o.extdebug,
         _ => return None,
     })
 }
@@ -2490,6 +2506,9 @@ fn b_eval(sh: &mut Shell, argv: &[String]) -> R {
     r
 }
 
+/// Variables whose value is made when somebody asks for it.
+const DYNAMIC: &[&str] = &["RANDOM", "SRANDOM", "SECONDS", "LINENO", "BASHPID", "BASH_SUBSHELL", "EPOCHSECONDS", "EPOCHREALTIME", "HISTCMD", "BASH_COMMAND"];
+
 fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
     if let Err(st) = check_opts(sh, argv, "cla:", "exec [-cl] [-a name] [command [argument ...]] [redirection ...]") {
         return Ok(st);
@@ -2525,6 +2544,13 @@ fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
         args[0] = name;
         let st = b_sh(sh, &args)?;
         return Err(Ctl::Exit(st));
+    }
+    let name = &argv[i];
+    let missing = if name.contains(['/', '\\']) { !qcore::resolve(&sh.cwd, name).exists() && matches!(sh.resolve(name), Resolved::NotFound) } else { matches!(sh.resolve(name), Resolved::NotFound) };
+    if missing && !crate::envimport::auto_import(sh, name, None) {
+        sh.error(if name.contains('/') { format!("{}: No such file or directory", qcore::normalize(&qcore::display_path(&qcore::resolve(&sh.cwd, name)))) } else { format!("exec: {name}: not found") });
+        // A shell that someone types into goes on, and a script if it wants to.
+        return if sh.subshell == 0 && (sh.interactive || shopt_on(sh, "execfail")) { Ok(127) } else { Err(Ctl::Exit(127)) };
     }
     let st = sh.exec_argv(&argv[i..], &[], &[])?;
     Err(Ctl::Exit(st))
@@ -2598,7 +2624,7 @@ fn b_source(sh: &mut Shell, argv: &[String]) -> R {
     let saved_name = std::mem::replace(&mut sh.script_name, file.clone());
     let saved_line = sh.lineno;
     let srcname: Arc<str> = Arc::from(file.as_str());
-    sh.frames.push(crate::shell::exec::Frame { name: "source".into(), src: srcname.clone(), line: sh.lineno, func: false });
+    sh.frames.push(crate::shell::exec::Frame { name: "source".into(), src: srcname.clone(), line: sh.lineno, func: false, args: if sh.opts.extdebug { argv[2..].to_vec() } else { Vec::new() } });
     let saved_src = std::mem::replace(&mut sh.cur_source, srcname);
     sh.source_depth += 1;
     // A sourced file's lines count from 1 (LINENO, errors, BASH_LINENO).
@@ -3286,6 +3312,7 @@ fn visible_jobs(sh: &Shell, jobs: &[super::exec::Job]) -> Vec<usize> {
 /// still find it), checking for interrupts and kill of this shell. The
 /// finished job leaves the table.
 fn wait_pid(sh: &mut Shell, pid: u32) -> Result<Waited, Ctl> {
+    let (mut end, mut ended) = (None, false);
     loop {
         {
             let mut jobs = global().jobs.lock().unwrap();
@@ -3295,12 +3322,15 @@ fn wait_pid(sh: &mut Shell, pid: u32) -> Result<Waited, Ctl> {
                 sh.remember_job(pid, s);
                 return Ok(Waited::Done(s));
             }
+            if end.is_none() {
+                end = jobs[i].ends();
+            }
         }
         let n = sh.take_signals()?;
         if n != 0 {
             return Ok(Waited::Signal(n));
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        ended = crate::sys::wait_end(end.as_slice(), 2, ended);
     }
 }
 
@@ -3362,8 +3392,9 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
                 None => sh.error(format!("wait: {a}: no such job")),
             }
         }
+        let mut ended = false;
         loop {
-            {
+            let ends: Vec<_> = {
                 let mut jobs = global().jobs.lock().unwrap();
                 let mine = |j: &super::exec::Job| if args.is_empty() { j.owner == owner } else { of.contains(&j.pid) };
                 if !jobs.iter().any(mine) {
@@ -3377,8 +3408,9 @@ fn b_wait(sh: &mut Shell, argv: &[String]) -> R {
                     done(sh, j.pid);
                     return Ok(st);
                 }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+                jobs.iter().filter(|j| mine(j)).filter_map(|j| j.ends()).collect()
+            };
+            ended = crate::sys::wait_end(&ends, 2, ended);
             let n = sh.take_signals()?;
             if n != 0 {
                 return Ok(128 + n as i32);
@@ -3927,16 +3959,49 @@ fn symbolic_mode(mode: &str, mut bits: u32) -> Result<u32, String> {
 }
 
 fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
-    if argv.iter().any(|a| a == "-a") {
-        return Ok(out(sh, "core file size          (blocks, -c) unlimited\nopen files                      (-n) 8192\nstack size              (kbytes, -s) unlimited\nmax user processes              (-u) unlimited\n"));
+    // (Windows limits none of these; a number for open files is kept, since
+    // scripts set it and ask whether it is enough.)
+    const KINDS: &[(char, &str)] = &[
+        ('c', "core file size              (blocks, -c)"),
+        ('d', "data seg size               (kbytes, -d)"),
+        ('f', "file size                   (blocks, -f)"),
+        ('m', "max memory size             (kbytes, -m)"),
+        ('n', "open files                          (-n)"),
+        ('s', "stack size                  (kbytes, -s)"),
+        ('t', "cpu time                   (seconds, -t)"),
+        ('u', "max user processes                  (-u)"),
+        ('v', "virtual memory              (kbytes, -v)"),
+    ];
+    const USAGE: &str = "ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]";
+    if let Err(st) = check_opts(sh, argv, "SHabcdefiklmnpqrstuvxPRT", USAGE) {
+        return Ok(st);
     }
-    if argv.iter().skip(1).any(|a| !a.starts_with('-')) {
-        return Ok(0);
+    let value = |sh: &Shell, k: char| if k == 'n' { sh.nofile.to_string() } else { "unlimited".to_string() };
+    let opts: Vec<char> = argv.iter().skip(1).take_while(|a| a.starts_with('-')).flat_map(|a| a.chars().skip(1)).filter(|c| !matches!(c, 'S' | 'H' | '-')).collect();
+    if opts.contains(&'a') {
+        let all: String = KINDS.iter().map(|(k, text)| format!("{text} {}\n", value(sh, *k))).collect();
+        return Ok(out(sh, &all));
     }
-    if argv.iter().any(|a| a == "-n") {
-        return Ok(out(sh, "8192\n"));
+    let kind = opts.last().copied().unwrap_or('f');
+    match argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+        Some(v) if matches!(v.as_str(), "unlimited" | "hard" | "soft") => Ok(0),
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) => {
+                if kind == 'n' {
+                    sh.nofile = n;
+                }
+                Ok(0)
+            }
+            Err(_) => {
+                sh.error(format!("ulimit: {v}: invalid number"));
+                Ok(1)
+            }
+        },
+        None => {
+            let v = value(sh, kind);
+            Ok(out(sh, &format!("{v}\n")))
+        }
     }
-    Ok(out(sh, "unlimited\n"))
 }
 
 fn b_history(sh: &mut Shell, argv: &[String]) -> R {
@@ -4227,6 +4292,7 @@ fn b_caller(sh: &mut Shell, argv: &[String]) -> R {
             Ok(n) => Some(n),
             Err(_) => {
                 sh.error(format!("caller: {a}: invalid number"));
+                usage_line(sh, "caller", "caller [expr]");
                 return Ok(2);
             }
         },

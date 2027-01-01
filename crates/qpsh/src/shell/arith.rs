@@ -498,6 +498,15 @@ impl<'a, E: ArithEnv> P<'a, E> {
             let mut lv = self.primary_lvalue(live && plain)?;
             if let Some(Tok::Op(op @ (Op::Set | Op::SetTo(_)))) = self.peek() {
                 {
+                    // a[n] = ++n: the subscript comes last (bash).
+                    if live && !plain && *op == Op::Set {
+                        self.pos += 1;
+                        let rhs = self.assign_expr(live)?;
+                        let end = std::mem::replace(&mut self.pos, start);
+                        lv = self.primary_lvalue(live)?;
+                        self.pos = end;
+                        return self.assign(&lv, rhs, live);
+                    }
                     if live && !plain {
                         self.pos = start;
                         lv = self.primary_lvalue(live)?;

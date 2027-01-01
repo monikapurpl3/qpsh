@@ -285,6 +285,10 @@ impl<'a> Tester<'a, '_, '_> {
                 _ => d == qcore::Dev::Tty && op == "-t",
             });
         }
+        // `<(...)`: a named pipe of ours. (Looking at it would connect to it.)
+        if arg.replace('\\', "/").starts_with("//./pipe/qpsh-") {
+            return Ok(matches!(op, "-e" | "-a" | "-p" | "-r" | "-w"));
+        }
         let mut p = self.ctx.path(arg);
         if op == "-h" || op == "-L" {
             return Ok(std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false));
