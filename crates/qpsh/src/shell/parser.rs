@@ -460,25 +460,32 @@ impl Parser {
 
     fn parse_pipeline(&mut self) -> PResult<Node> {
         self.skip_blanks();
-        let mut timed = None;
-        let mut bang = false;
-        if self.eat_reserved("time") {
-            timed = Some(false);
-            self.skip_blanks();
-            if self.starts_with("-p") && self.peek_at(2).is_none_or(is_meta) {
-                self.bump();
-                self.bump();
-                timed = Some(true);
+        let (mut timed, mut bang, mut any_bang) = (None, false, false);
+        // In any order and as often as anybody likes: `! time time -p -- ! x`.
+        loop {
+            if self.eat_reserved("time") {
+                self.skip_blanks();
+                let mut option = |o: &str| {
+                    let there = self.starts_with(o) && self.peek_at(2).is_none_or(is_meta);
+                    if there {
+                        self.bump();
+                        self.bump();
+                        self.skip_blanks();
+                    }
+                    there
+                };
+                // (`time --` is the POSIX format as well, like `time -p`.)
+                let (p, end) = (option("-p"), option("--"));
+                timed = Some(p || end || timed == Some(true));
+            } else if self.eat_reserved("!") {
+                bang = !bang;
+                any_bang = true;
+                self.skip_blanks();
+            } else {
+                break;
             }
-            self.skip_blanks();
         }
-        let mut any_bang = false;
-        while self.eat_reserved("!") {
-            bang = !bang;
-            any_bang = true;
-            self.skip_blanks();
-        }
-        if (timed.is_some() || any_bang) && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
+        if (timed.is_some() || any_bang) && !self.starts_with("&&") && (self.at_eof() || matches!(self.peek(), Some('\n') | Some(';') | Some('&'))) {
             // `time` alone or `!` alone
             return Ok(Node::Pipeline { cmds: vec![Node::Empty], bang, timed, stderr_pipe: vec![false] });
         }
@@ -530,7 +537,8 @@ impl Parser {
             Some("function") => return self.parse_function_kw(),
             Some("coproc") => return self.parse_coproc(),
             Some("[[") => self.parse_cond()?,
-            Some(w) if w != "!" && w != "time" && w != "in" && w != "]]" => return self.unexpected(),
+            // (`time` is a keyword where a pipeline starts; here, after a `|`, a command.)
+            Some(w) if w != "time" => return self.unexpected(),
             _ => {
                 if self.peek() == Some('(') {
                     if self.peek_at(1) == Some('(') {
@@ -573,7 +581,7 @@ impl Parser {
     /// `coproc [NAME] compound-command` or `coproc command args`.
     fn parse_coproc(&mut self) -> PResult<Node> {
         self.eat_reserved("coproc");
-        let compound = |p: &Self| p.peek() == Some('(') || matches!(p.peek_reserved(), Some("if" | "while" | "until" | "for" | "select" | "case" | "{" | "[["));
+        let compound = Self::at_compound;
         self.skip_blanks();
         let mut name = Word::lit("COPROC");
         if !compound(self) {
@@ -855,7 +863,7 @@ impl Parser {
             self.bump();
         }
         if name.is_empty() {
-            return self.unexpected();
+            return if self.at_eof() { self.err("syntax error near unexpected token `newline'") } else { self.unexpected() };
         }
         self.skip_blanks();
         if self.peek() == Some('(') {
@@ -867,10 +875,26 @@ impl Parser {
             self.bump();
         }
         self.skip_ws_nl();
+        let body = self.parse_function_body();
+        Ok(Node::FuncDef { name, body: Arc::new(body?), line: def_line })
+    }
+
+    /// `{ ...; }` and the other compound commands, but not `f() echo x`.
+    fn parse_function_body(&mut self) -> PResult<Node> {
+        if self.at_eof() {
+            return self.eof_err("");
+        }
+        if !self.at_compound() {
+            return self.unexpected();
+        }
         self.raw_words += 1;
         let body = self.parse_command();
         self.raw_words -= 1;
-        Ok(Node::FuncDef { name, body: Arc::new(body?), line: def_line })
+        body
+    }
+
+    fn at_compound(&self) -> bool {
+        self.peek() == Some('(') || matches!(self.peek_reserved(), Some("if" | "while" | "until" | "for" | "select" | "case" | "{" | "[["))
     }
 
     // ------------------------------------------------------------ [[ ]]
@@ -1058,9 +1082,7 @@ impl Parser {
                             }
                             self.bump();
                             self.skip_ws_nl();
-                            self.raw_words += 1;
-                            let body = self.parse_command();
-                            self.raw_words -= 1;
+                            let body = self.parse_function_body();
                             return Ok(Node::FuncDef { name, body: Arc::new(body?), line });
                         }
                     }
@@ -1086,10 +1108,6 @@ impl Parser {
                     }
                     continue;
                 }
-            }
-            if words.is_empty() && self.peek_reserved().is_some_and(|r| r != "]]" && r != "in" && r != "}") && assigns.is_empty() {
-                // reserved word after redirections, e.g. `>x if` — treat as command
-                return self.parse_command();
             }
             // name[i + 1]=v: blanks inside the subscript belong to the word.
             if words.is_empty() || decl {

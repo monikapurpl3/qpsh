@@ -12,7 +12,8 @@ def run(shell, tests, tmp, name, timeout):
     env['THIS_SH'] = shell
     env['TMPDIR'] = tmp
     env['BASH_TSTOUT'] = os.path.join(tmp, 'bashtst-' + name)
-    env['PATH'] = tests + os.pathsep + env.get('PATH', '')
+    # (BT_PATH: for a harness started from an MSYS2 shell, which changes PATH.)
+    env['PATH'] = tests + os.pathsep + env.get('BT_PATH', env.get('PATH', ''))
     env.pop('BASH_ENV', None)
     env.pop('SHELLOPTS', None)
     env['LC_ALL'] = 'C'
@@ -27,7 +28,10 @@ def run(shell, tests, tmp, name, timeout):
     # Expected lines missing from the output ("> " in the diff), counted on
     # all of it; only the stored copy is shortened.
     lost = sum(1 for l in out.splitlines() if l.startswith('> ') or l == '>')
-    return {'name': name, 'status': st, 'diff_lines': len(diff), 'lost': lost, 'timeout': st == 'timeout', 'output': out[-6000:]}
+    # Without a comparison there is nothing to count: that isn't a perfect score.
+    if 'diff: command not found' in out or 'diff: not found' in out or st not in (0, 1, 'timeout'):
+        st, lost = 'no diff', 1 << 30
+    return {'name': name, 'status': st, 'diff_lines': len(diff), 'lost': lost, 'timeout': st in ('timeout', 'no diff'), 'output': out[-6000:]}
 
 
 def main():

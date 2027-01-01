@@ -4827,3 +4827,100 @@ done &
 case.sh: line 18: jobs: %9: no such job
 1
 [exit 0]
+
+=== time-and-not
+--- script
+TIMEFORMAT=t
+! time echo a; echo $?
+time time echo b
+! time; echo $?
+time ! time echo c; echo $?
+! time false; echo $?
+! ! ! true; echo $?
+time -p -- : 2>&1 | grep -c real
+time -- : 2>&1 | grep -c '^real 0'
+f() { ! time echo a; }; type f
+f() { time time -p echo a; }; type f
+g() { time; }; type g
+for c in 'echo a | ! cat' 'f() time { :; }' 'f() echo x' 'time && echo b' '! && echo b' '! in' 'time ]]' 'echo a | then' 'function'; do
+    (eval "$c"); echo "$c: $?"
+done 2>&1 | sed 's/^.*line [0-9]*: //'
+f() for i in 1 2; do echo $i; done; f
+f() [[ a == b ]]; f; echo $?
+>x.tmp if true 2>/dev/null; echo $?; rm -f x.tmp
+case time in time) echo word ;; esac
+for time in 1; do echo $time; done
+echo a | { time cat; }
+--- expect
+a
+t
+1
+b
+t
+t
+1
+c
+t
+1
+t
+0
+1
+0
+real 0.00
+user 0.00
+sys 0.00
+0
+real 0.00
+user 0.00
+sys 0.00
+f is a function
+f () 
+{ 
+    time ! echo a
+}
+f is a function
+f () 
+{ 
+    time -p echo a
+}
+g is a function
+g () 
+{ 
+    time 
+}
+syntax error near unexpected token `!'
+`echo a | ! cat'
+echo a | ! cat: 2
+syntax error near unexpected token `time'
+`f() time { :; }'
+f() time { :; }: 2
+syntax error near unexpected token `echo'
+`f() echo x'
+f() echo x: 2
+syntax error near unexpected token `&&'
+`time && echo b'
+time && echo b: 2
+syntax error near unexpected token `&&'
+`! && echo b'
+! && echo b: 2
+syntax error near unexpected token `in'
+`! in'
+! in: 2
+syntax error near unexpected token `]]'
+`time ]]'
+time ]]: 2
+syntax error near unexpected token `then'
+`echo a | then'
+echo a | then: 2
+syntax error near unexpected token `newline'
+`function'
+function: 2
+1
+2
+1
+127
+word
+1
+a
+t
+[exit 0]
