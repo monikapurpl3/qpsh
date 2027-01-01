@@ -7,6 +7,7 @@
 
 use crate::conda::{cache_root, Version};
 use crate::net;
+use crate::source::Spec;
 use crate::value::{parse_json, plain_text, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -150,6 +151,35 @@ fn repository(url: &str) -> Option<String> {
     (!owner.is_empty() && !name.is_empty()).then(|| format!("{host}/{owner}/{name}").to_ascii_lowercase())
 }
 
+/// Whether one of Homebrew's formulas (its names, where its source is) is for the same
+/// source: the same repository, or the same name with an archive of the same name from
+/// elsewhere. Two projects that only share a name don't have the same licence.
+fn same_source(names: &str, theirs: &str, name: &str, ours: &Spec) -> bool {
+    let url = match ours {
+        Spec::Git { url, .. } | Spec::Archive { url, .. } => url,
+        _ => return false,
+    };
+    match (repository(theirs), repository(url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => names.split(',').any(|n| norm(n) == norm(name)) && Spec::parse(theirs).is_ok_and(|t| norm(&t.name()) == norm(&ours.name())),
+    }
+}
+
+/// The licence of a library that is built from this source, as Homebrew has it; empty if
+/// it doesn't know it. From the list on this PC; `ask` for the one formula if there is
+/// no list (a build server).
+pub fn license(name: &str, spec: &Spec, ask: bool) -> String {
+    let list = std::fs::read_to_string(cache_root().join("index").join("homebrew.txt")).ok().or_else(|| {
+        let known = |n: &String| ask && !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.+@".contains(&c));
+        let mut names = vec![name.to_ascii_lowercase(), spec.name()];
+        names.dedup();
+        let one = |n: &String| brew_lines(&format!("[{}]", String::from_utf8_lossy(&net::fetch(&format!("https://formulae.brew.sh/api/formula/{n}.json")).ok()?))).ok();
+        Some(names.iter().filter(|n| known(n)).filter_map(one).collect())
+    });
+    let list = list.unwrap_or_default();
+    list.lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|f| f.len() == 6 && same_source(f[0], f[2], name, spec)).map(|f| f[3].to_string()).unwrap_or_default()
+}
+
 /// What a port of vcpkg needs, by its own account, and where its source is.
 pub fn port(port: &str) -> (Vec<String>, String) {
     if !port.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
@@ -181,32 +211,35 @@ fn build_tool(n: &str) -> bool {
 
 /// Homebrew's formulas in C, C++ or assembler.
 fn brew_list() -> Result<String, String> {
-    weekly("homebrew.txt", "https://formulae.brew.sh/api/formula.json", &|t| {
-        let v = parse_json(t)?;
-        let other = ["go", "rust", "node", "ghc", "cabal-install", "openjdk", "maven", "gradle", "ocaml", "opam", "pnpm", "yarn", "bun", "zig", "erlang", "elixir", "crystal", "nim", "ruby", "dotnet", "swift", "haskell-stack", "dune", "deno", "uv"];
-        let field = plain_text;
-        let mut out = String::new();
-        for f in v.arr() {
-            let list = |k: &str| f.get(k).map(|d| d.strs()).unwrap_or_default();
-            let (build, deps) = (list("build_dependencies"), list("dependencies"));
-            let base = |d: &String| d.split('@').next().unwrap_or("").to_string();
-            if build.iter().chain(&deps).any(|d| other.contains(&&base(d)[..])) || matches!(f.get("disabled"), Some(Value::Bool(true))) {
-                continue;
-            }
-            let Some(u) = f.get("urls").and_then(|u| u.get("stable")) else { continue };
-            let version = f.get("versions").map(|v| v.s("stable")).unwrap_or("");
-            let spec = match (u.s("checksum"), u.s("revision")) {
-                (_, rev) if !rev.is_empty() => format!("{}@{}#commit={rev}", u.s("url"), if u.s("tag").is_empty() { version } else { u.s("tag") }),
-                (sum, _) if sum.len() == 64 => format!("{}#sha256={sum}", u.s("url")),
-                _ => continue,
-            };
-            let names = [vec![f.s("name").to_string()], list("aliases"), list("oldnames")].concat().join(",");
-            let needs: Vec<String> = deps.into_iter().chain(build).filter(|d| !build_tool(d)).collect();
-            out.push_str(&[&names, version, &spec, f.s("license"), f.s("desc"), &needs.join(",")].map(|s| field(s)).join("\t"));
-            out.push('\n');
+    weekly("homebrew.txt", "https://formulae.brew.sh/api/formula.json", &brew_lines)
+}
+
+/// Names, version, source, licence, description and needs of each formula.
+fn brew_lines(t: &str) -> Result<String, String> {
+    let v = parse_json(t)?;
+    let other = ["go", "rust", "node", "ghc", "cabal-install", "openjdk", "maven", "gradle", "ocaml", "opam", "pnpm", "yarn", "bun", "zig", "erlang", "elixir", "crystal", "nim", "ruby", "dotnet", "swift", "haskell-stack", "dune", "deno", "uv"];
+    let field = plain_text;
+    let mut out = String::new();
+    for f in v.arr() {
+        let list = |k: &str| f.get(k).map(|d| d.strs()).unwrap_or_default();
+        let (build, deps) = (list("build_dependencies"), list("dependencies"));
+        let base = |d: &String| d.split('@').next().unwrap_or("").to_string();
+        if build.iter().chain(&deps).any(|d| other.contains(&&base(d)[..])) || matches!(f.get("disabled"), Some(Value::Bool(true))) {
+            continue;
         }
-        if out.is_empty() { Err("no formulas in the list".into()) } else { Ok(out) }
-    })
+        let Some(u) = f.get("urls").and_then(|u| u.get("stable")) else { continue };
+        let version = f.get("versions").map(|v| v.s("stable")).unwrap_or("");
+        let spec = match (u.s("checksum"), u.s("revision")) {
+            (_, rev) if !rev.is_empty() => format!("{}@{}#commit={rev}", u.s("url"), if u.s("tag").is_empty() { version } else { u.s("tag") }),
+            (sum, _) if sum.len() == 64 => format!("{}#sha256={sum}", u.s("url")),
+            _ => continue,
+        };
+        let names = [vec![f.s("name").to_string()], list("aliases"), list("oldnames")].concat().join(",");
+        let needs: Vec<String> = deps.into_iter().chain(build).filter(|d| !build_tool(d)).collect();
+        out.push_str(&[&names, version, &spec, f.s("license"), f.s("desc"), &needs.join(",")].map(|s| field(s)).join("\t"));
+        out.push('\n');
+    }
+    if out.is_empty() { Err("no formulas in the list".into()) } else { Ok(out) }
 }
 
 /// The lists, for looking up several names. One that can't be had is left
@@ -472,6 +505,19 @@ package("vo-amrwbenc")
         let git = "    add_urls(\"https://github.com/a/b.git\")\n    add_versions(\"git:2024.1.1\", \"0123456789012345678901234567890123456789\")\n";
         assert_eq!(xmake_recipe("b", git).unwrap().spec, "https://github.com/a/b.git@2024.1.1#commit=0123456789012345678901234567890123456789");
         assert!(xmake_recipe("c", "    add_urls(\"https://x/$(version).tgz\")").is_none());
+    }
+
+    #[test]
+    fn the_same_source() {
+        let same = |names: &str, theirs: &str, name: &str, ours: &str| same_source(names, theirs, name, &Spec::parse(ours).unwrap());
+        // Another release, a mirror, the repository instead of an archive.
+        assert!(same("libass", "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz#sha256=", "libass", "https://github.com/libass/libass/releases/download/0.17.4/libass-0.17.4.tar.gz"));
+        assert!(same("opusfile", "https://ftp.osuosl.org/pub/xiph/releases/opus/opusfile-0.12.tar.gz", "opusfile", "https://github.com/xiph/opusfile.git@v0.12"));
+        assert!(same("libtorrent-rasterbar", "https://github.com/arvidn/libtorrent/releases/download/v2.1.3/libtorrent-rasterbar-2.1.3.tar.gz", "libtorrent", "https://github.com/arvidn/libtorrent.git@v2.1.3"));
+        // Only the name is the same.
+        assert!(!same("json", "https://github.com/a/json/archive/v1.tar.gz", "json", "https://github.com/b/json/archive/v1.tar.gz"));
+        assert!(!same("ada", "https://example.org/other-1.0.tar.gz", "ada", "https://example.net/ada-1.0.tar.gz"));
+        assert!(!same("zlib", "https://zlib.net/zlib-1.3.tar.gz", "zlib", "conan:zlib/1.3"));
     }
 
     #[test]

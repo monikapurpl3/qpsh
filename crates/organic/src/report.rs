@@ -140,9 +140,9 @@ pub fn license(text: &str) -> License {
 
 // ------------------------------------------------------------ package URLs
 
-/// A part of a package URL (purl): all but letters, digits and `.-_~` as `%XX`.
+/// A part of a package URL (purl): all but letters, digits and `.-_~:` as `%XX`.
 fn enc(s: &str) -> String {
-    s.bytes().map(|c| if c.is_ascii_alphanumeric() || b".-_~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
+    s.bytes().map(|c| if c.is_ascii_alphanumeric() || b".-_~:".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect()
 }
 
 /// `pkg:KIND/NAME@VERSION?K=V&...`; the keys have to be in order.
@@ -350,11 +350,13 @@ impl Found {
                 Spec::Git { url, tag, commit } => Some(File { url: format!("git+{url}@{}", if commit.is_empty() { tag } else { commit }), hash: None }),
                 Spec::Conan(_) | Spec::Autotools => None,
             };
+            // (Built before its licence was noted: what the lists on this PC say.)
+            let said = Some(crate::source::license(root, &name)).filter(|l| !l.is_empty()).unwrap_or_else(|| crate::sources::license(&name, &spec, false));
             let lib = Lib {
                 version: spec.version(),
                 from: if matches!(spec, Spec::Conan(_)) { "ConanCenter".into() } else { "source".into() },
                 what: what(files.iter().map(String::as_str)),
-                license: License::Unknown,
+                license: license(&said),
                 package: None,
                 sources: source.into_iter().collect(),
                 home: String::new(),
@@ -758,7 +760,7 @@ mod tests {
         assert_eq!(p("libass", "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.gz"), "pkg:github/libass/libass@0.17.5");
         assert_eq!(p("x", "https://github.com/O/X/archive/refs/tags/v1.2.tar.gz"), "pkg:github/o/x@v1.2");
         assert_eq!(p("opusfile", "https://github.com/xiph/opusfile.git@0.12+20260328#commit=6dfd29e7adb87f2e193575fc3fa88cbf1a0b27df"), "pkg:github/xiph/opusfile@0.12%2B20260328");
-        assert_eq!(p("lua", &format!("https://www.lua.org/ftp/lua-5.4.7.tar.gz#sha256={}", "a".repeat(64))), format!("pkg:generic/lua@5.4.7?checksum=sha256%3A{}&download_url=https%3A%2F%2Fwww.lua.org%2Fftp%2Flua-5.4.7.tar.gz", "a".repeat(64)));
+        assert_eq!(p("lua", &format!("https://www.lua.org/ftp/lua-5.4.7.tar.gz#sha256={}", "a".repeat(64))), format!("pkg:generic/lua@5.4.7?checksum=sha256:{}&download_url=https:%2F%2Fwww.lua.org%2Fftp%2Flua-5.4.7.tar.gz", "a".repeat(64)));
     }
 
     /// A project with packages from everywhere, as conda, vcpkg and organic record them.
@@ -780,7 +782,7 @@ mod tests {
         put(&format!("{v}/vcpkg/status"), "Package: audio\nVersion: 19.7\nPort-Version: 8\nDepends: helper\nArchitecture: x64-windows\nStatus: install ok installed\n\nPackage: audio\nFeature: asio\nDepends: sdk\nArchitecture: x64-windows\nStatus: install ok installed\n\nPackage: helper\nVersion: 1\nArchitecture: x64-windows\nStatus: install ok installed\n\nPackage: sdk\nVersion: 2\nArchitecture: x64-windows\nStatus: install ok installed\n\nPackage: removed\nVersion: 2\nArchitecture: x64-windows\nStatus: purge ok not-installed\n");
         put(&format!("{v}/vcpkg/info/audio_19.7_x64-windows.list"), "x64-windows/\nx64-windows/include/audio.h\n");
         put(&format!("{v}/x64-windows/share/audio/vcpkg.spdx.json"), &format!("{{\"packages\": [{{\"SPDXID\": \"SPDXRef-port\", \"licenseConcluded\": \"MIT\"}}, {{\"SPDXID\": \"SPDXRef-resource-0\", \"downloadLocation\": \"git+https://github.com/a/b@1\", \"checksums\": [{{\"algorithm\": \"SHA512\", \"checksumValue\": \"{}\"}}]}}]}}", "b".repeat(128)));
-        put(".organic/source/.packages/own", "conan:own/2.0\nlib/pkgconfig/own.pc\ninclude/own.h\n");
+        put(".organic/source/.packages/own", "conan:own/2.0\tBSL-1.0\nlib/pkgconfig/own.pc\ninclude/own.h\n");
         put(".organic/source/lib/pkgconfig/own.pc", "Name: own\nVersion: 2.0\nDescription: o\nRequires: zlib >= 1\n");
         let prefix = |kind, dir: &str, detail: &str| Prefix { kind, root: root.join(dir), detail: detail.into(), source: String::new() };
         let prefixes = [prefix(Kind::Organic, ".organic/env/Library", ""), prefix(Kind::VcpkgManifest, &format!("{v}/x64-windows"), "x64-windows"), prefix(Kind::Source, ".organic/source", "")];
@@ -799,7 +801,7 @@ mod tests {
         assert_eq!(r.missing, ["lost"]);
         assert_eq!(r.libs[0].purl, "pkg:vcpkg/audio@19.7?port_version=8&triplet=x64-windows");
         assert_eq!(r.libs[5].purl, "pkg:conda/zlib@1?build=h_0&channel=conda-forge&subdir=win-64&type=conda");
-        assert_eq!(r.tree(&[]), "audio 19.7  vcpkg, MIT\n├── helper 1\n└── sdk 2\nown 2.0  ConanCenter, not recorded\n└── zlib 1\n    └── runtime 1\nzlib 1  conda-forge, Zlib (*)\n");
+        assert_eq!(r.tree(&[]), "audio 19.7  vcpkg, MIT\n├── helper 1\n└── sdk 2\nown 2.0  ConanCenter, BSL-1.0\n└── zlib 1\n    └── runtime 1\nzlib 1  conda-forge, Zlib (*)\n");
         assert_eq!(r.tree(&[3]), "runtime 1  conda-forge, GPLv3\n");
 
         // The same time and the same libraries: the same file.

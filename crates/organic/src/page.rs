@@ -61,6 +61,8 @@ svg.some path.on { stroke: var(--mark); opacity: 1; stroke-width: 1.75; }
 .legend { font-size: 13px; }
 #find { font: inherit; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; width: min(320px, 100%); margin: 6px 0 10px; }
 #libs td:first-child { font-weight: 600; }
+#libs td:nth-child(4) { min-width: 130px; }
+#libs .what { min-width: 190px; }
 .sub { display: block; font-weight: 400; font-size: 12.5px; color: var(--soft); }
 .what { color: var(--soft); font-size: 13px; }
 .look::before { content: \"\\26a0\\00a0\"; color: var(--warn); }
@@ -263,7 +265,7 @@ pub fn page(r: &Report) -> String {
             (true, false) => format!("the project, {}", links(&needed[i])),
             (false, _) => links(&needed[i]),
         };
-        let _ = writeln!(h, "<tr id=\"p{i}\"><td>{}{what}</td><td>{}</td><td>{from}</td><td>{}</td><td class=\"what\">{}</td><td class=\"what\">{by}</td></tr>", escape(&l.name), escape(&l.version), if l.license == License::Unknown { "<span class=\"soft\">not recorded</span>".into() } else { escape(l.license.text()) }, links(&l.needs));
+        let _ = writeln!(h, "<tr id=\"p{i}\"><td class=\"whole\">{}{what}</td><td class=\"whole\">{}</td><td class=\"whole\">{from}</td><td>{}</td><td class=\"what\">{}</td><td class=\"what\">{by}</td></tr>", escape(&l.name), escape(&l.version), if l.license == License::Unknown { "<span class=\"soft\">not recorded</span>".into() } else { escape(l.license.text()) }, links(&l.needs));
     }
     h.push_str("</table></div>\n<p class=\"soft\" id=\"none\" hidden>Nothing like that here.</p>\n</section>\n");
     qcore::page::end(&mut h, &format!("Written by organic {} (organic report). `organic report sbom.cdx.json` or `sbom.spdx.json` has the same for other programs.", crate::VERSION).replace('`', ""), SCRIPT);

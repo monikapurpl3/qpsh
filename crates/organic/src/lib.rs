@@ -1573,7 +1573,7 @@ fn report_cmd(tree: bool, args: &[String], ctx: &mut qcore::Ctx) -> i32 {
         return 1;
     }
     if let Some(f) = file {
-        let _ = writeln!(ctx.stderr, "organic: {} packages in {f}", r.libs.len());
+        let _ = writeln!(ctx.stderr, "organic: {} package{} in {f}", r.libs.len(), if r.libs.len() == 1 { "" } else { "s" });
     }
     0
 }

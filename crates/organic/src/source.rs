@@ -131,14 +131,57 @@ impl Spec {
 
 // ------------------------------------------------------------ what's there
 
-/// The libraries in a prefix and what they were made from.
+/// The libraries in a prefix and what they were made from. Their lists start with that, and
+/// after a tab the licence, if it was found.
 pub fn installed(root: &Path) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = std::fs::read_dir(root.join(PACKAGES)).into_iter().flatten().flatten().filter_map(|e| {
         let t = std::fs::read_to_string(e.path()).ok()?;
-        Some((e.file_name().to_string_lossy().into_owned(), t.lines().next()?.to_string()))
+        Some((e.file_name().to_string_lossy().into_owned(), t.lines().next()?.split('\t').next()?.to_string()))
     }).collect();
     v.sort();
     v
+}
+
+/// The licence that was noted for one of them; empty if none was.
+pub fn license(root: &Path, name: &str) -> String {
+    std::fs::read_to_string(root.join(PACKAGES).join(name)).ok().and_then(|t| Some(t.lines().next()?.split_once('\t')?.1.to_string())).unwrap_or_default()
+}
+
+/// The licence in ConanCenter's recipe: `license = "MIT"`. Several (`("MIT", "Zlib")`) may
+/// all count or be a choice, which it doesn't say.
+fn license_of_recipe(t: &str) -> String {
+    let Some(v) = t.split("\n    license = ").nth(1) else { return String::new() };
+    let v = match v.chars().next() {
+        Some('(') => v.split(')').next(),
+        Some('[') => v.split(']').next(),
+        _ => v.lines().next(),
+    };
+    quoted(v.unwrap_or("")).join(", ")
+}
+
+/// That of a Meson project: `project('x', 'c', license: 'ISC')`.
+fn license_of_meson(t: &str) -> String {
+    let Some(call) = t.split("project(").nth(1) else { return String::new() };
+    // (Up to the end of the call, as far as its strings have no parentheses.)
+    let call = call.split(')').next().unwrap_or("");
+    let Some(v) = call.split("license:").nth(1).or_else(|| call.split("license :").nth(1)) else { return String::new() };
+    let v = v.trim_start();
+    let end = if v.starts_with('[') { v.find(']') } else { v.find([',', '\n']) };
+    quoted(&v[..end.unwrap_or(v.len())]).join(", ")
+}
+
+/// The strings in a piece of Python or Meson.
+fn quoted(t: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = t;
+    while let Some(i) = rest.find(['"', '\'']) {
+        let q = rest[i..].chars().next().unwrap_or('"');
+        let Some((s, more)) = rest[i + 1..].split_once(q) else { break };
+        out.push(s.trim());
+        rest = more;
+    }
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 /// The library that a file in one of organic's folders belongs to.
@@ -241,6 +284,8 @@ struct Build<'a, 'b> {
     unix: bool,
     /// vcpkg can build it as well, if its own source is for Unix only.
     elsewhere: bool,
+    /// What the recipe or the source itself says its licence is.
+    license: String,
 }
 
 impl Build<'_, '_> {
@@ -470,7 +515,7 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
     let mut prefixes: Vec<String> = crate::detect(&p.root, &env).iter().map(|x| show(&x.root)).collect();
     prefixes.dedup();
     let setup = format!("unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS DESTDIR MAKEFLAGS\nexport QPSH_AUTO_PERL=1 {}={} ORGANIC_PREFIX={} CC={} CXX={}\ncommand -v \"${{CC%% *}}\" >/dev/null || {{ echo \"$CC: not found\"; exit 1; }}", toolchain::VAR, family.name(), sq(&prefixes.join(";")), sq(&cc), sq(&cxx));
-    Ok(Build { ctx, family, work, setup, path, unix: false, elsewhere: false })
+    Ok(Build { ctx, family, work, setup, path, unix: false, elsewhere: false, license: String::new() })
 }
 
 /// Get the source into `s` of the work folder, once. Returns its folder and
@@ -1034,7 +1079,7 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
         let std = std.map(|s| format!(" -s compiler.cppstd={s}")).unwrap_or_default();
         // (With CC=clang Conan would take clang's settings, for which nothing is ready-made.)
         let plain = if msvc { "unset CC CXX\n" } else { "" };
-        format!("{plain}export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {ready}{install}{std} --build=missing; }}", sq(&show(&home)))
+        format!("{plain}export CONAN_HOME={}\nconan() {{ env {uv} --from 'conan>=2,<3' conan \"$@\"; }}\nconan profile detect --force --name {profile} && {{ {ready}{install}{std} --build=missing; }} && {{ conan cache path {} > recipe.txt || :; }}", sq(&show(&home)), sq(reference))
     };
     if let Err(e) = b.run(&script(None)) {
         // It says which C++ it is for, if the usual one is too old.
@@ -1042,6 +1087,8 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
         let std = needed_std(&log).ok_or(e)?;
         b.run(&script(Some(&std)))?;
     }
+    let recipe = std::fs::read_to_string(b.work.join("recipe.txt")).unwrap_or_default();
+    b.license = std::fs::read_to_string(Path::new(recipe.trim()).join("conanfile.py")).map(|t| license_of_recipe(&t.replace("\r\n", "\n"))).unwrap_or_default();
     let (out, inst) = (b.work.join("b"), b.inst());
     // Each package has a folder of its own: all of them into one.
     let deploy = out.join("full_deploy");
@@ -1077,7 +1124,7 @@ fn conan(b: &mut Build, reference: &str) -> Result<(), String> {
 }
 
 /// Move what was built into the project, and list it.
-fn install(b: &Build, root: &Path, name: &str, spec: &str) -> Result<(), String> {
+fn install(b: &Build, root: &Path, name: &str, spec: &str, license: &str) -> Result<(), String> {
     let inst = b.inst();
     let (from, to) = (show(&inst), show(root));
     let old = [from.clone(), from.replace('/', "\\\\"), from.replace('/', "\\"), posix(&from)];
@@ -1100,7 +1147,7 @@ fn install(b: &Build, root: &Path, name: &str, spec: &str) -> Result<(), String>
     }
     files.extend(launchers(root)?);
     let list = root.join(PACKAGES);
-    std::fs::create_dir_all(&list).and_then(|_| std::fs::write(list.join(name), format!("{spec}\n{}\n", files.join("\n")))).map_err(|e| format!("{}: {e}", show(&list)))
+    std::fs::create_dir_all(&list).and_then(|_| std::fs::write(list.join(name), format!("{spec}\t{}\n{}\n", crate::value::plain_text(license).replace('\t', " "), files.join("\n")))).map_err(|e| format!("{}: {e}", show(&list)))
 }
 
 /// Libraries that a source asks for and that have to be there first, when
@@ -1176,10 +1223,18 @@ pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMa
             let r = match &parsed {
                 Spec::Conan(r) => conan(&mut b, r).map(|_| parsed.clone()),
                 Spec::Autotools => own_autotools(&mut b).map(|_| parsed.clone()),
-                _ => fetch(&mut b, &parsed).and_then(|(src, done)| compile(&mut b, &src, &name, &parsed.version()).map(|_| done)),
+                _ => fetch(&mut b, &parsed).and_then(|(src, done)| {
+                    b.license = std::fs::read_to_string(src.join("meson.build")).map(|t| license_of_meson(&t)).unwrap_or_default();
+                    compile(&mut b, &src, &name, &parsed.version()).map(|_| done)
+                }),
             };
             unix |= b.unix;
-            match r.and_then(|done| install(&b, &root, &name, &done.text()).map(|_| done)) {
+            // (A project's own word for its licence is often less exact than the lists'.)
+            let license = |done: &Spec| match &parsed {
+                Spec::Conan(_) | Spec::Autotools => b.license.clone(),
+                _ => [more.iter().find(|f| f.spec == *spec).map(|f| f.license.clone()).unwrap_or_default(), crate::sources::license(&name, done, true), b.license.clone()].into_iter().find(|l| !l.is_empty()).unwrap_or_default(),
+            };
+            match r.and_then(|done| install(&b, &root, &name, &done.text(), &license(&done)).map(|_| done)) {
                 Ok(done) => {
                     b.say(&format!("{name} is in {} ({:.0}s)", show(&root), t0.elapsed().as_secs_f64()));
                     let _ = std::fs::remove_dir_all(&b.work);
@@ -1336,6 +1391,16 @@ mod tests {
     }
 
     #[test]
+    fn licenses() {
+        assert_eq!(license_of_recipe("class A(ConanFile):\n    name = \"a\"\n    license = \"BSD-2-Clause\"\n    url = \"x\"\n"), "BSD-2-Clause");
+        assert_eq!(license_of_recipe("\n    license = (\"MIT\",\n        'Zlib')\n    url = \"x\"\n"), "MIT, Zlib");
+        assert_eq!(license_of_recipe("\n    name = \"a\"\n"), "");
+        assert_eq!(license_of_meson("project('libass', ['c'],\n  version: '1',\n  license: 'ISC',\n  default_options: ['a=b'])\n"), "ISC");
+        assert_eq!(license_of_meson("project('p', 'c', license: ['LGPL2.1+', 'MIT'], version: '1')"), "LGPL2.1+, MIT");
+        assert_eq!(license_of_meson("project('p')\nx = files('license: a')\n"), "");
+    }
+
+    #[test]
     fn libraries_come_and_go() {
         let d = std::env::temp_dir().join(format!("organic-source-{}", std::process::id()));
         let put = |f: &str| {
@@ -1347,8 +1412,9 @@ mod tests {
         }
         std::fs::create_dir_all(d.join(PACKAGES)).unwrap();
         std::fs::write(d.join(PACKAGES).join("a"), "conan:a/1\ninclude/a/a.h\ninclude/z.h\nlib/a.lib\n").unwrap();
-        std::fs::write(d.join(PACKAGES).join("b"), "conan:b/1\ninclude/z.h\nlib/b.lib\n").unwrap();
+        std::fs::write(d.join(PACKAGES).join("b"), "conan:b/1\tMIT\ninclude/z.h\nlib/b.lib\n").unwrap();
         assert_eq!(installed(&d), [("a".to_string(), "conan:a/1".to_string()), ("b".to_string(), "conan:b/1".to_string())]);
+        assert_eq!((license(&d, "a"), license(&d, "b"), license(&d, "c")), (String::new(), "MIT".to_string(), String::new()));
         uninstall(&d, "a");
         // What b has too stays, folders that are empty go.
         assert_eq!(walk(&d), [".packages/b", "include/z.h", "lib/b.lib"]);
