@@ -370,6 +370,14 @@ fn progress() {
     // Errors in a file have none.
     let s = t.send("make -f c.mk 2> log; grep -c '\\*\\*\\* .c.mk:4: all. Error 1$' log; echo end\r", "\nend\r\n");
     assert!(s.contains("\r\n1\r\nend"), "{s:?}");
+    // Here it goes on with other files after an error, but not with -S or in a pipe.
+    std::fs::write(d.join("e.mk"), ".PHONY: all\nall: x1.o x2.o x3.o\n%.o:\n\t@echo CC $@; test $@ != x1.o && touch $@\n").unwrap();
+    let s = t.send("NO_COLOR=1 make -S -f e.mk; echo end\r", "\nend\r\n");
+    assert!(s.contains("CC x1.o") && !s.contains("CC x2.o") && !s.contains("went on"), "{s:?}");
+    let s = t.send("make -f e.mk | cat; echo end\r", "\nend\r\n");
+    assert!(s.contains("CC x1.o") && !s.contains("CC x2.o"), "{s:?}");
+    let s = t.send("NO_COLOR=1 make -f e.mk; echo end\r", "\nend\r\n");
+    assert!(s.contains("CC x3.o") && s.contains("make: target failed: x1.o (3 recipes run in ") && s.contains("make: went on with 2 more recipes that don't need it; the next make does the rest\r\n"), "{s:?}");
     // Piped, make's output is as it always was.
     let s = t.send("rm *.o; make | cat; echo end\r", "\nend\r\n");
     assert!(s.contains("\nCC a.o\r\nCC b.o\r\nlinked") && !s.contains("/3]"), "{s:?}");
