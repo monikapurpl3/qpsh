@@ -225,7 +225,8 @@ impl<'a> Tester<'a, '_, '_> {
         let a = self.a;
         let Some(t) = self.peek() else { return Err(Fault::Argument) };
         // Binary expression takes precedence when an operator follows.
-        if self.pos + 2 < a.len() && is_binary(a[self.pos + 1]) {
+        // (But `( = )` as part of more is the text `=` in parentheses.)
+        if self.pos + 2 < a.len() && is_binary(a[self.pos + 1]) && !(t == "(" && a[self.pos + 2] == ")") {
             let (l, op, r) = (a[self.pos], a[self.pos + 1], a[self.pos + 2]);
             self.pos += 3;
             return self.binary(l, op, r);

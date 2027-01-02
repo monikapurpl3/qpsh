@@ -700,14 +700,25 @@ impl Parser {
         Some(s)
     }
 
+    /// The word behind an alias that ends in a blank may be one, too.
+    fn next_alias(&mut self) {
+        if self.alias_next.is_some_and(|end| self.pos >= end) {
+            self.alias_next = None;
+            while self.try_alias() {}
+            self.skip_blanks();
+        }
+    }
+
     fn parse_for_list(&mut self) -> PResult<Option<Vec<Word>>> {
         // after NAME: [newlines] [in words] (; | newline)
         let save = (self.pos, self.line);
         self.skip_ws_nl();
+        self.next_alias();
         if self.eat_reserved("in") {
             let mut words = Vec::new();
             loop {
                 self.skip_blanks();
+                self.next_alias();
                 match self.peek() {
                     None | Some('\n') | Some(';') => break,
                     _ => {}
@@ -766,6 +777,7 @@ impl Parser {
             let body = self.parse_do_body()?;
             return Ok(Node::ArithFor { line, init, cond, step, body: Box::new(body), redirs: Vec::new() });
         }
+        self.next_alias();
         // An invalid name fails the loop at run time (bash).
         let var = match self.read_name() {
             Some(mut v) => {
@@ -1094,7 +1106,9 @@ impl Parser {
                 Some('(') => {
                     // function definition: name ( )
                     if words.len() == 1 && assigns.is_empty() && redirs.is_empty() {
-                        if let Some(name) = words[0].as_plain() {
+                        // (`$x-f() { ...; }` has a name that is none, once it runs.)
+                        let odd = words[0].parts.iter().any(|p| matches!(p, WordPart::Param(_) | WordPart::CmdSub(_)));
+                        if let Some(name) = words[0].as_plain().or_else(|| odd.then(|| super::print::word(&words[0]))) {
                             self.bump();
                             self.skip_blanks();
                             if self.peek() != Some(')') {
@@ -1236,6 +1250,28 @@ impl Parser {
             self.alias_next = Some(self.pos + vchars.len());
         }
         true
+    }
+
+    /// A prompt: a text with expansions in it.
+    pub fn text_word(text: &str, line: u32) -> PResult<Word> {
+        // (Between double quotes: a `\"` is a quote.)
+        let (mut t, mut it) = (String::with_capacity(text.len()), text.chars().peekable());
+        while let Some(c) = it.next() {
+            match (c, it.peek()) {
+                ('\\', Some('"')) => continue,
+                ('\\', Some('\\')) => t.extend([c, it.next().unwrap_or(c)]),
+                _ => t.push(c),
+            }
+        }
+        let parts = Parser::new("", line).expanded_text(&t, line, false)?;
+        Ok(Word { raw: None, parts })
+    }
+
+    /// A text that is one word, whatever blanks are in it.
+    pub fn one_word(text: &str, line: u32) -> PResult<Word> {
+        let mut sub = Parser::new(text, line);
+        sub.subscript_blanks = Some(sub.src.len());
+        Ok(sub.read_word(Mode::Embedded)?.unwrap_or_default())
     }
 
     /// For `set -k`: the assignment in a word behind the command, if it is one.
@@ -1727,6 +1763,7 @@ impl Parser {
         // ${x:+'$y'} is as in "...".
         sub.dq_depth = 1;
         sub.here = !quotes;
+        sub.aliases = self.aliases.clone();
         sub.posix = self.posix;
         let mut b = WordBuilder::default();
         while !sub.at_eof() {
@@ -2169,7 +2206,8 @@ impl Parser {
         }
         let mut sub = Parser::new(&inner, line);
         sub.aliases = self.aliases.clone();
-        sub.parse_program()
+        // (bash reads what is between them when it runs it: that is when an error is one.)
+        Ok(sub.parse_program().unwrap_or_else(|e| Node::Bad { msg: e.msg, line: e.line, text: inner.lines().nth(e.line.saturating_sub(line) as usize).filter(|_| !e.incomplete).map(str::to_string) }))
     }
 
     /// Parse `$...` at the current position. Returns None if `$` is literal.

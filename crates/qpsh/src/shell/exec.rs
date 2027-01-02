@@ -921,6 +921,8 @@ pub struct Shell {
     pub is_bash: bool,
     pub script_name: String,
     pub hashed: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// How many commands were read (`\#` in prompts).
+    pub commands: u32,
     /// Builtins turned off with `enable -n`.
     pub disabled: Arc<std::collections::BTreeSet<String>>,
     /// `complete` specs, and the options of the completion in progress
@@ -1037,6 +1039,7 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            commands: 1,
             disabled: Default::default(),
             compspecs: Arc::new(HashMap::new()),
             comp_cur: None,
@@ -1157,6 +1160,7 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            commands: 1,
             disabled: Default::default(),
             compspecs: Arc::new(HashMap::new()),
             comp_cur: None,
@@ -1600,6 +1604,7 @@ impl Shell {
                 Ref::Empty(r) => self.set_ref(&r, value),
                 Ref::Circle => {
                     self.warn_circle(name);
+                    self.cmdsub_status = Some(1);
                     Ok(())
                 }
             };
@@ -2494,6 +2499,7 @@ impl Shell {
             if self.opts.noexec {
                 continue;
             }
+            self.commands += 1;
             // (set -t: one more command.)
             if self.run_top(&node) || (self.opts.onecmd && p.at_line()) {
                 break;
@@ -2511,6 +2517,11 @@ impl Shell {
     /// Run a command of the script itself. Is that the end of the script?
     pub(super) fn run_top(&mut self, node: &Node) -> bool {
         match self.run(node) {
+            // (set -e: that line was the last one.)
+            Err(Ctl::CmdFail(s)) if s != 0 && self.opts.errexit && !self.interactive => {
+                self.status = s;
+                return true;
+            }
             Ok(s) | Err(Ctl::CmdFail(s)) => self.status = s,
             Err(Ctl::Exit(s) | Ctl::Error(s) | Ctl::Return(s)) => {
                 self.status = s;
@@ -2829,11 +2840,20 @@ impl Shell {
                 }
                 Ok(st)
             }),
+            Node::Bad { msg, line, text } => {
+                let to = if self.script_name.is_empty() { "qpsh" } else { &self.script_name };
+                let mut s = format!("{to}: command substitution: line {line}: {msg}\n");
+                if let Some(t) = text {
+                    s.push_str(&format!("{to}: command substitution: line {line}: `{t}'\n"));
+                }
+                let _ = self.stderr().write_all(s.as_bytes());
+                Ok(2)
+            }
             Node::FuncDef { name, body, line, end } => {
-                if self.opts.posix && !super::parser::is_name(name) {
+                if (self.opts.posix && !super::parser::is_name(name)) || name.contains(['$', '`']) {
                     self.lineno = *end;
                     self.error(format!("`{name}': not a valid identifier"));
-                    return if self.interactive { Ok(1) } else { Err(Ctl::Error(1)) };
+                    return if self.interactive || !self.opts.posix { Ok(1) } else { Err(Ctl::Error(1)) };
                 }
                 if super::builtins::func_readonly(self, name) {
                     self.lineno = *end;
@@ -2992,7 +3012,10 @@ impl Shell {
     /// The same for a simple command, whose status run_simple checks.
     fn cmd_redirs<F: FnOnce(&mut Shell) -> R>(&mut self, redirs: &[Redir], f: F) -> R {
         if redirs.is_empty() {
-            return f(self);
+            let r = f(self);
+            // (Nor is it an earlier command's.)
+            self.redir_failed = false;
+            return r;
         }
         let saved = self.fds.clone();
         if let Err(st) = self.apply_redirs(redirs) {

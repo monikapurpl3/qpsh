@@ -193,7 +193,8 @@ impl Shell {
                         if self.opts.verbose {
                             let _ = std::io::Write::write_all(&mut self.stderr(), &text[shown..used]);
                         }
-                        let stop = self.run_top(&node);
+                        self.commands += 1;
+                        let stop = !self.opts.noexec && self.run_top(&node);
                         if !stop && (!input.is(self.fds.get(0)) || !input.still(place, &text[taken..])) {
                             // The command read some of what follows it.
                             held = text[used..taken].to_vec();

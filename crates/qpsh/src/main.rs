@@ -460,7 +460,8 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
         sh.script_name = sh.arg0.clone();
         sh.opts.invoked = Some('c');
         if force_interactive {
-            sh.interactive = true;
+            interactive::prepare(sh, norc, rcfile);
+            sh.opts.histexpand = false;
         }
         return sh.run_script(&cmd);
     }
@@ -475,6 +476,11 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
             }
         };
         let src = match std::fs::read(&path) {
+            // (A NUL in the first line, and no UTF-16.)
+            Ok(b) if !b.starts_with(&[0xFF, 0xFE]) && !b.starts_with(&[0xFE, 0xFF]) && b.iter().take(80).take_while(|c| **c != b'\n').any(|c| *c == 0) => {
+                sh.error(format!("{name}: cannot execute binary file"));
+                return 126;
+            }
             Ok(b) => shell::exec::decode_script(b),
             Err(e) => {
                 sh.error(format!("{name}: {}", qcore::strerror(&e)));
@@ -499,7 +505,8 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     let stdin_console = sh.fds.get(0).is_some_and(|f| f.is_console());
     let stdout_console = sh.fds.get(2).is_some_and(|f| f.is_console());
     if force_interactive || (stdin_console && stdout_console) {
-        sh.arg0 = argv[0].clone();
+        let base = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]);
+        sh.arg0 = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base).to_string();
         return interactive::run(sh, toplevel, norc, rcfile);
     }
     let base = argv[0].rsplit(['/', '\\']).next().unwrap_or(&argv[0]);

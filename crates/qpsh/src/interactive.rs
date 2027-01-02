@@ -7,14 +7,14 @@ use crate::osc::Osc;
 use crate::shell::exec::{global, Ctl, Shell};
 use crate::shell::parser::Parser;
 use crate::shell::histexp::Expanded;
-use crate::shell::{ast, lookup};
+use crate::shell::lookup;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PS1: &str = "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\] \\[\\e[1;34m\\]\\w\\[\\e[0;36m\\]\\G\\[\\e[0m\\]\\n\\$ ";
 
-pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -> i32 {
-    let _ = toplevel;
+/// What an interactive shell has before its first command.
+pub fn prepare(sh: &mut Shell, norc: bool, rcfile: Option<String>) {
     sh.interactive = true;
     sh.opts.expand_aliases = true;
     sh.opts.monitor = true;
@@ -38,6 +38,11 @@ pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -
     }
     sh.opts.history = true;
     sh.opts.emacs = !sh.opts.vi;
+}
+
+pub fn run(sh: &mut Shell, toplevel: bool, norc: bool, rcfile: Option<String>) -> i32 {
+    let _ = toplevel;
+    prepare(sh, norc, rcfile);
     let mut ed = match Editor::new() {
         Some(e) => e,
         None => return run_dumb(sh),
@@ -212,35 +217,78 @@ fn run_console(sh: &mut Shell, ed: &mut Editor, osc: &mut Osc) -> i32 {
 
 /// No console (e.g. `qpsh -i` with redirected stderr): plain line reading.
 fn run_dumb(sh: &mut Shell) -> i32 {
+    if let Some(f) = sh.get("HISTFILE").filter(|f| !f.is_empty()) {
+        let _ = sh.read_history(&f, 0);
+        sh.history.lock().unwrap().fresh = 0;
+    }
+    let mut last_subst = None;
     let mut src = String::new();
-    loop {
+    let st = loop {
+        report_jobs(sh);
         let ps = sh.get(if src.is_empty() { "PS1" } else { "PS2" }).unwrap_or_default();
-        let p = expand_prompt(sh, &ps);
+        let p = prompt_value(sh, &ps);
         let _ = write!(sh.stderr(), "{p}");
         let line = match crate::shell::io::read_record(sh.fds.get(0), b'\n') {
-            Ok(Some(l)) => String::from_utf8_lossy(&l).trim_end_matches(['\n', '\r']).to_string(),
-            _ => return sh.status,
+            Ok(Some(l)) => qcore::bytes::text(l).trim_end_matches(['\n', '\r']).to_string(),
+            _ => {
+                let _ = writeln!(sh.stderr(), "exit");
+                break sh.status;
+            }
         };
         if !src.is_empty() {
             src.push('\n');
         }
         src.push_str(&line);
-        if let Err(e) = Parser::new(&src, 1).parse_program() {
-            if e.incomplete {
-                continue;
+        let mut parser = Parser::new(&src, 1);
+        parser.interactive = true;
+        if matches!(parser.parse_program(), Err(e) if e.incomplete) {
+            continue;
+        }
+        let mut s = std::mem::take(&mut src);
+        if s.trim().is_empty() {
+            continue;
+        }
+        if sh.opts.histexpand {
+            let hist = sh.history.lock().unwrap().to_vec();
+            match crate::shell::histexp::expand(&s, (sh.opts.extglob, sh.opts.posix), &parser.heredocs, &hist, &mut last_subst) {
+                Ok(Expanded::Unchanged) => {}
+                Ok(Expanded::Line { text, print_only }) => {
+                    let _ = writeln!(sh.stderr(), "{text}");
+                    if print_only {
+                        sh.note(&text);
+                        continue;
+                    }
+                    s = text;
+                }
+                Err(e) => {
+                    let _ = writeln!(sh.stderr(), "{}: {e}", sh.arg0);
+                    sh.status = 1;
+                    continue;
+                }
             }
         }
-        let s = std::mem::take(&mut src);
-        match sh.eval_contained(&s) {
+        if sh.opts.history {
+            let own = sh.note(&s);
+            sh.history.lock().unwrap().own = own;
+        }
+        sh.commands += 1;
+        let r = sh.eval_contained(&s);
+        sh.history.lock().unwrap().own = false;
+        match r {
             Ok(st) => sh.status = st,
-            Err(Ctl::Exit(st)) => {
-                sh.status = st;
-                sh.run_exit_trap();
-                return st;
-            }
+            Err(Ctl::Exit(st)) => break st,
+            Err(Ctl::Error(s) | Ctl::CmdFail(s)) => sh.status = s,
             Err(_) => {}
         }
+    };
+    sh.status = st;
+    sh.run_exit_trap();
+    if sh.opts.history && sh.history.lock().unwrap().fresh > 0 {
+        if let Some(f) = sh.get("HISTFILE").filter(|f| !f.is_empty()) {
+            let _ = sh.write_history(&f, true);
+        }
     }
+    sh.status
 }
 
 fn report_jobs(sh: &mut Shell) {
@@ -364,10 +412,10 @@ fn git_branch(cwd: &Path) -> Option<String> {
 /// name). A NUL keeps `$` and backquotes in it from being expanded, or
 /// entering a folder named `$(command)` would run it; control characters
 /// would reach the terminal as sequences.
-fn literal(out: &mut String, s: &str) {
+fn literal(out: &mut String, s: &str, vars: bool) {
     for c in s.chars().filter(|c| !c.is_control()) {
-        if matches!(c, '$' | '`' | '\\' | '"') {
-            out.push('\0');
+        if vars && matches!(c, '$' | '`' | '\\') {
+            out.push('\\');
         }
         out.push(c);
     }
@@ -376,12 +424,22 @@ fn literal(out: &mut String, s: &str) {
 /// Expand bash prompt escapes, then parameters/command substitution.
 pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
     let mut out = String::new();
+    let vars = sh.vars.get("\u{1}shopt_promptvars").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()) != Some("0");
     let cwd = qcore::display_path(&sh.cwd);
     let home = sh.get("HOME").unwrap_or_default();
     let tilde_cwd = if !home.is_empty() && (cwd.eq_ignore_ascii_case(&home) || cwd.to_ascii_lowercase().starts_with(&(home.to_ascii_lowercase() + "/"))) {
         format!("~{}", &cwd[home.len()..])
     } else {
         cwd.clone()
+    };
+    // PROMPT_DIRTRIM=2: only the last two folders.
+    let tilde_cwd = match sh.get("PROMPT_DIRTRIM").and_then(|n| n.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
+        Some(n) => {
+            let (top, rest) = tilde_cwd.split_once('/').unwrap_or((&tilde_cwd, ""));
+            let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() > n { format!("{}.../{}", if top == "~" { "~/" } else { "" }, parts[parts.len() - n..].join("/")) } else { tilde_cwd }
+        }
+        None => tilde_cwd,
     };
     let mut it = ps.chars().peekable();
     while let Some(c) = it.next() {
@@ -394,19 +452,19 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             break;
         };
         match e {
-            'u' => literal(&mut out, &global().user),
-            'h' => literal(&mut out, global().host.split('.').next().unwrap_or("")),
-            'H' => literal(&mut out, &global().host),
-            'w' => literal(&mut out, &tilde_cwd),
+            'u' => literal(&mut out, &global().user, vars),
+            'h' => literal(&mut out, global().host.split('.').next().unwrap_or(""), vars),
+            'H' => literal(&mut out, &global().host, vars),
+            'w' => literal(&mut out, &tilde_cwd, vars),
             'W' => {
                 if tilde_cwd == "~" {
                     out.push('~');
                 } else {
                     let t = cwd.trim_end_matches('/');
-                    literal(&mut out, t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&cwd));
+                    literal(&mut out, t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&cwd), vars);
                 }
             }
-            '$' => literal(&mut out, "$"),
+            '$' => literal(&mut out, "$", vars),
             'n' => out.push('\n'),
             'r' => out.push('\r'),
             'a' => out.push('\x07'),
@@ -414,30 +472,44 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             '[' => out.push('\x01'),
             ']' => out.push('\x02'),
             '\\' => out.push('\\'),
-            's' => literal(&mut out, sh.arg0.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe")),
-            'v' | 'V' => out.push_str(env!("CARGO_PKG_VERSION")),
+            's' => {
+                let name = if sh.interactive { sh.arg0.as_str() } else if sh.is_bash { "bash" } else { "qpsh" };
+                literal(&mut out, name.rsplit(['/', '\\']).next().unwrap_or("qpsh").trim_end_matches(".exe"), vars)
+            }
+            // (Of the bash that $BASH_VERSION speaks of.)
+            'v' | 'V' => {
+                let v = sh.get_str("BASH_VERSION");
+                let v: Vec<&str> = v.split(['.', '(']).take(if e == 'v' { 2 } else { 3 }).collect();
+                out.push_str(&v.join("."));
+            }
+            'l' => out.push_str("tty"),
+            '#' => out.push_str(&sh.commands.to_string()),
             'j' => out.push_str(&global().jobs.lock().unwrap().len().to_string()),
-            '!' | '#' => out.push_str(&(sh.history.lock().unwrap().len() + 1).to_string()),
+            '!' => out.push_str(&(sh.history.lock().unwrap().len() + 1).to_string()),
             '?' => out.push_str(&sh.status.to_string()),
             'G' => {
                 if let Some(b) = git_branch(&sh.cwd) {
-                    literal(&mut out, &format!(" ({b})"));
+                    literal(&mut out, &format!(" ({b})"), vars);
                 }
             }
-            't' | 'T' | '@' | 'A' | 'd' => {
-                let (y, mo, d, h, mi, s, wd) = local_time();
-                match e {
-                    't' => out.push_str(&format!("{h:02}:{mi:02}:{s:02}")),
-                    'T' => out.push_str(&format!("{:02}:{mi:02}:{s:02}", if h % 12 == 0 { 12 } else { h % 12 })),
-                    '@' => out.push_str(&format!("{:02}:{mi:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })),
-                    'A' => out.push_str(&format!("{h:02}:{mi:02}")),
-                    _ => {
-                        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-                        const MONS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-                        let _ = y;
-                        out.push_str(&format!("{} {} {:02}", DAYS[wd % 7], MONS[(mo - 1) % 12], d));
+            't' | 'T' | '@' | 'A' | 'd' | 'D' => {
+                let format = match e {
+                    't' => "%H:%M:%S".to_string(),
+                    'T' => "%I:%M:%S".to_string(),
+                    '@' => "%I:%M %p".to_string(),
+                    'A' => "%H:%M".to_string(),
+                    'd' => "%a %b %d".to_string(),
+                    // \D{%H:%M}
+                    _ if it.next_if_eq(&'{').is_some() => {
+                        let f: String = it.by_ref().take_while(|c| *c != '}').collect();
+                        if f.is_empty() { "%X".to_string() } else { f }
                     }
-                }
+                    _ => {
+                        out.push_str("\\D");
+                        continue;
+                    }
+                };
+                literal(&mut out, &time_text(sh, &format), vars);
             }
             '0'..='7' => {
                 let mut v = e.to_digit(8).unwrap();
@@ -450,9 +522,8 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
                         None => break,
                     }
                 }
-                if let Some(c) = char::from_u32(v) {
-                    out.push(c);
-                }
+                let b = (v & 0xff) as u8;
+                out.push(if b >= 0x80 { qcore::bytes::of_byte(b) } else { b as char });
             }
             other => {
                 out.push('\\');
@@ -460,67 +531,33 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             }
         }
     }
+    let out = qcore::bytes::joined(out);
     // Parameter expansion and command substitution, as in "...".
-    let mut src = String::from("\"");
-    let (mut expand, mut lit) = (false, false);
-    for c in out.chars() {
-        if c == '\0' {
-            lit = true;
-            continue;
-        }
-        expand |= !lit && matches!(c, '$' | '`');
-        if lit || matches!(c, '\\' | '"') {
-            src.push('\\');
-        }
-        src.push(c);
-        lit = false;
-    }
-    src.push('"');
-    if expand {
-        if let Ok(node) = Parser::new(&src, 1).parse_program() {
-            if let Some(w) = first_word(&node) {
-                let st = sh.status;
-                let r = sh.expand_word_str(&w);
-                sh.status = st;
-                if let Ok(s) = r {
-                    return s;
-                }
+    if vars && out.contains(['$', '`', '\\']) {
+        if let Ok(w) = Parser::text_word(&out, 1) {
+            let st = sh.status;
+            let r = sh.expand_word_str(&w);
+            sh.status = st;
+            if let Ok(s) = r {
+                return s;
             }
         }
     }
-    out.retain(|c| c != '\0');
     out
 }
 
-fn first_word(n: &ast::Node) -> Option<ast::Word> {
-    match n {
-        ast::Node::Simple { words, .. } => words.first().cloned(),
-        ast::Node::List(v) if v.len() == 1 => first_word(&v[0].0),
-        ast::Node::AndOr { first, rest } if rest.is_empty() => first_word(first),
-        ast::Node::Pipeline { cmds, .. } if cmds.len() == 1 => first_word(&cmds[0]),
-        _ => None,
-    }
+/// `${x@P}`: the same without the marks around what has no width.
+pub fn prompt_value(sh: &mut Shell, text: &str) -> String {
+    let mut s = expand_prompt(sh, text);
+    s.retain(|c| !matches!(c, '\x01' | '\x02'));
+    s
 }
 
-fn local_time() -> (u16, usize, u16, u16, u16, u16, usize) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        y: u16,
-        mo: u16,
-        wd: u16,
-        d: u16,
-        h: u16,
-        mi: u16,
-        s: u16,
-        ms: u16,
-    }
-    unsafe extern "system" {
-        fn GetLocalTime(st: *mut SystemTime);
-    }
-    let mut t = SystemTime::default();
-    unsafe { GetLocalTime(&mut t) };
-    (t.y, t.mo as usize, t.d, t.h, t.mi, t.s, t.wd as usize)
+/// The time now, as strftime writes it.
+fn time_text(sh: &mut Shell, format: &str) -> String {
+    let env = sh.env_pairs().to_vec();
+    let zone = qutils::time::zone_from_env(&env);
+    qutils::time::strftime(format, &qutils::time::to_tm(qutils::time::now().0, 0, &zone))
 }
 
 // ------------------------------------------------------------ completion

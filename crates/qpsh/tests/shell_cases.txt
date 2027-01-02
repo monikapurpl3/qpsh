@@ -5857,3 +5857,126 @@ np
 same
  61 58 e8 0a
 [exit 0]
+
+=== small-things-of-bash
+--- script
+compgen -W 'a $(echo b c) "d e" f\ g ${HOME:+x y} `echo z`' ; echo $?
+compgen -W 'foo $(( 1 + 1 )) bar'; IFS=:; compgen -W 'a b:c\:d:"e:f"' ; echo $?
+complete -F f; echo $?; unset IFS
+shopt -s expand_aliases
+alias FOR1='for ' FOR2='FOR1 ' eye1='i ' eye2='eye1 ' IN='in ' onetwo='$one "2" '
+one=1
+FOR2 eye2 IN onetwo 3; do echo $i; done
+alias echo_='echo [ '
+cat <<EOF2
+$(echo_ ])
+EOF2
+echo x > nofd-*/y; cat /dev/null; echo "$?"
+echo x >&7
+cat /dev/null; echo "$?"
+typeset -n ref1=ref2 ; typeset -n ref2=ref1; ref1=z
+test '(' = ')'; echo $?; test 0 -eq 0 -a '(' = ')'; echo $?; test '(' x = x ')'; echo $?; test '(' a -a b ')' -o '(' = ')'; echo $?
+read -u -3; echo $?
+x=`echo "`; echo "$? <$x>"
+f() { echo `fi`; }; echo def; f
+$foo-bar() { ls ; }; echo $?
+shopt -s failglob; echo *.zz; echo after; (set -e; echo *.zz; echo never); echo "$?"
+for x in *.zz; do echo $x; done; echo "not reached"
+echo "$?"; set -e; echo *.zz
+echo never
+--- expect
+a
+b
+c
+d e
+f g
+x
+y
+z
+0
+foo
+2
+bar
+a b
+c:d
+e:f
+0
+complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]
+2
+1
+2
+3
+[ ]
+case.sh: line 12: nofd-*/y: No such file or directory
+0
+case.sh: line 13: 7: Bad file descriptor
+0
+case.sh: line 15: warning: ref1: circular name reference
+1
+0
+0
+0
+case.sh: line 17: read: -3: invalid file descriptor specification
+1
+case.sh: command substitution: line 18: unexpected EOF while looking for matching `"'
+2 <>
+def
+case.sh: command substitution: line 19: syntax error near unexpected token `fi'
+case.sh: command substitution: line 19: `fi'
+
+case.sh: line 20: `$foo-bar': not a valid identifier
+1
+case.sh: line 21: no match: *.zz
+case.sh: line 22: no match: *.zz
+1
+case.sh: line 23: no match: *.zz
+[exit 1]
+
+=== prompt-values
+--- script
+p() { printf '%s => <%s>\n' "$1" "${1@P}" | cat -v; }
+x='a b' y='$x'; d='C'
+for s in '\[foo\]\$' '\a\e\r\n' '$' '\$' '\\$' '\\\$' '\\\\$' '$x$y' '\1004$' '[\045]' '\555$' '\\' '[\0455]' '\$x' '"$x"' '\"' '`echo hi`' '$(echo a b)' '\q' '\D' 'x\' '\[\e[1m\]b' "'\$x'" '${x%b}' '\x' '\303\251'; do p "$s"; done
+a=('\$' '$x'); printf '<%s>' "${a[@]@P}"; echo; echo "${nothing@P}|${x@P}"
+shopt -u promptvars; p '$x\$'; p '\\$x'; shopt -s promptvars
+for f in '\t' '\T' '\@' '\A' '\d' '\D{%H}' '\D{}'; do [[ ${f@P} == *[0-9]* ]] && echo ok; done
+--- expect
+\[foo\]\$ => <foo$>
+\a\e\r\n => <^G^[^M
+>
+$ => <$>
+\$ => <$>
+\\$ => <$>
+\\\$ => <\$>
+\\\\$ => <\$>
+$x$y => <a b$x>
+\1004$ => <@4$>
+[\045] => <[%]>
+\555$ => <m$>
+\\ => <\>
+[\0455] => <[%5]>
+\$x => <$x>
+"$x" => <"a b">
+\" => <">
+`echo hi` => <hi>
+$(echo a b) => <a b>
+\q => <\q>
+\D => <\D>
+x\ => <x\>
+\[\e[1m\]b => <^[[1mb>
+'$x' => <'a b'>
+${x%b} => <a >
+\x => <\x>
+\303\251 => <M-CM-)>
+<$><a b>
+|a b
+$x\$ => <$x$>
+\\$x => <\$x>
+ok
+ok
+ok
+ok
+ok
+ok
+ok
+[exit 0]

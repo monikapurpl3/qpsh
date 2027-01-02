@@ -102,6 +102,15 @@ fn run_case(c: &Case, root: &Path, bless: Option<&str>) -> String {
     String::from_utf8_lossy(&out).replace("\r\n", "\n").trim_end().to_string()
 }
 
+/// `real 0.01` is as good as `real 0.00`.
+fn timeless(s: &str) -> String {
+    let line = |l: &str| match l.split_once(' ') {
+        Some((w @ ("real" | "user" | "sys"), n)) if n.parse::<f64>().is_ok() => w.to_string(),
+        _ => l.to_string(),
+    };
+    s.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 #[test]
 fn shell_cases() {
     let text = std::fs::read_to_string(cases_path()).unwrap().replace("\r\n", "\n");
@@ -120,7 +129,7 @@ fn shell_cases() {
             c.expect = got;
             continue;
         }
-        if got != c.expect {
+        if timeless(&got) != timeless(&c.expect) {
             eprintln!("--- case {} ---\nwant:\n{}\ngot:\n{got}\n", c.name, c.expect);
             failed.push(c.name.clone());
         }

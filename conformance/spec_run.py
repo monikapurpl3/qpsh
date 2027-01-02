@@ -8,7 +8,7 @@ $TMP directory as the working directory, SH/TMP/REPO_ROOT/LC_ALL set.
 With no FILE, every spec file whose compare_shells line names bash.
 Also usable as a module: parse() reads a spec file.
 """
-import argparse, base64, json, os, re, subprocess, sys, concurrent.futures
+import argparse, base64, json, os, re, shutil, subprocess, sys, concurrent.futures
 
 KV = re.compile(r'##\s+(?:(OK(?:-\d)?|BUG(?:-\d)?|N-I)\s+([\w+/]+)\s+)?([\w\-]+):\s*(.*)$')
 END = re.compile(r'##\s+END\s*$')
@@ -83,6 +83,8 @@ def expected(case, shell='bash'):
 
 def run_case(shell, oils, tmpbase, fname, idx, case, timeout, extra_env):
     d = os.path.join(tmpbase, '%s-%03d' % (os.path.basename(fname).replace('.test.sh', ''), idx))
+    # (Nothing of an earlier run, maybe of another shell.)
+    shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d, exist_ok=True)
     env = {
         'PATH': os.environ.get('SPEC_PATH', os.environ.get('PATH', '')),

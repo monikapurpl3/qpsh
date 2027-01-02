@@ -141,6 +141,7 @@ impl Printer {
             self.do_indent();
         }
         match n {
+            Node::Bad { text, .. } => self.out.push_str(text.as_deref().unwrap_or_default()),
             Node::Empty => {}
             Node::Simple { assigns, words, redirs, .. } => {
                 let mut parts: Vec<String> = assigns.iter().map(assign).collect();

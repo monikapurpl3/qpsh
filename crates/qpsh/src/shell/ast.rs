@@ -226,6 +226,12 @@ pub enum Node {
         first: Box<Node>,
         rest: Vec<(bool /* is_and */, Node)>,
     },
+    /// What was between backquotes and can't be parsed: an error when it runs.
+    Bad {
+        msg: String,
+        line: u32,
+        text: Option<String>,
+    },
     /// Sequence of commands; bool = run asynchronously (`&`).
     List(Vec<(Node, bool)>),
     /// `coproc NAME command`

@@ -894,7 +894,14 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                     exact = true;
                 }
                 'a' => array = val(),
-                'u' => fdn = val().and_then(|s| s.parse().ok()).unwrap_or(0),
+                'u' => {
+                    let v = val().unwrap_or_default();
+                    let Ok(n) = v.parse() else {
+                        sh.error(format!("read: {v}: invalid file descriptor specification"));
+                        return Ok(1);
+                    };
+                    fdn = n;
+                }
                 't' => {
                     let t = val();
                     match t.as_deref().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0 && v.is_finite()) {
@@ -3142,6 +3149,22 @@ fn b_command(sh: &mut Shell, argv: &[String]) -> R {
             None => Ok(crate::host::run_applet(sh, f, canon, args)),
         };
     }
+    // (-p: only where the system's own programs are.)
+    if standard && !name.contains(['/', '\\']) {
+        let root = sh.get("SYSTEMROOT").or_else(|| sh.get("SystemRoot")).unwrap_or_else(|| "C:/Windows".into());
+        let path = std::mem::replace(&mut Arc::make_mut(&mut sh.vars).entry("PATH".into()).or_insert(Var::none()).value, Some(super::vars::Value::Str(format!("{root}\\System32;{root}"))));
+        let found = lookup::find_in_path(sh, name);
+        if let Some(v) = Arc::make_mut(&mut sh.vars).get_mut("PATH") {
+            v.value = path;
+        }
+        return match found {
+            Some(p) => Ok(sh.run_external(&p, args)),
+            None => {
+                sh.error(format!("{name}: command not found"));
+                Ok(127)
+            }
+        };
+    }
     match lookup::resolve(sh, name) {
         Resolved::External(p) => Ok(sh.run_external(&p, args)),
         Resolved::Function(_) => match lookup::find_in_path(sh, name) {
@@ -4156,7 +4179,8 @@ fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(out(sh, &all));
     }
     let kind = opts.last().copied().unwrap_or('f');
-    match argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+    let end = argv.iter().position(|a| a == "--");
+    match end.map_or_else(|| argv.iter().skip(1).find(|a| !a.starts_with('-')), |i| argv.get(i + 1)) {
         Some(v) if matches!(v.as_str(), "unlimited" | "hard" | "soft") => Ok(0),
         Some(v) => match v.parse::<u32>() {
             Ok(n) => {
@@ -4180,6 +4204,8 @@ fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
 const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
 
 fn b_history(sh: &mut Shell, argv: &[String]) -> R {
+    // (After `HISTSIZE=5` no more than those are left.)
+    drop(sh.sized());
     let (mut clear, mut push, mut print) = (false, false, false);
     let (mut delete, mut files): (Option<String>, Vec<char>) = (None, Vec::new());
     let mut i = 1;

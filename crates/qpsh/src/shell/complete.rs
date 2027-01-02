@@ -260,6 +260,10 @@ pub fn b_complete(sh: &mut Shell, argv: &[String]) -> R {
         let _ = sh.stdout().write_all(s.as_bytes());
         return Ok(st);
     }
+    if names.is_empty() {
+        let _ = writeln!(sh.stderr(), "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]");
+        return Ok(2);
+    }
     let m = Arc::make_mut(&mut sh.compspecs);
     for n in names {
         m.insert(n, p.spec.clone());
@@ -484,14 +488,37 @@ fn capture(sh: &mut Shell, cmd: &str) -> Result<String, ()> {
 /// Expand a `-W` word list like bash: split on IFS, then the usual
 /// expansions except pathnames.
 fn expand_wordlist(sh: &mut Shell, w: &str) -> Vec<String> {
-    let noglob = sh.opts.noglob;
-    sh.opts.noglob = true;
-    let st = sh.status;
-    let _ = sh.eval_string(&format!("__qpsh_comp_w=( {w} )"));
-    sh.status = st;
-    sh.opts.noglob = noglob;
-    let v = sh.vars.get("__qpsh_comp_w").and_then(|v| v.value.clone()).map(|v| v.elements()).unwrap_or_default();
-    let _ = sh.unset("__qpsh_comp_w");
+    let ifs = if sh.is_set("IFS") { sh.get_str("IFS") } else { " \t\n".into() };
+    // Split at $IFS outside of quotes; then each part expands like a word.
+    let (mut parts, mut cur, mut quote) = (Vec::new(), String::new(), None);
+    let mut it = w.chars().peekable();
+    let mut depth = 0;
+    while let Some(c) = it.next() {
+        match (c, quote) {
+            // ($(...), ${...} and `...` are not split inside.)
+            ('(' | '{', None) if depth > 0 || cur.ends_with('$') => depth += 1,
+            (')' | '}', None) if depth > 0 => depth -= 1,
+            ('`', None) => quote = Some(c),
+            ('\\', q) if q != Some('\'') => {
+                cur.push(c);
+                cur.extend(it.next());
+                continue;
+            }
+            ('\'' | '"', None) => quote = Some(c),
+            (_, Some(q)) if q == c => quote = None,
+            (_, None) if depth == 0 && ifs.contains(c) => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    let (noglob, st) = (std::mem::replace(&mut sh.opts.noglob, true), sh.status);
+    let words: Vec<super::ast::Word> = parts.iter().filter(|p| !p.is_empty()).filter_map(|p| super::parser::Parser::one_word(p, 1).ok()).collect();
+    let v = sh.expand_words(&words).unwrap_or_default();
+    (sh.opts.noglob, sh.status) = (noglob, st);
     v
 }
 

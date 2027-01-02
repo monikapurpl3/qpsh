@@ -339,7 +339,7 @@ struct Command {
 
 impl Shell {
     /// The list as long as $HISTSIZE allows now.
-    fn sized(&mut self) -> std::sync::MutexGuard<'_, History> {
+    pub(super) fn sized(&mut self) -> std::sync::MutexGuard<'_, History> {
         let max = self.get("HISTSIZE").and_then(|v| v.trim().parse::<i64>().ok()).filter(|n| *n >= 0).map(|n| n as usize);
         let mut h = self.history.lock().unwrap();
         h.keep(max);
@@ -569,6 +569,7 @@ impl Shell {
                     Ok(Some(node)) => {
                         (text, at) = (p.rest(), p.line);
                         self.history.lock().unwrap().own = cmd.noted;
+                        self.commands += 1;
                         let stop = self.run_top(&node);
                         self.history.lock().unwrap().own = false;
                         if stop {

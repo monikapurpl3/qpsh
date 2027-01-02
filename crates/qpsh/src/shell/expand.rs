@@ -1267,6 +1267,10 @@ impl Shell {
                 }
                 self.push_results(e, res, multi, is_list, in_dq, ifs, &star_sep(&ifs_var));
             }
+            ParamOp::Transform('P') => {
+                let res: Vec<String> = vals.iter().map(|v| crate::interactive::prompt_value(self, v)).collect();
+                self.push_results(e, res, multi, is_list, in_dq, ifs, &star_sep(&ifs_var));
+            }
             ParamOp::Transform(t) => {
                 let res: Vec<String> = vals
                     .iter()
