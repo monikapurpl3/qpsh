@@ -288,6 +288,8 @@ struct Build<'a, 'b> {
     unix: bool,
     /// vcpkg can build it as well, if its own source is for Unix only.
     elsewhere: bool,
+    /// Something has pointed to the log.
+    keep_log: bool,
     /// What the recipe or the source itself says its licence is.
     license: String,
 }
@@ -522,7 +524,7 @@ fn start<'a, 'b>(ctx: &'a mut qcore::Ctx<'b>, p: &Project, family: Family, name:
     let (env, others) = without_other_gccs(env);
     let drop: String = others.iter().map(|d| format!("PATH=\";$PATH;\"; PATH=${{PATH//\";\"{0}\";\"/;}}; PATH=${{PATH#;}}; PATH=${{PATH%;}}\n", sq(d))).collect();
     let setup = drop + &setup;
-    Ok(Build { ctx, family, work, setup, path, env, unix: false, elsewhere: false, license: String::new() })
+    Ok(Build { ctx, family, work, setup, path, env, unix: false, elsewhere: false, keep_log: false, license: String::new() })
 }
 
 /// `env` without the folders in PATH that have a gcc after the first one; those, as they
@@ -827,6 +829,7 @@ fn compile(b: &mut Build, src: &Path, name: &str, version: &str) -> Result<(), S
             Err(_) => {
                 if library_alone(b, *how, dir, name)? {
                     b.say(&format!("a part of {name} doesn't build, but its library does (log: {})", show(&b.log())));
+                    b.keep_log = true;
                     return finish(b, name, version);
                 }
                 "it doesn't build".into()
@@ -1259,7 +1262,13 @@ pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMa
             match r.and_then(|done| install(&b, &root, &name, &done.text(), &license(&done)).map(|_| done)) {
                 Ok(done) => {
                     b.say(&format!("{name} is in {} ({:.0}s)", show(&root), t0.elapsed().as_secs_f64()));
-                    let _ = std::fs::remove_dir_all(&b.work);
+                    if b.keep_log {
+                        for d in std::fs::read_dir(&b.work).into_iter().flatten().flatten().filter(|d| d.path() != b.log()) {
+                            let _ = std::fs::remove_dir_all(d.path());
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir_all(&b.work);
+                    }
                     why.clear();
                     m.set_in(project::SOURCE, &name, &done.text());
                     break;
@@ -1270,7 +1279,9 @@ pub fn sync(ctx: &mut qcore::Ctx, p: &Project, m: &mut Manifest, others: &HashMa
         }
         if !why.is_empty() {
             if family == Family::Msvc && unix {
-                why.push_str(&format!("\norganic: {name} is written for Unix. If your project builds with gcc too, try `CC=gcc organic add {name}`"));
+                // (Without a gcc, CC=gcc means clang here.)
+                let with = if toolchain::find_program(ctx.env, "gcc").is_some() { format!("CC=gcc organic add {name}") } else { format!("organic add gcc gxx {name}") };
+                why.push_str(&format!("\norganic: {name} is written for Unix. If your project builds with gcc too, try `{with}`"));
             }
             failed.push((name, why));
         }

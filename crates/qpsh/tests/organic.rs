@@ -19,7 +19,9 @@ fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join("qpsh-organic-tests").join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    // (With its whole name: on a build server %TEMP% may have a RUNNER~1 in it.)
+    let whole = std::fs::canonicalize(&d).unwrap().to_string_lossy().into_owned();
+    PathBuf::from(whole.strip_prefix(r"\\?\").unwrap_or(&whole))
 }
 
 fn slash(p: &Path) -> String {
@@ -63,6 +65,8 @@ fn qpsh(script: &str, cwd: &Path) -> String {
         .env_remove("ORGANIC_TOOLCHAIN")
         .env_remove("ORGANIC_BLOCKED")
         .env("ORGANIC_HOME", organic_home())
+        // (What happens to be installed on this PC isn't for the tests.)
+        .env("ORGANIC_INSTALLED", "0")
         .output()
         .unwrap();
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -289,7 +293,7 @@ fn projects_have_to_be_allowed() {
     // the work fails; and an empty folder doesn't stay.
     std::fs::create_dir_all(root.join("new")).unwrap();
     std::fs::write(root.join("new/organic.toml"), "[organic]\nchannel = \"https:///none\"\n\n[dependencies]\nzlib = \"*\"\n").unwrap();
-    let out = run("cd new; organic sync 2> /dev/null; echo $?; organic sync 2> e; echo $?; grep -c record e; test -e .organic || echo gone; grep -c /new/ $ORGANIC_HOME/trusted");
+    let out = run("cd new; n=$(grep -c /new/ $ORGANIC_HOME/trusted); organic sync 2> /dev/null; echo $?; organic sync 2> e; echo $?; grep -c record e; test -e .organic || echo gone; echo $(($(grep -c /new/ $ORGANIC_HOME/trusted) - n))");
     assert_eq!(out, "1\n1\n0\ngone\n0\n");
     assert_eq!(run("organic allow; echo $?; organic allow nowhere; echo $?"), "1\n1\n\
         organic: allow: no project here (organic.toml, vcpkg.json or pixi.toml)\norganic: allow: <ROOT>/nowhere: not a directory\n");
@@ -413,7 +417,7 @@ fn organic_builds_nothing_unasked() {
     let toml = "[source]\nx = \"https://127.0.0.1:9/x/x-1.2.tar.gz#sha256=0000000000000000000000000000000000000000000000000000000000000000\"\n";
     std::fs::write(root.join("organic.toml"), toml).unwrap();
     let run = |s: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", s]).current_dir(&root).env("ORGANIC_HOME", root.join("home")).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", s]).current_dir(&root).env("ORGANIC_HOME", root.join("home")).env("ORGANIC_INSTALLED", "0").output().unwrap();
         String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n") + &String::from_utf8_lossy(&out.stdout)
     };
     let plan = "\nThese libraries have to be built on this PC:\n\n  x 1.2, from organic.toml\n      https://127.0.0.1:9/x/x-1.2.tar.gz\n\nBuilding runs their build files with your rights. Nobody at qpsh has checked them.\nTools they need that are missing (CMake, NASM, perl...) come from conda-forge.\n";

@@ -37,6 +37,8 @@ make keeps a log.
   licences: as a page with a drawing, as an SBOM (CycloneDX or SPDX), as JSON, or as a graph for Graphviz or Mermaid.
   Licences of libraries that organic builds itself are noted when it builds them.
 * `pkg-config` writes the path of a library with `/`: CMake stopped at the `\U` of `C:\Users`.
+* If a library is written for Unix and there is no gcc on the PC, organic names the command that gets one and builds it
+  with that: `CC=gcc organic add` used clang again. And the log stays when only a part of a library could be built.
 
 * [40 projects](https://github.com/monikapurpl3/qpsh/wiki/Projects) are built after every change, ten more than before: cairo,
   harfbuzz, libarchive, libgit2, libsndfile, and five programs with many libraries: KeePassXC, mpv, OpenTTD,
