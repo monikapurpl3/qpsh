@@ -414,6 +414,18 @@ impl Shell {
         Ok(())
     }
 
+    /// `HISTFILESIZE=500`: no more lines than that stay in the file.
+    pub(super) fn cut_history_file(&mut self) {
+        let max = self.get("HISTFILESIZE").and_then(|v| v.trim().parse::<usize>().ok());
+        let (Some(max), Some(f)) = (max, self.get("HISTFILE").filter(|f| !f.is_empty())) else { return };
+        let p = qcore::resolve(&self.cwd, &f);
+        let Ok(b) = std::fs::read(&p) else { return };
+        let lines: Vec<&[u8]> = b.split_inclusive(|c| *c == b'\n').collect();
+        if lines.len() > max {
+            let _ = std::fs::write(&p, lines[lines.len() - max..].concat());
+        }
+    }
+
     /// At the end of a script that has its commands noted.
     pub(super) fn save_history(&mut self) {
         let (fresh, all) = {

@@ -344,6 +344,7 @@ pub fn run_shell_args(sh: &mut Shell, argv: &[String], toplevel: bool) -> i32 {
     let mut want_c = false;
     let mut read_stdin = false;
     let mut force_interactive = false;
+    sh.take_shellopts();
     let mut login = false;
     let mut restricted = false;
     let mut norc = false;
@@ -543,7 +544,10 @@ pub fn source_file(sh: &mut Shell, p: &Path) {
         let saved = std::mem::replace(&mut sh.script_name, qcore::display_path(p));
         let saved_line = sh.lineno;
         sh.lineno = 1;
-        match sh.eval_string(&src) {
+        let in_rc = std::mem::replace(&mut sh.in_rc, true);
+        let r = sh.eval_string(&src);
+        sh.in_rc = in_rc;
+        match r {
             Ok(s) => sh.status = s,
             Err(Ctl::Exit(s)) => exit(s),
             Err(_) => {}

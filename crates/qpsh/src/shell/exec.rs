@@ -68,6 +68,8 @@ pub struct Opts {
     pub restricted: bool,
     /// Started like that.
     pub rbash: bool,
+    /// `export SHELLOPTS`: shells started from this one begin with the same options.
+    pub exported: bool,
     pub hashall: bool,
     pub histexpand: bool,
     /// Commands are noted for `history`.
@@ -116,6 +118,7 @@ impl Default for Opts {
             onecmd: false,
             restricted: false,
             rbash: false,
+            exported: false,
             hashall: true,
             histexpand: false,
             history: false,
@@ -746,8 +749,8 @@ pub fn global() -> &'static Global {
             rand: Mutex::new(seed | 1),
             pid: sys::pid(),
             ppid: 0,
-            host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into()),
-            user: std::env::var("USERNAME").unwrap_or_else(|_| "user".into()),
+            host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| qutils::win::computer_name(1)),
+            user: std::env::var("USERNAME").unwrap_or_else(|_| qutils::win::user_name().into()),
         }
     })
 }
@@ -807,6 +810,10 @@ pub struct Shell {
     trap_status: i32,
     /// `ulimit -n`: a number that scripts set and ask for; Windows has no such limit.
     pub nofile: u32,
+    /// What `ulimit` was told for the rest: soft and hard (None: unlimited).
+    pub limits: std::collections::BTreeMap<char, (Option<u64>, Option<u64>)>,
+    /// The file with the settings of a prompt is read.
+    pub in_rc: bool,
     pub interactive: bool,
     pub last_bg: Option<u32>,
     pub lineno: u32,
@@ -1007,6 +1014,8 @@ impl Shell {
             skip_command: false,
             trap_status: 0,
             nofile: 8192,
+            limits: Default::default(),
+            in_rc: false,
             trace_depth: 0,
             coprocs: Vec::new(),
             trace_assign: false,
@@ -1057,6 +1066,9 @@ impl Shell {
             }
         }
         vars.extend(self.behind_locals().into_iter().map(|(k, v)| (k, Var::exported(v))));
+        if self.opts.exported {
+            vars.insert("SHELLOPTS".into(), Var::exported(self.get_str("SHELLOPTS")));
+        }
         let mut sh = Shell::new_bare();
         sh.vars = Arc::new(vars);
         sh.cwd = self.cwd.clone();
@@ -1128,6 +1140,8 @@ impl Shell {
             skip_command: false,
             trap_status: 0,
             nofile: 8192,
+            limits: Default::default(),
+            in_rc: false,
             trace_depth: 0,
             coprocs: Vec::new(),
             trace_assign: false,
@@ -1560,7 +1574,7 @@ impl Shell {
                 }
                 let Ok(mut i) = self.arith(sub) else { return false };
                 if i < 0 {
-                    i += keys.last().map(|x| x + 1).unwrap_or(0);
+                    i += keys.last().map(|x| x.saturating_add(1)).unwrap_or(0);
                 }
                 keys.binary_search(&i).is_ok()
             }
@@ -1669,6 +1683,7 @@ impl Shell {
             "POSIXLY_CORRECT" => self.set_posix(true),
             "IGNOREEOF" => self.opts.ignoreeof = true,
             "PATH" => lookup::path_changed(),
+            "HISTFILESIZE" => self.cut_history_file(),
             "CC" | "CXX" | "FC" | organic::toolchain::VAR => self.organic_stale = true,
             _ => {}
         }
@@ -1750,6 +1765,11 @@ impl Shell {
         if let Some(t) = self.ref_target(name).filter(|t| !t.contains('[')) {
             return self.export(&t);
         }
+        if name == "SHELLOPTS" {
+            self.opts.exported = true;
+            self.env_gen = next_gen();
+            return;
+        }
         let vars = Arc::make_mut(&mut self.vars);
         let v = vars.entry(name.to_string()).or_insert(Var { exported: true, ..Var::none() });
         v.exported = true;
@@ -1787,7 +1807,7 @@ impl Shell {
                 Some(Value::Arr(m)) if all => m.clear(),
                 Some(Value::Arr(m)) => {
                     // Negative: from the end.
-                    let n = if n < 0 { n + m.keys().next_back().map_or(0, |x| x + 1) } else { n };
+                    let n = if n < 0 { n + m.keys().next_back().map_or(0, |x| x.saturating_add(1)) } else { n };
                     bad = n < 0;
                     m.remove(&n);
                 }
@@ -1891,7 +1911,7 @@ impl Shell {
         let is_assoc = matches!(self.vars.get(name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
         if self.vars.get(name).is_some_and(|v| v.readonly) {
             let end = match self.vars.get(name).and_then(|v| v.value.as_ref()) {
-                Some(Value::Arr(a)) => a.keys().next_back().map_or(0, |k| k + 1),
+                Some(Value::Arr(a)) => a.keys().next_back().map_or(0, |k| k.saturating_add(1)),
                 _ => 0,
             };
             let outside = !is_assoc && super::arith::decimal(key.trim()).is_some_and(|i| i + end < 0);
@@ -1931,7 +1951,7 @@ impl Shell {
         if idx < 0 && !is_assoc {
             // From the end; before the first element is an error.
             let end = match self.vars.get(name).and_then(|v| v.value.as_ref()) {
-                Some(Value::Arr(a)) => a.keys().next_back().map(|k| k + 1).unwrap_or(0),
+                Some(Value::Arr(a)) => a.keys().next_back().map(|k| k.saturating_add(1)).unwrap_or(0),
                 Some(Value::Str(_)) => 1,
                 _ => 0,
             };
@@ -2052,8 +2072,29 @@ impl Shell {
                 pairs.push((k.clone(), val.to_string()));
             }
         }
+        if self.opts.exported {
+            pairs.push(("SHELLOPTS".into(), self.get_str("SHELLOPTS")));
+        }
         pairs.sort();
         pairs
+    }
+
+    /// An option changed: of interest to programs after `export SHELLOPTS`.
+    pub fn options_changed(&mut self) {
+        if self.opts.exported {
+            self.env_gen = next_gen();
+        }
+    }
+
+    /// $SHELLOPTS from the shell that started this one.
+    pub fn take_shellopts(&mut self) {
+        let Some(list) = self.vars.get("SHELLOPTS").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(str::to_string) else { return };
+        Arc::make_mut(&mut self.vars).remove("SHELLOPTS");
+        self.env_gen = next_gen();
+        for o in list.split(':').filter(|o| !matches!(*o, "history" | "emacs" | "vi" | "monitor" | "histexpand")) {
+            super::builtins::set_opt(self, o, true);
+        }
+        self.opts.exported = true;
     }
 
     /// The environment block a native program gets for these variables.
@@ -2134,7 +2175,7 @@ impl Shell {
     }
 
     pub fn error_prefix(&self) -> String {
-        if self.interactive || self.script_name.is_empty() {
+        if self.interactive && !self.in_rc || self.script_name.is_empty() {
             "qpsh".to_string()
         } else if self.script_name == "doas" {
             // The one command that doas runs.
@@ -2517,12 +2558,9 @@ impl Shell {
     /// Run a command of the script itself. Is that the end of the script?
     pub(super) fn run_top(&mut self, node: &Node) -> bool {
         match self.run(node) {
-            // (set -e: that line was the last one.)
-            Err(Ctl::CmdFail(s)) if s != 0 && self.opts.errexit && !self.interactive => {
-                self.status = s;
-                return true;
-            }
             Ok(s) | Err(Ctl::CmdFail(s)) => self.status = s,
+            // (At a prompt an error ends the line only.)
+            Err(Ctl::Error(s)) if self.interactive => self.status = s,
             Err(Ctl::Exit(s) | Ctl::Error(s) | Ctl::Return(s)) => {
                 self.status = s;
                 return true;
@@ -2854,6 +2892,11 @@ impl Shell {
                     self.lineno = *end;
                     self.error(format!("`{name}': not a valid identifier"));
                     return if self.interactive || !self.opts.posix { Ok(1) } else { Err(Ctl::Error(1)) };
+                }
+                if self.opts.posix && super::builtins::special(name).is_some() {
+                    self.lineno = *end;
+                    self.error(format!("`{name}': is a special builtin"));
+                    return if self.interactive { Ok(2) } else { Err(Ctl::Error(2)) };
                 }
                 if super::builtins::func_readonly(self, name) {
                     self.lineno = *end;
@@ -4141,7 +4184,7 @@ impl Shell {
                     }
                 }
                 let mut next: i64 = match self.var(&a.name).and_then(|v| v.value.as_ref()) {
-                    Some(Value::Arr(m)) => m.keys().next_back().map(|k| k + 1).unwrap_or(0),
+                    Some(Value::Arr(m)) => m.keys().next_back().map(|k| k.saturating_add(1)).unwrap_or(0),
                     _ => 0,
                 };
                 for (k, vals, append) in items {
@@ -4152,7 +4195,7 @@ impl Shell {
                                 let mut n = self.arith(&key).map_err(Some)?;
                                 if n < 0 {
                                     n += match self.var(&a.name).and_then(|v| v.value.as_ref()) {
-                                        Some(Value::Arr(m)) => m.keys().next_back().map(|k| k + 1).unwrap_or(0),
+                                        Some(Value::Arr(m)) => m.keys().next_back().map(|k| k.saturating_add(1)).unwrap_or(0),
                                         _ => 0,
                                     };
                                 }
@@ -5200,7 +5243,7 @@ impl super::arith::ArithEnv for Shell {
                 None
             }
             (Value::Arr(a), &Index::Num(i)) => {
-                let i = if i < 0 { a.keys().next_back().map(|k| k + 1).unwrap_or(0) + i } else { i };
+                let i = if i < 0 { a.keys().next_back().map(|k| k.saturating_add(1)).unwrap_or(0) + i } else { i };
                 a.get(&i).cloned()
             }
             (Value::Assoc(m), Index::Key(k)) => m.get(k).cloned(),
@@ -5247,7 +5290,7 @@ impl super::arith::ArithEnv for Shell {
         // commands because it is used in arithmetic.
         let runs = text.contains('`') || text.match_indices("$(").any(|(i, _)| !text[i + 2..].starts_with('('));
         if !runs {
-            if let Ok(w) = super::parser::Parser::parse_arith_word(text, self.lineno) {
+            if let Ok(w) = super::parser::Parser::parse_subscript(text, self.lineno) {
                 return self.expand_word_str(&w).map_err(|_| format!("{text}: bad array subscript"));
             }
         }

@@ -319,7 +319,8 @@ impl Shell {
                 }
                 if self.opts.failglob {
                     self.error(format!("no match: {}", f.s));
-                    return Err(Ctl::CmdFail(1));
+                    // (The end of a script with `set -e`, other than an error in `$((...))`.)
+                    return Err(if self.opts.errexit && self.suppress_errexit == 0 && !self.interactive { Ctl::Exit(1) } else { Ctl::CmdFail(1) });
                 }
             }
             out.push(f.s);
@@ -659,9 +660,14 @@ impl Shell {
                 return Err(self.soft_err());
             }
             let inner = if let Some(br) = target.find('[') {
+                // (`a[$b]` and `m["k"]` expand, but run nothing.)
+                let key = self.ref_key(&target[..br], target[br + 1..].strip_suffix(']').unwrap_or_default()).map_err(|e| {
+                    self.error(e);
+                    self.soft_err()
+                })?;
                 ParamExp {
                     name: target[..br].to_string(),
-                    index: Some(Word::lit(target[br + 1..].trim_end_matches(']'))),
+                    index: Some(Word::lit(&key)),
                     indirect: false,
                     braces: false,
                     op: ParamOp::Plain,
@@ -757,7 +763,7 @@ impl Shell {
                 _ => {
                     let n = index(self, &i)?;
                     match self.vars.get(name).and_then(|v| v.value.as_ref()) {
-                        Some(Value::Arr(a)) if n < 0 => a.keys().next_back().map(|k| k + 1).unwrap_or(0) + n,
+                        Some(Value::Arr(a)) if n < 0 => a.keys().next_back().map(|k| k.saturating_add(1)).unwrap_or(0) + n,
                         _ => n,
                     }
                 }
@@ -862,6 +868,12 @@ impl Shell {
         })
     }
 
+    /// LC_ALL=C and the like: text is bytes.
+    fn c_locale(&self) -> bool {
+        let set = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|n| self.get(n).filter(|v| !v.is_empty()));
+        matches!(set.as_deref(), Some("C" | "POSIX"))
+    }
+
     fn expand_param(&mut self, pe: &ParamExp, e: &mut Exp, in_dq: bool, ifs: &str) -> Result<(), Ctl> {
         let star_sep = |ifs_full: &Option<String>| -> String {
             match ifs_full {
@@ -869,6 +881,21 @@ impl Shell {
                 Some(s) => s.chars().next().map(|c| c.to_string()).unwrap_or_default(),
             }
         };
+        // ${!r[@]:2}: with an operator it isn't about the keys; what r holds names the variable.
+        if pe.indirect && !matches!(pe.op, ParamOp::Plain) && pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@" | "*"))) {
+            let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, braces: false, op: ParamOp::Plain };
+            let t = self.param_values(&direct)?.0.join(" ");
+            let (base, index) = match t.strip_suffix(']').and_then(|t| t.split_once('[')) {
+                Some((b, k)) => (b.to_string(), Some(Word::lit(k))),
+                None => (t.clone(), None),
+            };
+            if !super::parser::is_name(&base) {
+                self.error(if t.is_empty() { format!("{}[@]: invalid indirect expansion", pe.name) } else { format!("{t}: invalid variable name") });
+                return Err(self.soft_err());
+            }
+            let target = ParamExp { name: base, index, indirect: false, braces: true, op: pe.op.clone() };
+            return self.expand_param(&target, e, in_dq, ifs);
+        }
         // $IFS only for joins ($*, a[*]): looked up when needed, not for
         // every $x.
         let ifs_of_var = |sh: &Shell| -> Option<String> { sh.var("IFS").and_then(|v| v.value.as_ref()).and_then(|v| v.scalar()).map(|s| s.to_string()) };
@@ -891,7 +918,7 @@ impl Shell {
                         self.error(format!("{}: unbound variable", shown_name(pe)));
                         return Err(self.unbound_err());
                     }
-                    vals.first().map_or(0, |s| char_count(s))
+                    vals.first().map_or(0, |s| char_count(s, !s.is_ascii() && self.c_locale()))
                 };
                 let t = n.to_string();
                 // Unquoted, the length splits like any expansion (IFS=5).
@@ -924,7 +951,13 @@ impl Shell {
                 }
                 multi |= self.ref_to_all(pe);
                 if multi {
-                    let sep = star_sep(&ifs_of_var(self));
+                    let ifs_var = ifs_of_var(self);
+                    let sep = star_sep(&ifs_var);
+                    // (Names and keys with a null IFS: ${!a*} and ${!a[*]} are one word each.)
+                    if pe.indirect && !in_dq && !is_list && vals.len() > 1 && ifs_var.as_deref() == Some("") {
+                        e.cur.push_quoted(&vals.join(if pe.index.is_some() { " " } else { "" }));
+                        return Ok(());
+                    }
                     self.push_list(e, &vals, is_list, in_dq, ifs, &sep);
                 } else if let Some(v) = vals.first() {
                     if in_dq { e.cur.push_quoted(v) } else { e.push_split(v, ifs) }
@@ -969,7 +1002,9 @@ impl Shell {
         // For $@ / a[@], "null" means joined with spaces ("" "" isn't null);
         // for $* / a[*], joined with IFS.
         let null = if multi {
-            if is_list { vals.is_empty() || (vals.len() == 1 && vals[0].is_empty()) } else { joined.is_empty() }
+            // (Unquoted with a null IFS they are still several.)
+            let apart = !in_dq && vals.len() > 1 && ifs_var.as_deref() == Some("");
+            if is_list { vals.is_empty() || (vals.len() == 1 && vals[0].is_empty()) } else { joined.is_empty() && !apart }
         } else {
             vals.iter().all(|v| v.is_empty())
         };
@@ -1113,7 +1148,7 @@ impl Shell {
                         self.positional.len() as i64 + 1
                     } else {
                         match self.var(&pe.name).and_then(|v| v.value.as_ref()) {
-                            Some(Value::Arr(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+                            Some(Value::Arr(m)) => m.keys().next_back().map_or(0, |k| k.saturating_add(1)),
                             _ => vals.len() as i64,
                         }
                     };
@@ -1170,6 +1205,9 @@ impl Shell {
                 } else {
                     let v = vals.first().map_or("", |s| s.as_str());
                     let ascii = v.is_ascii();
+                    // (In the C locale each byte counts.)
+                    let single = (!ascii && self.c_locale()).then(|| qcore::bytes::raw(v).iter().map(|&b| if b < 0x80 { b as char } else { qcore::bytes::of_byte(b) }).collect::<String>());
+                    let v = single.as_deref().unwrap_or(v);
                     let count = if ascii { v.len() } else { v.chars().count() };
                     let n = count as i64;
                     // An offset outside the text gives nothing, whatever the
@@ -1193,7 +1231,8 @@ impl Shell {
                     let at = |s: &str, i: usize| if ascii { i.min(s.len()) } else { s.char_indices().nth(i).map_or(s.len(), |(b, _)| b) };
                     let t = &v[at(v, start)..];
                     let t = &t[..at(t, end.max(start) - start)];
-                    if in_dq { e.cur.push_quoted(t) } else { e.push_split(t, ifs) }
+                    let t = if single.is_some() { std::borrow::Cow::Owned(qcore::bytes::joined(t.to_string())) } else { t.into() };
+                    if in_dq { e.cur.push_quoted(&t) } else { e.push_split(&t, ifs) }
                 }
             }
             ParamOp::Case(op, all, pw) => {
@@ -1605,7 +1644,10 @@ fn shown_name(pe: &ParamExp) -> String {
 }
 
 /// `${#x}`. (Two bytes that came one by one may be one character by now.)
-fn char_count(s: &str) -> usize {
+fn char_count(s: &str, c_locale: bool) -> usize {
+    if c_locale && !s.is_ascii() {
+        return qcore::bytes::raw(s).len();
+    }
     if qcore::bytes::has(s) { qcore::bytes::joined(s.to_string()).chars().count() } else { s.chars().count() }
 }
 

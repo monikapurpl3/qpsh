@@ -349,7 +349,8 @@ impl<'a> Tester<'a, '_, '_> {
             "-x" => meta::is_executable(&p, &md),
             "-O" | "-G" => true,
             "-N" => meta::mtime(&md) > meta::atime(&md),
-            "-b" | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" => false,
+            "-u" | "-g" | "-k" => qcore::lxmeta::get_mode(&p).is_some_and(|m| m & match op { "-u" => 0o4000, "-g" => 0o2000, _ => 0o1000 } != 0),
+            "-b" | "-c" | "-p" | "-S" => false,
             _ => return Err(Fault::Unary(op.to_string())),
         })
     }

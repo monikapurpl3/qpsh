@@ -333,7 +333,7 @@ pub fn is_writable(md: &Metadata) -> bool {
 
 /// Readable: we can open it (directories always).
 pub fn is_readable(path: &Path, md: &Metadata) -> bool {
-    md.is_dir() || std::fs::File::open(path).is_ok()
+    md.is_dir() || qcore::lxmeta::get_mode(path).is_none_or(|m| m & 0o444 != 0) && std::fs::File::open(path).is_ok()
 }
 
 /// Clear the READONLY attribute on a path (best effort).

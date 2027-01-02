@@ -81,6 +81,16 @@
 
 **The shell, closer to bash**
 
+* `! time x`, `a | time cat` and `a | ! cat` crashed qpsh, and every shell in its window with it. They run now, or are the errors that they are in bash.
+* After a redirection that failed (`echo x >&7`), the next built-in tool, such as `cat`, reported an error although it had done
+  its work. With `set -e` the script ended there.
+* Bytes that aren't UTF-8 stay what they are in variables: `while read -r line` over an old Latin-1 file, `$(cat file)`, `mapfile`.
+  A replacement character took their place before. `$'\xc3\xa9'` is an `é`, no longer two characters.
+* New: history in scripts (`set -o history`, `history`, `fc`), the restricted shell (`set -r`, `qpsh -r`), `enable -n`, `set -k`, `set -P`
+  and `set -t`, `declare -c`, `${x@P}`, `printf %n`, `[[:ascii:]]` and `[[.a.]-[.z.]]`. In prompts: `\D{format}`, `\l`, `\#` and `$PROMPT_DIRTRIM`.
+* Errors, aliases, `set -e` in pipelines, POSIX mode, subscripts and quotes in arithmetic, `**`, and how functions are shown, are
+  closer to bash. What bash's own tests expect comes out in 97.7% of the lines. It was 87.7% in 0.2.2.
+* `compgen -W` could run what stood behind a `)` in its list. It no longer does.
 * `local a=("${a[@]}" x)` starts from the array outside, instead of an empty one, and in
   `local a=(1 2) b=("${a[@]}")` the second sees the first.
 * References (`declare -n`) follow bash's rules everywhere: chains, elements (`declare -n r='a[$i]'`), whole

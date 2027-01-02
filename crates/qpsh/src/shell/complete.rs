@@ -440,7 +440,7 @@ pub fn generate(sh: &mut Shell, spec: &CompSpec, word: &str, ctx: &Context) -> (
         };
         // `&` stands for the word being completed; `\&` is a literal &.
         let pat = pat.replace("\\&", "\u{1}").replace('&', word).replace('\u{1}', "&");
-        let fl = qcore::FnmatchFlags::default();
+        let fl = qcore::FnmatchFlags { extglob: sh.opts.extglob, ..Default::default() };
         out.retain(|m| qcore::fnmatch(&pat, m, fl) == neg);
     }
     if spec.prefix.is_some() || spec.suffix.is_some() {

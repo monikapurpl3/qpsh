@@ -225,6 +225,11 @@ fn run_dumb(sh: &mut Shell) -> i32 {
     let mut src = String::new();
     let st = loop {
         report_jobs(sh);
+        if let Some(pc) = sh.get("PROMPT_COMMAND").filter(|s| src.is_empty() && !s.is_empty()) {
+            let st = sh.status;
+            let _ = sh.eval_string(&pc);
+            sh.status = st;
+        }
         let ps = sh.get(if src.is_empty() { "PS1" } else { "PS2" }).unwrap_or_default();
         let p = prompt_value(sh, &ps);
         let _ = write!(sh.stderr(), "{p}");
@@ -485,7 +490,12 @@ pub fn expand_prompt(sh: &mut Shell, ps: &str) -> String {
             'l' => out.push_str("tty"),
             '#' => out.push_str(&sh.commands.to_string()),
             'j' => out.push_str(&global().jobs.lock().unwrap().len().to_string()),
-            '!' => out.push_str(&(sh.history.lock().unwrap().len() + 1).to_string()),
+            // (A script's line is in the history already.)
+            '!' => {
+                let h = sh.history.lock().unwrap();
+                let n = h.len() + sh.interactive as usize;
+                out.push_str(&(if n == 0 { 1 } else { h.number(n - 1) }).to_string());
+            }
             '?' => out.push_str(&sh.status.to_string()),
             'G' => {
                 if let Some(b) = git_branch(&sh.cwd) {

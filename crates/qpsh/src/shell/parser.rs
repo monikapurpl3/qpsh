@@ -2795,13 +2795,22 @@ impl Parser {
     }
 
     pub fn parse_arith_word(text: &str, line: u32) -> PResult<Word> {
+        Parser::arith_text(text, line, false)
+    }
+
+    /// What is between the brackets of `a[...]`, where a key may be in quotes.
+    pub fn parse_subscript(text: &str, line: u32) -> PResult<Word> {
+        Parser::arith_text(text, line, true)
+    }
+
+    fn arith_text(text: &str, line: u32, key: bool) -> PResult<Word> {
         let mut sub = Parser::new(text, line);
         let mut b = WordBuilder::default();
         // `name[`, each with what comes before it.
         let mut open: Vec<(String, WordBuilder)> = Vec::new();
         while !sub.at_eof() {
             let c = sub.peek().unwrap();
-            if c == '\'' && open.is_empty() {
+            if c == '\'' && open.is_empty() && !key {
                 // (Only a key may be in quotes: a['x y'].)
                 b.lit(c);
                 sub.bump();

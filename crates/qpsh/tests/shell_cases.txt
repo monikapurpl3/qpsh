@@ -5980,3 +5980,113 @@ ok
 ok
 ok
 [exit 0]
+
+=== set-e-and-arithmetic-errors
+--- script
+set -e
+a=08
+while read -r x; do [ 1 = 1 ] && n=$((a + 1)) 2> /dev/null || :; echo "in $x"; done <<< $'1\n2'
+echo after1
+f() { n=$((a + 1)) || :; echo "in f"; }
+f || echo or
+echo after2
+if n=$((a+1)); then echo y; else echo n; fi
+echo after3
+n=$((a+1)) || echo or3
+echo after4
+(n=$((a+1)); echo no) || echo or5
+echo after5
+echo $((a+1)) || echo or6
+echo after6
+--- expect
+case.sh: line 3: 08: value too great for base (error token is "08")
+after1
+case.sh: line 5: 08: value too great for base (error token is "08")
+after2
+case.sh: line 8: 08: value too great for base (error token is "08")
+after3
+case.sh: line 10: 08: value too great for base (error token is "08")
+after4
+case.sh: line 12: 08: value too great for base (error token is "08")
+or5
+after5
+case.sh: line 14: 08: value too great for base (error token is "08")
+after6
+[exit 0]
+
+=== indirect-references
+--- script
+declare -A m=([ale]=bean [a b]=two [x]=ex) ; a=(1 2 3) b=1
+for r in 'm["ale"]' "m['a b']" 'm[a b]' 'm["al"e]' 'm[$k]' 'a[$b]' 'a[${c:-1}]' 'a[$(( 3 - 2 ))]' 'a[b+1]' 'a[@]' 'a[*]' 'a'; do k=x; echo "$r => ${!r}"; done
+unset "m['a b']"; echo "${#m[@]}"; unset 'm["x"]'; echo "${#m[@]}"; printf -v "m['q q']" %s 5; read "m['r r']" <<< 6; echo "${m[q q]} ${m[r r]}"
+v1=value; r=(v1); echo "${!r[@]:2} ${!r[@]:1:2} ${!r[@]:-e} ${!r[@]} ${!r[@]:+set}"; r=('a[@]'); printf '<%s>' "${!r[@]:1}" "${!r[@]/2/x}" "${!r[@]@Q}"; echo
+r=(x y z); (echo "${!r[@]-default}"; echo no); echo $?; unset r; (echo "${!r[@]-default}"); echo $?
+IFS=; q_1=1 q_2=2; printf '<%s>' ${!q_@} ${!q_*} ${!a[@]} ${!a[*]} "${!q_*}" "${!a[*]}"; echo; unset IFS
+set -o history; history -c
+p='<\!>'; echo "${p@P}"
+echo "${p@P}"
+--- expect
+m["ale"] => bean
+m['a b'] => two
+m[a b] => two
+m["al"e] => bean
+m[$k] => ex
+a[$b] => 2
+a[${c:-1}] => 2
+a[$(( 3 - 2 ))] => 2
+a[b+1] => 3
+a[@] => 1 2 3
+a[*] => 1 2 3
+a => 1
+2
+1
+5 6
+lue al value 0 set
+<2><3><1><x><3><'1'><'2'><'3'>
+case.sh: line 5: x y z: invalid variable name
+1
+case.sh: line 5: r[@]: invalid indirect expansion
+1
+<q_1><q_2><q_1q_2><0><1><2><0 1 2><q_1q_2><012>
+<1>
+<2>
+[exit 0]
+
+=== c-locale-and-shellopts
+--- script
+s='aéb€'; echo "${#s} ${s:1:1}"; (LC_ALL=C; echo "${#s}"; printf %s "${s:1:1}" | od -An -tx1; printf %s "${s:1:2}"; echo; LC_ALL=; LC_CTYPE=C; echo ${#s}; LC_CTYPE=C.UTF-8; echo ${#s})
+set -- "" ""; IFS=; echo "a=${*:-minus}" b=${*:-minus} c=${*:+plus}; unset IFS
+echo 'set -x; echo c $-' > c1.sh; export SHELLOPTS; set -u; bash -c 'echo $-; echo ${nope-x}; echo $nope'; echo $?; set +u; bash -c 'echo "$-"'
+set -o posix; (eval 'break() { :; }'; echo no); echo $?; set +o posix; rm c1.sh
+mkdir -p rb; printf '#!/bin/sh\necho hi\n' > rb/no-such-tool-1; chmod +x rb/no-such-tool-1; PATH=rb:$PATH; type no-such-tool-1; command -v no-such-tool-1; type -P no-such-tool-1; no-such-tool-1; rm -r rb
+echo x > m1; chmod u+s,+t m1; test -u m1; echo $?; test -g m1; echo $?; test -k m1; echo $?; chmod 644 m1; test -r m1; echo $?; rm m1
+printf '%s\n' 1 2 3 4 5 > hf; HISTFILE=hf; HISTFILESIZE=2; cat hf; rm hf
+shopt -s extglob; compgen -X '@(two|bin)' -W 'one two three bin'
+--- expect
+4 é
+7
+ c3
+é
+7
+4
+a=minus b= c=plus
+huBc
+x
+bash: line 1: nope: unbound variable
+127
+hBc
+case.sh: line 4: `break': is a special builtin
+2
+no-such-tool-1 is rb/no-such-tool-1
+rb/no-such-tool-1
+rb/no-such-tool-1
+hi
+0
+1
+0
+0
+4
+5
+one
+three
+[exit 0]

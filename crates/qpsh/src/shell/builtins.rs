@@ -2151,6 +2151,7 @@ pub fn shopt_set(sh: &mut Shell, name: &str, on: bool) -> bool {
 }
 
 pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
+    sh.options_changed();
     let o = &mut sh.opts;
     match name {
         "errexit" | "e" => o.errexit = on,
@@ -2976,11 +2977,11 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
         }
     }
     match lookup::resolve(sh, name) {
-        Resolved::External(p) => Some(("file", qcore::display_path(&p))),
+        Resolved::External(p) => Some(("file", shown_path(sh, &p))),
         Resolved::Applet(..) => Some(("applet", name.into())),
         Resolved::Builtin(_) | Resolved::Special(_) => Some(("builtin", name.into())),
         // (A function and nothing else, with -f.)
-        Resolved::Function(_) => lookup::find_in_path(sh, name).map(|p| ("file", qcore::display_path(&p))),
+        Resolved::Function(_) => lookup::find_in_path(sh, name).map(|p| ("file", shown_path(sh, &p))),
         Resolved::NotFound => None,
     }
 }
@@ -2988,6 +2989,17 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
 /// A builtin that `enable -n` didn't turn off.
 fn is_builtin(sh: &Shell, name: &str) -> bool {
     (special(name).is_some() || regular(name).is_some()) && !sh.disabled.contains(name)
+}
+
+/// A file found through PATH, as the folder is written there: `bin/x`, not `C:/here/bin/x`.
+fn shown_path(sh: &Shell, p: &std::path::Path) -> String {
+    let whole = qcore::display_path(p);
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return whole };
+    let relative = |d: &str| !d.is_empty() && !qcore::is_absolute(d) && !d.starts_with(['/', '~']) && qcore::resolve(&sh.cwd, d) == dir;
+    match lookup::split_path_list(&sh.get_str("PATH")).iter().find(|d| relative(d)) {
+        Some(d) => format!("{}/{}", d.trim_end_matches('/'), name.to_string_lossy()),
+        None => whole,
+    }
 }
 
 /// `type -a`: everything `name` stands for, in the order it is looked up.
@@ -3012,11 +3024,11 @@ fn describe_all(sh: &mut Shell, name: &str, no_funcs: bool) -> Vec<(&'static str
     let mut files = lookup::find_all(sh, name);
     if !is_builtin(sh, name) && crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
         if lookup::overriding(sh, name).is_some() {
-            all.push(("file", qcore::display_path(&files.remove(0))));
+            all.push(("file", shown_path(sh, &files.remove(0))));
         }
         all.push(("applet", name.into()));
     }
-    all.extend(files.into_iter().map(|p| ("file", qcore::display_path(&p))));
+    all.extend(files.into_iter().map(|p| ("file", shown_path(sh, &p))));
     if all.is_empty() {
         // gcc that is clang and the like.
         all.extend(describe(sh, name, no_funcs));
@@ -3044,7 +3056,7 @@ fn b_type(sh: &mut Shell, argv: &[String]) -> R {
         let mut found = if on('a') { describe_all(sh, a, on('f')) } else { describe(sh, a, on('f')).into_iter().collect() };
         if on('P') {
             // A program, whatever else has that name.
-            found = lookup::find_all(sh, a).into_iter().map(|p| ("file", qcore::display_path(&p))).collect();
+            found = lookup::find_all(sh, a).into_iter().map(|p| ("file", shown_path(sh, &p))).collect();
             found.truncate(if on('a') { usize::MAX } else { 1 });
         }
         if found.is_empty() {
@@ -4172,33 +4184,54 @@ fn b_ulimit(sh: &mut Shell, argv: &[String]) -> R {
     if let Err(st) = check_opts(sh, argv, "SHabcdefiklmnpqrstuvxPRT", USAGE) {
         return Ok(st);
     }
-    let value = |sh: &Shell, k: char| if k == 'n' { sh.nofile.to_string() } else { "unlimited".to_string() };
-    let opts: Vec<char> = argv.iter().skip(1).take_while(|a| a.starts_with('-')).flat_map(|a| a.chars().skip(1)).filter(|c| !matches!(c, 'S' | 'H' | '-')).collect();
+    let of = |sh: &Shell, k: char| sh.limits.get(&k).copied().unwrap_or(if k == 'n' { (Some(sh.nofile as u64), Some(sh.nofile as u64)) } else { (None, None) });
+    let text = |n: Option<u64>| n.map_or("unlimited".to_string(), |n| n.to_string());
+    let opts: Vec<char> = argv.iter().skip(1).take_while(|a| a.starts_with('-') && *a != "--").flat_map(|a| a.chars().skip(1)).collect();
+    let (soft, hard) = (opts.contains(&'S'), opts.contains(&'H'));
+    let value = |sh: &Shell, k: char| text(if hard && !soft { of(sh, k).1 } else { of(sh, k).0 });
     if opts.contains(&'a') {
         let all: String = KINDS.iter().map(|(k, text)| format!("{text} {}\n", value(sh, *k))).collect();
         return Ok(out(sh, &all));
     }
-    let kind = opts.last().copied().unwrap_or('f');
+    let kind = opts.iter().copied().rfind(|c| !matches!(c, 'S' | 'H')).unwrap_or('f');
     let end = argv.iter().position(|a| a == "--");
-    match end.map_or_else(|| argv.iter().skip(1).find(|a| !a.starts_with('-')), |i| argv.get(i + 1)) {
-        Some(v) if matches!(v.as_str(), "unlimited" | "hard" | "soft") => Ok(0),
-        Some(v) => match v.parse::<u32>() {
-            Ok(n) => {
-                if kind == 'n' {
-                    sh.nofile = n;
-                }
-                Ok(0)
-            }
+    let Some(v) = end.map_or_else(|| argv.iter().skip(1).find(|a| !a.starts_with('-')), |i| argv.get(i + 1)) else {
+        let v = value(sh, kind);
+        return Ok(out(sh, &format!("{v}\n")));
+    };
+    let was = of(sh, kind);
+    let new = match v.as_str() {
+        // (As far as it goes, for the soft one.)
+        "unlimited" if soft && !hard => was.1,
+        "unlimited" => None,
+        "soft" => was.0,
+        "hard" => was.1,
+        v => match v.parse::<u64>() {
+            Ok(n) => Some(n),
             Err(_) => {
                 sh.error(format!("ulimit: {v}: invalid number"));
-                Ok(1)
+                return Ok(1);
             }
         },
-        None => {
-            let v = value(sh, kind);
-            Ok(out(sh, &format!("{v}\n")))
-        }
+    };
+    // (Nobody may go beyond the hard limit, which only goes down. An open-files limit
+    // above ours is what scripts ask for: they get it.)
+    let above = |a: Option<u64>, b: Option<u64>| a.unwrap_or(u64::MAX) > b.unwrap_or(u64::MAX);
+    let (set_soft, set_hard) = (soft || !hard, hard || !soft);
+    if kind != 'n' && above(new, was.1) {
+        let what = KINDS.iter().find(|(k, _)| *k == kind).map_or("limit", |(_, t)| t.split("  ").next().unwrap_or("limit").split(" (").next().unwrap_or("limit").trim());
+        sh.error(format!("ulimit: {what}: cannot modify limit: {}", if set_hard { "Operation not permitted" } else { "Invalid argument" }));
+        return Ok(1);
     }
+    if kind == 'n' {
+        sh.nofile = new.unwrap_or(u32::MAX as u64).min(u32::MAX as u64) as u32;
+        sh.limits.remove(&'n');
+        return Ok(0);
+    }
+    let h = if set_hard { new } else { was.1 };
+    let s = if set_soft { new } else if above(was.0, h) { h } else { was.0 };
+    sh.limits.insert(kind, (s, h));
+    Ok(0)
 }
 
 const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
