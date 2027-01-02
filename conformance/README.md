@@ -7,21 +7,31 @@ with failures are the same for both.
 The shell follows bash, measured five ways: the Oils
 project's spec tests, bash's own test suite, random scripts, bats-core's test
 suite (a large real bash program), and release configure scripts. The scripts
-here run the suites. The first two were measured on 2026-12-27, random scripts on 2026-12-26, the
-others on 2026-12-21, all against bash 5.2.
+here run the suites. The first two were measured on 2027-01-02 with the version after 0.2.2, random scripts
+on 2026-12-26, the others on 2026-12-21, all against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
 |---|---|---|---|
-| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 86.4% |
-| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 91.8% (26 scripts pass) |
+| [Oils spec tests](https://github.com/oils-for-unix/oils/tree/master/spec) (2,429 cases in 122 files) | same stdout and exit status as bash | — | 93.8% |
+| bash 5.2 `tests/run-*` (83 scripts) | lines of the `.right` files produced | 98.7% (65 scripts pass) | 97.8% (44 scripts pass) |
 | random scripts, `bench/fuzz.py shell` (8,000 of them) | same output and status as bash | — | 99.7% |
 | [bats-core](https://github.com/bats-core/bats-core) 1.14.0 `test/*.bats` (482 tests) | tests passing | 469 | 468 |
 | 6 release configure scripts, MinGW gcc | same `config.h` as under MSYS2 bash | — | all 6, 4–8× faster |
 
 For scale: bash itself matches what the Oils spec files expect of bash in
-93.9% of the cases, so the spec files aren't an exact description of bash.
-The comparison here is with what bash 5.2.26 actually printed. That was recorded anew on
-2026-12-27: with it, qpsh 0.2.2 has 86.2%, not the 86.7% that stood here before.
+95.1% of the cases, so the spec files aren't an exact description of bash.
+The comparison here is with what bash 5.2.26 actually printed, recorded on Linux by the same script.
+
+Other shells on Windows, measured the same way on the same day:
+
+| | qpsh | MSYS2's bash 5.3.20 | unabashed 0.10.1 (w64devkit's shell) |
+|---|---:|---:|---:|
+| Oils: same as bash on Linux | 93.8% | 95.8% | 92.0% |
+| bash's tests: lines as expected | 97.8% | 94.6% | 97.1% |
+
+Numbers from before 2027-01-02 aren't comparable. The runner gave the cases the path of the shell in `$SH`, where
+many ask for its name (`case $SH in bash)`); interactive ones read the settings of the account; and what one shell left in a
+folder was there for the next. For bash's tests, a script that crashed or had no `diff` counted as passed.
 
 bats was run per file with a 180 s limit, with one local change to a
 scratch copy: its absolute-path checks also accept `C:/` (`[[ $p == /* ]]`

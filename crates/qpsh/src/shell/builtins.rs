@@ -2970,7 +2970,7 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
     // QPSH_NATIVE and weak applets (link) defer to the program on PATH.
     if crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
         if let Some(p) = lookup::overriding(sh, name) {
-            return Some(("file", qcore::display_path(&std::path::PathBuf::from(qcore::to_slash(&p.to_string_lossy())))));
+            return Some(("file", shown_path(sh, &p)));
         }
         if !matches!(lookup::resolve(sh, name), lookup::Resolved::External(_)) {
             return Some(("applet", name.into()));

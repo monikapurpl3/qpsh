@@ -89,7 +89,7 @@ def run_case(shell, oils, tmpbase, fname, idx, case, timeout, extra_env):
     # $SH is a name, as on Linux: cases ask `case $SH in bash)`. The shell's folder comes
     # behind the two with the tests' own helpers.
     path = os.environ.get('SPEC_PATH', os.environ.get('PATH', '')).split(os.pathsep)
-    path[2:2] = [os.path.dirname(os.path.abspath(shell))]
+    path[2:2] = [os.path.dirname(os.path.abspath(shutil.which(shell) or shell))]
     env = {
         'PATH': os.pathsep.join(path),
         'TMP': d,

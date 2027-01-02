@@ -6090,3 +6090,14 @@ hi
 one
 three
 [exit 0]
+
+=== type-of-a-relative-folder
+--- script
+mkdir -p _t; printf '#!/bin/sh\necho mine\n' > _t/date; chmod +x _t/date; PATH=_t:$PATH; type date; command -v date; type -a date | head -n 1; type -p date; date; rm -r _t
+--- expect
+date is _t/date
+_t/date
+date is _t/date
+_t/date
+mine
+[exit 0]
