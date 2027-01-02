@@ -329,7 +329,8 @@ organic report sbom.cdx.json        # an SBOM; also .spdx.json, .json, .html, .d
   `x86_64-w64-mingw32`, as in MSYS2. qpsh sets it through `CONFIG_SITE`,
   unless you have a `CONFIG_SITE` of your own. curl, OpenSSL, SQLite and a dozen
   others are built this way after every change to qpsh: `tests/projects/build.sh` in
-  the repository shows each one's commands. Larger: `examples/build-ffmpeg.sh`.
+  the repository shows each one's commands. Larger: `examples/build-ffmpeg.sh`
+  and `examples/build-linux.sh`, a Linux kernel.
 
 ## Differences from bash on Linux
 

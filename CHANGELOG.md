@@ -2,6 +2,11 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
+## After 0.3.0
+
+* `examples/build-linux.sh` builds a tiny Linux kernel (7.3.11) with LLVM, as its source comes,
+  and starts it in QEMU.
+
 ## 0.3.0 (2027-01-02)
 
 The shell follows bash much more closely, organic uses the libraries that are on the PC already and writes reports (SBOMs, licences), and

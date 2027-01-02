@@ -72,8 +72,9 @@ the download, Windows Terminal, removing qpsh, and building it yourself.
   [security](https://github.com/monikapurpl3/qpsh/wiki/Security).
 * **[Why qpsh](https://github.com/monikapurpl3/qpsh/wiki/Why-qpsh)**, and not w64devkit or
   busybox-w32? Or together with them?
-* A large example: [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh) builds FFmpeg with
-  about 20 libraries, from nothing.
+* Large examples: [`examples/build-ffmpeg.sh`](examples/build-ffmpeg.sh) builds FFmpeg with
+  about 20 libraries, from nothing. [`examples/build-linux.sh`](examples/build-linux.sh) builds a tiny
+  Linux kernel with LLVM and starts it in QEMU.
 * AI coding agents: [docs/agents.md](docs/agents.md), also printed by
   `qpsh --agent-guide`.
 
