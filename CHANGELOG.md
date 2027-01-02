@@ -2,7 +2,10 @@
 
 `qpsh --version` prints the version and the commit it was built from.
 
-## After 0.2.2
+## 0.3.0 (2027-01-02)
+
+The shell follows bash much more closely, organic uses the libraries that are on the PC already and writes reports (SBOMs, licences), and
+make keeps a log.
 
 * organic's own folder is `%USERPROFILE%\.qpsh\organic` now, no longer `%LOCALAPPDATA%\organic`. Apps
   from a package, such as an AI agent's, have a copy of their own of a folder there: what an agent

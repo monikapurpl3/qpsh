@@ -7,7 +7,7 @@ with failures are the same for both.
 The shell follows bash, measured five ways: the Oils
 project's spec tests, bash's own test suite, random scripts, bats-core's test
 suite (a large real bash program), and release configure scripts. The scripts
-here run the suites. The first two were measured on 2027-01-02 with the version after 0.2.2, random scripts
+here run the suites. The first two were measured on 2027-01-02 with qpsh 0.3.0, random scripts
 on 2026-12-26, the others on 2026-12-21, all against bash 5.2.
 
 | suite | measure | bash 5.2 | qpsh |
