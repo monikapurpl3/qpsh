@@ -57,6 +57,12 @@ pub struct Opts {
     pub invoked: Option<char>,
     pub emacs: bool,
     pub vi: bool,
+    /// `set -b`, `-k`, `-p`, `-P`, `-t`.
+    pub notify: bool,
+    pub keyword: bool,
+    pub privileged: bool,
+    pub physical: bool,
+    pub onecmd: bool,
     /// `set -r`: no other directory, PATH, files to write to, or commands with a path. (As in
     /// bash this is no wall: a script that is started has no restrictions.)
     pub restricted: bool,
@@ -103,6 +109,11 @@ impl Default for Opts {
             invoked: None,
             emacs: false,
             vi: false,
+            notify: false,
+            keyword: false,
+            privileged: false,
+            physical: false,
+            onecmd: false,
             restricted: false,
             rbash: false,
             hashall: true,
@@ -913,6 +924,8 @@ pub struct Shell {
     pub is_bash: bool,
     pub script_name: String,
     pub hashed: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Builtins turned off with `enable -n`.
+    pub disabled: Arc<std::collections::BTreeSet<String>>,
     /// `complete` specs, and the options of the completion in progress
     /// (for `compopt`).
     pub compspecs: Arc<HashMap<String, super::complete::CompSpec>>,
@@ -1027,6 +1040,7 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            disabled: Default::default(),
             compspecs: Arc::new(HashMap::new()),
             comp_cur: None,
         }
@@ -1146,6 +1160,7 @@ impl Shell {
             is_bash: false,
             script_name: String::new(),
             hashed: Arc::new(Mutex::new(HashMap::new())),
+            disabled: Default::default(),
             compspecs: Arc::new(HashMap::new()),
             comp_cur: None,
         }
@@ -1871,10 +1886,15 @@ impl Shell {
             Arc::make_mut(&mut self.aliases).insert(key.to_string(), value);
             return Ok(());
         }
-        if self.vars.get(name).is_some_and(|v| v.readonly) {
-            return Err(format!("{name}: readonly variable"));
-        }
         let is_assoc = matches!(self.vars.get(name).and_then(|v| v.value.as_ref()), Some(Value::Assoc(_)));
+        if self.vars.get(name).is_some_and(|v| v.readonly) {
+            let end = match self.vars.get(name).and_then(|v| v.value.as_ref()) {
+                Some(Value::Arr(a)) => a.keys().next_back().map_or(0, |k| k + 1),
+                _ => 0,
+            };
+            let outside = !is_assoc && super::arith::decimal(key.trim()).is_some_and(|i| i + end < 0);
+            return Err(if outside { format!("{name}[{key}]: bad array subscript") } else { format!("{name}: readonly variable") });
+        }
         // declare -i: elements are arithmetic too.
         let mut value = value;
         let mut append = append;
@@ -2477,7 +2497,8 @@ impl Shell {
             if self.opts.noexec {
                 continue;
             }
-            if self.run_top(&node) {
+            // (set -t: one more command.)
+            if self.run_top(&node) || (self.opts.onecmd && p.at_line()) {
                 break;
             }
             if self.opts.history && self.opts.invoked != Some('c') && !self.interactive && p.at_line() {
@@ -2677,7 +2698,7 @@ impl Shell {
                 sh.lineno = *line;
                 if !super::parser::is_name(var) {
                     sh.error(format!("`{var}': not a valid identifier"));
-                    return Ok(1);
+                    return if sh.opts.posix && !sh.interactive { Err(Ctl::Error(1)) } else { Ok(1) };
                 }
                 let items = match list {
                     Some(words) => sh.expand_words(words)?,
@@ -2698,7 +2719,7 @@ impl Shell {
                         }
                         if let Err(e) = if is_ref { sh.set_ref(var, it) } else { sh.set(var, it) } {
                             sh.error(e);
-                            return Ok(1);
+                            return if sh.opts.posix && !sh.interactive { Err(Ctl::Error(1)) } else { Ok(1) };
                         }
                         match sh.run(body) {
                             Ok(s) => st = s,
@@ -2811,8 +2832,14 @@ impl Shell {
                 }
                 Ok(st)
             }),
-            Node::FuncDef { name, body, line } => {
+            Node::FuncDef { name, body, line, end } => {
+                if self.opts.posix && !super::parser::is_name(name) {
+                    self.lineno = *end;
+                    self.error(format!("`{name}': not a valid identifier"));
+                    return if self.interactive { Ok(1) } else { Err(Ctl::Error(1)) };
+                }
                 if super::builtins::func_readonly(self, name) {
+                    self.lineno = *end;
                     self.error(format!("{name}: readonly function"));
                     return Ok(1);
                 }
@@ -3327,7 +3354,8 @@ impl Shell {
             if stderr_pipe.first().copied().unwrap_or(false) {
                 sub.fds.set(2, Some(Fd::Buffer(buf.clone())));
             }
-            sub.suppress_errexit = 0;
+            // (All but the last part go on after an error if the whole may fail.)
+            sub.suppress_errexit = (self.suppress_errexit > 0) as _;
             let ((st, _), _) = qcore::signals::nested(|| {
                 let r = sub.run(&cmds[0]);
                 sub.finish(r)
@@ -3355,7 +3383,7 @@ impl Shell {
                 sub.fds.set(2, Some(wfd.clone()));
             }
             sub.fds.set(1, Some(wfd));
-            sub.suppress_errexit = 0;
+            sub.suppress_errexit = (self.suppress_errexit > 0) as _;
             let cmd = cmd.clone();
             let view = qcore::signals::view();
             let h = qcore::pool::spawn(move || {
@@ -3588,6 +3616,19 @@ impl Shell {
         if crate::status::active() {
             crate::status::at(self, line);
         }
+        // set -k: assignments behind the command count as well.
+        if self.opts.keyword && words.len() > 1 {
+            let (mut set, mut rest) = (assigns.to_vec(), vec![words[0].clone()]);
+            for w in &words[1..] {
+                match Parser::late_assignment(w, line) {
+                    Some(a) => set.push(a),
+                    None => rest.push(w.clone()),
+                }
+            }
+            if rest.len() < words.len() {
+                return self.run_simple(&set, &rest, redirs, line);
+            }
+        }
         self.cmdsub_status = None;
         self.refresh_libraries();
         // Declaration builtins with array literals: `local a=(x y)`.
@@ -3613,7 +3654,9 @@ impl Shell {
         }
         let argv = self.expand_words(words)?;
         // `exec` with only redirections makes them permanent.
-        if (argv.len() == 1 || (argv.len() == 2 && argv[1] == "--")) && argv[0] == "exec" && !redirs.is_empty() && !matches!(self.resolve("exec"), Resolved::Function(_)) {
+        // (So does `command exec`.)
+        let only = |a: &[String]| matches!(a, [e] if e == "exec") || matches!(a, [e, d] if e == "exec" && d == "--");
+        if !redirs.is_empty() && (only(&argv) && !matches!(self.resolve("exec"), Resolved::Function(_)) || argv.first().is_some_and(|a| matches!(a.as_str(), "command" | "builtin")) && only(&argv[1..])) {
             // A failed redirection fails exec (status 1); only POSIX mode
             // ends the shell, as for a special builtin.
             return match self.apply_redirs(redirs) {
@@ -4120,7 +4163,6 @@ impl Shell {
         lookup::resolve(self, name)
     }
 
-    /// Execute an expanded argv with prefix assignments and redirections.
     /// `set -r`, which nothing takes back.
     pub fn restrict(&mut self) {
         self.opts.restricted = true;
@@ -4130,6 +4172,7 @@ impl Shell {
         }
     }
 
+    /// Execute an expanded argv with prefix assignments and redirections.
     pub fn exec_argv(&mut self, argv: &[String], assigns: &[Assign], redirs: &[Redir]) -> R {
         if self.opts.restricted && argv.first().is_some_and(|a| a.contains(['/', '\\'])) {
             self.error(format!("{}: restricted: cannot specify `/' in command names", argv[0]));
@@ -4155,7 +4198,7 @@ impl Shell {
                         if let Some(c) = self.assign_fatal.take() {
                             return Err(c);
                         }
-                        return Ok(1);
+                        return if self.interactive { Ok(1) } else { Err(Ctl::Error(1)) };
                     }
                     if self.vars.contains_key(&a.name) {
                         self.export(&a.name);
@@ -4180,7 +4223,7 @@ impl Shell {
                 if std::mem::take(&mut self.redir_failed) { Ok(1) } else { r }
             }
             Resolved::NotFound if crate::envimport::auto_import(self, name, None) => self.exec_argv(argv, assigns, redirs),
-            Resolved::NotFound => self.cmd_redirs(redirs, |sh| {
+            Resolved::NotFound => self.with_env(assigns, redirs, |sh| {
                 if name.contains('/') || (name.contains('\\') && name != "\\") {
                     sh.error(format!("{name}: No such file or directory"));
                 } else {
@@ -4288,7 +4331,8 @@ impl Shell {
                 if let Some(c) = self.assign_fatal.take() {
                     return Err(c);
                 }
-                return if said { Err(self.soft_err()) } else { Ok(1) };
+                // (POSIX mode: the rest of what was read with it isn't run.)
+                return if said { Err(self.soft_err()) } else { Err(Ctl::CmdFail(1)) };
             }
             self.export(&a.name);
         }

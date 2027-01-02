@@ -427,7 +427,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
     }
     fn val(&mut self, v: &V<'a>, live: bool) -> Result<i64, String> {
         match v {
-            V::Var(name, idx) => {
+            V::Var(..) => {
                 if !live {
                     return Ok(0);
                 }
@@ -436,6 +436,13 @@ impl<'a, E: ArithEnv> P<'a, E> {
                 if matches!(self.peek(), Some(Tok::Op(Op::Set))) {
                     return Ok(0);
                 }
+                self.value(v)
+            }
+        }
+    }
+    fn value(&mut self, v: &V<'a>) -> Result<i64, String> {
+        match v {
+            V::Var(name, idx) => {
                 if let Some(Tok::Bad(m)) = self.peek() {
                     return Err(m.clone());
                 }
@@ -609,7 +616,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
             Some(Tok::Op(op @ (Op::Inc | Op::Dec))) => {
                 self.pos += 1;
                 let lv = self.primary_lvalue(live)?;
-                let cur = self.val(&lv, live)?;
+                let cur = if live { self.value(&lv)? } else { 0 };
                 let n = if *op == Op::Inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
                 self.assign(&lv, n, live)
             }
@@ -622,7 +629,7 @@ impl<'a, E: ArithEnv> P<'a, E> {
             let lv = self.primary_lvalue(live)?;
             if let Some(Tok::Op(op @ (Op::Inc | Op::Dec))) = self.peek() {
                 self.pos += 1;
-                let cur = self.val(&lv, live)?;
+                let cur = if live { self.value(&lv)? } else { 0 };
                 let n = if *op == Op::Inc { cur.wrapping_add(1) } else { cur.wrapping_sub(1) };
                 self.assign(&lv, n, live)?;
                 return Ok(cur);
@@ -647,7 +654,9 @@ impl<'a, E: ArithEnv> P<'a, E> {
                     return Ok(V::Var(name, Some(Index::Num(idx))));
                 }
                 let index = match self.peek() {
-                    Some(Tok::Key(k)) => Index::Key(k.clone()),
+                    Some(Tok::Key(k)) if k.is_empty() || self.env.is_assoc(name) => Index::Key(k.clone()),
+                    Some(Tok::Key(_)) if !live => Index::Num(0),
+                    Some(Tok::Key(k)) => Index::Num(eval(self.env, k)?),
                     Some(Tok::Raw(_)) if !live => Index::Num(0),
                     Some(Tok::Raw(t)) => {
                         let text = self.env.expand_index(t)?;

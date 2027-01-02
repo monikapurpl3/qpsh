@@ -512,13 +512,15 @@ pub fn resolve_inner(sh: &mut Shell, name: &str) -> Resolved {
                     return Resolved::Function(b.clone());
                 }
             }
-            if let Some(f) = super::builtins::special(name) {
+            // (`enable -n` turned it off: a program, or an applet like `test`.)
+            let off = !sh.disabled.is_empty() && sh.disabled.contains(name);
+            if let Some(f) = super::builtins::special(name).filter(|_| !off) {
                 return Resolved::Special(f);
             }
             if let Some(b) = sh.funcs.get(name) {
                 return Resolved::Function(b.clone());
             }
-            if let Some(f) = super::builtins::regular(name) {
+            if let Some(f) = super::builtins::regular(name).filter(|_| !off) {
                 return Resolved::Builtin(f);
             }
             if let Some((f, canon)) = crate::applets::find(name) {

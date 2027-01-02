@@ -255,9 +255,12 @@ impl Shell {
         let ifs: String = ifs_of(self).chars().filter(|c| c.is_whitespace()).collect();
         let ws = if has_braces(w) { brace_expand(w) } else { vec![w.clone()] };
         let mut out = Vec::new();
-        for w in &ws {
-            self.expand_one_ifs(w, true, ifs.clone(), &mut out)?;
-        }
+        // (POSIX mode: a script's `< name*` means just that name.)
+        let noglob = self.opts.noglob;
+        self.opts.noglob |= self.opts.posix && !self.interactive;
+        let done = ws.iter().try_for_each(|w| self.expand_one_ifs(w, true, ifs.clone(), &mut out));
+        self.opts.noglob = noglob;
+        done?;
         Ok(out)
     }
 
@@ -483,7 +486,7 @@ impl Shell {
                     e.cur.push_quoted(&t);
                 }
                 WordPart::Bare(name) => {
-                    let pe = ParamExp { name: name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+                    let pe = ParamExp { name: name.clone(), index: None, indirect: false, braces: false, op: ParamOp::Plain };
                     self.expand_param(&pe, e, in_dq, ifs)?;
                 }
                 WordPart::Value(w) => {
@@ -493,7 +496,8 @@ impl Shell {
                 WordPart::ArithIndex(name, w) => {
                     use super::arith::{ArithEnv, KEY, KEY_END};
                     let t = self.expand_word_str(w)?;
-                    let key = self.is_assoc(name) && !t.contains(KEY_END);
+                    // (An expression of its own, or the key of an associative array.)
+                    let key = !t.contains(KEY_END) && (!t.is_empty() || self.is_assoc(name));
                     e.cur.push_quoted(&if key { format!("[{KEY}{t}{KEY_END}]") } else { format!("[{t}]") });
                 }
                 WordPart::Arith(w) => {
@@ -609,7 +613,7 @@ impl Shell {
                         }
                         None => (t.clone(), pe.index.clone()),
                     };
-                    let inner = ParamExp { name: base, index: idx, indirect: false, op: ParamOp::Plain };
+                    let inner = ParamExp { name: base, index: idx, indirect: false, braces: false, op: ParamOp::Plain };
                     return self.param_values(&inner);
                 }
                 return Ok((vec![], false));
@@ -630,7 +634,7 @@ impl Shell {
                 }
             }
             // ${!a[1]}: the element names the variable.
-            let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, op: ParamOp::Plain };
+            let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, braces: false, op: ParamOp::Plain };
             let Some(target) = self.param_values(&direct)?.0.into_iter().next() else {
                 // bash: a reference that doesn't exist is an error; an
                 // array without element 0 just gives nothing.
@@ -659,10 +663,11 @@ impl Shell {
                     name: target[..br].to_string(),
                     index: Some(Word::lit(target[br + 1..].trim_end_matches(']'))),
                     indirect: false,
+                    braces: false,
                     op: ParamOp::Plain,
                 }
             } else {
-                ParamExp { name: target, index: None, indirect: false, op: ParamOp::Plain }
+                ParamExp { name: target, index: None, indirect: false, braces: false, op: ParamOp::Plain }
             };
             return self.param_values(&inner);
         }
@@ -796,13 +801,17 @@ impl Shell {
         let mut s = String::new();
         for (on, c) in [
             (o.allexport, 'a'),
+            (o.notify, 'b'),
             (o.errexit, 'e'),
             (o.noglob, 'f'),
             (o.hashall, 'h'),
             (self.interactive, 'i'),
+            (o.keyword, 'k'),
             (o.monitor, 'm'),
             (o.noexec, 'n'),
+            (o.privileged, 'p'),
             (o.restricted, 'r'),
+            (o.onecmd, 't'),
             (o.nounset, 'u'),
             (o.verbose, 'v'),
             (o.xtrace, 'x'),
@@ -810,6 +819,7 @@ impl Shell {
             (o.noclobber, 'C'),
             (o.errtrace, 'E'),
             (o.histexpand, 'H'),
+            (o.physical, 'P'),
             (o.functrace, 'T'),
         ] {
             if on {
@@ -878,7 +888,7 @@ impl Shell {
                     vals.len()
                 } else {
                     if vals.is_empty() && self.opts.nounset && !self.param_is_set(pe)? {
-                        self.error(format!("{}: unbound variable", shown_name(&pe.name)));
+                        self.error(format!("{}: unbound variable", shown_name(pe)));
                         return Err(self.unbound_err());
                     }
                     vals.first().map(|s| s.chars().count()).unwrap_or(0)
@@ -900,7 +910,7 @@ impl Shell {
                     // bash names the element: array[7].
                     let what = match &pe.index {
                         Some(i) => format!("{}[{}]", pe.name, super::print::word(i)),
-                        None => shown_name(&pe.name),
+                        None => shown_name(pe),
                     };
                     self.error(format!("{what}: unbound variable"));
                     return Err(self.unbound_err());
@@ -908,7 +918,7 @@ impl Shell {
                 let mut multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*"))) || (pe.indirect && (pe.name.ends_with('@') || pe.name.ends_with('*')));
                 // ${!ref} where ref holds @, * or name[@]: a list too.
                 if pe.indirect && pe.index.is_none() && !multi {
-                    let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+                    let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, braces: false, op: ParamOp::Plain };
                     let t = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
                     multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
                 }
@@ -937,7 +947,7 @@ impl Shell {
         let mut multi = pe.name == "@" || pe.name == "*" || pe.index.as_ref().is_some_and(|w| matches!(w.as_plain().as_deref(), Some("@") | Some("*")));
         if pe.indirect && pe.index.is_none() && !multi {
             // ${!ref:-x} where ref holds a[@].
-            let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+            let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, braces: false, op: ParamOp::Plain };
             let t = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
             multi = t == "@" || t == "*" || t.ends_with("[@]") || t.ends_with("[*]");
         }
@@ -950,7 +960,7 @@ impl Shell {
         if self.opts.nounset && !set && !multi && !matches!(pe.op, ParamOp::Default(..) | ParamOp::Alt(..) | ParamOp::Assign(..) | ParamOp::Error(..)) {
             let what = match &pe.index {
                 Some(i) => format!("{}[{}]", pe.name, super::print::word(i)),
-                None => shown_name(&pe.name),
+                None => shown_name(pe),
             };
             self.error(format!("{what}: unbound variable"));
             return Err(self.unbound_err());
@@ -974,9 +984,14 @@ impl Shell {
                     // ${x:-a "b c"} gives two fields.
                     if in_dq {
                         self.expand_parts(&w.parts, e, true, ifs)?;
+                        // ("${@-}" is a word, if an empty one.)
+                        e.cur.keep |= is_at_expansion(pe);
                     } else {
+                        // `$@` in it is one text like the rest, which is split then.
+                        let all = |p: &WordPart| matches!(p, WordPart::Param(q) if q.name == "@" && matches!(q.op, ParamOp::Plain) && q.index.is_none() && !q.indirect);
                         for p in &w.parts {
                             match p {
+                                p if e.split && !ifs.is_empty() && !ifs.contains(' ') && all(p) => e.push_split(&self.positional.join(" "), ifs),
                                 WordPart::Lit(s) => e.push_split(s, ifs),
                                 _ => self.expand_parts(std::slice::from_ref(p), e, false, ifs)?,
                             }
@@ -1009,7 +1024,7 @@ impl Shell {
                     let r = match &pe.index {
                         // ${!ref:=x}: the variable ref names.
                         None if pe.indirect => {
-                            let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, op: ParamOp::Plain };
+                            let direct = ParamExp { name: pe.name.clone(), index: None, indirect: false, braces: false, op: ParamOp::Plain };
                             let target = self.param_values(&direct)?.0.into_iter().next().unwrap_or_default();
                             match target.split_once('[') {
                                 Some((b, k)) => self.set_elem(b, k.trim_end_matches(']'), v.clone(), false),
@@ -1195,7 +1210,7 @@ impl Shell {
             ParamOp::Transform(t @ ('a' | 'A')) => {
                 // About the variable, set or not: the one a reference names.
                 let name = if pe.indirect {
-                    let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, op: ParamOp::Plain };
+                    let direct = ParamExp { name: pe.name.clone(), index: pe.index.clone(), indirect: false, braces: false, op: ParamOp::Plain };
                     self.param_values(&direct)?.0.into_iter().next().unwrap_or_default()
                 } else {
                     self.ref_target(&pe.name).unwrap_or_else(|| pe.name.clone())
@@ -1559,6 +1574,11 @@ impl Shell {
             // On at a prompt; a script starts without it, as in bash.
             "emacs" => o.emacs,
             "vi" => o.vi,
+            "notify" => o.notify,
+            "keyword" => o.keyword,
+            "privileged" => o.privileged,
+            "physical" => o.physical,
+            "onecmd" => o.onecmd,
             "hashall" => o.hashall,
             "histexpand" => o.histexpand,
             "interactive" => self.interactive,
@@ -1567,7 +1587,7 @@ impl Shell {
             "history" => o.history,
             "errtrace" => o.errtrace,
             "functrace" => o.functrace,
-            // Accepted and remembered (set -o notify ...).
+            // Accepted and remembered (set -o nolog).
             other => self.vars.contains_key(&format!("\u{1}seto_{other}")),
         }
     }
@@ -1576,8 +1596,8 @@ impl Shell {
 /// "$@"-like: with no elements, the quoted word disappears ("${a[@]+x}",
 /// "${a[@]:1}", "${a[@]#p}" included).
 /// How a message calls a parameter: `x`, `$1`.
-fn shown_name(name: &str) -> String {
-    if super::parser::is_name(name) { name.into() } else { format!("${name}") }
+fn shown_name(pe: &ParamExp) -> String {
+    if pe.braces || super::parser::is_name(&pe.name) { pe.name.clone() } else { format!("${}", pe.name) }
 }
 
 fn is_at_expansion(pe: &ParamExp) -> bool {
@@ -1833,7 +1853,7 @@ fn rebuild(toks: &[Tok]) -> Word {
                 if !lit.is_empty() {
                     parts.push(WordPart::Lit(std::mem::take(&mut lit)));
                 }
-                parts.push(WordPart::Param(Box::new(ParamExp { name, index: None, indirect: false, op: ParamOp::Plain })));
+                parts.push(WordPart::Param(Box::new(ParamExp { name, index: None, indirect: false, braces: false, op: ParamOp::Plain })));
             }
             Tok::C(c) => lit.push(*c),
             Tok::P(p) => {

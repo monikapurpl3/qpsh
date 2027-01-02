@@ -657,4 +657,7 @@ fn build_tools_get_a_pkg_config() {
     assert_eq!(run("ninja pkg-config"), format!("{}\n", slash(&bin.join("pkg-config.bat"))));
     std::fs::write(bin.join("perl.exe"), "").unwrap();
     assert_eq!(run("ninja pkg-config"), format!("{made}\n{}\n", slash(&bin.join("pkg-config.bat"))));
+    // `uv tool run ... meson`, which is how organic's own builds start it.
+    std::fs::copy(system.join("where.exe"), bin.join("uv.exe")).unwrap();
+    assert_eq!(run("uv pkg-config no-1 no-2 no-3 no-4 meson 2> /dev/null | head -n 1"), format!("{made}\n"));
 }

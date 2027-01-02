@@ -69,6 +69,8 @@ pub struct Parser {
     pos: usize,
     /// Inside "..." (the word of ${v-word} follows double-quote rules).
     dq_depth: u32,
+    /// In a here-document, where `$'...'` is text, but for `${x#...}` and its like.
+    here: bool,
     /// Inside a function definition: words keep their source text.
     raw_words: u32,
     /// Blanks and operators up to here are part of the word (an assignment's
@@ -80,6 +82,8 @@ pub struct Parser {
     aliases: Option<Arc<HashMap<String, String>>>,
     /// (alias name, end position of its expansion) — prevents recursion.
     alias_guard: Vec<(String, usize)>,
+    /// Where the text of an alias ends: its newlines are no lines of the script.
+    alias_end: usize,
     /// An alias ending in a blank: the next word (starting at or after
     /// this position, the end of its expansion) is checked for aliases too.
     alias_next: Option<usize>,
@@ -111,12 +115,14 @@ impl Parser {
             comsubs: 0,
             warnings: Vec::new(),
             dq_depth: 0,
+            here: false,
             raw_words: 0,
             subscript_blanks: None,
             posix: false,
             line,
             aliases: None,
             alias_guard: Vec::new(),
+            alias_end: 0,
             alias_next: None,
             heredoc_nl: None,
             heredoc_resume: None,
@@ -151,7 +157,7 @@ impl Parser {
     fn bump(&mut self) -> Option<char> {
         let c = *self.src.get(self.pos)?;
         if c == '\n' {
-            self.line += 1;
+            self.line += (self.pos >= self.alias_end) as u32;
             if self.heredoc_nl == Some(self.pos) {
                 self.heredoc_nl = None;
                 if let Some(r) = self.heredoc_resume.take() {
@@ -216,7 +222,7 @@ impl Parser {
             None => "end of file".into(),
             Some('\n') => "newline".into(),
             Some(c) if is_meta(c) => {
-                for op in [";;&", ";;", ";&", "&&", "||", "|&", ">>", "<<", "&>", ">&", "<&"] {
+                for op in [";;&", ";;", ";&", "&&", "||", "|&", "&>>", "<<<", "<<-", ">>", "<<", "&>", ">&", "<&", "<>", ">|"] {
                     if self.starts_with(op) {
                         return op.into();
                     }
@@ -326,6 +332,7 @@ impl Parser {
 
     fn expect_reserved(&mut self, w: &str) -> PResult<()> {
         self.skip_ws_nl();
+        self.closing_alias();
         if self.eat_reserved(w) {
             Ok(())
         } else if self.at_eof() {
@@ -402,6 +409,7 @@ impl Parser {
         let mut items: Vec<(Node, bool)> = Vec::new();
         loop {
             self.skip_ws_nl();
+            self.closing_alias();
             if self.at_list_end() {
                 break;
             }
@@ -433,6 +441,16 @@ impl Parser {
             return self.unexpected();
         }
         Ok(if items.len() == 1 && !items[0].1 { items.pop().unwrap().0 } else { Node::List(items) })
+    }
+
+    /// An alias for a word that ends the list: `alias DONE='}'`.
+    fn closing_alias(&mut self) {
+        let Some(aliases) = &self.aliases else { return };
+        let name: String = self.src[self.pos.min(self.src.len())..].iter().take_while(|c| !is_meta(**c)).collect();
+        let closes = |v: &String| matches!(v.split_whitespace().next(), Some("}" | "do" | "done" | "then" | "else" | "elif" | "fi" | "esac" | ")"));
+        if aliases.get(&name).is_some_and(closes) {
+            self.try_alias();
+        }
     }
 
     fn parse_and_or(&mut self) -> PResult<Node> {
@@ -771,7 +789,7 @@ impl Parser {
                     self.bump();
                 }
                 if v.is_empty() {
-                    return self.err(format!("syntax error: `{}': not a valid identifier", self.token_text()));
+                    return self.unexpected();
                 }
                 v
             }
@@ -878,7 +896,7 @@ impl Parser {
         }
         self.skip_ws_nl();
         let body = self.parse_function_body();
-        Ok(Node::FuncDef { name, body: Arc::new(body?), line: def_line })
+        Ok(Node::FuncDef { name, body: Arc::new(body?), line: def_line, end: self.line })
     }
 
     /// `{ ...; }` and the other compound commands, but not `f() echo x`.
@@ -1085,7 +1103,7 @@ impl Parser {
                             self.bump();
                             self.skip_ws_nl();
                             let body = self.parse_function_body();
-                            return Ok(Node::FuncDef { name, body: Arc::new(body?), line });
+                            return Ok(Node::FuncDef { name, body: Arc::new(body?), line, end: self.line });
                         }
                     }
                     return self.unexpected();
@@ -1108,6 +1126,8 @@ impl Parser {
                         }
                         return self.parse_command();
                     }
+                    // (Its first word may be one as well.)
+                    while self.try_alias() {}
                     continue;
                 }
             }
@@ -1195,7 +1215,11 @@ impl Parser {
             Some(v) => v.clone(),
             None => return false,
         };
-        let vchars: Vec<char> = value.chars().collect();
+        let mut vchars: Vec<char> = value.chars().collect();
+        // (Its last word ends there: `alias x='echo 0'; x>&2` writes a 0.)
+        if vchars.last().is_some_and(char::is_ascii_digit) && matches!(self.src.get(i), Some('<' | '>')) {
+            vchars.push(' ');
+        }
         let old_len = i - self.pos;
         let delta = vchars.len() as isize - old_len as isize;
         self.src.splice(self.pos..i, vchars.iter().copied());
@@ -1207,10 +1231,16 @@ impl Parser {
         self.heredoc_nl = self.heredoc_nl.map(|p| adj(p, at));
         self.heredoc_resume = self.heredoc_resume.map(|p| adj(p, at));
         self.alias_guard.push((name, self.pos + vchars.len()));
+        self.alias_end = if self.alias_end > self.pos { adj(self.alias_end, at) } else { self.pos + vchars.len() };
         if value.ends_with(' ') || value.ends_with('\t') {
             self.alias_next = Some(self.pos + vchars.len());
         }
         true
+    }
+
+    /// For `set -k`: the assignment in a word behind the command, if it is one.
+    pub fn late_assignment(w: &Word, line: u32) -> Option<Assign> {
+        Parser::new("", line).split_assignment(w).ok().flatten()
     }
 
     /// Recognise `NAME=value`, `NAME+=value`, `NAME[idx]=value`, `NAME=(...)`.
@@ -1675,7 +1705,9 @@ impl Parser {
             return self.eof_err(" (here-document)");
         }
         if !found {
-            let last = self.line + self.src[self.pos..i].iter().filter(|&&c| c == '\n').count() as u32;
+            // (The last line, whether or not a newline ends it.)
+            let end = i - (i > self.pos && self.src[i - 1] == '\n') as usize;
+            let last = self.line + self.src[self.pos..end].iter().filter(|&&c| c == '\n').count() as u32;
             self.warnings.push((last, format!("here-document at line {} delimited by end-of-file (wanted `{delim}')", self.line)));
         }
         self.heredoc_resume = Some(i);
@@ -1694,6 +1726,7 @@ impl Parser {
         let mut sub = Parser::new(body, line);
         // ${x:+'$y'} is as in "...".
         sub.dq_depth = 1;
+        sub.here = !quotes;
         sub.posix = self.posix;
         let mut b = WordBuilder::default();
         while !sub.at_eof() {
@@ -2241,6 +2274,8 @@ impl Parser {
                             return self.eof_quote('}', start.1);
                         }
                         let text: String = self.src[start.0..self.pos].iter().collect();
+                        // (bash has made '...' of each $'...' by then.)
+                        let text = if self.here { text } else { text.replace("$'", "'") };
                         Ok(Some(WordPart::BadSubst(text)))
                     }
                     Err(e) if e.incomplete && e.msg.ends_with("`}'") => self.eof_quote('}', start.1),
@@ -2253,12 +2288,12 @@ impl Parser {
                 if self.peek() == Some('{') && self.dq_depth == 0 {
                     return Ok(Some(WordPart::Bare(name)));
                 }
-                Ok(Some(WordPart::Param(Box::new(ParamExp { name, index: None, indirect: false, op: ParamOp::Plain }))))
+                Ok(Some(WordPart::Param(Box::new(ParamExp { name, index: None, indirect: false, braces: false, op: ParamOp::Plain }))))
             }
             c if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!') => {
                 self.bump();
                 self.bump();
-                Ok(Some(WordPart::Param(Box::new(ParamExp { name: c.to_string(), index: None, indirect: false, op: ParamOp::Plain }))))
+                Ok(Some(WordPart::Param(Box::new(ParamExp { name: c.to_string(), index: None, indirect: false, braces: false, op: ParamOp::Plain }))))
             }
             _ => Ok(None),
         }
@@ -2268,6 +2303,17 @@ impl Parser {
         let mut length = false;
         let mut indirect = false;
         self.skip_joins();
+        // In double quotes `$'...'` stands for its text here: "${$'x1'%y}" is "${x1%y}".
+        if self.dq_depth > 0 && !self.here && self.starts_with("$'") {
+            let start = self.pos;
+            self.bump();
+            self.bump();
+            let text: Vec<char> = self.read_ansi_c()?.chars().collect();
+            if self.alias_guard.is_empty() && self.heredoc_resume.is_none() {
+                self.src.splice(start..self.pos, text);
+                self.pos = start;
+            }
+        }
         if self.peek() == Some('#') {
             let n = self.peek_at(1);
             let transform = n == Some('@') && self.peek_at(2).is_some_and(|c| TRANSFORMS.contains(c)) && self.peek_at(3) == Some('}');
@@ -2316,7 +2362,7 @@ impl Parser {
             self.bump();
             index = Some(w);
         }
-        let mut p = ParamExp { name, index, indirect, op: ParamOp::Plain };
+        let mut p = ParamExp { name, index, indirect, braces: true, op: ParamOp::Plain };
         if length {
             p.op = ParamOp::Length;
             if self.peek() != Some('}') {
@@ -2492,6 +2538,11 @@ impl Parser {
                 b.quoted(c);
                 continue;
             }
+            if c == '$' && self.here && self.peek_at(1) == Some('\'') {
+                self.bump();
+                b.quoted(c);
+                continue;
+            }
             if c == '\'' {
                 let line = self.line;
                 self.bump();
@@ -2568,6 +2619,13 @@ impl Parser {
     }
 
     fn read_until(&mut self, stops: &[char]) -> PResult<Word> {
+        let here = std::mem::take(&mut self.here);
+        let r = self.read_until_inner(stops);
+        self.here = here;
+        r
+    }
+
+    fn read_until_inner(&mut self, stops: &[char]) -> PResult<Word> {
         let mut b = WordBuilder::default();
         // bash: the first unquoted `}` ends ${...}; bare braces in the word
         // don't nest (${x-a{b}c} is "a{b" then "c}").
@@ -2702,8 +2760,13 @@ impl Parser {
         let mut open: Vec<(String, WordBuilder)> = Vec::new();
         while !sub.at_eof() {
             let c = sub.peek().unwrap();
+            if c == '\'' && open.is_empty() {
+                // (Only a key may be in quotes: a['x y'].)
+                b.lit(c);
+                sub.bump();
+                continue;
+            }
             if c == '\'' {
-                // arithmetic allows quotes; treat content as literal
                 sub.bump();
                 while let Some(ch) = sub.bump() {
                     if ch == '\'' {

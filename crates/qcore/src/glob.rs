@@ -116,13 +116,18 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
             }
         }
         // [=a=] (as a) and [.a.], [.hyphen.]
+        let mut named = false;
         if ch == '[' && matches!(p.get(j + 1), Some('=' | '.')) {
             let sign = p[j + 1];
-            if let Some(end) = (j + 2..p.len().saturating_sub(1)).find(|&k| p[k] == sign && p[k + 1] == ']') {
-                let name: String = p[j + 2..end].iter().collect();
-                j = end + 1;
+            if let Some((name, end)) = symbol(p, j) {
+                j = end;
                 match (named_char(&name), sign) {
-                    (Some(x), '.') => ch = x,
+                    (Some(x), '.') => (ch, named) = (x, true),
+                    // (Nothing of that name begins no range either.)
+                    (None, '.') if p.get(j + 1) == Some(&'-') && p.get(j + 2).is_some_and(|c| *c != ']') => {
+                        j = symbol(p, j + 2).map_or(j + 2, |(_, e)| e) + 1;
+                        continue;
+                    }
                     (x, _) => {
                         matched |= x.is_some_and(|x| fold(x, flags.casefold) == cf);
                         j += 1;
@@ -131,7 +136,7 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
                 }
             }
         }
-        if ch == '\\' && !flags.noescape && j + 1 < p.len() {
+        if ch == '\\' && !named && !flags.noescape && j + 1 < p.len() {
             j += 1;
             ch = p[j];
         }
@@ -139,6 +144,14 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
         if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
             let mut hi = p[j + 2];
             let mut adv = 3;
+            if let Some((name, end)) = (hi == '[').then(|| symbol(p, j + 2)).flatten().filter(|_| p.get(j + 3) == Some(&'.')) {
+                adv = end + 1 - j;
+                let Some(x) = named_char(&name) else {
+                    j += adv;
+                    continue;
+                };
+                hi = x;
+            } else
             if hi == '\\' && !flags.noescape && j + 3 < p.len() {
                 hi = p[j + 3];
                 adv = 4;
@@ -158,6 +171,13 @@ fn match_bracket(p: &[char], i: usize, c: char, flags: FnmatchFlags) -> Option<(
         j += 1;
     }
     None
+}
+
+/// The name in the `[.NAME.]` or `[=NAME=]` that begins at `j`, and where its last `]` is.
+fn symbol(p: &[char], j: usize) -> Option<(String, usize)> {
+    let sign = *p.get(j + 1).filter(|c| matches!(c, '.' | '='))?;
+    let end = (j + 2..p.len().saturating_sub(1)).find(|&k| p[k] == sign && p[k + 1] == ']')?;
+    Some((p[j + 2..end].iter().collect(), end + 1))
 }
 
 /// The character of `[.NAME.]`: itself, or its POSIX name.
@@ -194,6 +214,7 @@ fn class_match(name: &str, c: char) -> bool {
         "cntrl" => c.is_control(),
         "xdigit" => c.is_ascii_hexdigit(),
         "word" => c.is_alphanumeric() || c == '_',
+        "ascii" => c.is_ascii(),
         _ => false,
     }
 }

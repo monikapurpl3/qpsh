@@ -129,6 +129,8 @@ pub struct ParamExp {
     pub index: Option<Word>,
     /// `${!name}` indirect / `${!prefix*}` / `${!arr[@]}`
     pub indirect: bool,
+    /// Written `${7}`, not `$7`: messages name it as written.
+    pub braces: bool,
     pub op: ParamOp,
 }
 
@@ -282,6 +284,8 @@ pub enum Node {
         body: Arc<Node>,
         /// Where the definition starts (a DEBUG trap reports it on entry).
         line: u32,
+        /// And where it ends, for messages.
+        end: u32,
     },
     Arith {
         expr: Word,

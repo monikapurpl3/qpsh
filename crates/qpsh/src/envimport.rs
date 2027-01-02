@@ -499,12 +499,19 @@ pub fn keeps_gcc(sh: &mut Shell, argv: &[String]) -> bool {
     ["gcc", "g++"].iter().all(|c| crate::shell::lookup::find_in_path(sh, c).is_some())
 }
 
+/// How many of the first arguments may name a build tool: `python meson.py`, or
+/// `uv tool run --quiet --from meson meson`, which is what organic's builds use.
+fn tool_args(argv: &[String]) -> usize {
+    let first = argv.first().map(|a| a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase()).unwrap_or_default();
+    if matches!(first.trim_end_matches(".exe"), "uv" | "uvx") { 12 } else { 3 }
+}
+
 /// Meson with LLVM's clang for Microsoft's libraries, and no word on the linker:
 /// is LLVM's there? Meson makes thin archives with llvm-ar, and Microsoft's
 /// linker, which some versions of clang start, can't read them.
 pub fn meson_wants_lld(sh: &mut Shell, argv: &[String]) -> bool {
     let meson = |a: &String| a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase().starts_with("meson");
-    if !argv.iter().take(3).any(meson) || !configures(argv) || ["CC_LD", "CXX_LD"].iter().any(|k| sh.get(k).is_some_and(|v| !v.is_empty())) {
+    if !argv.iter().take(tool_args(argv)).any(meson) || !configures(argv) || ["CC_LD", "CXX_LD"].iter().any(|k| sh.get(k).is_some_and(|v| !v.is_empty())) {
         return false;
     }
     let Some(cc) = sh.get("CC").filter(|c| !c.contains(' ')) else { return false };
@@ -525,7 +532,7 @@ pub fn path_with_pkg_config(sh: &mut Shell, argv: &[String]) -> Option<String> {
         let b = a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase();
         matches!(b.trim_end_matches(".exe"), "cmake" | "ninja") || b.starts_with("meson")
     };
-    if !argv.iter().take(3).any(tool) || sh.get("PKG_CONFIG").is_some_and(|v| !v.is_empty()) {
+    if !argv.iter().take(tool_args(argv)).any(tool) || sh.get("PKG_CONFIG").is_some_and(|v| !v.is_empty()) {
         return None;
     }
     let found = ["pkg-config", "pkgconf"].iter().find_map(|n| crate::shell::lookup::find_in_path(sh, n));

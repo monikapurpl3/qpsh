@@ -5328,3 +5328,467 @@ echo echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #ec
 case.sh: line 17: syntax error near unexpected token `&'
 case.sh: line 17: `echo echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""xtwo/&&&/ echo echo echo echo echo "a #echo "#echo a#echo two !:s""x echo echo "a #echo "#echo a#echo one""x echo "a #echo "#echo a#echo one""x'
 [exit 2]
+
+=== restricted-shell
+--- script
+set -r
+cd /; echo $?
+PATH=/x; echo $?; SHELL=x; ENV=y; BASH_ENV=z; HISTFILE=x; echo $?
+/bin/echo hi; echo $?
+echo a >/tmp/qx; echo $?; echo a >>/tmp/qx; echo b >|/tmp/qx; echo c &>/tmp/qx; echo d 2>/dev/null; cat </dev/null; echo $?
+exec ls; echo $?
+enable -f ./x y; enable -n echo; echo $?; enable echo
+hash -p /bin/ls l; echo $?; hash -p ls l; echo $?
+shopt -u restricted_shell; echo $?; shopt restricted_shell
+unset PATH; echo $?
+echo $-
+export PATH=/a; echo $?; readonly x=1; declare PATH=/b; echo $?
+(cd /; echo sub $?)
+f() { cd /; }; f; echo $?
+--- expect
+case.sh: line 2: cd: restricted
+1
+case.sh: line 3: PATH: readonly variable
+case.sh: line 4: /bin/echo: restricted: cannot specify `/' in command names
+1
+case.sh: line 5: /tmp/qx: restricted: cannot redirect output
+1
+case.sh: line 5: /tmp/qx: restricted: cannot redirect output
+case.sh: line 5: /tmp/qx: restricted: cannot redirect output
+case.sh: line 5: /tmp/qx: restricted: cannot redirect output
+case.sh: line 5: /dev/null: restricted: cannot redirect output
+0
+case.sh: line 6: exec: restricted
+1
+case.sh: line 7: enable: restricted
+0
+case.sh: line 7: enable: restricted
+case.sh: line 8: hash: /bin/ls: restricted
+1
+0
+0
+restricted_shell	on
+case.sh: line 10: unset: PATH: cannot unset: readonly variable
+1
+hrB
+case.sh: line 12: PATH: readonly variable
+1
+case.sh: line 12: declare: PATH: readonly variable
+1
+case.sh: line 13: cd: restricted
+sub 1
+case.sh: line 14: cd: restricted
+1
+[exit 0]
+
+=== enable-and-set-k
+--- script
+set -k
+a=5 b=6 echo hi c=7 a d=8
+f() { echo "$1 $2 $x $y"; }
+f 1 x=5 2 y=6
+echo "[$x$y]"
+set +k
+set -P; echo $-; set +P; echo $-
+enable -n test; enable -n; enable -s | head -n 3; enable -a | grep test; enable test; type -t test
+enable no-such-builtin-1; echo $?
+enable -n test echo; enable -pn; builtin echo x; echo $?; enable echo test
+shopt -s -o | head -n 2; shopt -u -o | head -n 2
+declare -p SHELLOPTS
+--- expect
+hi a
+1 2 5 6
+[]
+hBP
+hB
+enable -n test
+enable .
+enable :
+enable break
+enable -n test
+builtin
+case.sh: line 9: enable: no-such-builtin-1: not a shell builtin
+1
+enable -n echo
+enable -n test
+case.sh: line 10: builtin: echo: not a shell builtin
+1
+braceexpand    	on
+hashall        	on
+allexport      	off
+emacs          	off
+declare -r SHELLOPTS="braceexpand:hashall:interactive-comments"
+[exit 0]
+
+=== posix-assignment-errors
+--- script
+readonly x=4
+x=8 no-such-cmd-1
+echo "a $?"
+x=8 echo echo builtin
+echo "b $?"
+( x=8 : nosuchdir
+echo "c $?" )
+( x=8 $nocmd
+echo "d $?" )
+set -o posix
+( x=8 no-such-cmd-1
+echo "e $?" )
+( x=8 echo hi
+echo "f $?" )
+( x=8 :
+echo "g $?" )
+( x=8 $nocmd
+echo "h $?" )
+( x=8
+echo "i $?" )
+( for x in 1 2; do echo $x; done
+echo "j $?" )
+set +o posix
+set -u; set -- 1 2 3
+( echo ${#7} )
+( echo ${7} )
+( echo $7 )
+( echo ${7#x} )
+( echo ${#abc} ${abc} )
+( echo ${!abc} )
+declare -a ia=(1)
+f() { declare -A ia; echo "m $?"; declare -A ia+=([0]=x); echo "n $?"; }; f
+f() { declare -a aa=(1); declare -A aa; echo "r $?"; }; f
+--- expect
+case.sh: line 2: x: readonly variable
+case.sh: line 2: no-such-cmd-1: command not found
+a 127
+case.sh: line 4: x: readonly variable
+echo builtin
+b 0
+case.sh: line 6: x: readonly variable
+c 0
+case.sh: line 8: x: readonly variable
+case.sh: line 11: x: readonly variable
+case.sh: line 13: x: readonly variable
+case.sh: line 15: x: readonly variable
+case.sh: line 17: x: readonly variable
+case.sh: line 19: x: readonly variable
+case.sh: line 21: x: readonly variable
+case.sh: line 25: 7: unbound variable
+case.sh: line 26: 7: unbound variable
+case.sh: line 27: $7: unbound variable
+case.sh: line 28: 7: unbound variable
+case.sh: line 29: abc: unbound variable
+case.sh: line 30: abc: invalid indirect expansion
+m 0
+n 0
+case.sh: line 33: declare: aa: cannot convert indexed to associative array
+r 1
+[exit 0]
+
+=== alias-words
+--- script
+shopt -s expand_aliases
+alias foo='echo '
+alias bar=baz
+alias baz=quux
+foo bar
+foo foo bar
+alias DO='{ ' DONE='}' DOO='do' FI=fi THEN='then' zero='echo 0'
+got=$(DO
+echo ok 9; DONE)
+echo "$got"; for i in 1 2; DOO echo $i; done; if true; THEN echo t; FI; DO echo x; DONE
+zero>&2
+alias al=$'echo foo\n\nno-such-cmd-3\necho $LINENO'
+al
+no-such-cmd-4
+--- expect
+quux
+echo quux
+ok 9
+1
+2
+t
+x
+0
+foo
+case.sh: line 13: no-such-cmd-3: command not found
+13
+case.sh: line 14: no-such-cmd-4: command not found
+[exit 127]
+
+=== set-e-in-pipelines
+--- script
+p() { echo "--- $1"; ( set -e; eval "$1" ); echo "= $?"; }
+p 'if { false; echo A; } | cat; then echo t; fi'
+p 'if true | { false; echo A; }; then echo t; fi'
+p '{ false; echo A; } | cat || echo n'
+p 'true | { false; echo A; } || echo n'
+p '! { false; echo A; } | cat'
+p '! true | { false; echo A; }'
+p '{ false; echo A; } | cat; echo z'
+p 'true | { false; echo A; }; echo z'
+p 'f() { { false; echo A; } | cat; echo z; }; f || echo n'
+p 'f() { { false; echo A; } | cat; echo z; }; f && echo n'
+p 'f() { (false; echo A); echo z; }; f || echo n'
+p 'f() { x=$(false; echo A); echo "z$x"; }; f || echo n'
+p 'while { false; echo A; } | grep -q B; do echo t; done; echo e'
+p '(false; echo A) | cat || echo n'
+p 'if (false; echo A) | cat; then echo t; fi'
+p 'true && { false; echo A; } | cat; echo z'
+p '{ false; echo A; } | cat && echo n'
+p 'echo x | { false; echo A; } | cat || echo n'
+p 'if echo x | { false; echo A; } | cat; then echo t; fi'
+p 'if { false; echo A; } & then wait; fi; echo z'
+p 'if x=$( { false; echo A; } | cat ); then echo "$x"; fi'
+--- expect
+--- if { false; echo A; } | cat; then echo t; fi
+A
+t
+= 0
+--- if true | { false; echo A; }; then echo t; fi
+A
+t
+= 0
+--- { false; echo A; } | cat || echo n
+A
+= 0
+--- true | { false; echo A; } || echo n
+A
+= 0
+--- ! { false; echo A; } | cat
+A
+= 1
+--- ! true | { false; echo A; }
+A
+= 1
+--- { false; echo A; } | cat; echo z
+z
+= 0
+--- true | { false; echo A; }; echo z
+= 1
+--- f() { { false; echo A; } | cat; echo z; }; f || echo n
+A
+z
+= 0
+--- f() { { false; echo A; } | cat; echo z; }; f && echo n
+A
+z
+n
+= 0
+--- f() { (false; echo A); echo z; }; f || echo n
+A
+z
+= 0
+--- f() { x=$(false; echo A); echo "z$x"; }; f || echo n
+zA
+= 0
+--- while { false; echo A; } | grep -q B; do echo t; done; echo e
+e
+= 0
+--- (false; echo A) | cat || echo n
+A
+= 0
+--- if (false; echo A) | cat; then echo t; fi
+A
+t
+= 0
+--- true && { false; echo A; } | cat; echo z
+z
+= 0
+--- { false; echo A; } | cat && echo n
+A
+n
+= 0
+--- echo x | { false; echo A; } | cat || echo n
+A
+= 0
+--- if echo x | { false; echo A; } | cat; then echo t; fi
+A
+t
+= 0
+--- if { false; echo A; } & then wait; fi; echo z
+A
+z
+= 0
+--- if x=$( { false; echo A; } | cat ); then echo "$x"; fi
+A
+= 0
+[exit 0]
+
+=== empty-lists-in-quotes
+--- script
+a=() ; n() { echo "$#:<$1>"; }
+n "${a[@]-}"; n "${a[@]:-}"; n "${a[@]}"; n "${a[@]+x}"; n "${a[@]+}"; n "${@+}"; n "${@:+}"; n "x${@-}"; n "${@-}x"; n "${@-}${@}"; n "$@${@-}"; n ${@-}; n "${*-}"; n "${a[*]-}"
+a=(''); n "${a[@]-}"; n "${a[@]:-}";
+a=(1 2); n "${a[@]:+}"; n "${a[@]+}"; n "${a[@]-}"; set -- 1 2; n "${@+}"; n "${@:+}"; n "${@+"$@"}"; set --; n "${@-"$@"}"; n "${@-""}"
+cat <<EOF
+${none-a$'\01x'b} ${none:-$'q'} ${none=$'r'}
+EOF
+none=abc; unset v
+cat <<EOF
+${none#$'a'} ${none/$'b'/$'x'} ${none:+$'y'}
+EOF
+echo "${v-a$'\x41'b} ${v:-$'q'} ${none:+$'y'} ${none/$'b'/$'x'} ${none#$'a'}"
+v1=abc
+echo "${$'v1'%$'c'}" "${$'v1'}"
+set -- ' abc' 'def ghi' 'jkl '
+pr() { printf '<%s>' "$@"; echo " $#"; }
+IFS=:; pr ${var-$@}; pr ${var-$*}; pr ${var:-x$@y}; pr ${IFS+$@}
+--- expect
+1:<>
+1:<>
+0:<>
+0:<>
+0:<>
+0:<>
+0:<>
+1:<x>
+1:<x>
+0:<>
+0:<>
+0:<>
+1:<>
+1:<>
+1:<>
+1:<>
+1:<>
+1:<>
+2:<1>
+1:<>
+1:<>
+2:<1>
+1:<>
+1:<>
+a$'\01x'b $'q' $'r'
+bc axc $'y'
+aAb q y axc bc
+ab abc
+< abc def ghi jkl > 1
+< abc><def ghi><jkl > 3
+<x abc def ghi jkl y> 1
+< abc def ghi jkl > 1
+[exit 0]
+
+=== subscripts-as-in-bash
+--- script
+declare -A A
+k=']'; read "A[$k]" <<< X; echo "1 $?"; printf -v "A[$k]" %s Y; echo "2 $?"; declare A[$k]=X; echo "3 $?"; declare "A[$k]=X"; echo "4 $?"; A[$k]=Z; echo "5 $?"; unset "A[$k]"; echo "6 $?"; A[']']=Q; echo "${A[$k]} ${A[']']}"; declare -p A
+k='foo]bar'; declare "A[$k]=X"; echo "7 $?"; A[$k]=W; typeset "A[foo[foo]bar]=bax"; echo "8 $?"; declare -p A
+readonly c=(1 2); c[-5]=4; echo "9 $?"
+( c[0]=4; echo "10 $?" )
+( m=( <> ) ); echo "11 $?"
+i='$( echo >&2 foo )'; typeset -a a=(5 6)
+echo $(( a[ $i ] )); (( a[ $i ] )); : $(( a[$i]=5 )); echo $((1+a[$i]))
+echo $((1+a[\$i])); echo "1+${a[$i]}"
+x=1; echo $(( a[x] )) $(( a[$x] )) $((a[x-1]+a[$x-1])) $(( a[a[0]-4] )) $(( a[${x}] += 3 )) ${a[x]} $((a[x]++)) ${a[1]}
+declare a[1]='(var)'; declare -p a; unset a; declare a[1]='(var)'; declare -p a
+y='total 0'; unset v; declare -a v="($y)"; declare -p v; declare -ai w="($y)"; echo $?
+--- expect
+case.sh: line 2: read: `A[]]': not a valid identifier
+1 1
+case.sh: line 2: printf: `A[]]': not a valid identifier
+2 2
+case.sh: line 2: declare: `A[]]=X': not a valid identifier
+3 1
+case.sh: line 2: declare: `A[]]=X': not a valid identifier
+4 1
+5 0
+6 0
+Q Q
+declare -A A=(["]"]="Q" )
+case.sh: line 3: declare: `A[foo]bar]=X': not a valid identifier
+7 1
+8 0
+declare -A A=(["]"]="Q" ["foo]bar"]="W" ["foo[foo]bar"]="bax" )
+case.sh: line 4: c[-5]: bad array subscript
+case.sh: line 5: c: readonly variable
+case.sh: line 6: syntax error near unexpected token `<>'
+case.sh: line 6: `( m=( <> ) ); echo "11 $?"'
+case.sh: line 8: $( echo >&2 foo ) : syntax error: operand expected (error token is "$( echo >&2 foo ) ")
+case.sh: line 9: $i: syntax error: operand expected (error token is "$i")
+6 6 10 6 9 9 9 10
+declare -a a=([0]="5" [1]="(var)")
+case.sh: line 11: warning: a[1]=(var): quoted compound array assignment deprecated
+declare -a a=([1]="(var)")
+declare -a v=([0]="total" [1]="0")
+0
+[exit 0]
+
+=== set-quotes
+--- script
+SQUOTE="'"; VH=ab#cd; V2=#a; V3='a b'; V4='a~b'; V5='~'; V6='x=~'; V7="a'b"; V8='{a,b}'; V9=a^b; VA='!x'; VB='a=b'; VC='a]b[c'; VD=; VF='a%b@c+d-e.f/g:h'; VG='a\b'; VI=$'a\nb'; VJ='a"b'; VK='*'; VL="''"; VM='a,b'; VN='-'; VO='^x'
+set | grep -a -E '^(SQUOTE|V.)='
+--- expect
+SQUOTE=\'
+V2='#a'
+V3='a b'
+V4=a~b
+V5='~'
+V6='x=~'
+V7='a'\''b'
+V8='{a,b}'
+V9='a^b'
+VA='!x'
+VB=a=b
+VC='a]b[c'
+VD=
+VF=a%b@c+d-e.f/g:h
+VG='a\b'
+VH=ab#cd
+VI=$'a\nb'
+VJ='a"b'
+VK='*'
+VL=''\'''\'''
+VM=a,b
+VN=-
+VO='^x'
+[exit 0]
+
+=== arith-assign-errors
+--- script
+x=4; echo $(( --x=7 ))
+echo $x; echo $(( ++x=7 ))
+echo $x; echo $(( x++=7 ))
+echo $x; echo $(( x--=7 ))
+echo $x
+echo $(( y=3, 7++ )) 
+echo $y
+--- expect
+case.sh: line 1: --x=7 : attempted assignment to non-variable (error token is "=7 ")
+3
+case.sh: line 2: ++x=7 : attempted assignment to non-variable (error token is "=7 ")
+4
+case.sh: line 3: x++=7 : attempted assignment to non-variable (error token is "=7 ")
+5
+case.sh: line 4: x--=7 : attempted assignment to non-variable (error token is "=7 ")
+4
+case.sh: line 6: y=3, 7++ : syntax error: operand expected (error token is "+ ")
+3
+[exit 0]
+
+=== collating-symbols
+--- script
+case p in [[.a.]-[.z.]]) echo ok a;; *) echo no a;; esac
+case p in [[.a.]-[.zz.]p]) echo ok b;; *) echo no b;; esac
+case b in [[.a.]-[.zz.]p]) echo ok c;; *) echo no c;; esac
+case c in [[.yyz.]-[.z.]]) echo ok d;; *) echo no d;; esac
+case c in [[.yyz.][.a.]-[.z.]]) echo ok e;; *) echo no e;; esac
+case c in [[.yyz.][.a.]-z]) echo ok f;; *) echo no f;; esac
+case p in [[.aa.]-[.z.]p]) echo ok g;; *) echo no g;; esac
+case c in [[.yyz.]cde]) echo ok h;; *) echo no h;; esac
+case '-' in [[.-.]]) echo ok i;; *) echo no i;; esac
+case 4 in [[.-.]-9]) echo ok j;; *) echo no j;; esac
+case é in [[:ascii:]]) echo ok k;; *) echo no k;; esac
+case a in [[:ascii:]]) echo ok l;; *) echo no l;; esac
+--- expect
+ok a
+ok b
+no c
+no d
+ok e
+ok f
+ok g
+ok h
+ok i
+ok j
+no k
+ok l
+[exit 0]

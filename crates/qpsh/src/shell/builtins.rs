@@ -130,6 +130,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "unalias", "type", "command", "doas", "builtin", "hash", "getopts", "wait", "jobs", "fg", "bg", "disown", "kill", "umask",
     "ulimit", "local", "declare", "typeset", "let", "shopt", "history", "fc", "pushd", "popd", "dirs", "mapfile", "readarray",
     "help", "caller", "enable", "sh", "bash", "qpsh", "make", "vsenv", "oneapi", "batenv", "cygpath", "complete", "compgen", "compopt",
+    "bind", "suspend",
 ];
 
 fn out(sh: &Shell, s: &str) -> i32 {
@@ -549,7 +550,7 @@ fn b_cd(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(st);
     }
     let mut args = &argv[1..];
-    let mut cd = CD;
+    let mut cd = Cd { physical: sh.opts.physical, ..CD };
     while let Some(a) = args.first().filter(|a| a.starts_with('-') && a.len() > 1) {
         args = &args[1..];
         if a == "--" {
@@ -582,7 +583,8 @@ fn b_cd(sh: &mut Shell, argv: &[String]) -> R {
 
 fn b_pwd(sh: &mut Shell, argv: &[String]) -> R {
     let mut p = qcore::display_path(&sh.cwd);
-    if argv.iter().any(|a| a == "-P") {
+    let last = argv[1..].iter().filter(|a| a.starts_with('-')).flat_map(|a| a.chars()).rfind(|c| matches!(c, 'L' | 'P'));
+    if last.map_or(sh.opts.physical, |c| c == 'P') {
         if let Ok(c) = std::fs::canonicalize(&sh.cwd) {
             p = qcore::display_path(&c);
         }
@@ -613,8 +615,6 @@ fn stack_error(sh: &Shell, name: &str, a: &str) -> i32 {
 
 const PUSHD_USAGE: &str = "pushd [-n] [+N | -N | dir]";
 const POPD_USAGE: &str = "popd [-n] [+N | -N]";
-const PUSHD: Cd = Cd { name: "pushd", ..CD };
-const POPD: Cd = Cd { name: "popd", ..CD };
 
 fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
     let len = sh.dirstack.len() + 1;
@@ -645,7 +645,7 @@ fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
     match (argv.get(i), turn) {
         (Some(d), _) if stay => sh.dirstack.push(std::path::PathBuf::from(d)),
         (Some(d), _) => {
-            let st = change_dir(sh, d, &PUSHD)?;
+            let st = change_dir(sh, d, &Cd { name: "pushd", physical: sh.opts.physical, ..CD })?;
             if st != 0 {
                 return Ok(st);
             }
@@ -657,7 +657,7 @@ fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
             let mut all: Vec<std::path::PathBuf> = std::iter::once(cur).chain(sh.dirstack.iter().rev().cloned()).collect();
             all.rotate_left(n);
             if !stay {
-                let st = change_dir(sh, &qcore::display_path(&all[0]), &PUSHD)?;
+                let st = change_dir(sh, &qcore::display_path(&all[0]), &Cd { name: "pushd", physical: sh.opts.physical, ..CD })?;
                 if st != 0 {
                     return Ok(st);
                 }
@@ -670,7 +670,7 @@ fn b_pushd(sh: &mut Shell, argv: &[String]) -> R {
                 return Ok(1);
             };
             if !stay {
-                let st = change_dir(sh, &qcore::display_path(&top), &PUSHD)?;
+                let st = change_dir(sh, &qcore::display_path(&top), &Cd { name: "pushd", physical: sh.opts.physical, ..CD })?;
                 if st != 0 {
                     return Ok(st);
                 }
@@ -703,7 +703,7 @@ fn b_popd(sh: &mut Shell, argv: &[String]) -> R {
         return Ok(1);
     };
     if at == 0 && !stay {
-        let st = change_dir(sh, &qcore::display_path(&top), &POPD)?;
+        let st = change_dir(sh, &qcore::display_path(&top), &Cd { name: "popd", physical: sh.opts.physical, ..CD })?;
         if st != 0 {
             return Ok(st);
         }
@@ -1768,7 +1768,8 @@ pub(super) fn declare_impl(sh: &mut Shell, argv: &[String], local: bool) -> R {
             } else if let Some(v) = sh.dynamic(k).filter(|_| DYNAMIC.contains(&k.as_str())) {
                 // (RANDOM and others, which have a value when asked.)
                 let int = matches!(k.as_str(), "RANDOM" | "SRANDOM" | "SECONDS" | "BASHPID" | "HISTCMD");
-                s.push_str(&print_var_decl(k, &Var { integer: int, ..Var::new(v) }, "declare"));
+                let readonly = matches!(k.as_str(), "SHELLOPTS" | "BASHOPTS");
+                s.push_str(&print_var_decl(k, &Var { integer: int, readonly, ..Var::new(v) }, "declare"));
             } else if print && !names.is_empty() {
                 out(sh, &std::mem::take(&mut s));
                 sh.error(format!("{}: {k}: not found", argv[0]));
@@ -1866,6 +1867,9 @@ fn declare_one(sh: &mut Shell, set: &Set, a: &str) -> Result<(), String> {
             return Err(format!("{n}: reference variable cannot be an array"));
         }
         return declare_ref(sh, set, name, val);
+    }
+    if let Some((_, v)) = val.as_ref().filter(|(_, v)| sub.is_some() && v.starts_with('(') && v.ends_with(')') && !sh.vars.contains_key(name)) {
+        sh.error(format!("warning: {n}={v}: quoted compound array assignment deprecated"));
     }
     let mut base = name.to_string();
     // A reference stands for its variable, also in a function when it is
@@ -2166,17 +2170,14 @@ pub fn set_opt(sh: &mut Shell, name: &str, on: bool) -> bool {
         "histexpand" | "H" => o.histexpand = on,
         "history" => sh.set_history(on),
         "B" | "braceexpand" | "interactive-comments" => {}
-        // Remembered so set -o and shopt -o report them.
-        "notify" | "b" | "physical" | "P" | "privileged" | "p" | "keyword" | "k" | "onecmd" | "t" | "nolog" => {
-            let long = match name {
-                "b" => "notify",
-                "P" => "physical",
-                "p" => "privileged",
-                "k" => "keyword",
-                "t" => "onecmd",
-                n => n,
-            };
-            let key = format!("\u{1}seto_{long}");
+        "notify" | "b" => o.notify = on,
+        "keyword" | "k" => o.keyword = on,
+        "privileged" | "p" => o.privileged = on,
+        "physical" | "P" => o.physical = on,
+        "onecmd" | "t" => o.onecmd = on,
+        // Remembered so set -o and shopt -o report it.
+        "nolog" => {
+            let key = format!("\u{1}seto_{name}");
             if on {
                 let _ = sh.set(&key, "1");
             } else {
@@ -2198,7 +2199,7 @@ fn b_set(sh: &mut Shell, argv: &[String]) -> R {
         for k in keys {
             let v = &sh.vars[k];
             match &v.value {
-                Some(Value::Str(x)) => s.push_str(&format!("{k}={}\n", if has_control(x) { ansi_c_quote(x) } else { shell_quote(x) })),
+                Some(Value::Str(x)) => s.push_str(&format!("{k}={}\n", if x.is_empty() { String::new() } else if has_control(x) { ansi_c_quote(x) } else { super::exec::quote_for_trace(x) })),
                 Some(Value::Arr(a)) => s.push_str(&format!("{k}=({})\n", a.iter().map(|(i, v)| format!("[{i}]={}", dq_value(v))).collect::<Vec<_>>().join(" "))),
                 Some(Value::Assoc(m)) => s.push_str(&format!("{k}=({} )\n", crate::shell::vars::assoc_order(m).into_iter().map(|(i, v)| format!("[{}]={}", assoc_key(i), dq_value(v))).collect::<Vec<_>>().join(" "))),
                 None => {}
@@ -2594,7 +2595,7 @@ fn b_eval(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 /// Variables whose value is made when somebody asks for it.
-const DYNAMIC: &[&str] = &["RANDOM", "SRANDOM", "SECONDS", "LINENO", "BASHPID", "BASH_SUBSHELL", "EPOCHSECONDS", "EPOCHREALTIME", "HISTCMD", "BASH_COMMAND"];
+const DYNAMIC: &[&str] = &["RANDOM", "SRANDOM", "SECONDS", "LINENO", "BASHPID", "BASH_SUBSHELL", "EPOCHSECONDS", "EPOCHREALTIME", "HISTCMD", "BASH_COMMAND", "SHELLOPTS", "BASHOPTS"];
 
 fn b_exec(sh: &mut Shell, argv: &[String]) -> R {
     if let Err(st) = check_opts(sh, argv, "cla:", "exec [-cl] [-a name] [command [argument ...]] [redirection ...]") {
@@ -2955,7 +2956,7 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
     if !no_funcs && sh.funcs.contains_key(name) {
         return Some(("function", name.into()));
     }
-    if special(name).is_some() || regular(name).is_some() {
+    if is_builtin(sh, name) {
         return Some(("builtin", name.into()));
     }
     // QPSH_NATIVE and weak applets (link) defer to the program on PATH.
@@ -2977,6 +2978,11 @@ fn describe(sh: &mut Shell, name: &str, no_funcs: bool) -> Option<(&'static str,
     }
 }
 
+/// A builtin that `enable -n` didn't turn off.
+fn is_builtin(sh: &Shell, name: &str) -> bool {
+    (special(name).is_some() || regular(name).is_some()) && !sh.disabled.contains(name)
+}
+
 /// `type -a`: everything `name` stands for, in the order it is looked up.
 fn describe_all(sh: &mut Shell, name: &str, no_funcs: bool) -> Vec<(&'static str, String)> {
     let mut all = Vec::new();
@@ -2993,11 +2999,11 @@ fn describe_all(sh: &mut Shell, name: &str, no_funcs: bool) -> Vec<(&'static str
     if !no_funcs && sh.funcs.contains_key(name) {
         all.push(("function", name.into()));
     }
-    if special(name).is_some() || regular(name).is_some() {
+    if is_builtin(sh, name) {
         all.push(("builtin", name.into()));
     }
     let mut files = lookup::find_all(sh, name);
-    if special(name).is_none() && regular(name).is_none() && crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
+    if !is_builtin(sh, name) && crate::applets::find(name).is_some() && !lookup::applet_disabled(sh, name) {
         if lookup::overriding(sh, name).is_some() {
             all.push(("file", qcore::display_path(&files.remove(0))));
         }
@@ -3161,6 +3167,10 @@ fn b_builtin(sh: &mut Shell, argv: &[String]) -> R {
     }
     let name = argv[1].as_str();
     if !is_bash_builtin(name) && !matches!(name, "vsenv" | "oneapi" | "batenv" | "cygpath") {
+        sh.error(format!("builtin: {name}: not a shell builtin"));
+        return Ok(1);
+    }
+    if sh.disabled.contains(name) {
         sh.error(format!("builtin: {name}: not a shell builtin"));
         return Ok(1);
     }
@@ -3747,22 +3757,45 @@ fn b_logout(sh: &mut Shell, argv: &[String]) -> R {
 
 /// enable: builtins are always on; asking for one that isn't is an error.
 fn b_enable(sh: &mut Shell, argv: &[String]) -> R {
-    let names: Vec<&String> = argv[1..].iter().filter(|a| !a.starts_with('-')).collect();
-    if names.is_empty() {
-        let mut all: Vec<&str> = BUILTIN_NAMES.to_vec();
-        all.sort();
-        let s: String = all.iter().map(|n| format!("enable {n}\n")).collect();
-        return Ok(out(sh, &s));
+    if let Err(st) = check_opts(sh, argv, "adnpsf:", "enable [-a] [-dnps] [-f filename] [name ...]") {
+        return Ok(st);
+    }
+    let flags = argv[1..].iter().take_while(|a| a.starts_with('-') && a.len() > 1 && *a != "--");
+    let (count, flags) = (flags.clone().count(), flags.fold(String::new(), |s, a| s + a));
+    let has = |c| flags.contains(c);
+    let mut names = &argv[1 + count..];
+    if names.first().is_some_and(|a| a == "--") {
+        names = &names[1..];
     }
     // (To turn one off is all that a restricted shell can do.)
-    if !argv[1..].iter().any(|a| a.starts_with('-') && a.contains('n')) && restricted(sh, "enable") {
+    if !names.is_empty() && !has('n') && restricted(sh, "enable") {
         return Ok(1);
+    }
+    if has('f') || has('d') {
+        sh.error("enable: builtins from a file: not supported on Windows");
+        return Ok(1);
+    }
+    if names.is_empty() || has('p') {
+        let mut all: Vec<&str> = BUILTIN_NAMES.iter().copied().filter(|n| is_bash_builtin(n) && (!has('s') || special(n).is_some())).collect();
+        all.sort_unstable();
+        let mut s = String::new();
+        for n in all {
+            let off = sh.disabled.contains(n);
+            if has('a') || off == has('n') {
+                s.push_str(&format!("enable {}{n}\n", if off { "-n " } else { "" }));
+            }
+        }
+        return Ok(out(sh, &s));
     }
     let mut st = 0;
     for n in names {
         if !is_bash_builtin(n) {
             sh.error(format!("enable: {n}: not a shell builtin"));
             st = 1;
+        } else if has('n') {
+            Arc::make_mut(&mut sh.disabled).insert(n.clone());
+        } else if sh.disabled.contains(n) {
+            Arc::make_mut(&mut sh.disabled).remove(n);
         }
     }
     Ok(st)
