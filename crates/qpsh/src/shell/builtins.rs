@@ -1300,14 +1300,27 @@ pub fn print_var_decl(name: &str, v: &Var, cmd: &str) -> String {
 
 /// Split "NAME=value" / "NAME+=value" / "NAME[k]=value".
 fn split_decl(a: &str) -> (String, Option<(bool, String)>) {
+    let (n, val) = decl_parts(a);
+    (n.to_string(), val.map(|(append, v)| (append, v.to_string())))
+}
+
+/// The same, without a copy of them.
+fn decl_parts(a: &str) -> (&str, Option<(bool, &str)>) {
     // (The key may have a `=` as well.)
-    let key = a.find('[').filter(|b| is_name(&a[..*b])).and_then(|b| Some(b + super::vars::subscript_end(&a[b..])?)).unwrap_or(0);
-    match a[key..].find('=').map(|i| i + key) {
-        Some(i) => {
-            let (n, append) = if a[..i].ends_with('+') { (&a[..i - 1], true) } else { (&a[..i], false) };
-            (n.to_string(), Some((append, a[i + 1..].to_string())))
+    let eq = a.find(['=', '[']);
+    let eq = match eq {
+        Some(b) if a.as_bytes()[b] == b'[' => {
+            let key = Some(b).filter(|b| is_name(&a[..*b])).and_then(|b| Some(b + super::vars::subscript_end(&a[b..])?)).unwrap_or(0);
+            a[key..].find('=').map(|i| i + key)
         }
-        None => (a.to_string(), None),
+        eq => eq,
+    };
+    match eq {
+        Some(i) => match a[..i].strip_suffix('+') {
+            Some(n) => (n, Some((true, &a[i + 1..]))),
+            None => (&a[..i], Some((false, &a[i + 1..]))),
+        },
+        None => (a, None),
     }
 }
 
@@ -1360,12 +1373,12 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
             }
             continue;
         }
-        names.push(a.clone());
+        names.push(a.as_str());
     }
     if funcs {
         let mut st = 0;
         for n in &names {
-            if !sh.funcs.contains_key(n) {
+            if !sh.funcs.contains_key(*n) {
                 sh.error(format!("export: {n}: not a function"));
                 st = 1;
             } else if unexport {
@@ -1376,8 +1389,11 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
         }
         return Ok(st);
     }
-    if let Some(bad) = names.iter().find(|a| !is_name(&split_decl(a).0)) {
-        sh.error(format!("export: `{bad}': not a valid identifier"));
+    if let Some(bad) = names.iter().find(|a| !is_name(decl_parts(a).0)) {
+        // (Of `x[0]=1` bash names the element.)
+        let n = decl_parts(bad).0;
+        let shown = if n.split_once('[').is_some_and(|(b, _)| is_name(b)) { n } else { bad };
+        sh.error(format!("export: `{shown}': not a valid identifier"));
         return Ok(1);
     }
     if names.is_empty() {
@@ -1393,29 +1409,29 @@ fn b_export(sh: &mut Shell, argv: &[String]) -> R {
     }
     let mut st = 0;
     for a in names {
-        let (n, val) = split_decl(&a);
-        trace_assignment(sh, &a);
+        let (n, val) = decl_parts(a);
+        trace_assignment(sh, a);
         if arrays.is_some() && val.is_some() && !unexport {
-            if let Err(e) = declare_array(sh, "export", arrays == Some(true), &a) {
+            if let Err(e) = declare_array(sh, "export", arrays == Some(true), a) {
                 sh.error(e);
                 st = 1;
             }
             continue;
         }
-        if let Err(e) = assign_decl(sh, &n, val) {
+        if let Err(e) = assign_decl(sh, n, val.map(|(append, v)| (append, v.to_string()))) {
             sh.error(if e.ends_with(": readonly variable") { e } else { format!("export: {e}") });
             st = 1;
             continue;
         }
-        let base = n.split('[').next().unwrap_or(&n).to_string();
+        let base = n.split('[').next().unwrap_or(n);
         if unexport {
             let vars = Arc::make_mut(&mut sh.vars);
-            if let Some(v) = vars.get_mut(&base) {
+            if let Some(v) = vars.get_mut(base) {
                 v.exported = false;
             }
             sh.env_gen = sh.env_gen.wrapping_add(1_000_000_007);
         } else {
-            sh.export(&base);
+            sh.export(base);
         }
     }
     Ok(st)

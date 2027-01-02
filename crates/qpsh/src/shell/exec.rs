@@ -750,7 +750,11 @@ pub fn global() -> &'static Global {
             pid: sys::pid(),
             ppid: 0,
             host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| qutils::win::computer_name(1)),
-            user: std::env::var("USERNAME").unwrap_or_else(|_| qutils::win::user_name().into()),
+            user: std::env::var("USERNAME").unwrap_or_else(|_| {
+                // (Windows' own answer needs another DLL.)
+                let home = std::env::var("USERPROFILE").unwrap_or_default();
+                home.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).map_or_else(|| qutils::win::user_name().into(), str::to_string)
+            }),
         }
     })
 }
@@ -1602,6 +1606,14 @@ impl Shell {
 
     pub fn set(&mut self, name: &str, value: impl Into<String>) -> Result<(), String> {
         let mut value = value.into();
+        // A plain variable that is there already, the usual case: found once, and done. (The
+        // names that mean something to the shell are in capitals.)
+        if !self.namerefs && !self.opts.allexport && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            if let Some(Var { value: Some(Value::Str(s)), exported: false, readonly: false, integer: false, case: None, .. }) = Arc::make_mut(&mut self.vars).get_mut(name) {
+                *s = value;
+                return Ok(());
+            }
+        }
         // Assigning OPTIND restarts getopts (bash).
         if name == "OPTIND" {
             self.getopts_sub = 0;
@@ -1771,8 +1783,12 @@ impl Shell {
             return;
         }
         let vars = Arc::make_mut(&mut self.vars);
-        let v = vars.entry(name.to_string()).or_insert(Var { exported: true, ..Var::none() });
-        v.exported = true;
+        match vars.get_mut(name) {
+            Some(v) => v.exported = true,
+            None => {
+                vars.insert(name.to_string(), Var { exported: true, ..Var::none() });
+            }
+        }
         self.env_gen = next_gen();
     }
 
