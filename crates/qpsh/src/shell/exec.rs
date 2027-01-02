@@ -301,13 +301,10 @@ pub fn decode_script(b: Vec<u8>) -> String {
         String::from_utf16_lossy(&units)
     };
     match b.as_slice() {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => qcore::bytes::text(rest.to_vec()),
         [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
-        _ => match String::from_utf8(b) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        },
+        _ => qcore::bytes::text(b),
     }
 }
 
@@ -2122,7 +2119,7 @@ impl Shell {
     }
 
     pub fn error(&self, msg: impl std::fmt::Display) {
-        let _ = writeln!(self.stderr(), "{}: {msg}", self.error_prefix());
+        let _ = self.stderr().write_all(&qcore::bytes::into_raw(format!("{}: {msg}\n", self.error_prefix())));
     }
 
     /// A message that bash gives without the line.
@@ -2288,8 +2285,8 @@ impl Shell {
         let line = format!("{first}{ps4}{text}\n");
         let to = self.get("BASH_XTRACEFD").and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.fds.get(n).cloned());
         let _ = match to {
-            Some(fd) => FdWriter::new(Some(&fd)).write_all(line.as_bytes()),
-            None => self.stderr().write_all(line.as_bytes()),
+            Some(fd) => FdWriter::new(Some(&fd)).write_all(&qcore::bytes::raw(&line)),
+            None => self.stderr().write_all(&qcore::bytes::raw(&line)),
         };
     }
 
@@ -2944,7 +2941,7 @@ impl Shell {
                 let _ = write!(e, "{ps3}");
             }
             let line = match read_record(self.fds.get(0), b'\n') {
-                Ok(Some(l)) => String::from_utf8_lossy(&l).trim().to_string(),
+                Ok(Some(l)) => qcore::bytes::text(l).trim().to_string(),
                 _ => {
                     let _ = writeln!(self.stdout());
                     return Ok(1);
@@ -3141,12 +3138,12 @@ impl Shell {
                     Some(w) => self.expand_word_str(w).map_err(|c| self.redir_err(c))?,
                     None => String::new(),
                 };
-                self.fds.set(fd, Some(Fd::data(body.into_bytes())));
+                self.fds.set(fd, Some(Fd::data(qcore::bytes::into_raw(body))));
             }
             RedirOp::HereStr => {
                 let mut s = self.expand_word_str(&r.target).map_err(|c| self.redir_err(c))?;
                 s.push('\n');
-                self.fds.set(fd, Some(Fd::data(s.into_bytes())));
+                self.fds.set(fd, Some(Fd::data(qcore::bytes::into_raw(s))));
             }
             RedirOp::DupIn | RedirOp::DupOut => {
                 let fields = self.expand_redir_target(&r.target).map_err(|c| self.redir_err(c))?;
@@ -5089,7 +5086,7 @@ impl Shell {
             let p = qcore::resolve(&self.cwd, &t);
             return match std::fs::read(&p) {
                 Ok(b) => {
-                    let mut s = String::from_utf8_lossy(&b).into_owned();
+                    let mut s = qcore::bytes::text(b);
                     while s.ends_with('\n') {
                         s.pop();
                         if s.ends_with('\r') {
@@ -5148,10 +5145,7 @@ impl Shell {
             out.retain(|&b| b != 0);
             self.error("warning: command substitution: ignored null byte in input");
         }
-        Ok(match String::from_utf8(out) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        })
+        Ok(qcore::bytes::text(out))
     }
 }
 

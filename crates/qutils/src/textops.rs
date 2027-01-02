@@ -1493,7 +1493,7 @@ fn tr_char(s: &[u8], i: &mut usize) -> u32 {
 }
 
 fn tr_parse(s: &str) -> Result<Vec<TrEl>, String> {
-    let b = s.as_bytes();
+    let b = &*qcore::bytes::raw(s);
     let mut v = Vec::new();
     let mut i = 0;
     while i < b.len() {

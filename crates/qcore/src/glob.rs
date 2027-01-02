@@ -201,6 +201,7 @@ fn named_char(name: &str) -> Option<char> {
 
 fn class_match(name: &str, c: char) -> bool {
     match name {
+        _ if crate::bytes::byte_of(c).is_some() => false,
         "alpha" => c.is_alphabetic(),
         "digit" => c.is_ascii_digit(),
         "alnum" => c.is_alphanumeric(),

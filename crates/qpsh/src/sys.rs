@@ -1434,7 +1434,9 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
     si.lpAttributeList = attrs;
 
     let app_w = wide(req.app.as_os_str());
-    let mut cmd_w: Vec<u16> = req.cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cmd_w: Vec<u16> = Vec::with_capacity(req.cmdline.len() + 1);
+    for_programs(&req.cmdline, &mut cmd_w);
+    cmd_w.push(0);
     let cwd_s = req.cwd.to_string_lossy().replace('/', "\\");
     let cwd_w = child_cwd(&cwd_s)?;
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
@@ -1467,6 +1469,19 @@ pub fn spawn(req: &SpawnReq) -> io::Result<Child> {
 }
 
 /// Build a UTF-16 environment block from (key, value) pairs.
+/// Text for another program: a byte that is no UTF-8 as the ANSI code page's character.
+fn for_programs(s: &str, out: &mut Vec<u16>) {
+    if !qcore::bytes::has(s) {
+        return out.extend(s.encode_utf16());
+    }
+    for c in s.chars() {
+        match qcore::bytes::byte_of(c) {
+            Some(b) => out.extend(ansi_to_wide(&[b])),
+            None => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+        }
+    }
+}
+
 pub fn env_block(vars: &[(String, String)]) -> Vec<u16> {
     let mut sorted: Vec<&(String, String)> = vars.iter().collect();
     sorted.sort_by(|a, b| {
@@ -1479,9 +1494,9 @@ pub fn env_block(vars: &[(String, String)]) -> Vec<u16> {
         if k.is_empty() {
             continue;
         }
-        out.extend(k.encode_utf16());
+        for_programs(k, &mut out);
         out.push('=' as u16);
-        out.extend(v.encode_utf16());
+        for_programs(v, &mut out);
         out.push(0);
     }
     if out.is_empty() {

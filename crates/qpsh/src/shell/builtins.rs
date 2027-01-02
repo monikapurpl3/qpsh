@@ -135,7 +135,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
 
 fn out(sh: &Shell, s: &str) -> i32 {
     let mut w = sh.stdout();
-    match w.write_all(s.as_bytes()) {
+    match w.write_all(&qcore::bytes::raw(s)) {
         Ok(_) => 0,
         Err(e) => {
             if !qcore::is_broken_pipe(&e) {
@@ -190,12 +190,12 @@ fn b_echo(sh: &mut Shell, argv: &[String]) -> R {
             buf.push(b' ');
         }
         if esc {
-            if echo_escapes(a, &mut buf) {
+            if echo_escapes(&qcore::bytes::raw(a), &mut buf) {
                 stop = true;
                 break;
             }
         } else {
-            buf.extend_from_slice(a.as_bytes());
+            buf.extend_from_slice(&qcore::bytes::raw(a));
         }
     }
     if newline && !stop {
@@ -214,8 +214,7 @@ fn b_echo(sh: &mut Shell, argv: &[String]) -> R {
 }
 
 /// Returns true if `\c` was seen (stop output).
-fn echo_escapes(s: &str, out: &mut Vec<u8>) -> bool {
-    let b = s.as_bytes();
+fn echo_escapes(b: &[u8], out: &mut Vec<u8>) -> bool {
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'\\' || i + 1 >= b.len() {
@@ -409,7 +408,7 @@ fn b_printf(sh: &mut Shell, argv: &[String]) -> R {
         let st = builtin_applet(sh, "printf", &args);
         sh.fds.set(1, saved);
         let st = printf_counts(sh, st);
-        let v = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        let v = qcore::bytes::text(std::mem::take(&mut *buf.lock().unwrap()));
         if let Err(e) = sh.set_target(&var, v) {
             sh.error(from_builtin("printf", e));
             return Ok(1);
@@ -881,7 +880,7 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
                 's' => silent = true,
                 'e' => {}
                 'p' => prompt = val(),
-                'd' => delim = val().and_then(|s| s.bytes().next()).unwrap_or(0),
+                'd' => delim = val().and_then(|s| qcore::bytes::raw(&s).first().copied()).unwrap_or(0),
                 'n' => {
                     let v = val().unwrap_or_default();
                     let Ok(n) = v.parse() else {
@@ -1045,15 +1044,16 @@ fn b_read(sh: &mut Shell, argv: &[String]) -> R {
     // Characters with the escaped flag of their first byte.
     let mut chars: Vec<(char, bool)> = Vec::with_capacity(bytes.len());
     {
-        let text = String::from_utf8_lossy(&bytes);
-        if text.len() == bytes.len() {
-            let mut at = 0;
-            for c in text.chars() {
+        let mut at = 0;
+        for part in bytes.utf8_chunks() {
+            for c in part.valid().chars() {
                 chars.push((c, esc[at]));
                 at += c.len_utf8();
             }
-        } else {
-            chars = text.chars().map(|c| (c, false)).collect();
+            for &b in part.invalid() {
+                chars.push((qcore::bytes::of_byte(b), esc[at]));
+                at += 1;
+            }
         }
     }
     let s: String = chars.iter().map(|(c, _)| *c).collect();
@@ -1134,7 +1134,7 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
                 argv.get(i).cloned().unwrap_or_default()
             };
             match c {
-                'd' => delim = val.bytes().next().unwrap_or(0),
+                'd' => delim = qcore::bytes::raw(&val).first().copied().unwrap_or(0),
                 'n' => count = val.parse().unwrap_or(0),
                 'O' => origin = val.parse().unwrap_or(0),
                 's' => skip = val.parse().unwrap_or(0),
@@ -1180,10 +1180,10 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
         if delim == b'\n' && r.last() == Some(&b'\r') {
             r.pop();
         }
-        let mut s = String::from_utf8_lossy(&r).into_owned();
         if !trim && ended && delim != 0 {
-            s.push(delim as char);
+            r.push(delim);
         }
+        let s = qcore::bytes::text(r);
         if let Some(c) = callback.as_ref().filter(|_| (items.len() + 1) % quantum == 0) {
             // It sees the array as it is so far.
             if let Err(e) = sh.set_array(&name, items.clone()) {
@@ -1213,7 +1213,7 @@ fn b_mapfile(sh: &mut Shell, argv: &[String]) -> R {
 // ------------------------------------------------------------ variables
 
 fn has_control(s: &str) -> bool {
-    s.chars().any(|c| c.is_control())
+    s.chars().any(|c| c.is_control() || qcore::bytes::byte_of(c).is_some())
 }
 
 /// $'...' with C escapes (bash's form for strings with control chars).
@@ -1231,7 +1231,7 @@ pub fn ansi_c_quote(s: &str) -> String {
             '\x0b' => o.push_str("\\v"),
             '\\' => o.push_str("\\\\"),
             '\'' => o.push_str("\\'"),
-            c if c.is_control() => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
+            c if c.is_control() || qcore::bytes::byte_of(c).is_some() => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
             c => o.push(c),
         }
     }

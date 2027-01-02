@@ -1139,7 +1139,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
                     fixed = false;
                 }
                 "regexp" => {
-                    split_patterns(v.as_bytes(), &mut pats);
+                    split_patterns(&qcore::bytes::raw(&v), &mut pats);
                     have_pats = true;
                 }
                 "file" => match crate::common::read_operand(ctx, &v) {
@@ -1305,7 +1305,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
                         fixed = false;
                     }
                     b'e' => {
-                        split_patterns(val.as_bytes(), &mut pats);
+                        split_patterns(&qcore::bytes::raw(&val), &mut pats);
                         have_pats = true;
                     }
                     b'f' => match crate::common::read_operand(ctx, &val) {
@@ -1396,7 +1396,7 @@ pub fn grep_main(args: &[String], ctx: &mut Ctx) -> i32 {
             return 2;
         }
         let p = operands.remove(0);
-        split_patterns(p.as_bytes(), &mut pats);
+        split_patterns(&qcore::bytes::raw(&p), &mut pats);
     }
     // Offsets are those of the file, and a pattern with a CR is to find it.
     o.text &= !o.byte_offset && !pats.iter().any(|p| p.contains(&b'\r') || perl && qcore::crlf::asks_for_cr(p)) && !qcore::crlf::keep_cr(|k| ctx.var(k).map(|v| v.to_string()));

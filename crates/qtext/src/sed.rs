@@ -1889,7 +1889,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
             match name {
                 "quiet" | "silent" => quiet = true,
                 "expression" => {
-                    add_script(&mut script, val.unwrap_or_default().as_bytes());
+                    add_script(&mut script, &qcore::bytes::into_raw(val.unwrap_or_default()));
                     have_script = true;
                 }
                 "file" => {
@@ -1962,7 +1962,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
                         };
                         match c {
                             b'e' => {
-                                add_script(&mut script, v.as_bytes());
+                                add_script(&mut script, &qcore::bytes::raw(&v));
                                 have_script = true;
                             }
                             b'f' => match crate::common::read_operand(ctx, &v) {
@@ -1993,7 +1993,7 @@ pub fn sed_main(args: &[String], ctx: &mut Ctx) -> i32 {
             return usage(ctx, "no script specified");
         }
         let s = files.remove(0);
-        script = s.into_bytes();
+        script = qcore::bytes::into_raw(s);
     }
     let prog = match compile(&script, ext, delim) {
         Ok(p) => p,

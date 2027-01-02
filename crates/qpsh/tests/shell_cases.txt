@@ -5792,3 +5792,68 @@ ok j
 no k
 ok l
 [exit 0]
+
+=== bytes-that-are-no-text
+--- script
+h() { od -An -tx1 | tr -d '\n'; echo; }
+x=$(printf 'a\xffb'); printf %s "$x" | h; echo "${#x}"; echo "$x" | h
+y=$'\xff\xe4'; printf %s "$y" | h; printf '%s\n' "${y}c" | h; cat <<<"$y" | h
+cat <<E2 | h
+$y.
+E2
+printf 'caf\xe9.\nna\xefve\n' > l1.txt; while read -r l; do printf '%s|' "$l"; done < l1.txt | h
+mapfile -t a < l1.txt; printf '%s,' "${a[@]}" | h; echo "${#a[@]} ${#a[0]}"
+for w in $(cat l1.txt); do printf '%s.' "$w"; done | h
+z=${x/$'\xff'/-}; echo "$z"; [[ $x == *$'\xff'* ]] && echo has; case $x in a?b) echo one;; esac
+printf -v q '\xe9x'; printf %s "$q" | h; echo "${q%x}" | h
+declare -p q; printf '%q\n' "$q"; set | grep -a '^q=' | h
+IFS= read -r -d $'\xff' r < <(printf 'ab\xffcd'); echo "$r"
+s=$'a\xffb\xffc'; mapfile -t -d $'\xff' m <<<"$s"; echo "${#m[@]} ${m[1]}"
+echo "$x" > out.bin; h < out.bin; export x; env | grep -a '^x=' | h; f() { echo "$1" | h; }; f "$x"
+echo "$x" | sed 's/b/c/' | h; grep -c "$(printf '\xe9')" l1.txt; printf '%s' "$x" | tr 'a' 'z' | h
+echo -e 'q\xffz\0377' | h; echo $'\xc3\xbf' | h; printf '%b' 'a\xffb' | h; t=$'\xc3'; t+=$'\xa9'; printf %s "$t" | h; echo "${#t}"
+case $'\xe9' in [[:print:]]) echo p;; *) echo np;; esac; printf '%d\n' "'$y"; v=$(cat l1.txt); printf %s "$v" | h; eval "w='$x'"; printf %s "$w" | h
+rm l1.txt out.bin
+x=$'\xe2\x9c\x93'; echo "$x" | h; case $x in $'\xe2\x9c\x93') echo same;; esac
+printf 'a\xe9b\n' | sed $'s/\xe9/X/;s/b/\xe8/' | h
+--- expect
+ 61 ff 62
+3
+ 61 ff 62 0a
+ ff e4
+ ff e4 63 0a
+ ff e4 0a
+ ff e4 2e 0a
+ 63 61 66 e9 2e 7c 6e 61 ef 76 65 7c
+ 63 61 66 e9 2e 2c 6e 61 ef 76 65 2c
+2 5
+ 63 61 66 e9 2e 2e 6e 61 ef 76 65 2e
+a-b
+has
+one
+ e9 78
+ e9 0a
+declare -- q=$'\351x'
+$'\351x'
+ 71 3d 24 27 5c 33 35 31 78 27 0a
+ab
+3 b
+ 61 ff 62 0a
+ 78 3d 61 ff 62 0a
+ 61 ff 62 0a
+ 61 ff 63 0a
+1
+ 7a ff 62
+ 71 ff 7a ff 0a
+ c3 bf 0a
+ 61 ff 62
+ c3 a9
+1
+np
+255
+ 63 61 66 e9 2e 0a 6e 61 ef 76 65
+ 61 ff 62
+ e2 9c 93 0a
+same
+ 61 58 e8 0a
+[exit 0]

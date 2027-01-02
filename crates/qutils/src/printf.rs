@@ -1,6 +1,7 @@
 //! `printf` (GNU/bash compatible) and `echo` (bash semantics).
 
 use crate::common::{self, Ctx};
+use qcore::bytes;
 
 pub const APPLETS: &[(&str, crate::common::Applet)] = &[("printf", printf), ("echo", echo)];
 
@@ -151,14 +152,14 @@ pub fn echo(args: &[String], ctx: &mut Ctx) -> i32 {
             out.push(b' ');
         }
         if esc {
-            let (v, stop) = expand(a.as_bytes(), EscMode::Echo);
+            let (v, stop) = expand(&bytes::raw(a), EscMode::Echo);
             out.extend_from_slice(&v);
             if stop {
                 stopped = true;
                 break;
             }
         } else {
-            out.extend_from_slice(a.as_bytes());
+            out.extend_from_slice(&bytes::raw(a));
         }
     }
     if nl && !stopped {
@@ -291,7 +292,7 @@ struct Spec {
 /// strtoimax-like parse with GNU diagnostics.
 fn parse_int(s: &str, errs: &mut Vec<Fault>) -> i128 {
     if s.starts_with(['\'', '"']) {
-        return s[1..].chars().next().map(|c| c as i128).unwrap_or(0);
+        return s[1..].chars().next().map_or(0, |c| bytes::byte_of(c).map_or(c as i128, i128::from));
     }
     let t = s.trim_start();
     let b = t.as_bytes();
@@ -489,7 +490,7 @@ pub fn shell_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".into();
     }
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(|c| c.is_control() || bytes::byte_of(c).is_some()) {
         let mut o = String::from("$'");
         for c in s.chars() {
             match c {
@@ -503,7 +504,7 @@ pub fn shell_quote(s: &str) -> String {
                 '\x0b' => o.push_str("\\v"),
                 '\\' => o.push_str("\\\\"),
                 '\'' => o.push_str("\\'"),
-                c if c.is_control() => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
+                c if c.is_control() || bytes::byte_of(c).is_some() => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
                 c => o.push(c),
             }
         }
@@ -713,7 +714,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
         i += 1;
         match conv {
             b's' => {
-                let s = a.next().unwrap_or("").as_bytes();
+                let s = &*bytes::raw(a.next().unwrap_or(""));
                 let s = match sp.prec {
                     Some(p) if p < s.len() => &s[..p],
                     _ => s,
@@ -726,7 +727,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
                 }
             }
             b'b' => {
-                let arg = a.next().unwrap_or("").as_bytes();
+                let arg = &*bytes::raw(a.next().unwrap_or(""));
                 let (v, stop) = expand(arg, EscMode::B);
                 let missing = bare_hex(arg);
                 if a.bash {
@@ -750,7 +751,7 @@ fn format_once(fmt: &[u8], a: &mut Args, out: &mut Vec<u8>) -> bool {
             b'c' => {
                 // Nothing is a NUL byte, as in C.
                 let ch = a.next().unwrap_or("").chars().next().unwrap_or('\0').to_string();
-                pad(&sp, ch.as_bytes(), out);
+                pad(&sp, &bytes::raw(&ch), out);
             }
             b'd' | b'i' => {
                 let v = a.int_in(i128::from(i64::MIN), i128::from(i64::MAX));
@@ -857,7 +858,7 @@ pub(crate) fn format_one(fmt: &str, arg: &str) -> String {
     let v = [arg.to_string()];
     let mut a = Args { v: &v, idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: &[], bash: true, counts: Vec::new() };
     let mut out = Vec::new();
-    format_once(fmt.as_bytes(), &mut a, &mut out);
+    format_once(&bytes::raw(fmt), &mut a, &mut out);
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -887,9 +888,10 @@ pub fn printf(args: &[String], ctx: &mut Ctx) -> i32 {
     };
     let mut a = Args { v: &args[i + 1..], idx: 0, errs: Vec::new(), marks: Vec::new(), at: 0, env: ctx.env, bash: ctx.host.builtin_of().is_some(), counts: Vec::new() };
     let mut out = Vec::new();
+    let format = bytes::raw(fmt);
     loop {
         let before = a.idx;
-        let stop = format_once(fmt.as_bytes(), &mut a, &mut out);
+        let stop = format_once(&format, &mut a, &mut out);
         if stop || a.idx >= a.v.len() || a.idx == before {
             break;
         }

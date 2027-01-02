@@ -34,7 +34,7 @@ pub const APPLETS: &[(&str, crate::common::Applet)] = &[
 ];
 
 fn emit(ctx: &mut Ctx, prog: &str, s: &str, status: i32) -> i32 {
-    match ctx.stdout.write_all(s.as_bytes()).and_then(|_| ctx.stdout.flush()) {
+    match ctx.stdout.write_all(&qcore::bytes::raw(s)).and_then(|_| ctx.stdout.flush()) {
         Ok(()) => status,
         Err(e) => common::write_failed(ctx.stderr, prog, &e),
     }

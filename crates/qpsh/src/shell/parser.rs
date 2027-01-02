@@ -2070,6 +2070,7 @@ impl Parser {
                                         self.bump();
                                     }
                                 }
+                                Some(_) if v & 0x80 != 0 => s.push(qcore::bytes::of_byte(v as u8)),
                                 Some(ch) => s.push(ch),
                             }
                         }
@@ -2082,6 +2083,8 @@ impl Parser {
                             }
                             if k == 0 {
                                 s.push_str("\\x");
+                            } else if v >= 0x80 {
+                                s.push(qcore::bytes::of_byte(v as u8));
                             } else if let Some(ch) = char::from_u32(v) {
                                 s.push(ch);
                             }
@@ -2121,9 +2124,8 @@ impl Parser {
                                 v = v * 8 + self.bump().unwrap().to_digit(8).unwrap();
                                 k += 1;
                             }
-                            if let Some(ch) = char::from_u32(v) {
-                                s.push(ch);
-                            }
+                            let b = (v & 0xff) as u8;
+                            s.push(if b >= 0x80 { qcore::bytes::of_byte(b) } else { b as char });
                         }
                         other => {
                             s.push('\\');
@@ -2138,7 +2140,8 @@ impl Parser {
         if let Some(i) = s.find('\0') {
             s.truncate(i);
         }
-        Ok(s)
+        // ($'\xc3\xa9' is an é.)
+        Ok(qcore::bytes::joined(s))
     }
 
     fn read_backtick(&mut self, in_dq: bool) -> PResult<Node> {

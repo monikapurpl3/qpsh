@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub mod alloc;
+pub mod bytes;
 pub mod clipboard;
 pub mod crlf;
 pub mod deflate;

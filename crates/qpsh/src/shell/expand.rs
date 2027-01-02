@@ -891,7 +891,7 @@ impl Shell {
                         self.error(format!("{}: unbound variable", shown_name(pe)));
                         return Err(self.unbound_err());
                     }
-                    vals.first().map(|s| s.chars().count()).unwrap_or(0)
+                    vals.first().map_or(0, |s| char_count(s))
                 };
                 let t = n.to_string();
                 // Unquoted, the length splits like any expansion (IFS=5).
@@ -1598,6 +1598,11 @@ impl Shell {
 /// How a message calls a parameter: `x`, `$1`.
 fn shown_name(pe: &ParamExp) -> String {
     if pe.braces || super::parser::is_name(&pe.name) { pe.name.clone() } else { format!("${}", pe.name) }
+}
+
+/// `${#x}`. (Two bytes that came one by one may be one character by now.)
+fn char_count(s: &str) -> usize {
+    if qcore::bytes::has(s) { qcore::bytes::joined(s.to_string()).chars().count() } else { s.chars().count() }
 }
 
 fn is_at_expansion(pe: &ParamExp) -> bool {
