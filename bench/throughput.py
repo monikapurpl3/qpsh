@@ -2,14 +2,17 @@
 """How fast the tools get through big files, in qpsh and in MSYS2.
 
   python -I bench/throughput.py --qpsh .../qpsh.exe --msys C:/msys64 --work DIR
-         [--only 'NAME;NAME'] [--reps 2] [--out FILE.json]
+         [--only 'NAME;NAME'] [--reps 5] [--out FILE.json]
 
 Inputs are 2 GiB of text like a log (512 MiB for the slow tools), made in DIR
 on the first run and read into the file cache before each command, so that
 neither the disk nor starting a program counts. DIR needs 9 GB; delete it
 afterwards. The time is taken inside the shell. Both must give the same
-output; "DIFFERS" says where they don't. All of it takes about ten minutes:
-MSYS2's `cut` and `uniq -c` alone need a minute each.
+output; "DIFFERS" says where they don't. Shown are the slowest and the fastest of
+five runs (three where one takes more than ten seconds), and how many times faster
+qpsh is, from its slowest run against MSYS2's fastest to the other way round.
+All of it takes about half an hour. Use a current MSYS2: its tools of a few
+years ago are slower, grep by half.
 
 Put qpsh.exe in an ordinary folder, not in Temp, and use one that no virus
 scanner exclusion covers for only one of the two.
@@ -98,13 +101,19 @@ def text(path, size):
             size -= len(b)
 
 
+def span(a, b):
+    """2.9-3.4, or one number where both are the same."""
+    a, b = (f'{x:.2g}' if x < 10 else f'{x:.0f}' for x in (a, b))
+    return a if a == b else f'{a}-{b}'
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--qpsh', required=True)
     p.add_argument('--msys', required=True)
     p.add_argument('--work', required=True)
     p.add_argument('--only', help='names separated by semicolons')
-    p.add_argument('--reps', type=int, default=2)
+    p.add_argument('--reps', type=int, default=5)
     p.add_argument('--out')
     a = p.parse_args()
     cores.keep()
@@ -133,7 +142,7 @@ def main():
 
     outputs = [at('out'), at('x/big.txt')]
     results = {}
-    print(f'{"":18} {"input":>8} {"MSYS2":>17} {"qpsh":>19}')
+    print(f'{"":18} {"input":>8} {"MSYS2, MB/s":>15} {"qpsh, MB/s":>15}   qpsh is')
     for name, cmd, size in todo:
         block = bytearray(8 << 20)
         for f in ['big.txt', 'mid.txt', *MADE]:
@@ -141,10 +150,10 @@ def main():
                 with open(at(f), 'rb', buffering=0) as h:
                     while h.readinto(block):
                         pass
-        best, said = {}, {}
+        runs, said = {'msys': [], 'qpsh': []}, {}
         for rep in range(a.reps):
-            if best.get('msys', 0) > 10:
-                break  # long enough to count once
+            if rep > 2 and max(runs['msys']) > 10:
+                break  # long enough for three to do
             for s in ('msys', 'qpsh') if rep % 2 == 0 else ('qpsh', 'msys'):
                 for f in outputs:
                     if os.path.exists(f):
@@ -153,7 +162,7 @@ def main():
                 r = subprocess.run(shells[s][0] + [script], env=shells[s][1], cwd=work, stdin=subprocess.DEVNULL, capture_output=True)
                 shown, _, last = r.stdout.decode('utf-8', 'replace').rpartition('T ')
                 status, us = last.split()
-                best[s] = min(best.get(s, 1e18), int(us) / 1e6)
+                runs[s].append(int(us) / 1e6)
                 sizes = []
                 for f in outputs:  # on the disk before the next one starts
                     if os.path.exists(f):
@@ -164,10 +173,11 @@ def main():
                 # MSYS2's checksums say '*' for binary, which is the same there.
                 said[s] = (shown.strip().replace(' *', '  '), status, sizes)
         same = said['msys'] == said['qpsh']
-        results[name] = dict(cmd=cmd, size=size, same=same, **best)
-        rate = {s: size / t / 1e9 for s, t in best.items()}
-        print(f'{name:18} {size >> 20:4} MiB {best["msys"]:7.2f} s {rate["msys"]:5.2f} GB/s {best["qpsh"]:7.2f} s {rate["qpsh"]:5.2f} GB/s '
-              f'{best["msys"] / best["qpsh"]:6.2f}x{"" if same else "  DIFFERS: " + str(said)[:300]}', flush=True)
+        results[name] = dict(cmd=cmd, size=size, same=same, runs=runs)
+        low, high = ({s: size / f(t) / 1e6 for s, t in runs.items()} for f in (max, min))
+        # From qpsh's slowest run and MSYS2's fastest to the other way round.
+        print(f'{name:18} {size >> 20:4} MiB {span(low["msys"], high["msys"]):>15} {span(low["qpsh"], high["qpsh"]):>15}   '
+              f'{span(low["qpsh"] / high["msys"], high["qpsh"] / low["msys"])}x{"" if same else "  DIFFERS: " + str(said)[:300]}', flush=True)
         if a.out:
             with open(a.out, 'w') as h:
                 json.dump(results, h, indent=1)

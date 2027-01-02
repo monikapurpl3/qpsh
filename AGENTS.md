@@ -76,8 +76,9 @@ cargo test -p qpsh --test organic         # pkg-config vs pkgconf, prefix activa
   command and shell operation on the same inputs in both and flags what
   is `SLOWER` or gives different output. Run it after changing a tool.
 * `python -I bench/throughput.py --help` does the same for files of 2 GiB, where
-  only the tool's own speed counts. Small calls mostly measure MSYS2's process
-  start: don't quote them as a tool's speed.
+  only the tool's own speed counts. Small calls (`bench/small.py`) mostly measure MSYS2's
+  process start: don't quote them as a tool's speed. Both give ranges, from the slowest run
+  to the fastest: publish those, not the best run, and compare with a current MSYS2.
 * The benchmarks keep to the processor's fast cores (`bench/cores.py`): on the slow ones, where
   Windows puts background work now and then, everything takes twice as long. For your own
   measurements: `python -I bench/cores.py COMMAND ...`.
