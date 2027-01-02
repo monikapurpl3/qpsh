@@ -491,6 +491,12 @@ impl Make {
         }
     }
 
+    /// Whether the makefile has `name` as a prerequisite, be it of .PHONY.
+    fn is_named(&self, name: &str) -> bool {
+        let k = Make::key(name);
+        [&self.prereqs, &self.phony, &self.precious, &self.intermediate, &self.secondary, &self.kept].iter().any(|s| s.contains(&k))
+    }
+
     /// The implicit rule for `name`. Without one whose files match exactly,
     /// one whose files differ in case will do (makefiles written for Windows).
     /// `scope` has the variables of the target.
@@ -563,7 +569,13 @@ impl Make {
             };
             (r.deps.iter().map(f).collect(), r.order_only.iter().map(f).collect())
         };
-        for (extra, pass) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        // (The third pass is GNU's last resort: a prerequisite that the makefile names
+        // somewhere counts as one that is there or can be made. Linux' `%config` needs it.)
+        let mut named = false;
+        for (extra, pass) in [(false, 0), (false, 1), (true, 0), (true, 1), (false, 2), (true, 2)] {
+            if pass == 2 && !named {
+                break;
+            }
             for (_, ri, stem, pre) in &cands {
                 let r = &rules[*ri];
                 if r.extra != extra {
@@ -576,6 +588,12 @@ impl Make {
                 let ok = deps.iter().chain(&oo).all(|d| {
                     if self.ought_to_exist(d, any_case, other_case) {
                         return true;
+                    }
+                    if self.is_named(d) {
+                        named = true;
+                        if pass == 2 {
+                            return true;
+                        }
                     }
                     if pass == 0 || r.terminal {
                         return false;
@@ -1193,6 +1211,10 @@ impl Make {
         let mut map: Vec<(String, String)> = Vec::with_capacity(self.env.len() + 8);
         let mut idx: HashMap<String, usize> = HashMap::new();
         for (k, v) in &self.env {
+            // (`undefine` takes it from commands as well.)
+            if !self.vars.contains_key(k) && valid_env_name(k) {
+                continue;
+            }
             let ku = k.to_ascii_uppercase();
             match idx.get(&ku) {
                 Some(&i) => map[i] = (k.clone(), v.clone()),
@@ -1223,6 +1245,10 @@ impl Make {
                 None => self.export_all || matches!(origin, Origin::Environment | Origin::EnvOverride | Origin::CommandLine),
             };
             if export {
+                // (What the environment has goes on as it is, `$` and all: it is in the map.)
+                if matches!(origin, Origin::Environment | Origin::EnvOverride) {
+                    continue;
+                }
                 let v = self.var(k);
                 set(&mut map, &mut idx, k, v);
             } else if exp == Some(false) {
@@ -1328,6 +1354,7 @@ impl Make {
                     }
                 }
             }
+            self.prereqs.clone_from(&s);
             for d in self.pattern_rules.iter().flat_map(|r| r.deps.iter().chain(&r.order_only)) {
                 if find_percent(d).is_none() {
                     s.insert(Make::key(d));

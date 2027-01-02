@@ -12,6 +12,7 @@ static ALLOC: qcore::alloc::Small = qcore::alloc::Small;
 mod applets;
 mod autoconf;
 mod cpu;
+mod depfile;
 mod dlls;
 mod doas;
 mod envimport;

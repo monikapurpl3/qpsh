@@ -328,6 +328,13 @@ impl Make {
             return;
         }
         if self.expanding.iter().any(|e| e == name) {
+            // An exported variable that needs a $(shell), which would need the variable: it
+            // gets the value that make was started with, if any. (As in GNU make.)
+            if self.for_shell > 0 {
+                let v = self.env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+                out.push_str(v.unwrap_or_default());
+                return;
+            }
             if self.fatal.is_none() {
                 // GNU names the variable's definition.
                 let at = self.vars.get(name).and_then(|d| d.at.clone()).map(|(f, l)| format!("{f}:{l}")).unwrap_or_else(|| self.here());
@@ -376,6 +383,11 @@ impl Make {
                 if from.is_empty() {
                     out.push_str(&text);
                     out.push_str(&to);
+                } else if from == ":" && to == " " {
+                    // A list taken apart: `C:/a:D:/b` has two parts, like with IFS=: in the shell.
+                    // (Linux' Makefile asks like that whether its folder has a colon.)
+                    let b = text.as_bytes();
+                    out.extend(text.char_indices().map(|(i, c)| if c == ':' && !crate::parse::is_drive_colon(b, i) { ' ' } else { c }));
                 } else {
                     out.push_str(&text.replace(&from, &to));
                 }
@@ -793,7 +805,9 @@ impl Make {
     pub fn run_shell(&mut self, cmd: &str) -> (String, i32) {
         let shell = self.var("SHELL");
         let flags = self.var(".SHELLFLAGS");
+        self.for_shell += 1;
         let env = self.recipe_env();
+        self.for_shell -= 1;
         let (o, st) = self.host.capture(cmd, &self.cwd, &env, &shell, if flags.is_empty() { "-c" } else { &flags });
         let mut s = String::from_utf8_lossy(&o).into_owned();
         while s.ends_with('\n') {

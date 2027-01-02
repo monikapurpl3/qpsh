@@ -182,6 +182,8 @@ pub struct Make {
     pub delete_on_error: bool,
     pub second_expansion: bool,
     pub(crate) jobserver: Option<Arc<crate::jobserver::JobServer>>,
+    /// Prerequisites of all explicit rules (their keys).
+    pub(crate) prereqs: HashSet<String>,
     /// With it: the rules found for files that only other rules need.
     pub(crate) found: HashMap<String, crate::build::Implicit>,
     pub posix: bool,
@@ -190,6 +192,8 @@ pub struct Make {
     pub scope: Vec<Arc<VarTable>>,
     pub locals: Vec<(String, String)>,
     pub expanding: Vec<String>,
+    /// The environment of a `$(shell)` is being made.
+    pub for_shell: u32,
     pub depth: u32,
     pub fatal: Option<String>,
     /// Current makefile position for messages.

@@ -4679,6 +4679,9 @@ impl Shell {
             lookup::FileKind::Native => match self.spawn_external(path, argv) {
                 Ok(child) => {
                     let st = self.wait_program(&child, &argv[0], Some(path));
+                    if st == 0 {
+                        crate::depfile::tidy(path, argv, &self.cwd);
+                    }
                     if st != 0 && !qcore::interrupted() && self.get("QMAKE_HINTS").as_deref() != Some("0") {
                         if let Some(h) = crate::runtimes::hint(argv, &self.cwd, &self.get_str("LIB")).or_else(|| self.build_hint(path, argv)) {
                             let _ = writeln!(self.stderr(), "qpsh: hint: {h}");

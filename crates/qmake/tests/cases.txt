@@ -3330,3 +3330,210 @@ make targ from sym
 make: *** No rule to make target 'sym', needed by 'targ'.  Stop.
 make targ from sym
 [exit 0]
+
+
+
+=== changed-environment-variables
+cmd: sh ./run.sh
+--- run.sh
+export A=a1 B=b1 C=c1 D=d1 E=e1 F=f1 G=g1 H=h1 I=i1 J=j1
+m() { echo "-- make $*"; make "$@" 2>&1; echo "status $?"; }
+m -s -f env.mk; m -s -e -f env.mk; m -s -f env.mk A=cmd
+--- env.mk
+A := a2
+B = $(A)b2
+C += c2
+undefine D
+unexport E
+F ?= f2
+G = g2
+t: G = target
+t: A := ta
+all: t
+> @env | grep '^[A-J]=' | sort
+> @echo "H=$$H"
+t:
+> @env | grep '^[AGI]=' | sort
+override I := i2
+ifeq ($(J),j1)
+J := j2
+endif
+export J
+--- expect
+-- make -s -f env.mk
+A=ta
+G=target
+I=i2
+A=a2
+B=a2b2
+C=c1 c2
+F=f1
+G=g2
+H=h1
+I=i2
+J=j2
+H=h1
+status 0
+-- make -s -e -f env.mk
+A=a1
+G=g1
+I=i2
+A=a1
+B=b1
+C=c1
+D=d1
+F=f1
+G=g1
+H=h1
+I=i2
+J=j1
+H=h1
+status 0
+-- make -s -f env.mk A=cmd
+A=cmd
+G=target
+I=i2
+A=cmd
+B=cmdb2
+C=c1 c2
+F=f1
+G=g2
+H=h1
+I=i2
+J=j2
+H=h1
+status 0
+[exit 0]
+
+
+
+=== exported-variable-with-shell
+cmd: sh ./run.sh
+--- run.sh
+m() { echo "-- make $*"; make "$@" 2>&1; echo "status $?"; }
+m -f r.mk; A=outer; export A; m -f r.mk; B=outb; export B; m -f r.mk
+--- r.mk
+A += $(shell echo a=$$A b=$$B)
+export A
+B = $(A)
+export B
+C += $(shell echo c=$$C)x$(D)
+D = $(C)
+$(info [$(A)])
+$(info [$(B)])
+ifeq ($(A),)
+$(info empty)
+endif
+all:
+> @echo "A=$$A B=$$B"
+--- expect
+-- make -f r.mk
+[a= b=]
+[a= b=]
+A=a= b= B=a= b=
+status 0
+-- make -f r.mk
+[outer a=outer b=outer]
+[outer a=outer b=]
+A=outer a=outer b=outer B=outer a=outer b=
+status 0
+-- make -f r.mk
+[outer a=outer b=outer]
+[outer a=outer b=outb]
+A=outer a=outer b=outer B=outer a=outer b=outb
+status 0
+[exit 0]
+
+
+
+=== pattern-rule-with-named-prerequisites
+cmd: sh ./run.sh
+--- run.sh
+m() { echo "-- make $*"; make "$@" 2>&1; echo "status $?"; }
+m -f p.mk tinyconfig; m -f p2.mk tinyconfig; m -f p3.mk tinyconfig; m -f p4.mk tinyconfig; m -f p5.mk tinyconfig
+--- p.mk
+PHONY += outp
+%config: outp scr FORCE
+> @echo "got $@ from $^"
+scr: ;
+FORCE:
+PHONY += FORCE
+.PHONY: $(PHONY)
+--- p2.mk
+%config: outp
+> @echo "got $@"
+x: outp
+> @echo x
+--- p3.mk
+%config: outp
+> @echo "got $@"
+.PRECIOUS: outp
+--- p4.mk
+%config: outp
+> @echo "got $@"
+.PHONY: tinyconfig
+tinyconfig:
+--- p5.mk
+%config: outp
+> @echo "got $@"
+--- expect
+-- make -f p.mk tinyconfig
+got tinyconfig from outp scr FORCE
+status 0
+-- make -f p2.mk tinyconfig
+make: *** No rule to make target 'outp', needed by 'tinyconfig'.  Stop.
+status 2
+-- make -f p3.mk tinyconfig
+make: *** No rule to make target 'outp', needed by 'tinyconfig'.  Stop.
+status 2
+-- make -f p4.mk tinyconfig
+make: Nothing to be done for 'tinyconfig'.
+status 0
+-- make -f p5.mk tinyconfig
+make: *** No rule to make target 'tinyconfig'.  Stop.
+status 2
+[exit 0]
+
+
+
+=== environment-with-dollar-signs
+cmd: sh ./run.sh
+--- run.sh
+export A='a$(HOME)x' B='b$$c$(nope)' C='$C' D='100%$' E='a=b $(shell echo no)' HOME=/h
+m() { echo "-- make $*"; make "$@" 2>&1; echo "status $?"; }
+m --no-print-directory -f d.mk; m --no-print-directory -e -f d.mk
+--- d.mk
+A += more
+all:
+> @env | grep '^[A-E]=' | sort
+> @$(MAKE) --no-print-directory -f d2.mk
+--- d2.mk
+B := b2
+all:
+> @env | grep "^[A-E]=" | sort
+--- expect
+-- make --no-print-directory -f d.mk
+A=a/hx more
+B=b$$c$(nope)
+C=$C
+D=100%$
+E=a=b $(shell echo no)
+A=a/hx more
+B=b2
+C=$C
+D=100%$
+E=a=b $(shell echo no)
+status 0
+-- make --no-print-directory -e -f d.mk
+A=a$(HOME)x
+B=b$$c$(nope)
+C=$C
+D=100%$
+E=a=b $(shell echo no)
+A=a$(HOME)x
+B=b$$c$(nope)
+C=$C
+D=100%$
+E=a=b $(shell echo no)
+status 0
+[exit 0]

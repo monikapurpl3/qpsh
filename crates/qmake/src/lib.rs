@@ -639,6 +639,8 @@ fn new_make(host: Arc<dyn MakeHost>, cwd: PathBuf, env: Vec<(String, String)>, o
         scope: Vec::new(),
         locals: Vec::new(),
         expanding: Vec::new(),
+        for_shell: 0,
+        prereqs: Default::default(),
         depth: 0,
         fatal: None,
         pos: (Arc::from("<command-line>"), 0),
@@ -964,7 +966,10 @@ fn setup(e: &Env, restarts: u32) -> Result<(Make, bool), i32> {
         if k.is_empty() || matches!(k.as_str(), "SHELL" | "MAKEFLAGS" | "MFLAGS" | "MAKELEVEL" | "MAKEOVERRIDES") {
             continue;
         }
-        m.vars.insert(k.clone(), VarDef::new(v.clone(), true, if opts.env_override { Origin::EnvOverride } else { Origin::Environment }));
+        let mut d = VarDef::new(v.clone(), true, if opts.env_override { Origin::EnvOverride } else { Origin::Environment });
+        // (Commands get it with the value that the makefile may give it.)
+        d.export = Some(true);
+        m.vars.insert(k.clone(), d);
     }
     simple(&mut m, "SHELL", "/bin/sh".into(), Origin::Default);
     simple(&mut m, ".SHELLFLAGS", "-c".into(), Origin::Default);

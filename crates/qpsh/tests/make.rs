@@ -273,3 +273,15 @@ fn goes_on_after_an_error() {
     assert!(out.contains("No rule to make target 'gone.c', needed by 'gone.o'.\n") && out.contains("cc c.c\n"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `$(subst :, ,LIST)` takes a list apart, not the names of drives: Linux' makefile asks
+/// like that whether the path of its folder is one word.
+#[test]
+fn drives_in_lists() {
+    let dir = std::env::temp_dir().join(format!("qpsh-make-drives-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Makefile"), "L := C:/a:D:/b c:d /x:y\n$(info $(subst :, ,$(L))|$(subst :,,C:/u)|$(subst :,;,C:/a:b)|$(words $(subst :, ,$(CURDIR))))\nall:;\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_qpsh")).args(["-c", "make -s"]).current_dir(&dir).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "C:/a D:/b c d /x y|C/u|C;/a;b|1\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

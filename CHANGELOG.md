@@ -69,6 +69,13 @@ make keeps a log.
   rest. Only files: after a failed `test`, nothing is installed or uploaded. `make -S` stops at the first error, as make still does in
   scripts and pipes. `make -k` is as it was.
 * Qt's own `qmake` finds Microsoft's compiler without a developer prompt.
+* A variable that comes from the environment and is changed in the makefile has the new value in recipes as well. They had
+  the old one. What the makefile leaves alone goes on as it is: a `$` in it was taken for a variable before.
+* What Linux' makefiles need, as in GNU make: a pattern rule may name prerequisites that only stand in `.PHONY`, and an
+  exported variable may use `$(shell)`, which gets the variable itself.
+* `$(subst :, ,LIST)` takes `C:/a:D:/b` apart into two folders, not four words.
+* Dependency files that gcc and clang write (`-MMD`) have `/` in paths and Unix' line ends, for projects with programs or sed
+  scripts that read them, such as Linux, U-Boot and BusyBox.
 
 **At the prompt**
 
